@@ -14,6 +14,10 @@ const BURST: usize = 3;
 /// paste over in chunks a few milliseconds apart; drawn between two, its first part would
 /// flash on screen before it becomes `[Image #N]`.
 pub const PASTE_GAP: std::time::Duration = std::time::Duration::from_millis(30);
+/// How long a text key read alone waits for others. Windows Terminal may hand the first
+/// characters of a paste over alone (`C:`): without this short look they were drawn as
+/// typing before the rest came. Far under the time between two typed keys.
+pub const FIRST_KEYS: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Image formats the engines read.
 const IMAGES: &[(&str, &str)] = &[
@@ -80,7 +84,17 @@ pub fn read_batch(
         got
     };
     drain(&mut batch, std::time::Duration::ZERO);
-    if read_as_keys() && pasting(&batch) {
+    if !read_as_keys() {
+        return batch;
+    }
+    // A few text keys alone may be the start of a paste: a short look for the rest.
+    let only_text = batch.iter().all(|event| {
+        matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release || text_of(key).is_some())
+    });
+    if only_text && !pasting(&batch) {
+        drain(&mut batch, FIRST_KEYS);
+    }
+    if pasting(&batch) {
         while drain(&mut batch, PASTE_GAP) {}
     }
     batch
@@ -470,7 +484,39 @@ mod tests {
             || None,
         );
         assert_eq!(batch.len(), 1);
-        assert_eq!(*waits.borrow(), [std::time::Duration::ZERO]);
+        // On Windows, a text key alone looks briefly for a paste behind it; nowhere longer.
+        let zero = std::time::Duration::ZERO;
+        match read_as_keys() {
+            true => assert_eq!(*waits.borrow(), [zero, FIRST_KEYS]),
+            false => assert_eq!(*waits.borrow(), [zero]),
+        }
+        // A shortcut is never held.
+        waits.borrow_mut().clear();
+        read_batch(
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            |wait| {
+                waits.borrow_mut().push(wait);
+                false
+            },
+            || None,
+        );
+        assert_eq!(*waits.borrow(), [zero]);
+    }
+
+    /// Windows Terminal handed `C:` alone, then the rest a moment later: one paste.
+    #[cfg(windows)]
+    #[test]
+    fn a_paste_whose_first_keys_come_alone_is_read_whole() {
+        let rest = std::cell::RefCell::new(chars("\\a.png"));
+        let batch = read_batch(
+            key(KeyCode::Char('C'), KeyModifiers::NONE),
+            // Nothing at once: the rest only for whoever waits a little.
+            |wait| wait > std::time::Duration::ZERO && !rest.borrow().is_empty(),
+            || Some(rest.borrow_mut().remove(0)),
+        );
+        let mut batch = batch;
+        batch.insert(1, key(KeyCode::Char(':'), KeyModifiers::NONE));
+        assert_eq!(coalesce(batch), [Event::Paste("C:\\a.png".into())]);
     }
 
     #[test]
