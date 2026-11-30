@@ -59,7 +59,11 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
                     Err(_) => break,
                 }
             }
-            for event in paste::coalesce(batch) {
+            let events = match paste::read_as_keys() {
+                true => paste::coalesce(batch),
+                false => batch,
+            };
+            for event in events {
                 if keys.send(Msg::Term(event)).is_err() {
                     return;
                 }

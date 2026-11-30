@@ -911,6 +911,7 @@ mod tests {
         assert!(app.task.is_some() && app.busy);
     }
 
+    #[cfg(windows)]
     #[test]
     fn altgr_characters_are_typed_and_not_taken_for_shortcuts() {
         let mut app = app();

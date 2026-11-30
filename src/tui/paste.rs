@@ -17,9 +17,18 @@ const IMAGES: &[(&str, &str)] = &[
 ];
 
 /// AltGr reaches a Windows console as Ctrl+Alt: a character typed with it is text.
+/// Elsewhere AltGr and Option give the character itself, and Ctrl+Alt stays a shortcut.
 pub fn altgr(key: &KeyEvent) -> bool {
-    key.modifiers
-        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    cfg!(windows)
+        && key
+            .modifiers
+            .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Windows hands a paste to the console as keys; the terminals of Linux and macOS send
+/// it whole (bracketed paste), and a burst there may be typing over a slow link.
+pub fn read_as_keys() -> bool {
+    cfg!(windows)
 }
 
 /// The text a key adds when it is part of a paste, if any.
@@ -240,22 +249,45 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_of_keys_is_a_paste_with_its_altgr_characters_and_line_ends() {
+    fn a_burst_of_keys_is_a_paste_with_its_line_ends() {
         let mut events = chars("C:");
-        // `\` typed with AltGr, as a French keyboard gives it.
-        events.push(key(
-            KeyCode::Char('\\'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ));
         events.push(Event::Key(KeyEvent::new_with_kind(
-            KeyCode::Char('\\'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyCode::Char(':'),
+            KeyModifiers::NONE,
             KeyEventKind::Release,
         )));
         events.extend(chars("a"));
         events.push(key(KeyCode::Enter, KeyModifiers::NONE));
         events.extend(chars("b"));
-        assert_eq!(coalesce(events), [Event::Paste("C:\\a\nb".into())]);
+        assert_eq!(coalesce(events), [Event::Paste("C:a\nb".into())]);
+    }
+
+    /// `\` typed with AltGr, as a French keyboard gives it to a Windows console.
+    #[cfg(windows)]
+    #[test]
+    fn an_altgr_character_belongs_to_the_paste_on_windows() {
+        let mut events = chars("C:");
+        events.push(key(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        events.extend(chars("a"));
+        assert_eq!(coalesce(events), [Event::Paste("C:\\a".into())]);
+        assert!(read_as_keys());
+    }
+
+    /// Elsewhere Ctrl+Alt is a shortcut, and a paste arrives whole.
+    #[cfg(not(windows))]
+    #[test]
+    fn ctrl_alt_ends_a_burst_outside_windows() {
+        let shortcut = key(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let mut events = chars("abc");
+        events.push(shortcut.clone());
+        assert_eq!(coalesce(events), [Event::Paste("abc".into()), shortcut]);
+        assert!(!read_as_keys());
     }
 
     #[test]
