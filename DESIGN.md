@@ -75,6 +75,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   when all are shown), a separator, the keys and `n / N`.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line and at most 12 rows.
+  The engine list holds every engine the harness announces, its hint the provider then its state
+  (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
+  the footer says why. A model list the harness refused opens nothing: the footer gives its reason.
 
 ## Components
 
