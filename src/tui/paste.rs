@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 /// Keys read at once from which a burst is a paste, not typing. Windows hands a paste to
 /// the console as keys, one by one, all already waiting.
 const BURST: usize = 3;
+/// How long a paste may pause between two of its chunks. Windows Terminal hands a long
+/// paste over in chunks a few milliseconds apart; drawn between two, its first part would
+/// flash on screen before it becomes `[Image #N]`.
+pub const PASTE_GAP: std::time::Duration = std::time::Duration::from_millis(30);
+
 /// Image formats the engines read.
 const IMAGES: &[(&str, &str)] = &[
     ("png", "image/png"),
@@ -43,6 +48,42 @@ fn text_of(key: &KeyEvent) -> Option<char> {
         KeyCode::Tab => Some('\t'),
         _ => None,
     }
+}
+
+/// Whether the keys read so far are a paste rather than typing: a burst of text keys.
+pub fn pasting(events: &[Event]) -> bool {
+    let presses = events
+        .iter()
+        .filter(|event| matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release && text_of(key).is_some()))
+        .count();
+    presses >= BURST
+}
+
+/// What waits for the reader, read at once: what came first and everything already there.
+/// When that is a paste arriving as keys, the next chunks are waited for too, up to
+/// [`PASTE_GAP`] of silence, so that the whole paste is one event.
+pub fn read_batch(
+    first: Event,
+    mut waiting: impl FnMut(std::time::Duration) -> bool,
+    mut read: impl FnMut() -> Option<Event>,
+) -> Vec<Event> {
+    let mut batch = vec![first];
+    let mut drain = |batch: &mut Vec<Event>, wait| {
+        let mut got = false;
+        while waiting(wait) {
+            match read() {
+                Some(event) => batch.push(event),
+                None => break,
+            }
+            got = true;
+        }
+        got
+    };
+    drain(&mut batch, std::time::Duration::ZERO);
+    if read_as_keys() && pasting(&batch) {
+        while drain(&mut batch, PASTE_GAP) {}
+    }
+    batch
 }
 
 /// Events read in one go, a burst of text keys turned into one paste. A release is part of
@@ -398,6 +439,58 @@ mod tests {
         events.push(shortcut.clone());
         assert_eq!(coalesce(events), [Event::Paste("abc".into()), shortcut]);
         assert!(!read_as_keys());
+    }
+
+    /// A paste in two chunks with a pause between them is read as one.
+    #[cfg(windows)]
+    #[test]
+    fn the_chunks_of_a_paste_are_read_together() {
+        use std::collections::VecDeque;
+        // `None`: the pause between two chunks.
+        let queue: VecDeque<Option<Event>> = chars("C:\\a")
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .chain(chars(".png").into_iter().map(Some))
+            .collect();
+        let queue = std::cell::RefCell::new(queue);
+        let first = queue.borrow_mut().pop_front().flatten().unwrap();
+        let waits = std::cell::RefCell::new(Vec::new());
+        let batch = read_batch(
+            first,
+            |wait| {
+                waits.borrow_mut().push(wait);
+                let mut queue = queue.borrow_mut();
+                match queue.front() {
+                    Some(Some(_)) => true,
+                    // The pause: nothing now, the next chunk after it.
+                    Some(None) if wait > std::time::Duration::ZERO => {
+                        queue.pop_front();
+                        true
+                    }
+                    _ => false,
+                }
+            },
+            || queue.borrow_mut().pop_front().flatten(),
+        );
+        assert_eq!(coalesce(batch), [Event::Paste("C:\\a.png".into())]);
+        assert!(waits.borrow().contains(&PASTE_GAP));
+    }
+
+    /// One key typed is sent at once: no wait for more.
+    #[test]
+    fn a_typed_key_is_not_held() {
+        let waits = std::cell::RefCell::new(Vec::new());
+        let batch = read_batch(
+            key(KeyCode::Char('a'), KeyModifiers::NONE),
+            |wait| {
+                waits.borrow_mut().push(wait);
+                false
+            },
+            || None,
+        );
+        assert_eq!(batch.len(), 1);
+        assert_eq!(*waits.borrow(), [std::time::Duration::ZERO]);
     }
 
     #[test]

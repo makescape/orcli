@@ -57,16 +57,14 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
 
     let keys = tx.clone();
     // What waits is read with what came first: a paste that arrives as keys (Windows)
-    // is one burst, told apart from typing.
+    // is one burst, told apart from typing, and its chunks are waited for.
     std::thread::spawn(move || {
         while let Ok(first) = event::read() {
-            let mut batch = vec![first];
-            while matches!(event::poll(Duration::ZERO), Ok(true)) {
-                match event::read() {
-                    Ok(event) => batch.push(event),
-                    Err(_) => break,
-                }
-            }
+            let batch = paste::read_batch(
+                first,
+                |wait| matches!(event::poll(wait), Ok(true)),
+                || event::read().ok(),
+            );
             let events = match paste::read_as_keys() {
                 true => paste::coalesce(batch),
                 false => batch,
