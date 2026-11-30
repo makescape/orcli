@@ -20,7 +20,7 @@ codecli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
-  help                   Cette aide
+  help, --help, -h       Cette aide
 
 Session
   --engine <id>          Moteur (défaut : le premier que le harness annonce)
@@ -186,6 +186,10 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     if args == ["--version"] {
         println!("codecli {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
