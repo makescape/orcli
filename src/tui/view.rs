@@ -22,6 +22,8 @@ const INPUT_ROWS: usize = 8;
 /// Columns from which the session shows its sidebar.
 const WIDE: u16 = 110;
 const SIDEBAR: u16 = 40;
+/// Messages in line shown above the status line; the rest are counted.
+const QUEUE_SHOWN: usize = 3;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -433,6 +435,41 @@ fn selection(frame: &mut Frame, app: &App) {
     }
 }
 
+/// The messages waiting for the turn to end, one line each, then how to send or edit them.
+fn queue_lines(app: &App, room: usize) -> Vec<Line<'static>> {
+    if app.queued.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<Line> = app
+        .queued
+        .iter()
+        .take(QUEUE_SHOWN)
+        .map(|text| {
+            let first = text.lines().next().unwrap_or_default();
+            let more = if text.lines().nth(1).is_some() {
+                " …"
+            } else {
+                ""
+            };
+            let line = format!("  › {first}{more}");
+            Line::styled(truncate(&line, room), theme::fg(MUTED))
+        })
+        .collect();
+    if app.queued.len() > QUEUE_SHOWN {
+        let more = app.queued.len() - QUEUE_SHOWN;
+        lines.push(Line::styled(
+            trf!("    … {more} more", "    … {more} de plus"),
+            theme::fg(MUTED),
+        ));
+    }
+    let hint = tr!(
+        "    ctrl+enter to interrupt and send now · ↑ to edit",
+        "    ctrl+entrée pour interrompre et envoyer · ↑ pour modifier"
+    );
+    lines.push(Line::styled(truncate(hint, room), theme::fg(FAINT)));
+    lines
+}
+
 fn status_line(app: &App) -> Line<'static> {
     if !app.cards.is_empty() {
         return Line::styled(
@@ -442,6 +479,10 @@ fn status_line(app: &App) -> Line<'static> {
     }
     if app.busy {
         let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
+        let queued = match app.queued.len() {
+            0 => String::new(),
+            count => trf!(" · {count} queued", " · {count} en file"),
+        };
         return Line::from(vec![
             Span::styled(
                 format!("  {} ", SPINNER[app.tick % SPINNER.len()]),
@@ -457,6 +498,7 @@ fn status_line(app: &App) -> Line<'static> {
                 },
                 theme::fg(MUTED),
             ),
+            Span::styled(queued, theme::fg(MUTED)),
         ]);
     }
     if app.scroll > 0 {
@@ -487,13 +529,16 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(lines) => lines.len() as u16 + 2,
         None => input_height(app, area.width),
     };
-    let [talk, status, bottom] = Layout::vertical([
+    let queue = queue_lines(app, usize::from(area.width));
+    let [talk, waiting, status, bottom] = Layout::vertical([
         Constraint::Min(1),
+        Constraint::Length(queue.len() as u16),
         Constraint::Length(1),
         Constraint::Length(low),
     ])
     .areas(area);
     conversation(frame, talk, app);
+    frame.render_widget(Paragraph::new(queue), waiting);
     frame.render_widget(Paragraph::new(status_line(app)), status);
     match card {
         Some(lines) => {

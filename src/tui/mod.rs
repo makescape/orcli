@@ -39,8 +39,13 @@ use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
 };
+use ratatui::crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::crossterm::terminal::{
+    supports_keyboard_enhancement, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -105,7 +110,11 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         EnableMouseCapture,
         SetCursorStyle::SteadyBar
     );
+    let enhanced = enhance_keys();
     let outcome = pump(&mut terminal, &mut app, &rx);
+    if enhanced {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
@@ -114,6 +123,22 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     );
     ratatui::restore();
     outcome
+}
+
+/// Asks the terminal to tell Ctrl+Enter from Enter, which a legacy terminal sends as the
+/// same byte (or as Ctrl+J). The Windows console reports the modifiers of every key
+/// already and does not take the request, so it is only made elsewhere, where the
+/// terminal says it understands it (kitty, WezTerm, Ghostty, foot, iTerm2…).
+fn enhance_keys() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    matches!(supports_keyboard_enhancement(), Ok(true))
+        && execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
 }
 
 /// Whether what `messages` did calls for a new frame: anything but time passing, or
@@ -314,7 +339,31 @@ mod tests {
             app.editor.set("/help".into());
             press(&mut app, KeyCode::Enter);
             let help = screen(&mut app, 100, 30);
-            assert!(has(&help, "send the message") && has(&help, "any key to close"));
+            assert!(has(&help, "send, or queue during a turn"), "{help:#?}");
+            assert!(has(&help, "ctrl+enter") && has(&help, "any key to close"));
+        });
+    }
+
+    #[test]
+    fn queued_messages_show_above_the_status_line() {
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let (tx, _rx) = channel();
+            let mut app = App::new(None, tx, settings());
+            app.update(engines());
+            app.editor.set("first".into());
+            press(&mut app, KeyCode::Enter);
+            for text in ["two", "three\nmore", "four", "five"] {
+                app.editor.set(text.into());
+                press(&mut app, KeyCode::Enter);
+            }
+            let shown = screen(&mut app, 100, 30);
+            assert!(
+                has(&shown, "  › two") && has(&shown, "  › three …"),
+                "{shown:#?}"
+            );
+            assert!(has(&shown, "  › four") && !has(&shown, "› five"));
+            assert!(has(&shown, "… 1 more") && has(&shown, "4 queued"));
+            assert!(has(&shown, "ctrl+enter to interrupt and send now"));
         });
     }
 

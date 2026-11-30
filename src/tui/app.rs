@@ -270,9 +270,10 @@ pub struct App {
     /// A turn stopped on screen whose end the harness has not said yet: what it still
     /// sends is left out.
     halting: bool,
-    /// A message sent while the harness was still stopping the turn before: it goes as
-    /// soon as the harness says that turn ended.
-    queued: Option<Value>,
+    /// Messages sent while a turn runs or is still stopping, one per turn once it is over.
+    pub queued: VecDeque<String>,
+    /// Ctrl+Enter is stopping the turn: the messages in line stay to go first.
+    forcing: bool,
     /// The skills and agents `$` offers.
     pub catalog: Catalog,
     /// The harness has no `harness_catalog`: the list comes from the task's journal.
@@ -344,7 +345,8 @@ impl App {
             stop_asked: false,
             activity_events: Vec::new(),
             halting: false,
-            queued: None,
+            queued: VecDeque::new(),
+            forcing: false,
             turn_started: None,
             turn_usd: None,
             footer_open: false,
@@ -802,6 +804,7 @@ impl App {
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
                 self.lost = true;
+                self.restore_queue();
                 match std::mem::take(&mut self.busy) {
                     true => self.close_turn(Outcome::Failed),
                     false => self.transcript.settle(),
@@ -969,7 +972,10 @@ impl App {
                 match event["state"].as_str() {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
-                    Some("idle") if self.ran => self.turn_ended(Outcome::Done),
+                    Some("idle") if self.ran => {
+                        self.turn_ended(Outcome::Done);
+                        self.drain();
+                    }
                     // A new task could not start: nothing of it is left to send to.
                     Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
                     // A task of the journal stays: the next message resumes it.
@@ -980,6 +986,7 @@ impl App {
                         });
                         self.busy = false;
                         self.closed = true;
+                        self.restore_queue();
                         self.transcript.push(Item::Info(
                             tr!(
                                 "session closed by the harness: the next message resumes it",
@@ -1028,6 +1035,7 @@ impl App {
     fn start_failed(&mut self) {
         self.task = None;
         self.title = None;
+        self.restore_queue();
         match std::mem::take(&mut self.busy) {
             true => self.close_turn(Outcome::Failed),
             false => self.transcript.settle(),
@@ -1193,6 +1201,7 @@ impl App {
             (Call::Resume, Err(error)) => {
                 self.busy = false;
                 self.closed = true;
+                self.restore_queue();
                 self.transcript.push(Item::Error(error));
             }
             (Call::Start, Err(error)) => {
@@ -1201,6 +1210,7 @@ impl App {
             }
             (Call::Send, Err(error)) => {
                 self.transcript.push(Item::Error(error));
+                self.restore_queue();
                 if std::mem::take(&mut self.busy) {
                     self.close_turn(Outcome::Failed);
                 }
@@ -1414,6 +1424,8 @@ impl App {
                 self.open_skills(true);
             }
             KeyCode::Char(ch) if !ctrl => self.editor.insert(ch),
+            // Before Shift/Alt+Enter: Ctrl+Shift+Enter forces too.
+            KeyCode::Enter if ctrl => self.force(),
             KeyCode::Enter if newline => self.editor.insert('\n'),
             KeyCode::Enter => self.submit(),
             KeyCode::Backspace if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
@@ -1429,6 +1441,12 @@ impl App {
             KeyCode::End => self.editor.end(),
             KeyCode::Up if ctrl => self.scroll += 1,
             KeyCode::Down if ctrl => self.scroll = self.scroll.saturating_sub(1),
+            // The last message in line comes back to be edited.
+            KeyCode::Up if self.editor.is_empty() && !self.queued.is_empty() => {
+                if let Some(text) = self.queued.pop_back() {
+                    self.editor.set(text);
+                }
+            }
             KeyCode::Up => {
                 if !self.editor.up() {
                     self.recall(false);
@@ -1585,6 +1603,10 @@ impl App {
         if let Some(task) = &self.task {
             self.call(Call::Stop, "harness_stop", json!({ "taskId": task }));
         }
+        // Esc gives the messages in line back to edit; Ctrl+Enter keeps them to go first.
+        if !self.forcing {
+            self.restore_queue();
+        }
     }
 
     /// A status of the task while a stopped turn ends: once that turn is over, its
@@ -1607,9 +1629,7 @@ impl App {
             self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
         }
         self.read_activity();
-        if let Some(params) = self.queued.take() {
-            self.send_turn(params);
-        }
+        self.drain();
     }
 
     fn submit(&mut self) {
@@ -1629,36 +1649,110 @@ impl App {
                 "le daemon s’est arrêté : relance codecli"
             ));
         }
-        if self.busy {
-            return self.flash(busy());
-        }
-        let Some(engine) = self.settings.engine.clone() else {
+        // It waits in line, its images keeping their numbers until it goes.
+        if self.busy || self.halting {
+            self.editor.take();
+            self.history_at = None;
+            self.draft = None;
+            self.queued.push_back(text);
             return self.flash(tr!(
+                "message queued: it goes when the turn ends",
+                "message en file : il part à la fin du tour"
+            ));
+        }
+        match self.send(text) {
+            Ok(()) => {
+                self.editor.take();
+                self.forget_images();
+            }
+            Err(error) => self.flash(error),
+        }
+    }
+
+    /// Ctrl+Enter: what is typed, or else the first message in line, goes now; the turn
+    /// that runs is stopped for it.
+    fn force(&mut self) {
+        if !self.busy && !self.halting {
+            return self.submit();
+        }
+        let text = self.editor.text().trim().to_owned();
+        if !text.is_empty() {
+            self.editor.take();
+            self.history_at = None;
+            self.draft = None;
+            self.queued.push_front(text);
+        } else if self.queued.is_empty() {
+            return;
+        }
+        self.forcing = true;
+        self.stop();
+        self.forcing = false;
+    }
+
+    /// The images are numbered across the messages in line: they go once nothing names them.
+    fn forget_images(&mut self) {
+        if self.queued.is_empty() && self.editor.is_empty() {
+            self.images.clear();
+        }
+    }
+
+    /// The turn is over: the next message in line goes.
+    fn drain(&mut self) {
+        if self.busy || self.halting {
+            return;
+        }
+        let Some(text) = self.queued.pop_front() else {
+            return;
+        };
+        match self.send(text.clone()) {
+            Ok(()) => self.forget_images(),
+            Err(error) => {
+                self.queued.push_front(text);
+                self.restore_queue();
+                self.flash(error);
+            }
+        }
+    }
+
+    /// The messages in line go back to the input, before what is typed, to be sent again.
+    fn restore_queue(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut parts: Vec<String> = self.queued.drain(..).collect();
+        let typed = self.editor.take();
+        if !typed.trim().is_empty() {
+            parts.push(typed);
+        }
+        self.editor.set(parts.join("\n"));
+    }
+
+    /// Sends a message, or says why it cannot go yet, having sent nothing.
+    fn send(&mut self, text: String) -> Result<(), String> {
+        let Some(engine) = self.settings.engine.clone() else {
+            return Err(tr!(
                 "the harness is still starting, try again in a moment",
                 "le harness démarre encore, réessaie dans un instant"
-            ));
+            )
+            .to_owned());
         };
         // A task starts where the harness said: its refusal of the folder is shown, and
         // asked again in case the folder changed since.
         let placement = self.settings.placement.clone();
         if self.task.is_none() && placement.is_none() {
-            return match self.folder_error.clone() {
+            return Err(match self.folder_error.clone() {
                 Some(error) => {
                     self.check_folder();
-                    self.flash(error)
+                    error
                 }
-                None => self.flash(tr!(
+                None => tr!(
                     "the harness is still looking at the folder, try again in a moment",
                     "le harness regarde encore le dossier, réessaie dans un instant"
-                )),
-            };
+                )
+                .to_owned(),
+            });
         }
-        let attachments = match self.attachments(&text) {
-            Ok(attachments) => attachments,
-            Err(error) => return self.flash(error),
-        };
-        self.editor.take();
-        self.images.clear();
+        let attachments = self.attachments(&text)?;
         self.history.push(&text, &self.settings.folder);
         self.history_at = None;
         self.draft = None;
@@ -1681,8 +1775,6 @@ impl App {
             params["effort"] = json!(effort);
         }
         match &self.task {
-            // The turn before is still stopping: this one goes once it has.
-            Some(_) if self.halting => self.queued = Some(params),
             Some(_) => self.send_turn(params),
             None => {
                 // Named before the call answers: the first events of the task come first.
@@ -1696,6 +1788,7 @@ impl App {
                 self.call(Call::Start, "harness_start", params);
             }
         }
+        Ok(())
     }
 
     /// A message to the task of this session: resumed when it is closed, else sent.
@@ -2559,6 +2652,137 @@ mod tests {
         assert_eq!(app.editor.text(), "$codex-review ");
     }
 
+    /// A first message whose turn runs; its task.
+    fn running(app: &mut App) -> String {
+        type_text(app, "premier");
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().expect("a task");
+        pushed(
+            app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        task
+    }
+
+    fn idle(app: &mut App, task: &str) {
+        pushed(
+            app,
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        );
+    }
+
+    fn users(app: &App) -> Vec<&str> {
+        app.transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn messages_typed_during_a_turn_wait_and_go_one_per_turn() {
+        let mut app = app();
+        let task = running(&mut app);
+        type_text(&mut app, "deux");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "trois");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.busy && app.editor.is_empty());
+        assert_eq!(app.queued, ["deux", "trois"]);
+        assert_eq!(users(&app), ["premier"]);
+
+        idle(&mut app, &task);
+        assert!(app.busy);
+        assert_eq!(users(&app), ["premier", "deux"]);
+        assert_eq!(app.queued, ["trois"]);
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        idle(&mut app, &task);
+        assert_eq!(users(&app), ["premier", "deux", "trois"]);
+        assert!(app.queued.is_empty());
+    }
+
+    #[test]
+    fn esc_puts_the_queued_messages_back_in_the_input() {
+        let mut app = app();
+        let task = running(&mut app);
+        type_text(&mut app, "deux");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "trois");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "quatre");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.busy && app.queued.is_empty());
+        assert_eq!(app.editor.text(), "deux\ntrois\nquatre");
+        idle(&mut app, &task);
+        assert_eq!(users(&app), ["premier"]);
+    }
+
+    #[test]
+    fn ctrl_enter_stops_the_turn_and_sends_its_message_first() {
+        let mut app = app();
+        let task = running(&mut app);
+        type_text(&mut app, "plus tard");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "maintenant");
+        press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+        // Stopped on screen at once; the message goes once the harness has stopped.
+        assert!(!app.busy && app.halting);
+        assert_eq!(app.queued, ["maintenant", "plus tard"]);
+        idle(&mut app, &task);
+        assert!(app.busy);
+        assert_eq!(users(&app), ["premier", "maintenant"]);
+        assert_eq!(app.queued, ["plus tard"]);
+
+        // With nothing typed, the first in line goes.
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+        idle(&mut app, &task);
+        assert_eq!(users(&app), ["premier", "maintenant", "plus tard"]);
+        assert!(app.busy && app.queued.is_empty());
+    }
+
+    #[test]
+    fn ctrl_enter_without_a_turn_sends_like_enter() {
+        let mut app = app();
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+        assert!(app.busy && app.queued.is_empty());
+        assert_eq!(users(&app), ["salut"]);
+    }
+
+    #[test]
+    fn up_takes_the_last_queued_message_back() {
+        let mut app = app();
+        running(&mut app);
+        type_text(&mut app, "deux");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "trois");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "trois");
+        assert_eq!(app.queued, ["deux"]);
+    }
+
+    #[test]
+    fn a_refused_send_gives_the_queue_back() {
+        let mut app = app();
+        running(&mut app);
+        type_text(&mut app, "deux");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::Send, Err("refusé".into())));
+        assert!(!app.busy && app.queued.is_empty());
+        assert_eq!(app.editor.text(), "deux");
+    }
+
     #[test]
     fn esc_stops_at_once_drops_the_tail_and_sends_the_next_message_when_ready() {
         let mut app = app();
@@ -2603,15 +2827,15 @@ mod tests {
             .filter(|item| matches!(item, Item::Error(_) | Item::Notice(_)))
             .count();
         assert_eq!(errors, 0);
-        // A message sent before the harness has stopped goes once it has.
+        // A message sent before the harness has stopped waits in line, and goes once it has.
         type_text(&mut app, "suite");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.busy && app.queued.is_some());
+        assert!(!app.busy && app.queued == ["suite"]);
         pushed(
             &mut app,
             json!({ "type": "status", "taskId": task, "state": "idle" }),
         );
-        assert!(!app.halting && app.queued.is_none() && app.busy);
+        assert!(!app.halting && app.queued.is_empty() && app.busy);
         // From then on, the task's events count again.
         pushed(
             &mut app,

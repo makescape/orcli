@@ -89,7 +89,15 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send · ⇧⇥ mode` on the right in `FAINT` when it
   fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
   Shift+tab switches plan and build (the last other mode, `ask` at first) and the footer says which.
-  It grows with the text up to 8 rows.
+  It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
+  queues the message instead of refusing it: the queue is sent one message per turn as each ends.
+  `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
+  first; `esc` stops it and puts the queue back in the composer, before what is typed; `↑` on an
+  empty composer takes the last queued message back to edit.
+- **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
+  (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
+  running turn adds `· n queued`. On Linux and macOS codecli asks the terminal to report
+  Ctrl+Enter apart from Enter; a terminal that cannot sends it as Ctrl+J, a new line.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
   The live item keeps all the text received and shows a part that grows each frame (about 60 a second,
   only while text waits): a share of what waits, so that a steady stream shows about 150 ms after it

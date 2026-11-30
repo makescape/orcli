@@ -257,7 +257,21 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
     vec![
         (
             tr!("enter", "entrée"),
-            tr!("send the message", "envoyer le message"),
+            tr!("send, or queue during a turn", "envoyer, ou mettre en file"),
+        ),
+        (
+            tr!("ctrl+enter", "ctrl+entrée"),
+            tr!(
+                "interrupt the turn and send now",
+                "interrompre le tour et envoyer"
+            ),
+        ),
+        (
+            tr!("↑ on an empty input", "↑ dans une saisie vide"),
+            tr!(
+                "edit the last queued message",
+                "modifier le dernier en file"
+            ),
         ),
         (
             tr!("paste an image path", "coller un chemin d’image"),
