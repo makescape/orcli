@@ -4,11 +4,13 @@
 //! - [`daemon`]: `codeharnessd --stdio` as a child, its life and its log
 //! - [`client`]: the JSON lines of the RPC
 //! - [`tui`]: the interactive session, full screen in the terminal
+//! - [`print`]: one turn without the interface (`-p`)
 #[macro_use]
 mod i18n;
 mod client;
 mod daemon;
 mod install;
+mod print;
 mod tui;
 
 use serde_json::Value;
@@ -21,6 +23,7 @@ fn usage() -> &'static str {
         "\
 codecli [options]            Open an interactive session in the current folder
 codecli resume [id]          Resume a past session: this folder's list, or this one
+codecli -p <prompt>          One turn without the interface, its answer on standard output
 codecli <command> [options]
 
   status                 Start the harness and show its version, sandbox and RPC protocol
@@ -41,11 +44,13 @@ Options
   --harness <path>       codeharnessd to run instead of the installed package (also CODECLI_HARNESS)
   --data <folder>        Data folder (default: <codecli folder>/data)
   --lang <en|fr>         Language of the interface (default: en; also CODECLI_LANG)
-  --json                 status: the raw answer of harness_status
+  -p, --print            One turn, no interface; the prompt as argument or on stdin
+  --json                 status: the raw answer of harness_status; -p: one JSON object
   --version              Version of codecli",
         "\
 codecli [options]            Ouvre une session interactive dans le dossier courant
 codecli resume [id]          Reprend une session passée : la liste de ce dossier, ou celle-ci
+codecli -p <consigne>        Un tour sans l’interface, sa réponse sur la sortie standard
 codecli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
@@ -66,7 +71,8 @@ Options
   --harness <chemin>     codeharnessd à lancer au lieu du paquet installé (aussi CODECLI_HARNESS)
   --data <dossier>       Dossier de données (défaut : <dossier de codecli>/data)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi CODECLI_LANG)
-  --json                 status : réponse brute de harness_status
+  -p, --print            Un tour, sans interface ; la consigne en argument ou sur stdin
+  --json                 status : réponse brute de harness_status ; -p : un objet JSON
   --version              Version de codecli"
     )
 }
@@ -85,6 +91,7 @@ struct Options {
     last: bool,
     all: bool,
     json: bool,
+    print: bool,
     positional: Vec<String>,
 }
 
@@ -149,6 +156,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--last" => options.last = true,
             "--all" => options.all = true,
             "--json" => options.json = true,
+            "-p" | "--print" => options.print = true,
             flag if flag.starts_with("--") => {
                 return Err(trf!("unknown option: {flag}", "option inconnue : {flag}"))
             }
@@ -279,6 +287,42 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
     )
 }
 
+/// `-p`: the prompt is what follows on the command line, else standard input.
+fn print_turn(options: &Options) -> Result<bool, String> {
+    let mut prompt = options.positional.join(" ");
+    if prompt.trim().is_empty() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt)
+            .map_err(|e| trf!("standard input: {e}", "entrée standard : {e}"))?;
+    }
+    let prompt = prompt.trim().to_owned();
+    if prompt.is_empty() {
+        return Err(tr!(
+            "-p expects a prompt, as argument or on standard input",
+            "-p attend une consigne, en argument ou sur l’entrée standard"
+        )
+        .to_owned());
+    }
+    let folder = std::env::current_dir()
+        .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
+    print::run(
+        &harness(options)?.program,
+        &data_dir(options)?,
+        print::Request {
+            prompt,
+            folder,
+            engine: options.engine.clone(),
+            model: options.model.clone(),
+            effort: options.effort.clone(),
+            mode: match options.yolo {
+                true => "full".to_owned(),
+                false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
+            },
+            placement: options.placement.clone(),
+            json: options.json,
+        },
+    )
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The language first: everything codecli says follows it, the usage included.
@@ -304,6 +348,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.print {
+        return match print_turn(&options) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let positional: Vec<&str> = options.positional.iter().map(String::as_str).collect();
     let result = match positional.as_slice() {
         [] => interactive(&options, None),
@@ -375,6 +429,15 @@ mod tests {
         assert!(parse(["--yolo", "--mode", "ask"].map(String::from)).is_err());
         let codex = parse(["--dangerously-bypass-approvals-and-sandbox".to_owned()]).unwrap();
         assert!(codex.yolo);
+    }
+
+    #[test]
+    fn print_takes_the_words_that_follow_as_its_prompt() {
+        let options = parse(["-p", "dis", "bonjour", "--mode", "auto"].map(String::from)).unwrap();
+        assert!(options.print);
+        assert_eq!(options.positional, ["dis", "bonjour"]);
+        assert_eq!(options.mode.as_deref(), Some("auto"));
+        assert!(parse(["--print".to_owned()]).unwrap().print);
     }
 
     #[test]

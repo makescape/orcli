@@ -1,0 +1,279 @@
+//! `codecli -p`: one turn without the interface, as `claude -p` does. The answer is
+//! written to standard output as the engine writes it; what the turn spent goes to
+//! standard error, so a pipe receives the answer alone. With `--json`, one JSON object
+//! on standard output instead.
+//!
+//! The daemon keeps its guarantees: a permission card is refused (no one is there to
+//! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
+use crate::daemon::{Daemon, Incoming};
+use crate::tui::activity::{self, Activity};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// The longest a turn may run before codecli stops it.
+const TURN_LIMIT: Duration = Duration::from_secs(3600);
+
+pub struct Request {
+    pub prompt: String,
+    pub folder: PathBuf,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: String,
+    pub placement: Option<String>,
+    pub json: bool,
+}
+
+/// How the turn ended, as `--json` and the summary say it.
+struct Outcome {
+    text: String,
+    error: Option<String>,
+    denied: Vec<String>,
+}
+
+pub fn run(
+    program: &std::path::Path,
+    data: &std::path::Path,
+    request: Request,
+) -> Result<bool, String> {
+    let (tx, rx) = channel();
+    let daemon = Daemon::start(program, data, move |incoming| {
+        let _ = tx.send(incoming);
+    })?;
+    daemon.call("subscribe", Value::Null)?;
+    let engine = match request.engine.clone() {
+        Some(engine) => engine,
+        None => first_engine(&daemon.call("harness_engines", Value::Null)?).ok_or_else(|| {
+            tr!(
+                "the harness announces no usable engine",
+                "le harness n’annonce aucun moteur utilisable"
+            )
+            .to_owned()
+        })?,
+    };
+    let placement = match request.placement.clone() {
+        Some(placement) => placement,
+        None => {
+            let info = daemon.call("harness_folder_kind", json!({ "folder": request.folder }))?;
+            info["kind"].as_str().unwrap_or("folder").to_owned()
+        }
+    };
+    let task = crate::tui::new_task_id();
+    let mut params = json!({
+        "taskId": task,
+        "consigne": request.prompt,
+        "attachments": [],
+        "permissionMode": request.mode,
+        "repo": request.folder,
+        "engine": engine,
+        "placement": placement,
+    });
+    if let Some(model) = &request.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = &request.effort {
+        params["effort"] = json!(effort);
+    }
+    let started = Instant::now();
+    daemon.call("harness_start", params)?;
+
+    let mut outcome = Outcome {
+        text: String::new(),
+        error: None,
+        denied: Vec::new(),
+    };
+    let mut streamed = false;
+    let mut ran = false;
+    let mut stdout = std::io::stdout();
+    loop {
+        let left = TURN_LIMIT.saturating_sub(started.elapsed());
+        let event = match rx.recv_timeout(left) {
+            Ok(Incoming::Event(event)) => event,
+            Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                outcome.error = Some(
+                    tr!(
+                        "the codeharnessd daemon stopped",
+                        "le daemon codeharnessd s’est arrêté"
+                    )
+                    .to_owned(),
+                );
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = daemon.call("harness_stop", json!({ "taskId": task }));
+                outcome.error =
+                    Some(tr!("the turn took too long", "le tour a pris trop de temps").to_owned());
+                break;
+            }
+        };
+        // A card of this task or of one of its workers: no one is here to allow it.
+        if event["type"] == "card" {
+            let card = &event["card"];
+            let name = card["name"].as_str().unwrap_or_default().to_owned();
+            eprintln!(
+                "{}",
+                trf!(
+                    "permission refused: {name} (no one to answer; see --mode auto or --yolo)",
+                    "autorisation refusée : {name} (personne pour répondre ; vois --mode auto ou --yolo)"
+                )
+            );
+            outcome.denied.push(name);
+            let answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
+            daemon.call("harness_answer", answer)?;
+            continue;
+        }
+        if event["taskId"].as_str() != Some(task.as_str()) {
+            continue;
+        }
+        match event["type"].as_str().unwrap_or_default() {
+            "delta" if event["kind"].as_str().unwrap_or("text") == "text" => {
+                let text = event["text"].as_str().unwrap_or_default();
+                streamed = true;
+                outcome.text.push_str(text);
+                if !request.json {
+                    let _ = stdout.write_all(text.as_bytes());
+                    let _ = stdout.flush();
+                }
+            }
+            // An engine that does not stream: its committed text, once.
+            "entries" if !streamed => {
+                for text in assistant_text(&event["entries"]) {
+                    if !request.json {
+                        let _ = stdout.write_all(text.as_bytes());
+                    }
+                    outcome.text.push_str(&text);
+                }
+            }
+            "status" => {
+                if let Some(error) = event["error"].as_str() {
+                    outcome.error = Some(error.to_owned());
+                }
+                match event["state"].as_str() {
+                    Some("running") => ran = true,
+                    // `idle` also precedes the first turn of a task that just opened.
+                    Some("idle") if ran => break,
+                    Some("failed" | "closed") => {
+                        outcome.error.get_or_insert_with(|| {
+                            tr!("the task failed", "la tâche a échoué").to_owned()
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let took = started.elapsed();
+    let spent = daemon
+        .call("harness_journal", activity::params(&task))
+        .map(|events| Activity::read(&events))
+        .unwrap_or_default();
+
+    if request.json {
+        let answer = json!({
+            "result": outcome.text,
+            "isError": outcome.error.is_some(),
+            "error": outcome.error,
+            "taskId": task,
+            "engine": engine,
+            "durationMs": took.as_millis() as u64,
+            "costUsd": spent.usd,
+            "contextTokens": spent.tokens,
+            "toolCalls": spent.tools,
+            "permissionDenials": outcome.denied,
+        });
+        println!("{answer}");
+    } else {
+        if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
+            println!();
+        }
+        if let Some(error) = &outcome.error {
+            eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
+        }
+        eprintln!("{}", summary(took, &spent, &task));
+    }
+    Ok(outcome.error.is_none())
+}
+
+/// The first engine the harness announces that is not turned off, as the interface picks it.
+fn first_engine(engines: &Value) -> Option<String> {
+    engines
+        .as_array()?
+        .iter()
+        .find(|engine| engine["enabled"] != false)
+        .and_then(|engine| engine["id"].as_str())
+        .map(str::to_owned)
+}
+
+/// The text of the assistant's messages among committed entries.
+fn assistant_text(entries: &Value) -> Vec<String> {
+    entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["role"] == "assistant")
+        .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `done in 3.2 s · 11,279 tokens · $0.0016 · desk-cli-…`, on standard error.
+fn summary(took: Duration, spent: &Activity, task: &str) -> String {
+    let seconds = format!("{:.1}", took.as_secs_f64());
+    let mut parts = vec![trf!("done in {seconds} s", "fini en {seconds} s")];
+    if let Some(tokens) = spent.tokens {
+        let tokens = activity::count(tokens);
+        parts.push(format!("{tokens} tokens"));
+    }
+    if let Some(usd) = spent.usd {
+        parts.push(activity::dollars(usd));
+    }
+    parts.push(task.to_owned());
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Lang};
+
+    #[test]
+    fn the_first_engine_not_turned_off_answers() {
+        let engines = json!([
+            { "id": "opencode", "enabled": false },
+            { "id": "codex" },
+        ]);
+        assert_eq!(first_engine(&engines), Some("codex".into()));
+        assert_eq!(first_engine(&json!([])), None);
+    }
+
+    #[test]
+    fn only_the_assistant_s_text_is_printed_from_entries() {
+        let entries = json!([
+            { "role": "user", "content": [{ "type": "text", "text": "salut" }] },
+            { "role": "assistant", "content": [
+                { "type": "reasoning", "text": "je réfléchis" },
+                { "type": "text", "text": "bonjour" },
+            ] },
+        ]);
+        assert_eq!(assistant_text(&entries), ["bonjour"]);
+    }
+
+    #[test]
+    fn the_summary_says_time_tokens_and_a_cost_under_a_cent() {
+        let spent = Activity {
+            tokens: Some(11279),
+            usd: Some(0.0015756),
+            ..Activity::default()
+        };
+        let line = with(Lang::En, || {
+            summary(Duration::from_millis(3240), &spent, "desk-cli-1")
+        });
+        assert_eq!(line, "done in 3.2 s · 11,279 tokens · $0.0016 · desk-cli-1");
+    }
+}

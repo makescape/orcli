@@ -103,9 +103,17 @@ pub fn count(value: u64) -> String {
     out
 }
 
-/// `$0.12` in English, `0,12 $` in French.
+/// `$0.12` in English, `0,12 $` in French. Under a cent, two significant digits
+/// (`$0.0017`): a turn whose prompt is cached costs a fraction of a cent, and `$0.00`
+/// would say it was free.
 pub fn dollars(usd: f64) -> String {
-    let amount = format!("{usd:.2}");
+    let amount = match usd > 0.0 && usd < 0.005 {
+        true => {
+            let decimals = (1 - usd.log10().floor() as i32).clamp(3, 6) as usize;
+            format!("{usd:.decimals$}")
+        }
+        false => format!("{usd:.2}"),
+    };
     match crate::i18n::lang() {
         crate::i18n::Lang::En => format!("${amount}"),
         crate::i18n::Lang::Fr => format!("{} $", amount.replace('.', ",")),
@@ -172,5 +180,11 @@ mod tests {
         assert_eq!(with(Lang::En, || count(999)), "999");
         assert_eq!(with(Lang::En, || dollars(0.1234)), "$0.12");
         assert_eq!(with(Lang::Fr, || dollars(3.0)), "3,00 $");
+        // A cached turn costs a fraction of a cent: it is not shown as free.
+        assert_eq!(with(Lang::En, || dollars(0.0017)), "$0.0017");
+        assert_eq!(with(Lang::En, || dollars(0.000_123)), "$0.00012");
+        assert_eq!(with(Lang::Fr, || dollars(0.0015756)), "0,0016 $");
+        assert_eq!(with(Lang::En, || dollars(0.0)), "$0.00");
+        assert_eq!(with(Lang::En, || dollars(0.0225)), "$0.02");
     }
 }

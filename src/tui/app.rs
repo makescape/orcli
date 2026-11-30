@@ -293,7 +293,7 @@ fn placeholders_end(text: &str) -> bool {
 }
 
 /// `desk-…`, as the harness names the tasks of a client.
-fn new_task_id() -> String {
+pub(crate) fn new_task_id() -> String {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());

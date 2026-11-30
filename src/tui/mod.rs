@@ -14,8 +14,9 @@
 //! - [`sessions`]: past sessions read from the journal, for `codecli resume`
 //! - [`icon`]: the bot of the opening screen, drawn from `assets/bot-pixel.svg`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
-mod activity;
+pub(crate) mod activity;
 mod app;
+pub(crate) use app::new_task_id;
 mod catalog;
 mod code;
 mod dialog;
