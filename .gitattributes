@@ -1,0 +1,2 @@
+scripts/*.ps1 text eol=crlf
+scripts/*.cmd text eol=crlf

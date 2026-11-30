@@ -1,0 +1,865 @@
+//! The state of the interface and what changes it: a key, something the daemon pushed,
+//! the answer to a call. Calls to the daemon run on their own thread and answer with a
+//! message, so the screen never waits for the harness.
+use super::dialog::{self, Choice, Dialog, Picker, PickerKind};
+use super::editor::Editor;
+use super::transcript::{Item, Transcript};
+use crate::daemon::{Daemon, Incoming};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub struct Settings {
+    pub folder: PathBuf,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub mode: String,
+    pub placement: String,
+}
+
+/// A call whose answer the interface reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Call {
+    Version,
+    Subscribe,
+    Status,
+    Engines,
+    Models,
+    Start,
+    Send,
+    Stop,
+    Answer,
+    Changes,
+    Apply,
+    Close,
+}
+
+pub enum Msg {
+    Term(Event),
+    Daemon(Incoming),
+    Reply(Call, Result<Value, String>),
+    /// Time passed: the spinner and the elapsed time move.
+    Tick,
+}
+
+/// A file the task changed, as the sidebar lists it.
+#[derive(Debug, PartialEq)]
+pub struct Change {
+    pub status: String,
+    pub path: String,
+    pub add: u64,
+    pub del: u64,
+}
+
+/// Ticks a footer message stays on screen (a tick is about 120 ms).
+const FLASH_TICKS: usize = 40;
+
+pub struct App {
+    daemon: Option<Arc<Daemon>>,
+    tx: Sender<Msg>,
+    pub settings: Settings,
+    /// The engines the harness announced, as it described them.
+    pub engines: Vec<Value>,
+    pub models: Vec<Value>,
+    pub harness_version: Option<String>,
+    pub sandbox: Option<String>,
+    pub transcript: Transcript,
+    pub editor: Editor,
+    history: Vec<String>,
+    history_at: Option<usize>,
+    /// The task of this session, from the moment its first turn is sent.
+    pub task: Option<String>,
+    /// The first line of the first message.
+    pub title: Option<String>,
+    /// A turn was sent and has not ended.
+    pub busy: bool,
+    /// The harness said the turn runs: its next `idle` is the end of this turn.
+    ran: bool,
+    stop_asked: bool,
+    pub turn_started: Option<Instant>,
+    pub turns: u32,
+    pub cards: VecDeque<Value>,
+    pub card_selected: usize,
+    pub dialog: Option<Dialog>,
+    pub changes: Vec<Change>,
+    /// Lines scrolled up from the end of the conversation; 0 follows it.
+    pub scroll: usize,
+    pub expanded: bool,
+    pub tick: usize,
+    flash: Option<(String, usize)>,
+    pub lost: bool,
+    pub quit: bool,
+}
+
+/// `desk-…`, as the harness names the tasks of a client.
+fn new_task_id() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    format!("desk-cli-{millis:x}-{:x}", std::process::id())
+}
+
+impl App {
+    /// `daemon`: `None` in a test that only looks at the state and the screen.
+    pub fn new(daemon: Option<Arc<Daemon>>, tx: Sender<Msg>, settings: Settings) -> Self {
+        Self {
+            daemon,
+            tx,
+            settings,
+            engines: Vec::new(),
+            models: Vec::new(),
+            harness_version: None,
+            sandbox: None,
+            transcript: Transcript::default(),
+            editor: Editor::default(),
+            history: Vec::new(),
+            history_at: None,
+            task: None,
+            title: None,
+            busy: false,
+            ran: false,
+            stop_asked: false,
+            turn_started: None,
+            turns: 0,
+            cards: VecDeque::new(),
+            card_selected: 0,
+            dialog: None,
+            changes: Vec::new(),
+            scroll: 0,
+            expanded: false,
+            tick: 0,
+            flash: None,
+            lost: false,
+            quit: false,
+        }
+    }
+
+    /// What the interface asks the harness as it opens.
+    pub fn boot(&self) {
+        self.call(Call::Version, "server_version", Value::Null);
+        self.call(Call::Subscribe, "subscribe", Value::Null);
+        self.call(Call::Status, "harness_status", Value::Null);
+        self.call(Call::Engines, "harness_engines", Value::Null);
+    }
+
+    fn call(&self, call: Call, method: &'static str, params: Value) {
+        let Some(daemon) = self.daemon.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Reply(call, daemon.call(method, params)));
+        });
+    }
+
+    pub fn flash(&mut self, text: impl Into<String>) {
+        self.flash = Some((text.into(), self.tick + FLASH_TICKS));
+    }
+
+    pub fn flash_text(&self) -> Option<&str> {
+        self.flash.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// No message yet and no task: the opening screen.
+    pub fn home(&self) -> bool {
+        self.task.is_none() && self.transcript.is_empty()
+    }
+
+    pub fn engine_name(&self) -> String {
+        let id = self.settings.engine.as_deref().unwrap_or_default();
+        self.engines
+            .iter()
+            .find(|engine| engine["id"] == id)
+            .and_then(|engine| engine["name"].as_str())
+            .unwrap_or(if id.is_empty() { "…" } else { id })
+            .to_owned()
+    }
+
+    pub fn model_name(&self) -> String {
+        match &self.settings.model {
+            None => "modèle par défaut".to_owned(),
+            Some(id) => self
+                .models
+                .iter()
+                .find(|model| model["id"] == id.as_str())
+                .and_then(|model| model["name"].as_str())
+                .unwrap_or(id)
+                .to_owned(),
+        }
+    }
+
+    pub fn update(&mut self, msg: Msg) {
+        match msg {
+            Msg::Tick => {
+                self.tick += 1;
+                if self
+                    .flash
+                    .as_ref()
+                    .is_some_and(|(_, until)| self.tick >= *until)
+                {
+                    self.flash = None;
+                }
+            }
+            Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
+            Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
+                self.editor.insert_str(&text);
+            }
+            Msg::Term(_) => {}
+            Msg::Daemon(Incoming::Event(event)) => self.event(&event),
+            Msg::Daemon(Incoming::Closed) => {
+                self.lost = true;
+                self.busy = false;
+                self.transcript.settle();
+                self.transcript.push(Item::Error(
+                    "le daemon codeharnessd s’est arrêté ; relance codecli".to_owned(),
+                ));
+            }
+            Msg::Reply(call, result) => self.reply(call, result),
+        }
+    }
+
+    fn mine(&self, event: &Value) -> bool {
+        self.task.is_some() && self.task.as_deref() == event["taskId"].as_str()
+    }
+
+    fn event(&mut self, event: &Value) {
+        match event["type"].as_str().unwrap_or_default() {
+            "delta" if self.mine(event) => self.transcript.delta(
+                event["kind"].as_str().unwrap_or("text"),
+                event["text"].as_str().unwrap_or_default(),
+            ),
+            "entries" if self.mine(event) => self.transcript.entries(&event["entries"]),
+            "status" if self.mine(event) => {
+                if let Some(error) = event["error"].as_str() {
+                    self.transcript.push(Item::Error(error.to_owned()));
+                }
+                match event["state"].as_str() {
+                    Some("running") => self.ran = true,
+                    // `idle` also precedes the first turn of a task that just opened.
+                    Some("idle") if self.ran => self.turn_ended(),
+                    Some("failed" | "closed") => self.turn_ended(),
+                    _ => {}
+                }
+            }
+            // A card of this task or of one of its workers: only the human answers it.
+            "card" => {
+                let card = &event["card"];
+                if !self.cards.iter().any(|known| known["id"] == card["id"]) {
+                    self.cards.push_back(card.clone());
+                }
+            }
+            "cardClosed" => {
+                self.cards.retain(|card| card["id"] != event["cardId"]);
+                self.card_selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn turn_ended(&mut self) {
+        if !self.busy {
+            return;
+        }
+        self.busy = false;
+        self.turns += 1;
+        self.transcript.settle();
+        if let Some(task) = &self.task {
+            self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
+        }
+    }
+
+    fn reply(&mut self, call: Call, result: Result<Value, String>) {
+        match (call, result) {
+            (Call::Version, Ok(version)) => {
+                self.harness_version = version.as_str().map(str::to_owned)
+            }
+            (Call::Status, Ok(status)) => {
+                self.sandbox = status["sandbox"].as_str().map(str::to_owned)
+            }
+            (Call::Engines, Ok(engines)) => {
+                self.engines = engines.as_array().cloned().unwrap_or_default();
+                if self.settings.engine.is_none() {
+                    let usable = |engine: &&Value| engine["enabled"] != false;
+                    self.settings.engine = self
+                        .engines
+                        .iter()
+                        .find(usable)
+                        .and_then(|engine| engine["id"].as_str())
+                        .map(str::to_owned);
+                }
+                self.load_models();
+            }
+            (Call::Models, Ok(models)) => {
+                self.models = models.as_array().cloned().unwrap_or_default()
+            }
+            // The models of an engine that is not signed in: the picker says there are none.
+            (Call::Models, Err(_)) => self.models.clear(),
+            (Call::Changes, Ok(changes)) => {
+                self.changes = changes["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|file| Change {
+                        status: file["status"].as_str().unwrap_or("M").to_owned(),
+                        path: file["path"].as_str().unwrap_or_default().to_owned(),
+                        add: file["add"].as_u64().unwrap_or(0),
+                        del: file["del"].as_u64().unwrap_or(0),
+                    })
+                    .collect();
+            }
+            (Call::Apply, Ok(_)) => {
+                self.transcript
+                    .push(Item::Info("changements appliqués au dossier".to_owned()));
+                if let Some(task) = &self.task {
+                    self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
+                }
+            }
+            // The first turn was refused: there is no task, the next message starts one.
+            (Call::Start, Err(error)) => {
+                self.task = None;
+                self.busy = false;
+                self.transcript.push(Item::Error(error));
+            }
+            (Call::Send, Err(error)) => {
+                self.busy = false;
+                self.transcript.push(Item::Error(error));
+            }
+            (Call::Apply, Err(error)) => self.transcript.push(Item::Error(error)),
+            (Call::Stop | Call::Answer | Call::Engines | Call::Status, Err(error)) => {
+                self.flash(error)
+            }
+            _ => {}
+        }
+    }
+
+    fn load_models(&mut self) {
+        self.models.clear();
+        if let Some(engine) = &self.settings.engine {
+            self.call(Call::Models, "harness_models", json!({ "engine": engine }));
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return self.interrupt_or_quit();
+        }
+        if self.dialog.is_some() {
+            return self.dialog_key(key);
+        }
+        if !self.cards.is_empty() {
+            return self.card_key(key);
+        }
+        let newline = key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc if self.busy => self.stop(),
+            KeyCode::Char('p') if ctrl => self.open_commands(String::new()),
+            KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
+            KeyCode::Char('d') if ctrl && self.editor.is_empty() => self.quit = true,
+            KeyCode::Char('j') if ctrl => self.editor.insert('\n'),
+            KeyCode::Char('u') if ctrl => {
+                self.editor.take();
+            }
+            KeyCode::Char('w') if ctrl => self.editor.delete_word(),
+            KeyCode::Char('a') if ctrl => self.editor.home(),
+            KeyCode::Char('e') if ctrl => self.editor.end(),
+            KeyCode::Char('/') if self.editor.is_empty() => self.open_commands(String::new()),
+            KeyCode::Char(ch) if !ctrl => self.editor.insert(ch),
+            KeyCode::Enter if newline => self.editor.insert('\n'),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Backspace if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
+                self.editor.delete_word()
+            }
+            KeyCode::Backspace => self.editor.backspace(),
+            KeyCode::Delete => self.editor.delete(),
+            KeyCode::Left if ctrl => self.editor.word_left(),
+            KeyCode::Right if ctrl => self.editor.word_right(),
+            KeyCode::Left => self.editor.left(),
+            KeyCode::Right => self.editor.right(),
+            KeyCode::Home => self.editor.home(),
+            KeyCode::End => self.editor.end(),
+            KeyCode::Up if ctrl => self.scroll += 1,
+            KeyCode::Down if ctrl => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Up => {
+                if !self.editor.up() {
+                    self.recall(false);
+                }
+            }
+            KeyCode::Down => {
+                if !self.editor.down() {
+                    self.recall(true);
+                }
+            }
+            KeyCode::PageUp => self.scroll += 10,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            _ => {}
+        }
+    }
+
+    /// Ctrl-C: stops the turn, else clears what is typed, else leaves.
+    fn interrupt_or_quit(&mut self) {
+        if self.dialog.take().is_some() {
+            return;
+        }
+        if self.busy {
+            return self.stop();
+        }
+        match self.editor.is_empty() {
+            true => self.quit = true,
+            false => {
+                self.editor.take();
+            }
+        }
+    }
+
+    /// An earlier message, or a later one, in place of what is typed.
+    fn recall(&mut self, later: bool) {
+        let at = match (self.history_at, later) {
+            (None, false) if !self.history.is_empty() => Some(self.history.len() - 1),
+            (Some(at), false) => Some(at.saturating_sub(1)),
+            (Some(at), true) if at + 1 < self.history.len() => Some(at + 1),
+            (Some(_), true) => {
+                self.history_at = None;
+                self.editor.take();
+                return;
+            }
+            _ => return,
+        };
+        self.history_at = at;
+        if let Some(text) = at.and_then(|at| self.history.get(at)) {
+            self.editor.set(text.clone());
+        }
+    }
+
+    fn stop(&mut self) {
+        // A second request gives the prompt back even if the harness never says the turn ended.
+        if self.stop_asked {
+            self.busy = false;
+            self.transcript.settle();
+            return;
+        }
+        self.stop_asked = true;
+        if let Some(task) = &self.task {
+            self.call(Call::Stop, "harness_stop", json!({ "taskId": task }));
+        }
+        self.flash("arrêt du tour demandé…");
+    }
+
+    fn submit(&mut self) {
+        let text = self.editor.text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if !text.contains('\n') && text.starts_with('/') {
+            if let Some(command) = dialog::command_of(&text) {
+                self.editor.take();
+                return self.command(command);
+            }
+        }
+        if self.lost {
+            return self.flash("le daemon s’est arrêté : relance codecli");
+        }
+        if self.busy {
+            return self.flash("un tour est en cours : échap pour l’interrompre");
+        }
+        let Some(engine) = self.settings.engine.clone() else {
+            return self.flash("le harness démarre encore, réessaie dans un instant");
+        };
+        self.editor.take();
+        self.history.push(text.clone());
+        self.history_at = None;
+        self.transcript.push(Item::User(text.clone()));
+        (self.scroll, self.busy, self.ran, self.stop_asked) = (0, true, false, false);
+        self.turn_started = Some(Instant::now());
+        let mut params = json!({
+            "consigne": text,
+            "attachments": [],
+            "permissionMode": self.settings.mode,
+        });
+        if let Some(model) = &self.settings.model {
+            params["model"] = json!(model);
+        }
+        match &self.task {
+            Some(task) => {
+                params["taskId"] = json!(task);
+                self.call(Call::Send, "harness_send", params);
+            }
+            None => {
+                // Named before the call answers: the first events of the task come first.
+                let task = new_task_id();
+                params["taskId"] = json!(task);
+                params["repo"] = json!(self.settings.folder);
+                params["engine"] = json!(engine);
+                params["placement"] = json!(self.settings.placement);
+                self.title = text.lines().next().map(str::to_owned);
+                self.task = Some(task);
+                self.call(Call::Start, "harness_start", params);
+            }
+        }
+    }
+
+    fn open_commands(&mut self, filter: String) {
+        let choices = dialog::COMMANDS
+            .iter()
+            .map(|(id, label, hint)| Choice::new(id, label, hint))
+            .collect();
+        let mut picker = Picker::new(PickerKind::Command, "Commandes", choices);
+        picker.filter = filter;
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn command(&mut self, id: &str) {
+        self.dialog = None;
+        match id {
+            "new" if self.busy => self.flash("un tour est en cours : échap pour l’interrompre"),
+            "new" => {
+                if let Some(task) = self.task.take() {
+                    self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+                }
+                self.transcript = Transcript::default();
+                self.title = None;
+                self.changes.clear();
+                self.cards.clear();
+                (self.turns, self.scroll) = (0, 0);
+            }
+            "engine" if self.task.is_some() => {
+                self.flash("le moteur vaut pour toute la session : /nouveau d’abord")
+            }
+            "engine" => {
+                let choices = self
+                    .engines
+                    .iter()
+                    .filter(|engine| engine["enabled"] != false)
+                    .map(|engine| {
+                        Choice::new(
+                            engine["id"].as_str().unwrap_or_default(),
+                            engine["name"].as_str().unwrap_or_default(),
+                            engine["providerName"].as_str().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                self.dialog = Some(Dialog::Picker(Picker::new(
+                    PickerKind::Engine,
+                    "Moteur",
+                    choices,
+                )));
+            }
+            "model" => {
+                let mut choices = vec![Choice::new("", "Modèle par défaut du moteur", "")];
+                choices.extend(self.models.iter().map(|model| {
+                    Choice::new(
+                        model["id"].as_str().unwrap_or_default(),
+                        model["name"].as_str().unwrap_or_default(),
+                        model["id"].as_str().unwrap_or_default(),
+                    )
+                }));
+                self.dialog = Some(Dialog::Picker(Picker::new(
+                    PickerKind::Model,
+                    "Modèle",
+                    choices,
+                )));
+            }
+            "mode" => {
+                let choices = dialog::MODES
+                    .iter()
+                    .map(|(id, hint)| Choice::new(id, id, hint))
+                    .collect();
+                self.dialog = Some(Dialog::Picker(Picker::new(
+                    PickerKind::Mode,
+                    "Mode de permissions",
+                    choices,
+                )));
+            }
+            "apply" => match &self.task {
+                Some(task) if !self.busy => self.call(
+                    Call::Apply,
+                    "harness_apply_changes",
+                    json!({ "taskId": task }),
+                ),
+                Some(_) => self.flash("un tour est en cours : attends sa fin pour appliquer"),
+                None => self.flash("aucune tâche dans cette session"),
+            },
+            "details" => self.expanded = !self.expanded,
+            "help" => self.dialog = Some(Dialog::Help),
+            "quit" => self.quit = true,
+            _ => {}
+        }
+    }
+
+    fn dialog_key(&mut self, key: KeyEvent) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            // The help closes on any key.
+            self.dialog = None;
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.dialog = None,
+            KeyCode::Up => picker.step(false),
+            KeyCode::Down | KeyCode::Tab => picker.step(true),
+            KeyCode::Backspace if picker.filter.is_empty() => self.dialog = None,
+            KeyCode::Backspace => picker.erase(),
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                picker.type_char(ch)
+            }
+            KeyCode::Enter => {
+                let (kind, chosen) = (picker.kind, picker.chosen());
+                self.dialog = None;
+                if let Some(choice) = chosen {
+                    self.pick(kind, choice);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pick(&mut self, kind: PickerKind, choice: Choice) {
+        match kind {
+            PickerKind::Command => self.command(&choice.id),
+            PickerKind::Engine => {
+                self.settings.engine = Some(choice.id);
+                self.settings.model = None;
+                self.load_models();
+            }
+            PickerKind::Model => {
+                self.settings.model = Some(choice.id).filter(|id| !id.is_empty());
+            }
+            PickerKind::Mode => self.settings.mode = choice.id,
+        }
+    }
+
+    fn card_key(&mut self, key: KeyEvent) {
+        let Some(card) = self.cards.front() else {
+            return;
+        };
+        let answers = dialog::card_answers(card);
+        let refuse = answers.len() - 1;
+        let chosen = match key.code {
+            KeyCode::Left | KeyCode::Up => {
+                self.card_selected = (self.card_selected + answers.len() - 1) % answers.len();
+                return;
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                self.card_selected = (self.card_selected + 1) % answers.len();
+                return;
+            }
+            KeyCode::Enter => self.card_selected.min(refuse),
+            KeyCode::Esc => refuse,
+            KeyCode::Char(ch) => match answers.iter().position(|answer| answer.1 == ch) {
+                Some(at) => at,
+                None => return,
+            },
+            _ => return,
+        };
+        let (_, _, decision, scope) = answers[chosen];
+        let params = json!({ "cardId": card["id"], "decision": decision, "scope": scope });
+        self.cards.pop_front();
+        self.card_selected = 0;
+        self.call(Call::Answer, "harness_answer", params);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    pub fn app() -> App {
+        let (tx, _) = channel();
+        let mut app = App::new(
+            None,
+            tx,
+            Settings {
+                folder: PathBuf::from("/projets/demo"),
+                engine: None,
+                model: None,
+                mode: "ask".into(),
+                placement: "worktree".into(),
+            },
+        );
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(json!([
+                { "id": "opencode", "name": "OpenCode", "enabled": false },
+                { "id": "codex", "name": "Codex", "providerName": "ChatGPT" },
+                { "id": "claude", "name": "Claude Code", "providerName": "Claude" },
+            ])),
+        ));
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.update(Msg::Term(Event::Key(KeyEvent::new(code, modifiers))));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            press(app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+    }
+
+    fn pushed(app: &mut App, event: Value) {
+        app.update(Msg::Daemon(Incoming::Event(event)));
+    }
+
+    #[test]
+    fn the_first_usable_engine_is_the_default() {
+        assert_eq!(app().settings.engine.as_deref(), Some("codex"));
+        assert_eq!(app().engine_name(), "Codex");
+    }
+
+    #[test]
+    fn a_message_starts_a_task_and_its_turn_ends_on_the_idle_after_running() {
+        let mut app = app();
+        assert!(app.home());
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app
+            .task
+            .clone()
+            .expect("the task is named when its turn is sent");
+        assert!(app.busy && !app.home());
+        assert_eq!(app.transcript.items, [Item::User("salut".into())]);
+        assert_eq!(app.title.as_deref(), Some("salut"));
+
+        // The idle that precedes the first turn does not end it; another task's events are not ours.
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": "desk-other", "kind": "text", "text": "x" }),
+        );
+        assert!(app.busy);
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": "Bonjour" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        );
+        assert!(!app.busy);
+        assert_eq!(app.turns, 1);
+        assert_eq!(
+            app.transcript.items[1],
+            Item::Assistant {
+                text: "Bonjour".into(),
+                live: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_refused_first_turn_leaves_no_task() {
+        let mut app = app();
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::Start, Err("compte non connecté".into())));
+        assert!(app.task.is_none() && !app.busy);
+        assert_eq!(
+            app.transcript.items[1],
+            Item::Error("compte non connecté".into())
+        );
+    }
+
+    #[test]
+    fn a_card_is_answered_from_the_keyboard_and_closed_cards_go_away() {
+        let mut app = app();
+        pushed(
+            &mut app,
+            json!({ "type": "card", "card": { "id": "c1", "groupable": true } }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "card", "card": { "id": "c1", "groupable": true } }),
+        );
+        pushed(&mut app, json!({ "type": "card", "card": { "id": "c2" } }));
+        assert_eq!(app.cards.len(), 2);
+        // Typing goes to the card, not to the message.
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(app.editor.is_empty() && app.cards.len() == 2);
+        press(&mut app, KeyCode::Char('T'), KeyModifiers::SHIFT);
+        assert_eq!(app.cards.len(), 1);
+        pushed(
+            &mut app,
+            json!({ "type": "cardClosed", "taskId": "t", "cardId": "c2" }),
+        );
+        assert!(app.cards.is_empty());
+    }
+
+    #[test]
+    fn the_palette_filters_commands_and_a_pick_changes_the_setting() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        type_text(&mut app, "mode de");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Mode)
+        );
+        type_text(&mut app, "auto");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.settings.mode, "auto");
+        assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn a_slash_command_typed_whole_runs_and_newlines_stay_in_the_message() {
+        let mut app = app();
+        app.editor.set("/quitter".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.quit);
+
+        let mut app = self::app();
+        type_text(&mut app, "a");
+        press(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        type_text(&mut app, "b");
+        assert_eq!(app.editor.text(), "a\nb");
+        assert!(!app.busy);
+    }
+
+    #[test]
+    fn ctrl_c_stops_the_turn_then_clears_then_quits() {
+        let mut app = app();
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.busy && !app.quit);
+        // Asked twice: the prompt comes back whatever the harness says.
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.busy && !app.quit);
+        type_text(&mut app, "brouillon");
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.editor.is_empty() && !app.quit);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn earlier_messages_come_back_with_the_arrows() {
+        let mut app = app();
+        for text in ["un", "deux"] {
+            type_text(&mut app, text);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            app.busy = false;
+        }
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "deux");
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "un");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert!(app.editor.is_empty());
+    }
+}

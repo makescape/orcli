@@ -1,0 +1,297 @@
+//! The interactive interface: a full-screen session in the terminal.
+//!
+//! - [`app`]: the state, and what a key, a daemon event or a call's answer changes in it
+//! - [`view`]: the screen drawn from that state
+//! - [`transcript`]: the conversation, reduced from what the daemon pushes
+//! - [`editor`]: the message being typed
+//! - [`dialog`]: lists to pick from, the help, the answers of a permission card
+//! - [`wrap`], [`theme`]: text cut to a width, colours
+mod app;
+mod dialog;
+mod editor;
+mod theme;
+mod transcript;
+mod view;
+mod wrap;
+
+pub use app::Settings;
+
+use crate::daemon::Daemon;
+use app::{App, Msg};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use ratatui::crossterm::execute;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The spinner's pace, and how often the elapsed time of a turn is redrawn.
+const TICK: Duration = Duration::from_millis(120);
+
+/// Opens the session on `program` and `data` and runs it until the user leaves.
+pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(
+            "codecli s’ouvre dans un terminal interactif ; pour un script, vois `codecli help`"
+                .to_owned(),
+        );
+    }
+    let (tx, rx) = channel();
+    let events = tx.clone();
+    let daemon = Arc::new(Daemon::start(program, data, move |incoming| {
+        let _ = events.send(Msg::Daemon(incoming));
+    })?);
+    let mut app = App::new(Some(daemon), tx.clone(), settings);
+    app.boot();
+
+    let keys = tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(event) = event::read() {
+            if keys.send(Msg::Term(event)).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while tx.send(Msg::Tick).is_ok() {
+            std::thread::sleep(TICK);
+        }
+    });
+
+    // `init` also restores the terminal if codecli panics.
+    let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let outcome = pump(&mut terminal, &mut app, &rx);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    outcome
+}
+
+fn pump(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    messages: &Receiver<Msg>,
+) -> Result<(), String> {
+    while !app.quit {
+        terminal
+            .draw(|frame| view::draw(frame, app))
+            .map_err(|e| format!("terminal : {e}"))?;
+        let Ok(message) = messages.recv() else {
+            break;
+        };
+        app.update(message);
+        // Everything that waits is taken before the next frame: a burst of deltas is one redraw.
+        while let Ok(message) = messages.try_recv() {
+            app.update(message);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app::{Call, Change};
+    use super::transcript::Item;
+    use super::*;
+    use crate::daemon::Incoming;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn settings() -> Settings {
+        Settings {
+            folder: PathBuf::from("/projets/demo"),
+            engine: None,
+            model: None,
+            mode: "ask".into(),
+            placement: "worktree".into(),
+        }
+    }
+
+    fn engines() -> Msg {
+        Msg::Reply(
+            Call::Engines,
+            Ok(json!([{ "id": "codex", "name": "Codex", "providerName": "ChatGPT" }])),
+        )
+    }
+
+    /// The screen as text, one string per row, trailing spaces off.
+    fn screen(app: &mut App, columns: u16, rows: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        terminal.draw(|frame| view::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..rows)
+            .map(|y| {
+                let row: String = (0..columns).map(|x| buffer[(x, y)].symbol()).collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            code,
+            KeyModifiers::NONE,
+        ))));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        text.chars().for_each(|ch| press(app, KeyCode::Char(ch)));
+    }
+
+    fn has(screen: &[String], text: &str) -> bool {
+        screen.iter().any(|row| row.contains(text))
+    }
+
+    #[test]
+    fn the_opening_screen_shows_the_name_the_input_and_the_folder() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let screen = screen(&mut app, 100, 30);
+        assert!(has(&screen, "▌codecli"), "{screen:#?}");
+        assert!(has(&screen, "Demande quelque chose…"));
+        assert!(has(&screen, "Codex  modèle par défaut  ·  mode ask"));
+        assert!(has(&screen, "/projets/demo · worktree isolé"));
+        assert!(has(&screen, "ctrl+p commandes"));
+    }
+
+    #[test]
+    fn a_session_shows_the_conversation_the_status_and_the_sidebar() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        let task = app.task.clone().unwrap();
+        for event in [
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+            json!({ "type": "entries", "taskId": task, "seq": 1, "entries": [
+                { "role": "assistant", "content": [
+                    { "type": "text", "text": "Je regarde." },
+                    { "type": "tool_use", "id": "t1", "name": "run_code", "input": { "code": "print(1)" } },
+                ] },
+                { "role": "tool", "content": [
+                    { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "1" },
+                ] },
+            ] }),
+        ] {
+            app.update(Msg::Daemon(Incoming::Event(event)));
+        }
+        app.changes = vec![Change {
+            status: "M".into(),
+            path: "src/lib.rs".into(),
+            add: 4,
+            del: 1,
+        }];
+        let wide = screen(&mut app, 130, 30);
+        assert!(has(&wide, "▌ ajoute un test"), "{wide:#?}");
+        assert!(has(&wide, "◆ run_code  ok"));
+        assert!(has(&wide, "│ print(1)"));
+        assert!(has(&wide, "Codex travaille"));
+        assert!(has(&wide, "État     en cours"));
+        assert!(has(&wide, "M src/lib.rs +4 −1"));
+        assert!(has(&wide, "/appliquer pour les reporter"));
+        // Too narrow for the sidebar: the conversation keeps the whole width.
+        let narrow = screen(&mut app, 80, 30);
+        assert!(has(&narrow, "◆ run_code  ok") && !has(&narrow, "Changements"));
+    }
+
+    #[test]
+    fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "card", "card": {
+            "id": "c1", "name": "run_code", "summary": "Exécuter 1 ligne de Python",
+            "input": { "code": "print(1)" }, "groupable": true,
+        } }),
+        )));
+        let screen_with_card = screen(&mut app, 100, 30);
+        assert!(
+            has(&screen_with_card, "Autorisation demandée"),
+            "{screen_with_card:#?}"
+        );
+        assert!(has(
+            &screen_with_card,
+            "run_code — Exécuter 1 ligne de Python"
+        ));
+        assert!(has(
+            &screen_with_card,
+            "Autoriser (o)   Tout le tour (t)   Toute la tâche (T)   Refuser (n)"
+        ));
+        assert!(!has(&screen_with_card, "Demande quelque chose…"));
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "mot");
+        let palette = screen(&mut app, 100, 30);
+        assert!(
+            has(&palette, "Commandes") && has(&palette, "› mot"),
+            "{palette:#?}"
+        );
+        assert!(has(&palette, "Changer de moteur") && !has(&palette, "Quitter"));
+    }
+
+    /// A real turn through the real daemon, on the screen of a test: run by hand with
+    /// `CODECLI_HARNESS=<codeharnessd> CODECLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
+    /// It spends one small turn of the default engine's account.
+    #[test]
+    #[ignore]
+    fn a_real_turn_reaches_the_screen() {
+        let program = PathBuf::from(std::env::var_os("CODECLI_HARNESS").expect("CODECLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("CODECLI_E2E_DATA").expect("CODECLI_E2E_DATA"));
+        let folder = tempfile::tempdir().unwrap();
+        let (tx, rx) = channel();
+        let events = tx.clone();
+        let daemon = Arc::new(
+            Daemon::start(&program, &data, move |incoming| {
+                let _ = events.send(Msg::Daemon(incoming));
+            })
+            .unwrap(),
+        );
+        let mut app = App::new(
+            Some(daemon),
+            tx,
+            Settings {
+                folder: folder.path().to_owned(),
+                placement: "folder".into(),
+                mode: "auto".into(),
+                ..settings()
+            },
+        );
+        app.boot();
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(180);
+            while !done(app) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                app.update(rx.recv_timeout(left).expect("the harness answers in time"));
+            }
+        };
+        wait(&mut app, &|app| {
+            app.settings.engine.is_some() && app.harness_version.is_some()
+        });
+        type_text(
+            &mut app,
+            "Écris hello.txt contenant bonjour, puis réponds « fait ».",
+        );
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, &|app| !app.busy);
+        // The list of changes follows the end of the turn.
+        let _ = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map(|message| app.update(message));
+        println!("{}", screen(&mut app, 130, 34).join("\n"));
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("hello.txt"))
+                .unwrap()
+                .trim(),
+            "bonjour"
+        );
+        assert!(app.transcript.tools() >= 1);
+    }
+}

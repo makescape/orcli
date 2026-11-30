@@ -10,6 +10,13 @@ use std::time::{Duration, Instant};
 /// How long the daemon gets to exit by itself once its stdin is closed.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 
+/// What the daemon pushes between answers, then the end of its output.
+pub enum Incoming {
+    Event(Value),
+    /// The daemon closed its stdout: it exited, or was killed.
+    Closed,
+}
+
 pub struct Daemon {
     child: Child,
     client: Arc<Client>,
@@ -21,7 +28,7 @@ impl Daemon {
     pub fn start(
         program: &Path,
         data: &Path,
-        on_event: impl FnMut(Value) + Send + 'static,
+        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(data).map_err(|e| format!("{} : {e}", data.display()))?;
         let log = data.join("codeharnessd.log");
@@ -43,7 +50,10 @@ impl Daemon {
         let output = child.stdout.take().expect("stdout is piped");
         let client = Arc::new(Client::new(input));
         let reader = Arc::clone(&client);
-        std::thread::spawn(move || reader.read(output, on_event));
+        std::thread::spawn(move || {
+            reader.read(output, |event| on_incoming(Incoming::Event(event)));
+            on_incoming(Incoming::Closed);
+        });
         Ok(Self { child, client, log })
     }
 

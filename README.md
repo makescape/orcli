@@ -22,19 +22,42 @@ updated separately.
 ## Commands
 
 ```
+codecli                      Opens an interactive session in the current folder
 codecli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
+codecli call <method> [JSON] One raw RPC call, its answer on stdout
 ```
 
-Options: `--harness <path>` (or `CODECLI_HARNESS`) runs a given `codeharnessd` instead of the installed
+The session is a full-screen interface (ratatui): the conversation, a status line, the input, and
+on a wide terminal a sidebar with the session, its activity and the files it changed. The model's
+text is shown as it comes, tool calls and results as the journal commits them, and a permission card
+takes the place of the input until it is answered. `ctrl+p` or `/` opens the commands (new session,
+engine, model, permission mode, apply changes), `esc` stops the running turn, `ctrl+o` expands the
+tools. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
+back; elsewhere it works in the folder itself. codecli refuses to open outside a terminal.
+
+Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
+`--harness <path>` (or `CODECLI_HARNESS`) runs a given `codeharnessd` instead of the installed
 package; `--data <dir>` uses another data folder.
 
 ## Not there yet
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
 - Updating codecli itself.
-- Sessions: starting a task, showing its events, answering permission cards.
+- Signing in to an engine from codecli, resuming a past session, attachments, mouse scrolling,
+  Markdown beyond headings and code fences.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when codecli is killed.
+
+## Install from local checkouts (Windows)
+
+```
+.\scripts\install.cmd
+```
+
+Builds codecli and `codeharnessd` (from `..\codeharness`, or `-Harness <dir>`) in release, installs
+them under `%LOCALAPPDATA%\codecli` as the layout above describes, and adds `bin\` to the user's
+PATH: `codecli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
+only replaces codecli, `-NoPath` leaves PATH alone.
 
 ## Development
 
@@ -43,6 +66,10 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+`src/tui` holds the interface: `app` (state and what changes it), `view` (the screen), `transcript`,
+`editor`, `dialog`. The screen is tested on ratatui's `TestBackend`; one ignored test runs a real turn
+through a real daemon (see its comment in `src/tui/mod.rs`).
 
 The dependency on `codeharness-rpc` is fetched from a private repository with the machine's git
 (`.cargo/config.toml`).

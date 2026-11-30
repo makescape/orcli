@@ -1,0 +1,147 @@
+﻿<#
+.SYNOPSIS
+  Builds codecli and the codeharness daemon from local checkouts and installs both, so that
+  `codecli` starts the app from any terminal.
+
+.DESCRIPTION
+  Installs, under the codecli folder (%LOCALAPPDATA%\codecli unless CODECLI_HOME or -CodecliHome):
+    bin\codecli.exe                         the app
+    harness\<version>+<commit>-local\       a harness package: harness.json and bin\codeharnessd.exe
+    harness\current                         the name of that package
+  and adds bin\ to the user's PATH. Run it again after a change to rebuild and replace.
+
+.PARAMETER Harness
+  The codeharness checkout to build the daemon from. Default: ..\codeharness beside this repository.
+.PARAMETER DebugBuild
+  Build both in the dev profile: faster to compile, slower to run.
+.PARAMETER SkipHarness
+  Only rebuild and install codecli; keep the installed harness.
+.PARAMETER NoPath
+  Do not touch the user's PATH.
+#>
+param(
+    [string]$Harness,
+    [string]$CodecliHome,
+    [switch]$DebugBuild,
+    [switch]$SkipHarness,
+    [switch]$NoPath
+)
+
+$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding $false
+
+function Write-Step([string]$text) {
+    Write-Host "==> $text" -ForegroundColor Yellow
+}
+
+# cargo in `dir`; its failure stops the script.
+function Invoke-Cargo([string]$dir, [string[]]$arguments) {
+    Push-Location $dir
+    try {
+        & cargo @arguments
+        if ($LASTEXITCODE -ne 0) { throw "cargo $($arguments -join ' ') a échoué dans $dir" }
+    } finally {
+        Pop-Location
+    }
+}
+
+# A file copied over an installed one; a running program holds its file on Windows.
+function Copy-Program([string]$from, [string]$to) {
+    try {
+        Copy-Item -LiteralPath $from -Destination $to -Force
+    } catch {
+        throw "impossible de remplacer $to : ferme les sessions codecli ouvertes, puis relance ce script ($($_.Exception.Message))"
+    }
+}
+
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $CodecliHome) {
+    if ($env:CODECLI_HOME) { $CodecliHome = $env:CODECLI_HOME } else { $CodecliHome = Join-Path $env:LOCALAPPDATA 'codecli' }
+}
+$binDir = Join-Path $CodecliHome 'bin'
+$flavor = 'release'
+$buildArgs = @('build', '--locked', '--release')
+if ($DebugBuild) {
+    $flavor = 'debug'
+    $buildArgs = @('build', '--locked')
+}
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw 'cargo est introuvable : installe Rust (https://rustup.rs) puis relance ce script'
+}
+
+Write-Step "Compilation de codecli ($flavor)"
+Invoke-Cargo $root $buildArgs
+New-Item -ItemType Directory -Force $binDir | Out-Null
+Copy-Program (Join-Path $root "target\$flavor\codecli.exe") (Join-Path $binDir 'codecli.exe')
+
+if (-not $SkipHarness) {
+    if (-not $Harness) { $Harness = Join-Path $root '..\codeharness' }
+    if (-not (Test-Path (Join-Path $Harness 'Cargo.toml'))) {
+        throw "dépôt codeharness introuvable dans $Harness : donne -Harness <dossier>"
+    }
+    $Harness = (Resolve-Path $Harness).Path
+
+    # The package says what it is: the workspace version, the commit, and the RPC protocol of the source.
+    $manifestToml = Get-Content -Raw (Join-Path $Harness 'Cargo.toml')
+    if ($manifestToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'version du workspace codeharness illisible' }
+    $version = $Matches[1]
+    $rpcSource = Get-Content -Raw (Join-Path $Harness 'host\codeharness-rpc\src\lib.rs')
+    if ($rpcSource -notmatch 'PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)') { throw 'protocole RPC de codeharness illisible' }
+    $protocol = [int]$Matches[1]
+    $commit = (& git -C $Harness rev-parse --short=7 HEAD)
+    if ($LASTEXITCODE -ne 0 -or -not $commit) { $commit = 'inconnu' }
+    $build = "$version+$commit"
+    $name = "$build-local"
+    # Baked into the daemon, so that it reports the build its manifest names.
+    $env:CODEHARNESS_BUILD_ID = $build
+
+    Write-Step "Compilation de codeharnessd ($flavor) depuis $Harness"
+    Invoke-Cargo $Harness ($buildArgs + @('-p', 'codeharness-host', '--bin', 'codeharnessd'))
+
+    Write-Step "Installation du harness $build"
+    $package = Join-Path $CodecliHome "harness\$name"
+    New-Item -ItemType Directory -Force (Join-Path $package 'bin') | Out-Null
+    Copy-Program (Join-Path $Harness "target\$flavor\codeharnessd.exe") (Join-Path $package 'bin\codeharnessd.exe')
+
+    # The Claude engine needs its bridge beside the daemon; it is built apart, with Bun.
+    $sdkManifest = Join-Path $Harness 'claude-sdk\dist\manifest.json'
+    if (Test-Path $sdkManifest) {
+        $sdk = Get-Content -Raw $sdkManifest | ConvertFrom-Json
+        Copy-Program (Join-Path $Harness "claude-sdk\dist\$($sdk.executable)") (Join-Path $package 'bin\codeharness-claude-sdk.exe')
+    } else {
+        Write-Host "    pont Claude SDK absent : le moteur Claude ne démarrera pas. Pour l'ajouter : cd $Harness\claude-sdk; bun install; bun run build, puis relance ce script" -ForegroundColor DarkGray
+    }
+
+    $manifest = [ordered]@{
+        format      = 1
+        id          = 'codeharness'
+        name        = 'Codeharness'
+        version     = $build
+        launch      = [ordered]@{ protocol = 1; program = 'bin/codeharnessd.exe'; args = @('--stdio') }
+        rpcProtocol = $protocol
+    }
+    # Without a byte order mark: codecli reads these two files as plain UTF-8.
+    [System.IO.File]::WriteAllText((Join-Path $package 'harness.json'), ($manifest | ConvertTo-Json -Depth 4) + "`n", $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $CodecliHome 'harness\current'), "$name`n", $utf8)
+}
+
+if (-not $NoPath) {
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $entries = @()
+    if ($userPath) { $entries = $userPath.Split(';') | Where-Object { $_ } }
+    if ($entries -notcontains $binDir) {
+        Write-Step "Ajout de $binDir au PATH de l'utilisateur"
+        [Environment]::SetEnvironmentVariable('Path', (($entries + $binDir) -join ';'), 'User')
+    }
+    # This terminal too, without waiting for a new one.
+    if (($env:Path.Split(';')) -notcontains $binDir) { $env:Path = "$env:Path;$binDir" }
+}
+
+$installed = & (Join-Path $binDir 'codecli.exe') --version
+Write-Host ''
+Write-Host "$installed installé dans $binDir" -ForegroundColor Green
+if ($NoPath) {
+    Write-Host "Lance-le avec : $(Join-Path $binDir 'codecli.exe')"
+} else {
+    Write-Host 'Lance-le avec : codecli   (dans un nouveau terminal si la commande est encore inconnue ici)'
+}
