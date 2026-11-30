@@ -1,7 +1,7 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
-use super::app::{App, Area, InputArea, BYPASS, PLAN};
+use super::app::{App, Area, InputArea, LinkArea, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind, SignIn, SignInKind};
 use super::icon;
 use super::paste;
@@ -388,7 +388,34 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         .transcript
         .window(width, app.expanded, most - app.scroll, shown);
     frame.render_widget(Paragraph::new(visible), area);
+    let links: Vec<LinkArea> = app
+        .transcript
+        .links(width, app.expanded, most - app.scroll, shown)
+        .into_iter()
+        .map(|link| LinkArea {
+            row: area.y + link.row as u16,
+            from: area.x + link.from.min(width) as u16,
+            to: area.x + link.to.min(width) as u16,
+            url: link.url,
+        })
+        .collect();
     let mut drawn = app.drawn.borrow_mut();
+    // The link under the mouse, if it is still where it was: underlined, on every row
+    // its label takes when the rows follow each other.
+    if let Some(hover) = app.hover.as_ref().filter(|hover| links.contains(hover)) {
+        let buffer = frame.buffer_mut();
+        for link in links
+            .iter()
+            .filter(|link| link.url == hover.url && link.row.abs_diff(hover.row) <= 1)
+        {
+            for x in link.from..link.to {
+                let cell = &mut buffer[(x, link.row)];
+                cell.set_style(cell.style().add_modifier(Modifier::UNDERLINED));
+            }
+        }
+        drawn.hovered = Some(hover.url.clone());
+    }
+    drawn.links = links;
     // The rows a click opens or closes: a reasoning, a step.
     drawn.opens = opens
         .iter()
@@ -667,7 +694,11 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
             tr!(" spent", " dépensés").to_owned(),
         ),
         Line::from(vec![
-            Span::styled(pad(tr!("Tools", "Outils"), 9), theme::fg(MUTED)),
+            // Longer than the 9 columns of the other labels: two spaces, then the count.
+            Span::styled(
+                format!("{}  ", tr!("Tools Used", "Outils utilisés")),
+                theme::fg(MUTED),
+            ),
             Span::styled(known.tools.unwrap_or(0).to_string(), theme::fg(TEXT)),
         ]),
     ]
@@ -828,9 +859,21 @@ fn footer(frame: &mut Frame, area: Rect, app: &App) {
         false => short,
     };
     let room = usize::from(area.width).saturating_sub(width(keys) + 2);
-    let left = match app.flash_text() {
-        Some(text) => Span::styled(format!(" {}", truncate(text, room)), theme::fg(ACCENT)),
-        None => Span::styled(
+    let hovered = app.drawn.borrow().hovered.clone();
+    let left = match (hovered, app.flash_text()) {
+        // Where the link under the mouse leads, and how to go there.
+        (Some(url), _) => Span::styled(
+            format!(
+                " {}",
+                truncate(
+                    &trf!("ctrl+click opens {url}", "ctrl+clic ouvre {url}"),
+                    room
+                )
+            ),
+            theme::fg(BLUE),
+        ),
+        (None, Some(text)) => Span::styled(format!(" {}", truncate(text, room)), theme::fg(ACCENT)),
+        (None, None) => Span::styled(
             format!(
                 " {}",
                 truncate(&app.settings.folder.display().to_string(), room)

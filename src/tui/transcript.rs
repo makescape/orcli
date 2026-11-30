@@ -11,7 +11,7 @@
 //! come in: a live item keeps all the text received and shows a part of it that grows each
 //! frame (see [`Transcript::advance`]). Each item's lines are kept until it changes, so a
 //! frame wraps only the text that moved.
-use super::markdown::{self, MEASURE};
+use super::markdown::{self, Link, MEASURE};
 use super::theme::{self, Family, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, TEXT};
 use super::wrap::{pad, truncate, width as text_width, wrap};
 use crate::i18n::{self, Lang};
@@ -179,8 +179,8 @@ struct Key {
     clock: u64,
 }
 
-/// An item's lines and what they were drawn from.
-type Drawn = Option<(Key, Vec<Line<'static>>)>;
+/// An item's lines, what in them leads to a page, and what they were drawn from.
+type Drawn = Option<(Key, Vec<Line<'static>>, Vec<Link>)>;
 
 #[derive(Default)]
 pub struct Transcript {
@@ -1049,7 +1049,7 @@ impl Transcript {
         let tick = self.tick.get();
         for (at, slot) in cache.iter_mut().enumerate() {
             let key = self.key(at, width, expanded);
-            if slot.as_ref().is_some_and(|(drawn, _)| *drawn == key) {
+            if slot.as_ref().is_some_and(|(drawn, ..)| *drawn == key) {
                 continue;
             }
             let mut lines = Vec::new();
@@ -1059,8 +1059,9 @@ impl Transcript {
                 tick,
                 mentions: &self.mentions,
             };
-            item_lines(&self.items[at], key.shown, &look, &mut lines);
-            *slot = Some((key, lines));
+            let mut links = Vec::new();
+            item_lines(&self.items[at], key.shown, &look, &mut lines, &mut links);
+            *slot = Some((key, lines, links));
         }
     }
 
@@ -1076,7 +1077,7 @@ impl Transcript {
         expanded: bool,
         skip: usize,
         take: usize,
-        mut each: impl FnMut(&Line<'static>, Option<usize>),
+        mut each: impl FnMut(&Line<'static>, Option<usize>, &[Link], usize),
     ) -> usize {
         self.draw_items(width, expanded);
         let cache = self.cache.borrow();
@@ -1094,7 +1095,7 @@ impl Transcript {
             previous = Some(item);
             if let Some(line) = between {
                 if wanted.contains(&total) {
-                    each(line, None);
+                    each(line, None, &[], 0);
                 }
                 total += 1;
             }
@@ -1103,10 +1104,12 @@ impl Transcript {
                 Item::Tool(_) | Item::Agents(_) => true,
                 _ => false,
             };
-            let lines = slot.as_ref().map(|(_, lines)| lines.as_slice());
+            let lines = slot.as_ref().map(|(_, lines, _)| lines.as_slice());
+            let links = slot.as_ref().map(|(_, _, links)| links.as_slice());
             for (row, line) in lines.unwrap_or_default().iter().enumerate() {
                 if wanted.contains(&total) {
-                    each(line, (opens && row == 0).then_some(at));
+                    let item = (opens && row == 0).then_some(at);
+                    each(line, item, links.unwrap_or_default(), row);
                 }
                 total += 1;
             }
@@ -1116,7 +1119,7 @@ impl Transcript {
 
     /// Lines of the whole conversation, `width` columns wide.
     pub fn line_count(&self, width: usize, expanded: bool) -> usize {
-        self.walk(width, expanded, 0, 0, |_, _| {})
+        self.walk(width, expanded, 0, 0, |_, _, _, _| {})
     }
 
     /// `take` lines of the conversation from `skip` on: only what the screen shows is
@@ -1130,11 +1133,27 @@ impl Transcript {
     ) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
         let mut lines = Vec::new();
         let mut opens = Vec::new();
-        self.walk(width, expanded, skip, take, |line, item| {
+        self.walk(width, expanded, skip, take, |line, item, _, _| {
             lines.push(line.clone());
             opens.push(item);
         });
         (lines, opens)
+    }
+
+    /// What leads to a page in the same `take` lines from `skip` on, its row counted from
+    /// the first of them.
+    pub fn links(&self, width: usize, expanded: bool, skip: usize, take: usize) -> Vec<Link> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        self.walk(width, expanded, skip, take, |_, _, links, row| {
+            let here = links.iter().filter(|link| link.row == row);
+            found.extend(here.map(|link| Link {
+                row: at,
+                ..link.clone()
+            }));
+            at += 1;
+        });
+        found
     }
 
     /// Every item as lines `width` columns wide.
@@ -1430,16 +1449,31 @@ fn step_said(step: &AgentStep) -> String {
 }
 
 /// The results of a web search under its step: each one's rank, title and host.
-fn result_rows(found: &[(String, String)], width: usize, lines: &mut Vec<Line<'static>>) {
+fn result_rows(
+    found: &[(String, String)],
+    width: usize,
+    lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<Link>,
+) {
     for (at, (title, url)) in found.iter().enumerate().take(WEB_ROWS) {
         let host = host_of(url);
         let rank = format!("      {:>2} ", at + 1);
         let room = width.saturating_sub(text_width(&rank) + text_width(host) + 2);
-        lines.push(Line::from(vec![
-            Span::styled(rank, theme::fg(FAINT)),
+        let row = Line::from(vec![
+            Span::styled(rank.clone(), theme::fg(FAINT)),
             Span::styled(truncate(title.trim(), room.max(8)), theme::fg(TEXT)),
             Span::styled(format!("  {host}"), theme::fg(BLUE)),
-        ]));
+        ]);
+        // Its title and its host lead to the page.
+        if url.starts_with("http://") || url.starts_with("https://") {
+            links.push(Link {
+                row: lines.len(),
+                from: text_width(&rank),
+                to: row.width(),
+                url: url.clone(),
+            });
+        }
+        lines.push(row);
     }
     if found.len() > WEB_ROWS {
         let left = found.len() - WEB_ROWS;
@@ -1482,7 +1516,7 @@ fn tool_panel(
     }
 }
 
-fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>) {
+fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &mut Vec<Link>) {
     let kind = Kind::of(&tool.name);
     let (icon_style, name_style) = match tool.web {
         true => (theme::bold(BLUE), theme::bold(BLUE)),
@@ -1521,7 +1555,7 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>) {
             _ => Vec::new(),
         };
         if !found.is_empty() {
-            result_rows(&found, width, lines);
+            result_rows(&found, width, lines, links);
             return error(lines);
         }
         let label = match tool.language {
@@ -1608,7 +1642,13 @@ fn footer_line(footer: &Footer) -> Line<'static> {
 }
 
 /// The lines of `item`; of a text being revealed, its first `shown` bytes only.
-fn item_lines(item: &Item, shown: Option<usize>, look: &Look, lines: &mut Vec<Line<'static>>) {
+fn item_lines(
+    item: &Item,
+    shown: Option<usize>,
+    look: &Look,
+    lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<Link>,
+) {
     let width = look.width;
     let part = |text: &str| -> String {
         let end = shown.unwrap_or(text.len()).min(text.len());
@@ -1617,11 +1657,11 @@ fn item_lines(item: &Item, shown: Option<usize>, look: &Look, lines: &mut Vec<Li
     match item {
         Item::User(text) => bubble(text, look, lines),
         Item::Head(head) => lines.push(head_line(head, width)),
-        Item::Assistant { text, .. } => markdown::answer(&part(text), width, lines),
+        Item::Assistant { text, .. } => links.extend(markdown::answer(&part(text), width, lines)),
         Item::Reasoning(reasoning) => {
             reasoning_lines(reasoning, &part(&reasoning.text), look, lines)
         }
-        Item::Tool(tool) => tool_lines(tool, look, lines),
+        Item::Tool(tool) => tool_lines(tool, look, lines, links),
         Item::Agents(steps) => {
             let running = agents_running(steps);
             let ok = !steps
@@ -2357,6 +2397,25 @@ mod tests {
             ]
         );
         assert!(open.iter().any(|row| row.contains("ligne(s) de plus")));
+        // A result leads to its page, from its title to its host.
+        let links = transcript.links(300, true, 0, 3);
+        assert_eq!(
+            links,
+            [
+                Link {
+                    row: 1,
+                    from: 9,
+                    to: 39,
+                    url: "https://www.watson.ch/fr/suisse/meteo/1".into()
+                },
+                Link {
+                    row: 2,
+                    from: 9,
+                    to: 53,
+                    url: "https://meteo-direct.com/15".into()
+                }
+            ]
+        );
         let fetched = open.iter().position(|row| row.contains("◍ fetch")).unwrap();
         let output = open.iter().position(|row| row.trim() == "sortie").unwrap();
         assert!(open[output..]

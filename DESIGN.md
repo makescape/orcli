@@ -61,7 +61,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   place isolated worktree `GREEN` and the folder itself `ACCENT`, state ready `GREEN`, running
   `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
-  `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools  4`. The
+  `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
+  (French: `Outils utilisés  4`). The
   value in `TEXT` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
   `MUTED`, `…` while it is not known. They are read from the
   task's journal when a turn ends and when a past session opens: the tokens of the last request to the
@@ -188,6 +189,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide
   enough (the terminal then opens it on its own click), cut with `…` otherwise. The same address has
   one number; an address that is its own label is just `BLUE`.
+- **Opening a link**: codecli captures the mouse, so it does what the terminal would. The mouse over
+  a link (a label and its number, an address under the answer, a result of an opened web search from
+  its title to its host) underlines it and the footer says `ctrl+click opens <address>` in `BLUE`;
+  a click with ctrl held opens the page in the system's browser and the footer says `opened
+  <address>`. Only `http` and `https` addresses open. The mouse moving redraws the screen only when
+  it comes over a link or leaves one.
 - **Code block** of an answer: a neutral panel on `SURFACE` after the indent, as wide as its longest
   row (at least 24 columns, never wider than the conversation), one column of margin each side, so a
   short block is not a wide box; its first row names the language in `FAINT`, then the code highlighted

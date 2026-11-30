@@ -16,6 +16,17 @@ const INDENT: usize = 2;
 /// Columns a table's column keeps when the table is too wide for the reading column.
 const NARROWEST: usize = 6;
 
+/// A part of a row that leads to a page: a click on it with ctrl held opens `url`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    /// The row, counted from the first line of what was drawn.
+    pub row: usize,
+    /// Its columns in the row, `to` excluded.
+    pub from: usize,
+    pub to: usize,
+    pub url: String,
+}
+
 /// What a row of prose is made of: its text and how each piece is drawn.
 type Spans = Vec<Span<'static>>;
 
@@ -326,9 +337,97 @@ fn link_row(number: usize, url: &str, width: usize) -> Line<'static> {
     ])
 }
 
+/// The number a piece `[1]` gives a link, when `span` is one.
+fn marker(span: &Span<'static>) -> Option<usize> {
+    let inner = span.content.trim().strip_prefix('[')?.strip_suffix(']')?;
+    (span.style.fg == Some(FAINT)).then(|| inner.parse().ok())?
+}
+
+/// Where the links of an answer's `body` are: each label with its number, the part of a
+/// label that wrapped on the row above, and an address written as it is.
+fn body_links(body: &[Line<'static>], urls: &[String]) -> Vec<Link> {
+    let label = |span: &Span<'static>| span.style.fg == Some(BLUE) && span.style.bg.is_none();
+    let mut found = Vec::new();
+    // The link the row below starts with: the end of this row belongs to it.
+    let mut below: Option<String> = None;
+    for (row, line) in body.iter().enumerate().rev() {
+        let mut starts_with: Option<String> = None;
+        // Where the label being read started, and whether only marks came before it.
+        let mut run: Option<(usize, bool)> = None;
+        let (mut column, mut lead) = (0, true);
+        let mut address = String::new();
+        for span in &line.spans {
+            let width = text_width(&span.content);
+            let number = marker(span).filter(|number| (1..=urls.len()).contains(number));
+            if label(span) {
+                if run.is_none() {
+                    run = Some((column, lead));
+                    address.clear();
+                }
+                address.push_str(&span.content);
+            } else if let Some(number) = number {
+                let (from, first) = run.take().unwrap_or((column, lead));
+                let url = urls[number - 1].clone();
+                if first {
+                    starts_with = Some(url.clone());
+                }
+                found.push(Link {
+                    row,
+                    from,
+                    to: column + width,
+                    url,
+                });
+            } else {
+                // A label no number follows: an address written as its own label.
+                if let Some((from, _)) = run.take() {
+                    if address.starts_with("http://") || address.starts_with("https://") {
+                        found.push(Link {
+                            row,
+                            from,
+                            to: column,
+                            url: address.trim().to_owned(),
+                        });
+                    }
+                }
+            }
+            lead &= !span.content.chars().any(char::is_alphabetic) && column + width <= 12;
+            column += width;
+        }
+        if let Some((from, first)) = run {
+            match below.take() {
+                Some(url) => {
+                    if first {
+                        starts_with = Some(url.clone());
+                    }
+                    found.push(Link {
+                        row,
+                        from,
+                        to: column,
+                        url,
+                    });
+                }
+                None if address.starts_with("http://") || address.starts_with("https://") => {
+                    found.push(Link {
+                        row,
+                        from,
+                        to: column,
+                        url: address.trim().to_owned(),
+                    });
+                }
+                None => {}
+            }
+        }
+        below = starts_with;
+    }
+    found.sort_by_key(|link| (link.row, link.from));
+    found
+}
+
 /// The model's answer `width` columns wide: its prose within the reading column, its code
-/// on panels, then the addresses of its links.
-pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) {
+/// on panels, then the addresses of its links. What leads to a page is returned, its rows
+/// counted from the first line added.
+pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<Link> {
+    let start = lines.len();
     let room = width.min(MEASURE + INDENT);
     let indent = || vec![Span::raw(" ".repeat(INDENT))];
     let mut links = Links::default();
@@ -404,12 +503,21 @@ pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) {
             prose(&spans, indent(), indent(), room, lines);
         }
     }
+    let mut found = body_links(&lines[start..], &links.0);
     if !links.0.is_empty() {
         lines.push(Line::default());
         for (at, url) in links.0.iter().enumerate() {
-            lines.push(link_row(at + 1, url, width));
+            let row = link_row(at + 1, url, width);
+            found.push(Link {
+                row: lines.len() - start,
+                from: INDENT,
+                to: row.width(),
+                url: url.clone(),
+            });
+            lines.push(row);
         }
     }
+    found
 }
 
 #[cfg(test)]
@@ -494,6 +602,40 @@ mod tests {
         );
         // A bracket that is no link is text.
         assert_eq!(rows("un [x] et [y](", 40), ["  un [x] et [y]("]);
+    }
+
+    #[test]
+    fn a_link_is_found_under_its_label_its_number_and_its_address() {
+        let found = |text: &str, width: usize| {
+            let mut lines = Vec::new();
+            answer(text, width, &mut lines)
+                .into_iter()
+                .map(|link| (link.row, link.from, link.to, link.url))
+                .collect::<Vec<_>>()
+        };
+        let watson = "https://www.watson.ch/fr".to_owned();
+        // `  Voir Watson [1], puis https://a.ch ici.`, a blank row, `  [1] https://…`.
+        assert_eq!(
+            found(
+                "Voir [Watson](https://www.watson.ch/fr), puis [https://a.ch](https://a.ch) ici.",
+                80
+            ),
+            [
+                (0, 7, 17, watson.clone()),
+                (0, 24, 36, "https://a.ch".to_owned()),
+                (2, 2, 30, watson.clone()),
+            ]
+        );
+        // A label that wraps is the link on both rows; code in blue is not one.
+        assert_eq!(
+            found("`code` et [un deux trois](https://www.watson.ch/fr)", 16),
+            [
+                (0, 10, 12, watson.clone()),
+                (1, 2, 16, watson.clone()),
+                (3, 2, 16, watson),
+            ]
+        );
+        assert!(found("du `code` et [1] sans lien", 80).is_empty());
     }
 
     #[test]

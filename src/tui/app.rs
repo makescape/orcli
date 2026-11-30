@@ -161,6 +161,41 @@ enum Drag {
     },
 }
 
+/// Cells of the screen that lead to a page: `to` excluded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkArea {
+    pub row: u16,
+    pub from: u16,
+    pub to: u16,
+    pub url: String,
+}
+
+/// The page of `url` in the user's browser. Only a web address goes to the system, as one
+/// argument and through no shell.
+fn open_page(url: &str) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else {
+        Command::new("xdg-open")
+    };
+    let mut child = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Waited for apart, so that it leaves no process behind.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// What a frame leaves for the next input and for after it: where the input's text and the
 /// conversation are, what a click there does, and text to copy to the clipboard.
 #[derive(Debug, Default)]
@@ -171,6 +206,11 @@ pub struct Drawn {
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
     pub opens: Vec<(u16, usize)>,
+    /// What leads to a page on screen: the mouse over one underlines it, and a click with
+    /// ctrl held opens it.
+    pub links: Vec<LinkArea>,
+    /// The mouse is over one of them: the footer shows where it leads.
+    pub hovered: Option<String>,
     /// Read from the frame's own cells when a selection of the conversation ends.
     pub copy: Option<String>,
 }
@@ -225,6 +265,10 @@ pub struct App {
     pub drawn: RefCell<Drawn>,
     /// Text of the conversation selected with the mouse, highlighted until the next click or key.
     pub screen_selection: Option<ScreenSelection>,
+    /// The link the mouse is over, as the last frame drew it.
+    pub hover: Option<LinkArea>,
+    /// The last page a click opened.
+    pub opened: Option<String>,
     /// The next frame reads the selected text of the conversation, to copy it.
     pub copy_screen: std::cell::Cell<bool>,
     /// Text to copy to the clipboard after the next frame.
@@ -351,6 +395,8 @@ impl App {
             images: Vec::new(),
             drawn: RefCell::default(),
             screen_selection: None,
+            hover: None,
+            opened: None,
             copy_screen: std::cell::Cell::new(false),
             copy: RefCell::new(None),
             drag: None,
@@ -1530,9 +1576,30 @@ impl App {
     /// selects text, in the input or the conversation, and its release copies it.
     fn mouse(&mut self, mouse: MouseEvent) {
         let (column, row) = (mouse.column, mouse.row);
+        let link = |app: &Self| {
+            let drawn = app.drawn.borrow();
+            let over = |link: &&LinkArea| link.row == row && (link.from..link.to).contains(&column);
+            drawn.links.iter().find(over).cloned()
+        };
         match mouse.kind {
+            // Over a link: it is underlined and the footer says where it leads.
+            MouseEventKind::Moved => {
+                self.hover = link(self).filter(|_| self.dialog.is_none());
+            }
+            // A click on a link with ctrl held opens its page, as a terminal does.
+            MouseEventKind::Down(MouseButton::Left)
+                if self.dialog.is_none()
+                    && mouse.modifiers.contains(KeyModifiers::CONTROL)
+                    && link(self).is_some() =>
+            {
+                self.drag = None;
+                if let Some(link) = link(self) {
+                    self.open_link(&link.url);
+                }
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 self.screen_selection = None;
+                self.hover = None;
                 let up = mouse.kind == MouseEventKind::ScrollUp;
                 match &mut self.dialog {
                     Some(Dialog::Picker(picker)) => picker.step_within(!up),
@@ -1640,6 +1707,28 @@ impl App {
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    /// Opens the page of `url` in the browser, and says so, or why it could not.
+    fn open_link(&mut self, url: &str) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        // A test opens nothing on the machine that runs it.
+        let opened = match cfg!(test) {
+            true => Ok(()),
+            false => open_page(url),
+        };
+        match opened {
+            Ok(()) => {
+                self.opened = Some(url.to_owned());
+                self.flash(trf!("opened {url}", "ouvert : {url}"));
+            }
+            Err(error) => self.flash(trf!(
+                "the browser did not open: {error}",
+                "le navigateur ne s’est pas ouvert : {error}"
+            )),
         }
     }
 

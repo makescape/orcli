@@ -148,9 +148,17 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
     let mut redraw = false;
     for message in messages {
         let tick = matches!(message, Msg::Tick);
+        // The mouse moving redraws only when it comes over a link or leaves one.
+        let moved = matches!(&message, Msg::Term(ratatui::crossterm::event::Event::Mouse(mouse))
+            if mouse.kind == ratatui::crossterm::event::MouseEventKind::Moved);
+        let hover = app.hover.clone();
         // A footer message that goes on this tick still needs the frame without it.
-        redraw |= !tick || app.animated();
+        let moves = !tick || app.animated();
         app.update(message);
+        redraw |= match moved {
+            true => app.hover != hover,
+            false => moves,
+        };
     }
     redraw
 }
@@ -768,6 +776,49 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_over_a_link_underlines_it_and_ctrl_click_opens_its_page() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::style::Modifier;
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(super::transcript::Item::Assistant {
+            text: "Voir [Watson](https://www.watson.ch/fr) ici.".into(),
+            live: false,
+        });
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "Watson").unwrap();
+        let underlined = |app: &mut App| {
+            let buffer = frame(app, 100, 30);
+            buffer[(x, y)].modifier.contains(Modifier::UNDERLINED)
+        };
+        assert!(!underlined(&mut app));
+        // Over the label: underlined, and the footer says where it leads.
+        mouse(&mut app, MouseEventKind::Moved, x + 2, y);
+        assert!(underlined(&mut app));
+        assert!(has(
+            &screen(&mut app, 100, 30),
+            "ctrl+clic ouvre https://www.watson.ch/fr"
+        ));
+        // A click alone opens nothing; with ctrl held it opens the page.
+        tap(&mut app, x + 2, y);
+        assert_eq!(app.opened, None);
+        app.update(Msg::Term(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x + 2,
+            row: y,
+            modifiers: KeyModifiers::CONTROL,
+        })));
+        assert_eq!(app.opened.as_deref(), Some("https://www.watson.ch/fr"));
+        // The address under the answer is a link too; away from one, nothing is underlined.
+        frame(&mut app, 100, 30);
+        mouse(&mut app, MouseEventKind::Moved, x + 2, y + 2);
+        assert!(app.hover.is_some());
+        mouse(&mut app, MouseEventKind::Moved, 0, y);
+        assert!(app.hover.is_none() && !underlined(&mut app));
+    }
+
+    #[test]
     fn the_wheel_scrolls_the_conversation_and_moves_in_a_list() {
         use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
         let wheel = |kind| {
@@ -859,7 +910,7 @@ mod tests {
             "{wide:#?}"
         );
         assert!(has(&wide, "0 % utilisés") && has(&wide, "0,00 $ dépensés"));
-        assert!(has(&wide, "Outils   0"));
+        assert!(has(&wide, "Outils utilisés  0"));
         // The turn ends: the journal says what it spent.
         app.update(Msg::Daemon(Incoming::Event(
             json!({ "type": "status", "taskId": task, "state": "idle" }),
@@ -876,12 +927,12 @@ mod tests {
         let after = screen(&mut app, 130, 30);
         assert!(has(&after, "12 345 jetons"), "{after:#?}");
         assert!(has(&after, "6 % utilisés") && has(&after, "0,12 $ dépensés"));
-        assert!(has(&after, "Outils   1") && !has(&after, "Tours"));
+        assert!(has(&after, "Outils utilisés  1") && !has(&after, "Tours"));
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 130, 30);
             assert!(has(&english, "Context") && has(&english, "12,345 tokens"));
             assert!(has(&english, "6% used") && has(&english, "$0.12 spent"));
-            assert!(has(&english, "Tools    1"), "{english:#?}");
+            assert!(has(&english, "Tools Used  1"), "{english:#?}");
         });
         // Too narrow for the sidebar: the conversation keeps the whole width.
         let narrow = screen(&mut app, 80, 30);
