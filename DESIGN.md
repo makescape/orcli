@@ -119,6 +119,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
   first; `esc` stops it and puts the queue back in the composer, before what is typed; `↑` on an
   empty composer takes the last queued message back to edit.
+- **Status line** of a running turn: the spinner in `ACCENT`, then in `MUTED`
+  `<engine> is working · 4 s · esc to interrupt`. Until the turn shows anything (text, reasoning, a
+  step), its first words say what it waits for, read from the task's journal twice a second:
+  `preparing the session` (the task, its worktree, its sandbox), `starting <engine>` (the engine's
+  own program, seconds on a first turn), then `<engine> is waiting for the model`.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
   running turn adds `· n queued`. On Linux and macOS codecli asks the terminal to report

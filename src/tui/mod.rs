@@ -1038,6 +1038,18 @@ mod tests {
         assert!(has(&wide, "◆ Codex"));
         assert!(has(&wide, "✓ ⌘ run_code  print(1)"));
         assert!(has(&wide, "Codex travaille"));
+        // Before a turn shows anything, the status line says what it waits for.
+        for (phase, said) in [
+            (app::Phase::Preparing, "préparation de la session · "),
+            (app::Phase::Starting, "démarrage de Codex · "),
+            (app::Phase::Model, "Codex attend le modèle · "),
+        ] {
+            app.phase = Some(phase);
+            let waiting = screen(&mut app, 130, 30);
+            assert!(has(&waiting, said), "{waiting:#?}");
+            assert!(!has(&waiting, "Codex travaille"));
+        }
+        app.phase = None;
         assert!(has(&wide, "État     en cours"));
         assert!(has(&wide, "M src/lib.rs +4 −1"));
         assert!(has(&wide, "/appliquer pour les reporter"));

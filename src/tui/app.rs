@@ -43,6 +43,50 @@ pub const BYPASS: &str = "full";
 /// The permission mode that reads and plans, and changes nothing (shift+tab).
 pub const PLAN: &str = "plan";
 
+/// What a turn that has shown nothing yet is waiting for, read from the task's journal:
+/// a first turn spends seconds before the model is even asked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Phase {
+    /// The task is being set up: its worktree, its sandbox.
+    Preparing,
+    /// The turn is the engine's, which has not said anything yet: its program starts.
+    Starting,
+    /// The engine is up and the model was asked.
+    Model,
+}
+
+/// Ticks between two readings of the journal while a turn waits (half a second).
+const PHASE_TICKS: usize = 2;
+
+/// The phase of a turn sent at `since_ms`, from the newest events of its task
+/// (`harness_journal`): those journaled before it was sent are of an earlier turn.
+pub fn phase_of(events: &Value, since_ms: u64) -> Phase {
+    let fresh: Vec<&Value> = events
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["tsMs"].as_u64().is_some_and(|at| at >= since_ms))
+        .collect();
+    let started = fresh
+        .iter()
+        .filter(|event| event["kind"] == "turn.started")
+        .filter_map(|event| event["seq"].as_u64())
+        .max();
+    let Some(started) = started else {
+        return Phase::Preparing;
+    };
+    let engine_spoke = fresh.iter().any(|event| {
+        event["seq"].as_u64().is_some_and(|seq| seq > started)
+            && event["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("engine."))
+    });
+    match engine_spoke {
+        true => Phase::Model,
+        false => Phase::Starting,
+    }
+}
+
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Call {
@@ -53,6 +97,8 @@ pub enum Call {
     Engines,
     /// Whether the account of the engine at this index of `engines` is signed in.
     Account(usize),
+    /// The last events of the task's journal, while a turn has shown nothing yet.
+    Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
     /// The provider instances (`harness_provider_instances`): the API keys kept.
@@ -291,6 +337,14 @@ pub struct App {
     ran: bool,
     stop_asked: bool,
     pub turn_started: Option<Instant>,
+    /// When the turn was sent, by the clock the journal dates its events with.
+    turn_sent_ms: u64,
+    /// The turn has shown nothing yet: its phase is worth reading.
+    waiting: bool,
+    /// What the turn waits for, once the journal said it.
+    pub phase: Option<Phase>,
+    /// The tick of the last reading of the journal, `None` while one is on its way.
+    phase_asked: Option<usize>,
     /// What the task had cost when the turn started: the turn's own cost is the rest.
     turn_usd: Option<f64>,
     /// The footer of the last turn still takes the activity read after it.
@@ -415,6 +469,10 @@ impl App {
             queued: VecDeque::new(),
             forcing: false,
             turn_started: None,
+            turn_sent_ms: 0,
+            waiting: false,
+            phase: None,
+            phase_asked: Some(0),
             turn_usd: None,
             footer_open: false,
             turns: 0,
@@ -1137,6 +1195,7 @@ impl App {
                 {
                     self.flash = None;
                 }
+                self.ask_phase();
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.key(key);
@@ -1287,6 +1346,22 @@ impl App {
         Ok(attachments)
     }
 
+    /// While a turn has shown nothing, reads the end of its task's journal twice a second:
+    /// the status line then says what it waits for. One reading at a time.
+    fn ask_phase(&mut self) {
+        let due = self
+            .phase_asked
+            .is_some_and(|at| self.tick >= at + PHASE_TICKS);
+        if !(self.busy && self.waiting && due) {
+            return;
+        }
+        if let Some(task) = &self.task {
+            self.phase_asked = None;
+            let params = json!({ "taskId": task, "limit": 12 });
+            self.call(Call::Phase, "harness_journal", params);
+        }
+    }
+
     fn mine(&self, event: &Value) -> bool {
         self.task.is_some() && self.task.as_deref() == event["taskId"].as_str()
     }
@@ -1303,6 +1378,10 @@ impl App {
         let tail = matches!(event["type"].as_str(), Some("delta" | "entries"));
         if self.halting && self.mine(event) && tail {
             return;
+        }
+        // The turn shows something: it no longer waits.
+        if tail && self.mine(event) {
+            (self.waiting, self.phase) = (false, None);
         }
         match event["type"].as_str().unwrap_or_default() {
             // What the task uses and the tools it calls, live (harness 0.2.4+).
@@ -1377,6 +1456,7 @@ impl App {
             return;
         }
         self.busy = false;
+        (self.waiting, self.phase) = (false, None);
         self.turns += u32::from(self.ran);
         self.close_turn(outcome);
         if let Some(task) = &self.task {
@@ -1456,6 +1536,12 @@ impl App {
                     account["connected"].as_bool(),
                 ) {
                     self.signed_in.insert(id.to_owned(), connected);
+                }
+            }
+            (Call::Phase, result) => {
+                self.phase_asked = Some(self.tick);
+                if let (Ok(events), true) = (result, self.busy && self.waiting) {
+                    self.phase = Some(phase_of(&events, self.turn_sent_ms));
                 }
             }
             // Closed meanwhile: the answers are for nobody.
@@ -2225,6 +2311,10 @@ impl App {
         self.transcript.begin_turn(self.head());
         (self.scroll, self.busy, self.ran, self.stop_asked) = (0, true, false, false);
         self.turn_started = Some(Instant::now());
+        self.turn_sent_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        (self.waiting, self.phase, self.phase_asked) = (true, None, Some(self.tick));
         // A new task has spent nothing yet; a past one, what its journal says once read.
         self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
         self.footer_open = false;
@@ -2667,6 +2757,64 @@ mod tests {
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
         assert_eq!(app.settings.engine.as_deref(), Some("claude"));
         assert!(app.flash_text().unwrap().contains("non connecté"));
+    }
+
+    #[test]
+    fn a_turn_s_phase_is_read_from_what_its_task_journaled_since_it_was_sent() {
+        // As the real journal holds a first Claude turn, newest first.
+        let journal = |upto: u64| {
+            let all = [
+                (10, 900, "turn.finished"),
+                (11, 1000, "task.created"),
+                (12, 1130, "engine.claude.program"),
+                (13, 2610, "engine.claude.isolation"),
+                (14, 2610, "session.engine_ready"),
+                (15, 2610, "turn.started"),
+                (16, 8670, "engine.claude.init"),
+                (17, 10780, "engine.claude.request"),
+            ];
+            let events: Vec<Value> = all
+                .iter()
+                .rev()
+                .filter(|(seq, ..)| *seq <= upto)
+                .map(|(seq, at, kind)| json!({ "seq": seq, "tsMs": at, "kind": kind }))
+                .collect();
+            Value::Array(events)
+        };
+        assert_eq!(phase_of(&json!([]), 1000), Phase::Preparing);
+        // Only an earlier turn's end: nothing of this one yet.
+        assert_eq!(phase_of(&journal(10), 1000), Phase::Preparing);
+        assert_eq!(phase_of(&journal(14), 1000), Phase::Preparing);
+        // What the engine journaled before the turn started is its set-up, not its word.
+        assert_eq!(phase_of(&journal(15), 1000), Phase::Starting);
+        assert_eq!(phase_of(&journal(16), 1000), Phase::Model);
+        assert_eq!(phase_of(&journal(17), 1000), Phase::Model);
+        // An earlier turn's events do not count for one sent after them.
+        assert_eq!(phase_of(&journal(17), 20_000), Phase::Preparing);
+    }
+
+    #[test]
+    fn a_waiting_turn_reads_its_phase_until_it_shows_something() {
+        let mut app = app();
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.busy && app.phase.is_none());
+        let task = app.task.clone().unwrap();
+        let now = app.turn_sent_ms;
+        let started = json!([{ "seq": 2, "tsMs": now + 5, "kind": "turn.started" }]);
+        app.update(Msg::Reply(Call::Phase, Ok(started)));
+        assert_eq!(app.phase, Some(Phase::Starting));
+        // A reading that fails keeps what was known.
+        app.update(Msg::Reply(Call::Phase, Err("occupé".into())));
+        assert_eq!(app.phase, Some(Phase::Starting));
+        // The first text of the turn ends the wait; a late reading changes nothing.
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": "salut" }),
+        );
+        assert_eq!(app.phase, None);
+        app.update(Msg::Reply(Call::Phase, Ok(json!([]))));
+        assert_eq!(app.phase, None);
     }
 
     #[test]

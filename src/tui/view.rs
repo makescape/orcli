@@ -1,7 +1,7 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
-use super::app::{App, Area, InputArea, LinkArea, BYPASS, PLAN};
+use super::app::{App, Area, InputArea, LinkArea, Phase, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
 use super::icon;
 use super::paste;
@@ -524,9 +524,23 @@ fn status_line(app: &App) -> Line<'static> {
             Span::styled(
                 {
                     let engine = app.engine_name();
+                    // Before the turn shows anything, what it waits for instead.
+                    let doing = match app.phase {
+                        Some(Phase::Preparing) => {
+                            tr!("preparing the session", "préparation de la session").to_owned()
+                        }
+                        Some(Phase::Starting) => {
+                            trf!("starting {engine}", "démarrage de {engine}")
+                        }
+                        Some(Phase::Model) => trf!(
+                            "{engine} is waiting for the model",
+                            "{engine} attend le modèle"
+                        ),
+                        None => trf!("{engine} is working", "{engine} travaille"),
+                    };
                     trf!(
-                        "{engine} is working · {seconds} s · esc to interrupt",
-                        "{engine} travaille · {seconds} s · échap pour interrompre"
+                        "{doing} · {seconds} s · esc to interrupt",
+                        "{doing} · {seconds} s · échap pour interrompre"
                     )
                 },
                 theme::fg(MUTED),
