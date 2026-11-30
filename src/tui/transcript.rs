@@ -204,13 +204,17 @@ impl Transcript {
         }
     }
 
-    /// Every item as lines `width` columns wide, a blank line between two items.
+    /// Every item as lines `width` columns wide, a blank line between two items; the steps
+    /// of a sub-agent follow each other as one block.
     pub fn lines(&self, width: usize, expanded: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
+        let mut previous: Option<&Item> = None;
         for item in &self.items {
-            if !lines.is_empty() {
+            let same_agent = matches!((previous, item), (Some(Item::Agent(_)), Item::Agent(_)));
+            if !lines.is_empty() && !same_agent {
                 lines.push(Line::default());
             }
+            previous = Some(item);
             item_lines(item, width.max(8), expanded, &mut lines);
         }
         lines
@@ -423,6 +427,25 @@ mod tests {
         );
         assert!(
             matches!(&transcript.items[1], Item::Tool(tool) if tool.status.as_deref() == Some("no_result"))
+        );
+    }
+
+    #[test]
+    fn the_steps_of_a_sub_agent_follow_each_other() {
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "system", "content": [
+            { "type": "agent", "step": "started", "title": "Vérifier" },
+            { "type": "agent", "step": "finished", "title": "Vérifier" },
+        ] }]));
+        transcript.push(Item::Info("fin".into()));
+        assert_eq!(
+            plain(&transcript.lines(40, false)),
+            [
+                "  ◦ agent started : Vérifier",
+                "  ◦ agent finished : Vérifier",
+                "",
+                "  · fin"
+            ]
         );
     }
 

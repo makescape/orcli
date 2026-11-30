@@ -259,9 +259,21 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
     );
     let field = Rect::new(left, top + 3, box_width, height).intersection(area);
     input(frame, field, app);
-    let place = match app.settings.placement.as_str() {
-        "worktree" => "worktree isolé",
-        _ => "dans le dossier lui-même",
+    let place = match app.settings.placement.as_deref() {
+        Some("worktree") => "worktree isolé",
+        Some(_) => "dans le dossier lui-même",
+        None => "…",
+    };
+    // What the harness refuses of the folder is said before the first message.
+    let where_line = match &app.folder_error {
+        Some(error) => Line::styled(
+            truncate(error, usize::from(area.width.saturating_sub(4))),
+            theme::fg(RED),
+        ),
+        None => Line::styled(
+            format!("{} · {place}", app.settings.folder.display()),
+            theme::fg(FAINT),
+        ),
     };
     let hints = Rect::new(area.x, top + 3 + height + 1, area.width, 3).intersection(area);
     frame.render_widget(
@@ -271,10 +283,7 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
                 theme::fg(MUTED),
             )),
             Line::default(),
-            centered(Line::styled(
-                format!("{} · {place}", app.settings.folder.display()),
-                theme::fg(FAINT),
-            )),
+            centered(where_line),
         ]),
         hints,
     );
@@ -316,9 +325,10 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         (_, _, true) => "en cours",
         _ => "prêt",
     };
-    let place = match app.settings.placement.as_str() {
-        "worktree" => "worktree isolé",
-        _ => "dossier",
+    let place = match app.settings.placement.as_deref() {
+        Some("worktree") => "worktree isolé",
+        Some(_) => "dossier",
+        None => "…",
     };
     lines.extend([
         Line::default(),
@@ -360,7 +370,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         let more = app.changes.len() - left;
         lines.push(Line::styled(format!("… {more} de plus"), theme::fg(FAINT)));
     }
-    if !app.changes.is_empty() && app.settings.placement == "worktree" {
+    if !app.changes.is_empty() && app.settings.placement.as_deref() == Some("worktree") {
         lines.push(Line::styled(
             "/appliquer pour les reporter",
             theme::fg(FAINT),

@@ -25,7 +25,7 @@ Session
   --engine <id>          Moteur (défaut : le premier que le harness annonce)
   --model <id>           Modèle (défaut : celui du moteur)
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
-  --placement <lieu>     worktree (défaut dans un dépôt git) ou folder (le dossier lui-même)
+  --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)
 
 Options
   --harness <chemin>     codeharnessd à lancer au lieu du paquet installé (aussi CODECLI_HARNESS)
@@ -157,12 +157,7 @@ fn interactive(options: &Options) -> Result<(), String> {
         &harness(options)?.program,
         &data_dir(options)?,
         tui::Settings {
-            placement: options.placement.clone().unwrap_or_else(|| {
-                match folder.join(".git").exists() {
-                    true => "worktree".to_owned(),
-                    false => "folder".to_owned(),
-                }
-            }),
+            placement: options.placement.clone(),
             folder,
             engine: options.engine.clone(),
             model: options.model.clone(),

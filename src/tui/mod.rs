@@ -107,7 +107,7 @@ mod tests {
             engine: None,
             model: None,
             mode: "ask".into(),
-            placement: "worktree".into(),
+            placement: Some("worktree".into()),
         }
     }
 
@@ -157,6 +157,17 @@ mod tests {
         assert!(has(&screen, "Codex  modèle par défaut  ·  mode ask"));
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert!(has(&screen, "ctrl+p commandes"));
+    }
+
+    #[test]
+    fn the_opening_screen_says_why_the_harness_refuses_the_folder() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(Msg::Reply(Call::Folder, Err("demo est trop gros".into())));
+        let screen = screen(&mut app, 100, 30);
+        assert!(has(&screen, "demo est trop gros"), "{screen:#?}");
+        assert!(!has(&screen, "worktree isolé"));
     }
 
     #[test]
@@ -259,7 +270,7 @@ mod tests {
             tx,
             Settings {
                 folder: folder.path().to_owned(),
-                placement: "folder".into(),
+                placement: Some("folder".into()),
                 mode: "auto".into(),
                 ..settings()
             },

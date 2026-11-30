@@ -18,7 +18,9 @@ pub struct Settings {
     pub engine: Option<String>,
     pub model: Option<String>,
     pub mode: String,
-    pub placement: String,
+    /// `worktree` or `folder`. `None` until the harness says what the folder gets, unless
+    /// the user chose.
+    pub placement: Option<String>,
 }
 
 /// A call whose answer the interface reads.
@@ -27,6 +29,7 @@ pub enum Call {
     Version,
     Subscribe,
     Status,
+    Folder,
     Engines,
     Models,
     Start,
@@ -62,6 +65,10 @@ pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
     pub settings: Settings,
+    /// The user chose the placement: what the harness says of the folder does not replace it.
+    placement_given: bool,
+    /// Why the harness would refuse a task in the folder, as it said it.
+    pub folder_error: Option<String>,
     /// The engines the harness announced, as it described them.
     pub engines: Vec<Value>,
     pub models: Vec<Value>,
@@ -109,6 +116,8 @@ impl App {
         Self {
             daemon,
             tx,
+            placement_given: settings.placement.is_some(),
+            folder_error: None,
             settings,
             engines: Vec::new(),
             models: Vec::new(),
@@ -144,6 +153,13 @@ impl App {
         self.call(Call::Subscribe, "subscribe", Value::Null);
         self.call(Call::Status, "harness_status", Value::Null);
         self.call(Call::Engines, "harness_engines", Value::Null);
+        self.check_folder();
+    }
+
+    /// Asks the harness what a task would get in the folder, and whether it would start.
+    fn check_folder(&self) {
+        let params = json!({ "folder": self.settings.folder });
+        self.call(Call::Folder, "harness_folder_kind", params);
     }
 
     fn call(&self, call: Call, method: &'static str, params: Value) {
@@ -241,7 +257,16 @@ impl App {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran => self.turn_ended(),
-                    Some("failed" | "closed") => self.turn_ended(),
+                    // The task could not start: nothing of it is left to send to.
+                    Some("failed") => self.start_failed(),
+                    Some("closed") => {
+                        self.turn_ended();
+                        self.task = None;
+                        self.transcript.push(Item::Info(
+                            "le harness a fermé la session : le prochain message en ouvre une nouvelle"
+                                .to_owned(),
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -265,11 +290,24 @@ impl App {
             return;
         }
         self.busy = false;
-        self.turns += 1;
+        self.turns += u32::from(self.ran);
         self.transcript.settle();
         if let Some(task) = &self.task {
             self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
         }
+    }
+
+    /// The first turn was refused, by the call or by the task as it opened: there is no
+    /// task, the next message starts one. What the harness says of the folder may be why.
+    fn start_failed(&mut self) {
+        self.task = None;
+        self.title = None;
+        self.busy = false;
+        self.transcript.settle();
+        if !self.placement_given {
+            self.settings.placement = None;
+        }
+        self.check_folder();
     }
 
     fn reply(&mut self, call: Call, result: Result<Value, String>) {
@@ -280,6 +318,13 @@ impl App {
             (Call::Status, Ok(status)) => {
                 self.sandbox = status["sandbox"].as_str().map(str::to_owned)
             }
+            (Call::Folder, Ok(info)) => {
+                self.folder_error = None;
+                if !self.placement_given {
+                    self.settings.placement = info["kind"].as_str().map(str::to_owned);
+                }
+            }
+            (Call::Folder, Err(error)) => self.folder_error = Some(error),
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 if self.settings.engine.is_none() {
@@ -318,10 +363,8 @@ impl App {
                     self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
                 }
             }
-            // The first turn was refused: there is no task, the next message starts one.
             (Call::Start, Err(error)) => {
-                self.task = None;
-                self.busy = false;
+                self.start_failed();
                 self.transcript.push(Item::Error(error));
             }
             (Call::Send, Err(error)) => {
@@ -471,6 +514,20 @@ impl App {
         let Some(engine) = self.settings.engine.clone() else {
             return self.flash("le harness démarre encore, réessaie dans un instant");
         };
+        // A task starts where the harness said: its refusal of the folder is shown, and
+        // asked again in case the folder changed since.
+        let placement = self.settings.placement.clone();
+        if self.task.is_none() && placement.is_none() {
+            return match self.folder_error.clone() {
+                Some(error) => {
+                    self.check_folder();
+                    self.flash(error)
+                }
+                None => {
+                    self.flash("le harness regarde encore le dossier, réessaie dans un instant")
+                }
+            };
+        }
         self.editor.take();
         self.history.push(text.clone());
         self.history_at = None;
@@ -496,7 +553,7 @@ impl App {
                 params["taskId"] = json!(task);
                 params["repo"] = json!(self.settings.folder);
                 params["engine"] = json!(engine);
-                params["placement"] = json!(self.settings.placement);
+                params["placement"] = json!(placement);
                 self.title = text.lines().next().map(str::to_owned);
                 self.task = Some(task);
                 self.call(Call::Start, "harness_start", params);
@@ -679,7 +736,7 @@ mod tests {
                 engine: None,
                 model: None,
                 mode: "ask".into(),
-                placement: "worktree".into(),
+                placement: Some("worktree".into()),
             },
         );
         app.update(Msg::Reply(
@@ -771,6 +828,43 @@ mod tests {
             app.transcript.items[1],
             Item::Error("compte non connecté".into())
         );
+    }
+
+    /// The harness answers the start, then the task fails as it opens (a folder too big).
+    #[test]
+    fn a_task_that_fails_as_it_opens_leaves_no_task_and_no_turn() {
+        let mut app = app();
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "failed", "error": "trop gros" }),
+        );
+        assert!(app.task.is_none() && app.title.is_none() && !app.busy);
+        assert_eq!(app.turns, 0);
+        assert_eq!(app.transcript.items[1], Item::Error("trop gros".into()));
+        // The next message starts another task.
+        type_text(&mut app, "encore");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.task.is_some());
+    }
+
+    #[test]
+    fn the_harness_says_where_a_task_works_and_a_refused_folder_starts_nothing() {
+        let mut app = app();
+        (app.settings.placement, app.placement_given) = (None, false);
+        app.update(Msg::Reply(Call::Folder, Err("trop gros".into())));
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.task.is_none() && !app.busy && app.home());
+        assert_eq!(app.flash_text(), Some("trop gros"));
+        assert_eq!(app.editor.text(), "salut");
+        // The folder was put right since: the answer clears the refusal.
+        app.update(Msg::Reply(Call::Folder, Ok(json!({ "kind": "folder" }))));
+        assert_eq!(app.folder_error, None);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.task.is_some() && app.busy);
     }
 
     #[test]
