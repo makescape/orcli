@@ -43,12 +43,14 @@ package; `--data <dir>` uses another data folder.
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
 - Updating codecli itself.
-- Signing in to an engine from codecli, resuming a past session, attachments, mouse scrolling,
-  Markdown beyond headings and code fences.
+- Signing in to an engine from codecli, resuming a past session, attachments other than pasted
+  images, mouse scrolling, Markdown beyond headings and code fences.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when codecli is killed.
 
-## Install from local checkouts (Windows)
+## Install from local checkouts
+
+Windows:
 
 ```
 .\scripts\install.cmd
@@ -58,6 +60,22 @@ Builds codecli and `codeharnessd` (from `..\codeharness`, or `-Harness <dir>`) i
 them under `%LOCALAPPDATA%\codecli` as the layout above describes, and adds `bin\` to the user's
 PATH: `codecli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
 only replaces codecli, `-NoPath` leaves PATH alone.
+
+Linux and macOS:
+
+```
+scripts/install.sh
+```
+
+The same, under the `<home>` of the layout above, and `~/.local/bin/codecli` linked to the app (the
+script says what to add to the shell's profile when that folder is not in PATH). `--harness <dir>`,
+`--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options. The Claude
+engine's bridge (`claude-sdk/dist` of codeharness, built with Bun) is installed when it was built
+for this system.
+
+Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
+`[Image #N]` and the image is sent with the message; any other file reference is written as a plain
+path.
 
 ## Development
 
