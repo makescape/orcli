@@ -541,30 +541,35 @@ fn excerpt(
 
 /// The model's answer: fenced code in its own colour, headings in bold, the rest as is.
 fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) {
-    let mut code = false;
-    for raw in text.trim_end().split('\n') {
-        if raw.trim_start().starts_with("```") {
-            code = !code;
+    let rows: Vec<&str> = text.trim_end().split('\n').collect();
+    let mut at = 0;
+    while at < rows.len() {
+        let raw = rows[at];
+        at += 1;
+        // A fenced block, its language after the fence; one still being written (no
+        // closing fence yet) is drawn as far as it goes.
+        if let Some(language) = raw.trim_start().strip_prefix("```") {
+            let start = at;
+            while at < rows.len() && !rows[at].trim_start().starts_with("```") {
+                at += 1;
+            }
+            super::code::block(language, &rows[start..at], width, lines);
+            at += 1;
             continue;
         }
-        let style = match (code, raw.starts_with('#')) {
-            (true, _) => theme::fg(BLUE),
-            (false, true) => theme::bold(TEXT),
-            (false, false) => theme::fg(TEXT),
+        let heading = raw.starts_with('#');
+        let style = match heading {
+            true => theme::bold(TEXT),
+            false => theme::fg(TEXT),
         };
-        let (prefix, room) = match code {
-            true => ("    ", width.saturating_sub(4)),
-            false => ("  ", width.saturating_sub(2)),
-        };
-        let shown = match !code && raw.starts_with('#') {
+        let shown = match heading {
             true => raw.trim_start_matches('#').trim_start(),
             false => raw,
         };
-        for line in wrap(shown, room) {
-            lines.push(Line::from(vec![
-                Span::raw(prefix),
-                Span::styled(line, style),
-            ]));
+        for line in wrap(shown, width.saturating_sub(2)) {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(super::code::inline(&line, style));
+            lines.push(Line::from(spans));
         }
     }
 }
@@ -899,9 +904,18 @@ mod tests {
             text: "# Titre\nVoici :\n```py\nx = 1\n```".into(),
             live: false,
         });
+        // The block is a panel: its language, its code, a margin row, each filling the width.
         assert_eq!(
             plain(&transcript.lines(12, false)),
-            ["▌ salut     ", "", "  Titre", "  Voici :", "    x = 1"]
+            [
+                "▌ salut     ",
+                "",
+                "  Titre",
+                "  Voici :",
+                "   py       ",
+                "   x = 1    ",
+                "            "
+            ]
         );
     }
 }

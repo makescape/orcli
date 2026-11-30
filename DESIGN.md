@@ -95,6 +95,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
   stays at hand with shift held.
 - **User message**: a `SURFACE` row with an `ACCENT` `▌`.
+- **Code block** of an answer: a neutral panel on `SURFACE` from the indent to the right edge, one
+  column of margin each side; its first row names the language in `FAINT`, then the code highlighted
+  by its fence's language (syntect, the grammars `bat` uses, theme `base16-ocean.dark`; TypeScript and
+  JSX read as JavaScript), then a margin row. An unknown language is plain `TEXT`. A block still being
+  written is drawn as far as it goes. `inline code` in prose is `BLUE` on `SURFACE`, without its
+  backticks.
 - **Tool**: `◇ name  running` in `ACCENT`, then `◆ name  ok` in `GREEN` or `◆ name  error` in `RED`; its
   code after `│`, its output after `╎`, six lines until `ctrl+o` expands them.
 - **Permission card**: replaces the input; `Permission requested` in bold `ACCENT`, the tool and its

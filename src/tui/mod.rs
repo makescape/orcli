@@ -9,12 +9,14 @@
 //! - [`editor`]: the message being typed
 //! - [`dialog`]: lists to pick from, the help, the answers of a permission card
 //! - [`paste`]: a paste told apart from typing, its images and file references
+//! - [`code`]: code blocks of answers on a neutral panel, highlighted; inline code
 //! - [`sessions`]: past sessions read from the journal, for `codecli resume`
 //! - [`icon`]: the bot of the opening screen, drawn from `assets/bot-pixel.svg`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 mod activity;
 mod app;
 mod catalog;
+mod code;
 mod dialog;
 mod editor;
 mod icon;
