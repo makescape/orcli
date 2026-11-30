@@ -299,6 +299,53 @@ mod tests {
     }
 
     #[test]
+    fn resume_takes_the_whole_screen() {
+        let here = std::env::current_dir().unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(
+            None,
+            tx,
+            Settings {
+                folder: here.clone(),
+                resume: Some(Resume::Pick { all: false }),
+                ..settings()
+            },
+        );
+        app.update(engines());
+        let now = sessions::now_ms();
+        let created = json!([
+            { "kind": "task.created", "taskId": "desk-a", "tsMs": now - 3_600_000,
+              "payload": { "repo": here.display().to_string(), "instance": "codex" } },
+            { "kind": "task.created", "taskId": "desk-b", "tsMs": now - 7_200_000,
+              "payload": { "repo": "/ailleurs/projet", "instance": "codex" } },
+        ]);
+        let turns = json!([
+            { "kind": "turn.started", "taskId": "desk-a", "tsMs": now - 14 * 60_000,
+              "payload": { "consigne": "Recenser les features" } },
+        ]);
+        app.update(Msg::Reply(Call::Created, Ok(created)));
+        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        let screen_here = screen(&mut app, 100, 20);
+        assert!(
+            has(&screen_here, "Reprendre une session"),
+            "{screen_here:#?}"
+        );
+        assert!(has(&screen_here, "il y a 14 min") && has(&screen_here, "Recenser les features"));
+        assert!(has(&screen_here, "1 / 1"));
+        // Nothing of the opening screen behind it.
+        assert!(!has(&screen_here, "Demande quelque chose") && !has(&screen_here, "codecli"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Tab,
+            KeyModifiers::NONE,
+        ))));
+        let everywhere = screen(&mut app, 100, 20);
+        assert!(
+            has(&everywhere, "projet") && has(&everywhere, "1 / 2"),
+            "{everywhere:#?}"
+        );
+    }
+
+    #[test]
     fn a_session_shows_the_conversation_the_status_and_the_sidebar() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

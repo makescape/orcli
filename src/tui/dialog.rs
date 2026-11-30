@@ -92,6 +92,15 @@ impl Picker {
         }
     }
 
+    /// One row further, stopping at the ends instead of going round.
+    pub fn step_within(&mut self, down: bool) {
+        let count = self.visible().len();
+        self.selected = match down {
+            true => (self.selected + 1).min(count.saturating_sub(1)),
+            false => self.selected.saturating_sub(1),
+        };
+    }
+
     pub fn chosen(&self) -> Option<Choice> {
         self.visible()
             .get(self.selected)

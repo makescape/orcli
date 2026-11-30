@@ -28,7 +28,9 @@ pub struct Past {
     pub account: Option<String>,
     /// `folder` when the task worked in the folder itself, else `worktree`.
     pub placement: String,
+    /// Its last message, else its creation.
     pub at_ms: i64,
+    pub created_ms: i64,
     pub title: String,
     pub turns: usize,
 }
@@ -85,12 +87,21 @@ pub fn read(created: &Value, turns: &Value) -> Vec<Past> {
             }
             .to_owned(),
             at_ms: last_turn.or(event["tsMs"].as_i64()).unwrap_or(0),
+            created_ms: event["tsMs"].as_i64().unwrap_or(0),
             title,
             turns: mine.len(),
         });
     }
     sessions.sort_by_key(|past| std::cmp::Reverse(past.at_ms));
     sessions
+}
+
+/// The folder's own name, as a list shows it.
+pub fn folder_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Whether two folders are the same, as the system compares them.

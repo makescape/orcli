@@ -1,7 +1,8 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::app::{App, BYPASS};
-use super::dialog::{self, Dialog, Picker};
+use super::dialog::{self, Dialog, Picker, PickerKind};
+use super::sessions;
 use super::theme::{self, ACCENT, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
 use super::wrap::{pad, truncate, width, wrap};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -20,6 +21,12 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    // Resuming is a screen of its own, as in Codex: nothing of a session behind it.
+    if let Some(Dialog::Picker(picker)) = &app.dialog {
+        if picker.kind == PickerKind::Session {
+            return sessions_screen(frame, area, app, picker);
+        }
+    }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     if app.home() {
         home(frame, main, app);
@@ -502,6 +509,140 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
         inner.x + 2 + width(&picker.filter) as u16,
         inner.y,
     ));
+}
+
+/// `label` among `options`, the chosen one marked.
+fn options(label: &str, choices: &[&str], chosen: usize) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(format!("{label} "), theme::fg(MUTED))];
+    for (at, choice) in choices.iter().enumerate() {
+        spans.push(match at == chosen {
+            true => Span::styled(format!(" {choice} "), theme::selected()),
+            false => Span::styled(format!(" {choice} "), theme::fg(MUTED)),
+        });
+    }
+    spans.push(Span::raw("    "));
+    spans
+}
+
+/// The whole terminal for `codecli resume`: the filters, what is typed, the sessions with
+/// how long ago they ran, and the keys.
+fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
+    let [head, list, foot] = Layout::vertical([
+        Constraint::Length(5),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    let mut filters = options(
+        "Dossier :",
+        &["ce dossier", "tous"],
+        usize::from(app.sessions_all),
+    );
+    filters.extend(options(
+        "Tri :",
+        &["dernier message", "création"],
+        usize::from(app.sessions_by_created),
+    ));
+    let typed = match picker.filter.is_empty() {
+        true => Span::styled("tape pour chercher…", theme::fg(FAINT)),
+        false => Span::styled(picker.filter.clone(), theme::fg(TEXT)),
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled("▌", theme::fg(ACCENT)),
+                Span::styled("Reprendre une session", theme::bold(TEXT)),
+            ]),
+            Line::default(),
+            Line::from(filters),
+            Line::default(),
+            Line::from(vec![Span::styled("› ", theme::fg(ACCENT)), typed]),
+        ]),
+        Rect {
+            x: head.x + 1,
+            width: head.width.saturating_sub(2),
+            ..head
+        },
+    );
+    frame.set_cursor_position(Position::new(
+        head.x + 3 + width(&picker.filter) as u16,
+        head.y + 4,
+    ));
+
+    let visible = picker.visible();
+    let room = usize::from(list.width.saturating_sub(2));
+    let rows = usize::from(list.height.saturating_sub(1)).max(1);
+    let first = (picker.selected + 1).saturating_sub(rows);
+    let now = sessions::now_ms();
+    let mut lines = vec![Line::default()];
+    if visible.is_empty() {
+        lines.push(Line::styled(
+            match (app.sessions.is_empty(), app.sessions_all) {
+                (true, false) => " aucune session dans ce dossier · tab pour tous les dossiers",
+                (true, true) => " aucune session à reprendre",
+                (false, _) => " aucune session ne correspond",
+            },
+            theme::fg(FAINT),
+        ));
+    }
+    for (at, choice) in visible.iter().enumerate().skip(first).take(rows) {
+        let past = app.sessions.iter().find(|past| past.id == choice.id);
+        let at_ms = past.map_or(0, |past| match app.sessions_by_created {
+            true => past.created_ms,
+            false => past.at_ms,
+        });
+        let when = pad(&sessions::ago(at_ms, now), 16);
+        let folder = match app.sessions_all {
+            true => format!("  {}", choice.hint),
+            false => String::new(),
+        };
+        let title_room = room.saturating_sub(width(&when) + width(&folder) + 2);
+        let title = truncate(&choice.label, title_room);
+        let gap = " ".repeat(title_room.saturating_sub(width(&title)));
+        let (main, aside) = match at == picker.selected {
+            true => (theme::selected(), theme::selected()),
+            false => (theme::fg(TEXT), theme::fg(MUTED)),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {when}"), aside),
+            Span::styled(format!("{title}{gap}"), main),
+            Span::styled(format!("{folder} "), aside),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: list.x + 1,
+            width: list.width.saturating_sub(2),
+            ..list
+        },
+    );
+
+    let count = match visible.len() {
+        0 => "0 / 0".to_owned(),
+        total => format!("{} / {total}", picker.selected + 1),
+    };
+    let keys =
+        "entrée reprendre · échap nouvelle session · tab dossiers · ctrl+s tri · ctrl+c quitter";
+    let keys_room = usize::from(foot.width).saturating_sub(width(&count) + 4);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled("─".repeat(usize::from(foot.width)), theme::fg(FAINT)),
+            Line::from(vec![Span::styled(
+                format!(" {}", truncate(keys, keys_room)),
+                theme::fg(MUTED),
+            )]),
+        ]),
+        foot,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::styled(format!("{count} "), theme::fg(FAINT)).right_aligned()),
+        Rect {
+            y: foot.y + 1,
+            height: 1,
+            ..foot
+        },
+    );
 }
 
 fn help_box(frame: &mut Frame, area: Rect) {

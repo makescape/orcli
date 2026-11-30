@@ -120,8 +120,15 @@ pub struct App {
     closed: bool,
     /// The `task.created` events read, waiting for the turns that title them.
     created: Option<Value>,
-    /// The sessions the journal lists, the most recent first.
+    /// The sessions the list shows, in its order: of this folder or of all, by last
+    /// message or by creation.
     pub sessions: Vec<Past>,
+    /// Every session the journal lists.
+    all_sessions: Vec<Past>,
+    /// The list shows every folder's sessions, not only this one's.
+    pub sessions_all: bool,
+    /// The list is in the order the sessions were created, not of their last message.
+    pub sessions_by_created: bool,
     /// The state of each task this daemon has open, as it last said it: a past task that
     /// is still open takes messages, a closed one is resumed.
     states: HashMap<String, String>,
@@ -174,6 +181,9 @@ impl App {
             closed: false,
             created: None,
             sessions: Vec::new(),
+            all_sessions: Vec::new(),
+            sessions_all: false,
+            sessions_by_created: false,
             states: HashMap::new(),
         }
     }
@@ -198,60 +208,93 @@ impl App {
 
     /// The journal answered: the session asked for opens, or the list to pick from.
     fn sessions_listed(&mut self, created: Value, turns: &Value) {
-        let here = |past: &Past| sessions::same_folder(&past.repo, &self.settings.folder);
-        let all = sessions::read(&created, turns);
-        let (pick_all, resume) = match self.settings.resume.take() {
+        self.all_sessions = sessions::read(&created, turns);
+        let last = match self.settings.resume.take() {
             Some(Resume::Id(id)) => {
-                return match all.into_iter().find(|past| past.id == id) {
-                    Some(past) => self.open_past(past),
+                return match self.all_sessions.iter().find(|past| past.id == id) {
+                    Some(past) => self.open_past(past.clone()),
                     None => self
                         .transcript
                         .push(Item::Error(format!("aucune session {id} dans le journal"))),
                 };
             }
-            Some(Resume::Last { all: true }) => (true, true),
-            Some(Resume::Last { all: false }) => (false, true),
-            Some(Resume::Pick { all }) => (all, false),
-            None => (false, false),
+            Some(Resume::Last { all }) => {
+                self.sessions_all = all;
+                true
+            }
+            Some(Resume::Pick { all }) => {
+                self.sessions_all = all;
+                false
+            }
+            None => return,
         };
-        self.sessions = all
-            .into_iter()
-            .filter(|past| pick_all || here(past))
+        self.sessions_by_created = false;
+        self.sort_sessions();
+        if last {
+            return match self.sessions.first() {
+                Some(past) => self.open_past(past.clone()),
+                None => self.flash(match self.sessions_all {
+                    true => "aucune session à reprendre",
+                    false => "aucune session à reprendre dans ce dossier (codecli resume --all pour toutes)",
+                }),
+            };
+        }
+        self.show_sessions(String::new());
+    }
+
+    /// The sessions the list shows, from every one the journal gave.
+    fn sort_sessions(&mut self) {
+        let folder = &self.settings.folder;
+        let all = self.sessions_all;
+        self.sessions = self
+            .all_sessions
+            .iter()
+            .filter(|past| all || sessions::same_folder(&past.repo, folder))
+            .cloned()
             .collect();
-        if self.sessions.is_empty() {
-            return self.flash(match pick_all {
-                true => "aucune session à reprendre",
-                false => {
-                    "aucune session à reprendre dans ce dossier (codecli resume --all pour toutes)"
-                }
-            });
+        if self.sessions_by_created {
+            self.sessions
+                .sort_by_key(|past| std::cmp::Reverse(past.created_ms));
         }
-        if resume {
-            let last = self.sessions[0].clone();
-            return self.open_past(last);
-        }
-        let now = sessions::now_ms();
+    }
+
+    /// The screen to pick a past session from, its filter kept.
+    fn show_sessions(&mut self, filter: String) {
         let choices = self
             .sessions
             .iter()
             .map(|past| {
-                let folder = past.repo.file_name().map_or_else(
-                    || past.repo.display().to_string(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
                 let title = match past.title.is_empty() {
                     true => "(sans message)",
                     false => past.title.as_str(),
                 };
-                let hint = format!("{} · {folder}", sessions::ago(past.at_ms, now));
-                Choice::new(&past.id, title, &hint)
+                Choice::new(&past.id, title, &sessions::folder_name(&past.repo))
             })
             .collect();
-        self.dialog = Some(Dialog::Picker(Picker::new(
-            PickerKind::Session,
-            "Reprendre une session",
-            choices,
-        )));
+        let mut picker = Picker::new(PickerKind::Session, "Reprendre une session", choices);
+        picker.filter = filter;
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    /// The keys of the session screen that the other lists do not have.
+    fn sessions_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+        let filter = match &self.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
+                picker.filter.clone()
+            }
+            _ => return false,
+        };
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => self.sessions_all = !self.sessions_all,
+            KeyCode::Char('s') if ctrl => self.sessions_by_created = !self.sessions_by_created,
+            // An empty filter stays: the screen closes on `échap` only.
+            KeyCode::Backspace if filter.is_empty() => return true,
+            _ => return false,
+        }
+        self.sort_sessions();
+        self.show_sessions(filter);
+        true
     }
 
     /// Continues a past session: its conversation on screen, its folder, its engine; the
@@ -687,6 +730,13 @@ impl App {
 
     /// Ctrl-C: stops the turn, else clears what is typed, else leaves.
     fn interrupt_or_quit(&mut self) {
+        // The session screen is a screen of its own: leaving it leaves codecli.
+        if let Some(Dialog::Picker(picker)) = &self.dialog {
+            if picker.kind == PickerKind::Session && self.task.is_none() {
+                self.quit = true;
+                return;
+            }
+        }
         if self.dialog.take().is_some() {
             return;
         }
@@ -917,6 +967,9 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent) {
+        if self.sessions_key(key) {
+            return;
+        }
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             // The help closes on any key.
             self.dialog = None;
@@ -926,6 +979,8 @@ impl App {
             KeyCode::Esc => self.dialog = None,
             KeyCode::Up => picker.step(false),
             KeyCode::Down | KeyCode::Tab => picker.step(true),
+            KeyCode::PageUp => (0..10).for_each(|_| picker.step_within(false)),
+            KeyCode::PageDown => (0..10).for_each(|_| picker.step_within(true)),
             KeyCode::Backspace if picker.filter.is_empty() => self.dialog = None,
             KeyCode::Backspace => picker.erase(),
             KeyCode::Char(ch)
@@ -1241,6 +1296,38 @@ mod tests {
     }
 
     #[test]
+    fn the_session_screen_switches_folders_and_order_and_esc_starts_anew() {
+        let mut app = resumed(Resume::Pick { all: false });
+        let ids = |app: &App| -> Vec<String> {
+            app.sessions.iter().map(|past| past.id.clone()).collect()
+        };
+        assert_eq!(ids(&app), ["desk-new", "desk-old"]);
+        type_text(&mut app, "ancien");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.sessions_all);
+        assert_eq!(ids(&app), ["desk-away", "desk-new", "desk-old"]);
+        // The filter typed stays across the switch.
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("the screen closed");
+        };
+        assert_eq!(picker.filter, "ancien");
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(app.sessions_by_created);
+        assert_eq!(ids(&app), ["desk-away", "desk-new", "desk-old"]);
+        // An empty filter does not close the screen; `échap` does, for a new session.
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        assert!(app.dialog.is_some());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.task.is_none() && !app.quit);
+        // Ctrl+C on the screen leaves codecli.
+        let mut app = resumed(Resume::Pick { all: false });
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit);
+    }
+
+    #[test]
     fn resume_last_and_by_id_open_without_a_list() {
         let app = resumed(Resume::Last { all: false });
         assert!(app.dialog.is_none());
@@ -1308,12 +1395,23 @@ mod tests {
 
     #[test]
     fn no_session_to_resume_says_so() {
-        let mut app = app();
-        app.settings.folder = PathBuf::from("/nulle/part");
-        app.settings.resume = Some(Resume::Pick { all: false });
-        let (created, turns) = journal();
-        app.update(Msg::Reply(Call::Created, Ok(created)));
-        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        let none_here = |resume| {
+            let mut app = app();
+            app.settings.folder = PathBuf::from("/nulle/part");
+            app.settings.resume = Some(resume);
+            let (created, turns) = journal();
+            app.update(Msg::Reply(Call::Created, Ok(created)));
+            app.update(Msg::Reply(Call::Turns, Ok(turns)));
+            app
+        };
+        // The screen opens empty, as in Codex: `tab` shows the other folders' sessions.
+        let app = none_here(Resume::Pick { all: false });
+        assert!(app.sessions.is_empty() && app.task.is_none());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session)
+        );
+        // `--last` has nothing to open, and says so.
+        let app = none_here(Resume::Last { all: false });
         assert!(app.dialog.is_none() && app.task.is_none());
         assert!(app.flash_text().unwrap().contains("--all"));
     }
