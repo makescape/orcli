@@ -273,6 +273,8 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
                 false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
             },
             resume,
+            // Kept in codecli's own folder, as Codex keeps `~/.codex/history.jsonl`.
+            history: install::home().ok().map(|home| home.join("history.jsonl")),
         },
     )
 }

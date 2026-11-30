@@ -10,6 +10,7 @@
 //! - [`dialog`]: lists to pick from, the help, the answers of a permission card
 //! - [`paste`]: a paste told apart from typing, its images and file references
 //! - [`code`]: code blocks of answers on a neutral panel, highlighted; inline code
+//! - [`history`]: the messages sent, kept across sessions for the arrows
 //! - [`sessions`]: past sessions read from the journal, for `codecli resume`
 //! - [`icon`]: the bot of the opening screen, drawn from `assets/bot-pixel.svg`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
@@ -19,6 +20,7 @@ mod catalog;
 mod code;
 mod dialog;
 mod editor;
+mod history;
 mod icon;
 mod paste;
 mod sessions;
@@ -215,6 +217,7 @@ mod tests {
             placement: Some("worktree".into()),
             resume: None,
             effort: None,
+            history: None,
         }
     }
 

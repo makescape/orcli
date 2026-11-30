@@ -33,6 +33,8 @@ pub struct Settings {
     pub placement: Option<String>,
     /// A past session to open instead of a new one (`codecli resume`).
     pub resume: Option<Resume>,
+    /// Where the messages sent are kept across sessions; `None`: this session only.
+    pub history: Option<PathBuf>,
 }
 
 /// The permission mode without cards nor sandbox (`--yolo`).
@@ -201,8 +203,11 @@ pub struct App {
     /// Text to copy to the clipboard after the next frame.
     pub copy: RefCell<Option<String>>,
     drag: Option<Drag>,
-    history: Vec<String>,
+    history: super::history::History,
     history_at: Option<usize>,
+    /// What was being typed when the arrows went up the history, with its images: down
+    /// past the newest message brings it back. A message recalled has no image of its own.
+    draft: Option<(String, Vec<PathBuf>)>,
     /// The task of this session, from the moment its first turn is sent.
     pub task: Option<String>,
     /// The first line of the first message.
@@ -289,6 +294,7 @@ fn new_task_id() -> String {
 impl App {
     /// `daemon`: `None` in a test that only looks at the state and the screen.
     pub fn new(daemon: Option<Arc<Daemon>>, tx: Sender<Msg>, settings: Settings) -> Self {
+        let history = super::history::History::open(settings.history.clone());
         let build_mode = match settings.mode.as_str() {
             PLAN => "ask".to_owned(),
             other => other.to_owned(),
@@ -311,8 +317,9 @@ impl App {
             copy_screen: std::cell::Cell::new(false),
             copy: RefCell::new(None),
             drag: None,
-            history: Vec::new(),
+            history,
             history_at: None,
+            draft: None,
             task: None,
             title: None,
             busy: false,
@@ -1378,19 +1385,28 @@ impl App {
 
     /// An earlier message, or a later one, in place of what is typed.
     fn recall(&mut self, later: bool) {
+        let entries = &self.history.entries;
         let at = match (self.history_at, later) {
-            (None, false) if !self.history.is_empty() => Some(self.history.len() - 1),
+            (None, false) if !entries.is_empty() => {
+                // What is being typed waits for the way back down, its images with it: they
+                // never go with a recalled message's `[Image #N]`.
+                let images = std::mem::take(&mut self.images);
+                self.draft = Some((self.editor.text().to_owned(), images));
+                Some(entries.len() - 1)
+            }
             (Some(at), false) => Some(at.saturating_sub(1)),
-            (Some(at), true) if at + 1 < self.history.len() => Some(at + 1),
+            (Some(at), true) if at + 1 < entries.len() => Some(at + 1),
             (Some(_), true) => {
                 self.history_at = None;
-                self.editor.take();
+                let (text, images) = self.draft.take().unwrap_or_default();
+                self.editor.set(text);
+                self.images = images;
                 return;
             }
             _ => return,
         };
         self.history_at = at;
-        if let Some(text) = at.and_then(|at| self.history.get(at)) {
+        if let Some(text) = at.and_then(|at| self.history.entries.get(at)) {
             self.editor.set(text.clone());
         }
     }
@@ -1484,8 +1500,9 @@ impl App {
         };
         self.editor.take();
         self.images.clear();
-        self.history.push(text.clone());
+        self.history.push(&text, &self.settings.folder);
         self.history_at = None;
+        self.draft = None;
         self.transcript.push(Item::User(text.clone()));
         (self.scroll, self.busy, self.ran, self.stop_asked) = (0, true, false, false);
         self.turn_started = Some(Instant::now());
@@ -1818,6 +1835,7 @@ mod tests {
                 placement: Some("worktree".into()),
                 resume: None,
                 effort: None,
+                history: None,
             },
         );
         app.update(Msg::Reply(
@@ -2389,6 +2407,34 @@ mod tests {
     }
 
     #[test]
+    fn the_arrows_bring_back_messages_of_earlier_sessions_and_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut first = app();
+        first.history = super::super::history::History::open(Some(path.clone()));
+        for text in ["un", "deux"] {
+            type_text(&mut first, text);
+            press(&mut first, KeyCode::Enter, KeyModifiers::NONE);
+            first.busy = false;
+        }
+        // Another session, later: the messages are there.
+        let mut app = app();
+        app.history = super::super::history::History::open(Some(path));
+        app.editor.set("voir [Image #1]".into());
+        app.images = vec![PathBuf::from("privee.png")];
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "deux");
+        // The draft's image never goes with a recalled message.
+        assert!(app.images.is_empty());
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "un");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "voir [Image #1]");
+        assert_eq!(app.images, [PathBuf::from("privee.png")]);
+    }
+
+    #[test]
     fn a_card_is_answered_from_the_keyboard_and_closed_cards_go_away() {
         let mut app = app();
         pushed(
@@ -2589,6 +2635,7 @@ mod tests {
                 placement: None,
                 resume: None,
                 effort: None,
+                history: None,
             },
         );
         back_tab(&mut planned);
