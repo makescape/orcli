@@ -119,6 +119,13 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
     redraw
 }
 
+/// `text` to the system clipboard through the terminal (OSC 52): Windows Terminal, kitty,
+/// WezTerm, iTerm2 and most terminals take it; others ignore it.
+fn write_clipboard(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
+    write!(out, "\x1b]52;c;{}\x07", paste::base64(text.as_bytes()))?;
+    out.flush()
+}
+
 fn pump(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -133,6 +140,11 @@ fn pump(
             let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
             let drawn = terminal.draw(|frame| view::draw(frame, app));
             let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
+            // What a selection just copied: to the clipboard, through the terminal.
+            let screen = app.drawn.borrow_mut().copy.take();
+            if let Some(text) = app.copy.borrow_mut().take().or(screen) {
+                let _ = write_clipboard(&mut std::io::stdout(), &text);
+            }
             drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
         let Ok(message) = messages.recv() else {
@@ -506,6 +518,89 @@ mod tests {
             (app.editor.text(), app.editor.selection()),
             ("[Image #1]", None)
         );
+    }
+
+    fn mouse(
+        app: &mut App,
+        kind: ratatui::crossterm::event::MouseEventKind,
+        column: u16,
+        row: u16,
+    ) {
+        app.update(Msg::Term(Event::Mouse(
+            ratatui::crossterm::event::MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+        )));
+    }
+
+    #[test]
+    fn a_drag_in_the_input_selects_text_that_backspace_removes_and_release_copies() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.editor.set("bonjour le monde".into());
+        let (x, y) = find(&mut app, "bonjour le monde");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x + 8, y);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x + 11, y);
+        assert_eq!(app.editor.selection(), Some(8..11));
+        // Drawn on the selection's background.
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(x + 9, y)].bg, theme::SELECTION);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x + 11, y);
+        assert_eq!(app.copy.borrow().as_deref(), Some("le "));
+        assert_eq!(app.flash_text(), Some("copié"));
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.editor.text(), "bonjour monde");
+        // A click alone copies nothing.
+        *app.copy.borrow_mut() = None;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x + 2, y);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x + 2, y);
+        assert!(app.copy.borrow().is_none() && app.editor.selection().is_none());
+    }
+
+    #[test]
+    fn a_drag_in_the_conversation_highlights_and_copies_its_text() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::Assistant {
+            text: "première ligne\nseconde ligne".into(),
+            live: false,
+        });
+        let (x, y) = find(&mut app, "première ligne");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x + 9, y);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            x + 6,
+            y + 1,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            x + 6,
+            y + 1,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        assert_eq!(buffer[(x + 9, y)].bg, theme::SELECTION);
+        assert_ne!(buffer[(x + 8, y)].bg, theme::SELECTION);
+        let copied = app.drawn.borrow_mut().copy.take();
+        // From the cell pressed to the cell released, both included.
+        assert_eq!(copied.as_deref(), Some("ligne\n  seconde"));
+        let mut out = Vec::new();
+        write_clipboard(&mut out, "abc").unwrap();
+        assert_eq!(out, b"\x1b]52;c;YWJj\x07");
+        // A key forgets the selection.
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.screen_selection.is_none());
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub const SURFACE: Color = Color::Rgb(30, 32, 37);
 pub const GREEN: Color = Color::Rgb(126, 190, 120);
 pub const RED: Color = Color::Rgb(224, 108, 108);
 pub const BLUE: Color = Color::Rgb(122, 172, 224);
+/// The background of text selected with the mouse.
+pub const SELECTION: Color = Color::Rgb(58, 74, 102);
 
 pub fn fg(color: Color) -> Style {
     Style::new().fg(color)

@@ -41,6 +41,24 @@ impl Editor {
         self.selection = Some(range);
     }
 
+    /// Selects from `anchor` to `head`, either way, widened to the placeholders it touches;
+    /// the cursor at `head`. An empty one selects nothing.
+    pub fn select_between(&mut self, anchor: usize, head: usize) {
+        let (mut start, mut end) = (anchor.min(head), anchor.max(head));
+        for (range, _) in placeholders(&self.text) {
+            if range.start < end && start < range.end {
+                start = start.min(range.start);
+                end = end.max(range.end);
+            }
+        }
+        self.cursor = head.clamp(start, end);
+        self.selection = (start < end).then_some(start..end);
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
     pub fn selection(&self) -> Option<Range<usize>> {
         self.selection.clone()
     }

@@ -71,10 +71,75 @@ pub struct InputArea {
     pub columns: usize,
 }
 
-/// What a frame leaves for the next input: where the text of the input is.
+/// A rectangle of the screen, as the last frame drew it.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Area {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Area {
+    pub fn contains(&self, column: u16, row: u16) -> bool {
+        (self.x..self.x + self.width).contains(&column)
+            && (self.y..self.y + self.height).contains(&row)
+    }
+
+    /// The cell of the area nearest to `(column, row)`.
+    pub fn clamp(&self, column: u16, row: u16) -> (u16, u16) {
+        (
+            column.clamp(self.x, self.x + self.width.saturating_sub(1)),
+            row.clamp(self.y, self.y + self.height.saturating_sub(1)),
+        )
+    }
+}
+
+/// Text of the conversation selected with the mouse, as a terminal selects: from one cell
+/// to another in reading order, within the area the drag started in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenSelection {
+    pub area: Area,
+    pub from: (u16, u16),
+    pub to: (u16, u16),
+}
+
+impl ScreenSelection {
+    pub fn contains(&self, column: u16, row: u16) -> bool {
+        let ((start_x, start_y), (end_x, end_y)) =
+            match (self.from.1, self.from.0) <= (self.to.1, self.to.0) {
+                true => (self.from, self.to),
+                false => (self.to, self.from),
+            };
+        if !self.area.contains(column, row) || row < start_y || row > end_y {
+            return false;
+        }
+        (row > start_y || column >= start_x) && (row < end_y || column <= end_x)
+    }
+}
+
+/// What a drag of the left button started on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drag {
+    /// The input's text, from this byte index; `moved` once it selects more than a click.
+    Input {
+        anchor: usize,
+        moved: bool,
+    },
+    Screen {
+        area: Area,
+        from: (u16, u16),
+    },
+}
+
+/// What a frame leaves for the next input and for after it: where the input's text and the
+/// conversation are, and text to copy to the clipboard.
 #[derive(Debug, Default)]
 pub struct Drawn {
     pub input: Option<InputArea>,
+    pub conversation: Option<Area>,
+    /// Read from the frame's own cells when a selection of the conversation ends.
+    pub copy: Option<String>,
 }
 
 /// Rows of the conversation one turn of the mouse wheel scrolls.
@@ -119,6 +184,13 @@ pub struct App {
     pub images: Vec<PathBuf>,
     /// Where the last frame drew the input.
     pub drawn: RefCell<Drawn>,
+    /// Text of the conversation selected with the mouse, highlighted until the next click or key.
+    pub screen_selection: Option<ScreenSelection>,
+    /// The next frame reads the selected text of the conversation, to copy it.
+    pub copy_screen: std::cell::Cell<bool>,
+    /// Text to copy to the clipboard after the next frame.
+    pub copy: RefCell<Option<String>>,
+    drag: Option<Drag>,
     history: Vec<String>,
     history_at: Option<usize>,
     /// The task of this session, from the moment its first turn is sent.
@@ -203,6 +275,10 @@ impl App {
             editor: Editor::default(),
             images: Vec::new(),
             drawn: RefCell::default(),
+            screen_selection: None,
+            copy_screen: std::cell::Cell::new(false),
+            copy: RefCell::new(None),
+            drag: None,
             history: Vec::new(),
             history_at: None,
             task: None,
@@ -866,11 +942,14 @@ impl App {
         }
     }
 
-    /// The wheel scrolls the conversation (or moves in a list); a left click in the input
-    /// selects the placeholder under it, or puts the cursor there.
+    /// The mouse, as in OpenCode: the wheel scrolls the conversation (or moves in a list); a
+    /// click in the input selects the placeholder under it or puts the cursor there; a drag
+    /// selects text, in the input or the conversation, and its release copies it.
     fn mouse(&mut self, mouse: MouseEvent) {
+        let (column, row) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.screen_selection = None;
                 let up = mouse.kind == MouseEventKind::ScrollUp;
                 match &mut self.dialog {
                     Some(Dialog::Picker(picker)) => picker.step_within(!up),
@@ -880,31 +959,106 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
-                let Some(area) = self.drawn.borrow().input else {
-                    return;
+                self.screen_selection = None;
+                self.drag = None;
+                let (input, conversation) = {
+                    let drawn = self.drawn.borrow();
+                    (drawn.input, drawn.conversation)
                 };
-                let inside = (area.x..area.x + area.width).contains(&mouse.column)
-                    && (area.y..area.y + area.height).contains(&mouse.row);
-                if !inside || !self.cards.is_empty() {
-                    return;
-                }
-                let row = area.first + usize::from(mouse.row - area.y);
-                let column = usize::from(mouse.column - area.x);
-                let at = self.editor.index_at(area.columns, row, column);
-                let text = self.editor.text();
-                match paste::placeholders(text)
-                    .into_iter()
-                    .find(|(range, _)| range.start <= at && at < range.end)
-                {
-                    Some((range, _)) => self.editor.select(range),
-                    None => self.editor.place(at),
+                if let Some(at) = input.and_then(|area| self.input_index(&area, column, row)) {
+                    if !self.cards.is_empty() {
+                        return;
+                    }
+                    let text = self.editor.text();
+                    let found = paste::placeholders(text)
+                        .into_iter()
+                        .find(|(range, _)| range.start <= at && at < range.end);
+                    match found {
+                        Some((range, _)) => self.editor.select(range),
+                        None => self.editor.place(at),
+                    }
+                    let anchor = self
+                        .editor
+                        .selection()
+                        .map_or(self.editor.cursor(), |range| range.start);
+                    self.drag = Some(Drag::Input {
+                        anchor,
+                        moved: false,
+                    });
+                } else if let Some(area) = conversation.filter(|area| area.contains(column, row)) {
+                    self.drag = Some(Drag::Screen {
+                        area,
+                        from: (column, row),
+                    });
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) => match self.drag {
+                Some(Drag::Input { anchor, .. }) => {
+                    let Some(area) = self.drawn.borrow().input else {
+                        return;
+                    };
+                    let bounds = Area {
+                        x: area.x,
+                        y: area.y,
+                        width: area.width,
+                        height: area.height,
+                    };
+                    let (x, y) = bounds.clamp(column, row);
+                    if let Some(head) = self.input_index(&area, x, y) {
+                        self.editor.select_between(anchor, head);
+                        self.drag = Some(Drag::Input {
+                            anchor,
+                            moved: true,
+                        });
+                    }
+                }
+                Some(Drag::Screen { area, from }) => {
+                    self.screen_selection = Some(ScreenSelection {
+                        area,
+                        from,
+                        to: area.clamp(column, row),
+                    });
+                }
+                None => {}
+            },
+            MouseEventKind::Up(MouseButton::Left) => match self.drag.take() {
+                Some(Drag::Input { moved: true, .. }) => {
+                    if let Some(range) = self.editor.selection() {
+                        let text = self.editor.text()[range].to_owned();
+                        self.copied(text);
+                    }
+                }
+                Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
+                    self.copy_screen.set(true);
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
 
+    /// The byte index of the input's text under `(column, row)`, if the input is there.
+    fn input_index(&self, area: &InputArea, column: u16, row: u16) -> Option<usize> {
+        let inside = (area.x..area.x + area.width).contains(&column)
+            && (area.y..area.y + area.height).contains(&row);
+        inside.then(|| {
+            let row = area.first + usize::from(row - area.y);
+            self.editor
+                .index_at(area.columns, row, usize::from(column - area.x))
+        })
+    }
+
+    /// `text` goes to the clipboard after the next frame, and the footer says so.
+    pub fn copied(&mut self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        *self.copy.borrow_mut() = Some(text);
+        self.flash(tr!("copied", "copié"));
+    }
+
     fn key(&mut self, key: KeyEvent) {
+        self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -916,8 +1070,8 @@ impl App {
         if !self.cards.is_empty() {
             return self.card_key(key);
         }
-        // A placeholder selected with a click: Backspace and Delete remove it, typed text
-        // takes its place, any other key forgets the selection.
+        // Text or a placeholder selected with the mouse: Backspace and Delete remove it,
+        // typed text takes its place, any other key forgets the selection.
         if self.editor.selection().is_some() {
             match key.code {
                 KeyCode::Backspace | KeyCode::Delete => {

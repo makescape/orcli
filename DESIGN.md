@@ -31,6 +31,7 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 | `GREEN`   | `#7EBE78` | a tool that succeeded, an added file                        |
 | `RED`     | `#E06C6C` | errors, failed tools, deleted files, `--yolo`               |
 | `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` placeholders            |
+| `SELECTION` | `#3A4A66` | background of text selected with the mouse                |
 
 The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 
@@ -63,8 +64,13 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts
   the cursor there. No underline and no link: Windows Terminal underlines every OSC 8 link. Thumbnails
   were tried (Kitty, Sixel) and left out: they did not render reliably in Windows Terminal.
-- **Mouse**: codecli captures it for clicks in the input and the wheel (the conversation scrolls three
-  rows a turn; in a list, the selection moves). The terminal still selects text with shift held.
+- **Mouse**, as in OpenCode: codecli captures it and selects text itself. A drag highlights text on
+  `SELECTION` (`#3A4A66`), in the input or in the conversation, from the cell pressed to the cell
+  released, and the release copies it to the clipboard (OSC 52), with `copied` in the footer. In the
+  input, the selection then goes with Backspace or Delete, or is replaced by typed text; a placeholder
+  it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
+  conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
+  stays at hand with shift held.
 - **User message**: a `SURFACE` row with an `ACCENT` `▌`.
 - **Tool**: `◇ name  running` in `ACCENT`, then `◆ name  ok` in `GREEN` or `◆ name  error` in `RED`; its
   code after `│`, its output after `╎`, six lines until `ctrl+o` expands them.

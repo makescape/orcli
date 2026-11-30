@@ -1,6 +1,6 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
-use super::app::{App, InputArea, BYPASS};
+use super::app::{App, Area, InputArea, BYPASS};
 use super::dialog::{self, Dialog, Picker, PickerKind};
 use super::icon;
 use super::paste;
@@ -25,6 +25,11 @@ const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "�
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     *app.drawn.borrow_mut() = Default::default();
+    draw_screen(frame, app, area);
+    selection(frame, app);
+}
+
+fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     // Resuming is a screen of its own, as in Codex: nothing of a session behind it.
     if let Some(Dialog::Picker(picker)) = &app.dialog {
         if picker.kind == PickerKind::Session {
@@ -152,28 +157,46 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// A row of the input, its placeholders in blue, the one selected with a click reversed
-/// (as Codex shows a selected image). `start`: where the row starts in the text.
+/// A row of the input: its placeholders in blue, the text selected with the mouse on the
+/// selection's background, a placeholder selected alone reversed. `start`: where the row
+/// starts in the text.
 fn input_row(row: &str, start: usize, selected: Option<&std::ops::Range<usize>>) -> Line<'static> {
-    let mut spans = Vec::new();
-    let mut at = 0;
-    for (range, _) in paste::placeholders(row) {
-        if range.start > at {
-            spans.push(Span::raw(row[at..range.start].to_owned()));
-        }
-        let whole = start + range.start..start + range.end;
-        let style = match selected == Some(&whole) {
-            true => Style::new()
+    let placeholders = paste::placeholders(row);
+    let only_one = selected.is_some_and(|range| {
+        placeholders
+            .iter()
+            .any(|(found, _)| start + found.start == range.start && start + found.end == range.end)
+    });
+    let style_at = |at: usize| {
+        let image = placeholders.iter().any(|(range, _)| range.contains(&at));
+        let chosen = selected.is_some_and(|range| range.contains(&(start + at)));
+        match (image, chosen) {
+            (true, true) if only_one => Style::new()
                 .fg(SURFACE)
                 .bg(BLUE)
                 .add_modifier(Modifier::BOLD),
-            false => theme::on_surface(BLUE),
-        };
-        spans.push(Span::styled(row[range.clone()].to_owned(), style));
-        at = range.end;
+            (true, true) => Style::new().fg(BLUE).bg(theme::SELECTION),
+            (false, true) => Style::new().bg(theme::SELECTION),
+            (true, false) => theme::on_surface(BLUE),
+            (false, false) => Style::new(),
+        }
+    };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut current: Option<(Style, String)> = None;
+    for (at, ch) in row.char_indices() {
+        let style = style_at(at);
+        match &mut current {
+            Some((same, text)) if *same == style => text.push(ch),
+            _ => {
+                if let Some((style, text)) = current.take() {
+                    spans.push(Span::styled(text, style));
+                }
+                current = Some((style, ch.to_string()));
+            }
+        }
     }
-    if at < row.len() || spans.is_empty() {
-        spans.push(Span::raw(row[at..].to_owned()));
+    if let Some((style, text)) = current {
+        spans.push(Span::styled(text, style));
     }
     Line::from(spans)
 }
@@ -238,6 +261,45 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(shown)
         .collect();
     frame.render_widget(Paragraph::new(visible), area);
+    app.drawn.borrow_mut().conversation = Some(Area {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    });
+}
+
+/// The conversation's cells selected with the mouse, on the selection's background; when the
+/// selection has just ended, their text for the clipboard, one line a row.
+fn selection(frame: &mut Frame, app: &App) {
+    let Some(selection) = app.screen_selection else {
+        return;
+    };
+    let area = selection.area;
+    let buffer = frame.buffer_mut();
+    let mut rows = Vec::new();
+    for y in area.y..area.y + area.height {
+        let mut row = String::new();
+        let mut any = false;
+        for x in area.x..area.x + area.width {
+            if !selection.contains(x, y) {
+                continue;
+            }
+            any = true;
+            let cell = &mut buffer[(x, y)];
+            row.push_str(cell.symbol());
+            cell.set_bg(theme::SELECTION);
+        }
+        if any {
+            rows.push(row.trim_end().to_owned());
+        }
+    }
+    if app.copy_screen.replace(false) {
+        let text = rows.join("\n");
+        if !text.trim().is_empty() {
+            app.drawn.borrow_mut().copy = Some(text);
+        }
+    }
 }
 
 fn status_line(app: &App) -> Line<'static> {
