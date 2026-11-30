@@ -1,12 +1,14 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
-use super::app::{App, Area, InputArea, BYPASS};
+use super::activity;
+use super::app::{App, Area, InputArea, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind};
 use super::icon;
 use super::paste;
 use super::sessions;
 use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
 use super::wrap::{pad, truncate, width, wrap};
+use crate::i18n;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -134,13 +136,12 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(effort, theme::on_surface(TEXT)));
     }
     spans.push(Span::styled("  ·  ", theme::on_surface(MUTED)));
-    spans.push(match app.settings.mode == BYPASS {
+    spans.push(match app.settings.mode.as_str() {
         // No card and no sandbox: said where the eye goes before each message.
-        true => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
-        false => Span::styled(
-            format!("mode {}", app.settings.mode),
-            theme::on_surface(MUTED),
-        ),
+        BYPASS => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
+        // Shift+tab's other side: the next turn changes nothing.
+        PLAN => Span::styled(tr!("⏸ plan mode", "⏸ mode plan"), theme::on_surface(BLUE)),
+        mode => Span::styled(format!("mode {mode}"), theme::on_surface(MUTED)),
     });
     let meta = Line::from(spans);
     let last = Rect {
@@ -251,15 +252,15 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
 }
 
 fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
-    let lines = app.transcript.lines(usize::from(area.width), app.expanded);
+    let width = usize::from(area.width);
+    // Only the rows on screen are copied out of the transcript's lines.
+    let total = app.transcript.line_count(width, app.expanded);
     let shown = usize::from(area.height);
-    let most = lines.len().saturating_sub(shown);
+    let most = total.saturating_sub(shown);
     app.scroll = app.scroll.min(most);
-    let visible: Vec<Line> = lines
-        .into_iter()
-        .skip(most - app.scroll)
-        .take(shown)
-        .collect();
+    let visible = app
+        .transcript
+        .window(width, app.expanded, most - app.scroll, shown);
     frame.render_widget(Paragraph::new(visible), area);
     app.drawn.borrow_mut().conversation = Some(Area {
         x: area.x,
@@ -452,6 +453,44 @@ fn pair(label: &str, value: &str, room: usize) -> Line<'static> {
     ])
 }
 
+/// The sidebar's Context section, as OpenCode shows it: the tokens of the context, the
+/// share of the model's window they fill, what the task cost, then the tool calls it made.
+/// A value not known yet is `…`.
+fn context_lines(app: &App) -> Vec<Line<'static>> {
+    let known = &app.activity;
+    let value = |text: Option<String>, unit: String| {
+        Line::from(vec![
+            Span::styled(text.unwrap_or_else(|| "…".to_owned()), theme::fg(TEXT)),
+            Span::styled(unit, theme::fg(MUTED)),
+        ])
+    };
+    let percent = known.percent().map(|percent| match i18n::lang() {
+        i18n::Lang::En => format!("{percent}%"),
+        i18n::Lang::Fr => format!("{percent} %"),
+    });
+    vec![
+        Line::styled(tr!("Context", "Contexte").to_owned(), theme::bold(MUTED)),
+        value(
+            known.tokens.map(activity::count),
+            tr!(" tokens", " jetons").to_owned(),
+        ),
+        value(percent, tr!(" used", " utilisés").to_owned()),
+        value(
+            known.usd.map(activity::dollars),
+            tr!(" spent", " dépensés").to_owned(),
+        ),
+        Line::from(vec![
+            Span::styled(pad(tr!("Tools", "Outils"), 9), theme::fg(MUTED)),
+            Span::styled(
+                known
+                    .tools
+                    .map_or_else(|| "…".to_owned(), |tools| tools.to_string()),
+                theme::fg(TEXT),
+            ),
+        ]),
+    ]
+}
+
 fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::new()
         .borders(Borders::LEFT)
@@ -502,8 +541,8 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             &app.effort_name().unwrap_or_else(|| "…".to_owned()),
             room,
         ),
-        match app.settings.mode == BYPASS {
-            true => Line::from(vec![
+        match app.settings.mode.as_str() {
+            BYPASS => Line::from(vec![
                 Span::styled(pad("Mode", 9), theme::fg(MUTED)),
                 Span::styled(
                     truncate(
@@ -513,21 +552,21 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
                     theme::bold(RED),
                 ),
             ]),
-            false => pair("Mode", &app.settings.mode, room),
+            PLAN => Line::from(vec![
+                Span::styled(pad("Mode", 9), theme::fg(MUTED)),
+                Span::styled(
+                    truncate(tr!("plan", "plan"), room.saturating_sub(9)),
+                    theme::fg(BLUE),
+                ),
+            ]),
+            mode => pair("Mode", mode, room),
         },
         pair(tr!("Place", "Lieu"), place, room),
         pair(tr!("State", "État"), state, room),
         Line::default(),
-        heading(tr!("Activity", "Activité")),
-        pair(tr!("Turns", "Tours"), &app.turns.to_string(), room),
-        pair(
-            tr!("Tools", "Outils"),
-            &app.transcript.tools().to_string(),
-            room,
-        ),
-        Line::default(),
-        heading(tr!("Changes", "Changements")),
     ]);
+    lines.extend(context_lines(app));
+    lines.extend([Line::default(), heading(tr!("Changes", "Changements"))]);
     if app.changes.is_empty() {
         lines.push(Line::styled(
             tr!("none yet", "aucun pour l’instant"),
@@ -587,10 +626,19 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn footer(frame: &mut Frame, area: Rect, app: &App) {
-    let keys = tr!(
+    let short = tr!(
         "ctrl+p commands · ctrl+o tools · ctrl+c quit ",
         "ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
     );
+    // Shift+tab too when the row leaves room for the folder beside the keys.
+    let long = tr!(
+        "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit ",
+        "maj+tab plan · ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
+    );
+    let keys = match usize::from(area.width) >= width(long) + 40 {
+        true => long,
+        false => short,
+    };
     let room = usize::from(area.width).saturating_sub(width(keys) + 2);
     let left = match app.flash_text() {
         Some(text) => Span::styled(format!(" {}", truncate(text, room)), theme::fg(ACCENT)),
@@ -654,8 +702,12 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
         Line::default(),
     ];
     if visible.is_empty() {
+        let empty = match (picker.choices.is_empty(), picker.empty) {
+            (true, Some(empty)) => empty,
+            _ => tr!("no result", "aucun résultat"),
+        };
         lines.push(Line::styled(
-            tr!("no result", "aucun résultat"),
+            truncate(empty, room),
             theme::on_surface(FAINT),
         ));
     }

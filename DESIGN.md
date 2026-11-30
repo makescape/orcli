@@ -11,13 +11,14 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 - **Red means risk or failure, nothing else.** An error, a refused folder, a failed tool, and the
   `⏵⏵ bypass permissions on` line of `--yolo`.
 - **Nothing moves without a reason.** The screen is redrawn when something changes. Time alone redraws
-  it only while a turn runs (spinner, seconds) or while a footer message waits, at 250 ms. The cursor
+  it only while a turn runs (spinner, seconds) or while a footer message waits, at 250 ms, and while
+  text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn. The cursor
   is a steady bar: a blinking one restarts its blink at each frame and flickers.
 - **A background is never set without its foreground**, so a light terminal stays readable.
 - **Both languages fit.** Every label exists in English (default) and French; layouts leave room for
   the longer of the two and truncate with `…` rather than wrap a label.
 - **Same on Windows, Linux and macOS.** Only Unicode that the default fonts of the three systems draw:
-  box drawing, block elements (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ✗ · › ⏵`.
+  box drawing, block elements (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ✗ · › ⏵ ⏸`.
 
 ## Colours
 
@@ -30,7 +31,7 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 | `SURFACE` | `#1E2025` | raised panels: the input, a card, a dialog, a user message, the bot's face |
 | `GREEN`   | `#7EBE78` | a tool that succeeded, an added file                        |
 | `RED`     | `#E06C6C` | errors, failed tools, deleted files, `--yolo`               |
-| `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` placeholders            |
+| `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` placeholders, plan mode |
 | `SELECTION` | `#3A4A66` | background of text selected with the mouse                |
 
 The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
@@ -43,21 +44,43 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   out when the terminal is too low for the whole block.
 - **Session**: the conversation on the left, a status line, then the input or a permission card in its
   place. From 110 columns, a 40-column sidebar: the session (folder, engine, model, mode, place, state),
-  its activity, the files it changed, and the harness build at the bottom.
+  its context, the files it changed, and the harness build at the bottom.
+- **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
+  `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools  4`. The
+  value in `TEXT`, its unit or label in `MUTED`, `…` while it is not known. They are read from the
+  task's journal when a turn ends and when a past session opens: the tokens of the last request to the
+  model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
+  the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
+  `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
 - **Footer**: one row. The folder (or a message that goes after 5 s) on the left, the main keys on
-  the right.
+  the right, `shift+tab plan` first when the row leaves 40 columns for the folder.
 - **Resume** (`codecli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
   when all are shown), a separator, the keys and `n / N`.
-- **Dialogs** (commands, engine, model then its effort, mode, language, help): a box a fifth of the way down, as wide
+- **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line and at most 12 rows.
 
 ## Components
 
 - **Input**: a `SURFACE` panel with a thick `ACCENT` bar on its left; the placeholder in `FAINT`;
   below the text, the engine in `ACCENT`, the model in `MUTED` and its reasoning effort right of it in
-  `TEXT` (`GPT-6.2-Sol · high`), then the mode in `MUTED` or the red bypass line. It grows with the
-  text up to 8 rows.
+  `TEXT` (`GPT-6.2-Sol · high`), then the mode: `mode ask` in `MUTED`, `⏸ plan mode` in `BLUE`, or the
+  red bypass line. Shift+tab switches plan and build (the last other mode, `ask` at first) and the
+  footer says which. It grows with the text up to 8 rows.
+- **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
+  The live item keeps all the text received and shows a part that grows each frame (about 60 a second,
+  only while text waits): a share of what waits, so that a steady stream shows about 150 ms after it
+  came, at least 80 characters a second, and never more than 250 ms after it came. Characters are
+  revealed whole. The committed message, or the end of the turn, shows it whole at once. Each item's
+  lines are kept until it changes, so a frame wraps only the text that moved.
+- **Palette** (`ctrl+p` or `/`): the session (new, resume), what the next turn runs with (engine,
+  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, language, help,
+  quit). Each row's hint is its slash name in the language of the interface, or its key (`shift+tab`,
+  `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
+- **Skills and agents** (`$` at the start of the message or after a space): a dialog of the folder's
+  skills and declared agents, each named with its kind and description as the hint, filtered by what
+  is typed. Enter replaces the `$` by `$name `; Esc leaves the `$` as text. An empty list says why:
+  none for this folder, still loading, or (an older harness) that it comes with the first message.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
   It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others
   are numbered again from 1. As in Codex, a left click selects it (drawn reversed: `SURFACE` on

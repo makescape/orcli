@@ -1,0 +1,176 @@
+//! What a session spent, as OpenCode's sidebar shows it: the tokens of its context, the
+//! share of the model's context window they fill, what it cost, and the tool calls made.
+//! Read from the journal of the task (`harness_journal`) after each turn and when a past
+//! session opens.
+use serde_json::{json, Value};
+
+/// The kinds of journal events the activity is read from.
+pub const KINDS: [&str; 4] = [
+    "budget.usage",
+    "engine.codex.usage",
+    "engine.claude.usage",
+    "tool.requested",
+];
+
+/// Events of one task read at most: a long session's tool calls all count.
+const LIMIT: u64 = 10_000;
+
+/// What the sidebar's Context section says; `None`: not known (yet).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Activity {
+    /// Tokens in the context of the last call to the model.
+    pub tokens: Option<u64>,
+    /// The model's context window, in tokens.
+    pub window: Option<u64>,
+    /// What the task cost so far, in US dollars.
+    pub usd: Option<f64>,
+    /// Tool calls the task made (`tool.requested`).
+    pub tools: Option<usize>,
+}
+
+/// The parameters of `harness_journal` for the activity of `task`.
+pub fn params(task: &str) -> Value {
+    json!({ "taskId": task, "kinds": KINDS, "limit": LIMIT })
+}
+
+impl Activity {
+    /// The activity of a task from its journal events, in whatever order they come.
+    ///
+    /// - context: Codex's `engine.codex.usage` (`tokenUsage.last.totalTokens`, the tokens of
+    ///   the last request, over `tokenUsage.modelContextWindow`); else the last call that
+    ///   `budget.usage` counted (`added.tokens`). Claude Code's `engine.claude.usage` gives
+    ///   the window when its `modelUsage` names one (`contextWindow`).
+    /// - cost: the task's running total of the last `budget.usage` (`usd`).
+    /// - tools: every `tool.requested` journaled under the task.
+    pub fn read(events: &Value) -> Self {
+        let mut events: Vec<&Value> = events.as_array().into_iter().flatten().collect();
+        // Newest first, whatever order the journal answered in.
+        events.sort_by_key(|event| std::cmp::Reverse(event["seq"].as_u64().unwrap_or(0)));
+        let last = |kind: &str| events.iter().find(|event| event["kind"] == kind).copied();
+        let budget = last("budget.usage").map(|event| &event["payload"]);
+        let codex = last("engine.codex.usage").map(|event| &event["payload"]["tokenUsage"]);
+        let claude = last("engine.claude.usage").map(|event| &event["payload"]);
+        let tokens = codex
+            .and_then(|usage| {
+                usage["last"]["totalTokens"]
+                    .as_u64()
+                    .or_else(|| usage["total"]["totalTokens"].as_u64())
+            })
+            .or_else(|| budget.and_then(|budget| budget["added"]["tokens"].as_u64()));
+        let window = codex
+            .and_then(|usage| usage["modelContextWindow"].as_u64())
+            .or_else(|| {
+                claude.and_then(|claude| {
+                    claude["modelUsage"]
+                        .as_object()?
+                        .values()
+                        .filter_map(|model| model["contextWindow"].as_u64())
+                        .max()
+                })
+            })
+            .filter(|window| *window > 0);
+        let usd = budget.and_then(|budget| budget["usd"].as_f64());
+        let tools = events
+            .iter()
+            .filter(|event| event["kind"] == "tool.requested")
+            .count();
+        Self {
+            tokens,
+            window,
+            usd,
+            tools: Some(tools),
+        }
+    }
+
+    /// The share of the context window used, rounded, in percent.
+    pub fn percent(&self) -> Option<u64> {
+        let (tokens, window) = (self.tokens?, self.window?);
+        Some((tokens * 100 + window / 2) / window)
+    }
+}
+
+/// `12,345` in English, `12 345` in French.
+pub fn count(value: u64) -> String {
+    let digits = value.to_string();
+    let separator = tr!(",", " ");
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push_str(separator);
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// `$0.12` in English, `0,12 $` in French.
+pub fn dollars(usd: f64) -> String {
+    let amount = format!("{usd:.2}");
+    match crate::i18n::lang() {
+        crate::i18n::Lang::En => format!("${amount}"),
+        crate::i18n::Lang::Fr => format!("{} $", amount.replace('.', ",")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Lang};
+
+    #[test]
+    fn the_context_comes_from_codex_s_last_request_and_the_cost_from_the_budget() {
+        // As the journal answers: newest first.
+        let events = json!([
+            { "kind": "budget.usage", "seq": 158, "payload": {
+                "added": { "tokens": 10794, "usd": 0.0014504 }, "tokens": 21530, "usd": 0.0236104 } },
+            { "kind": "engine.codex.usage", "seq": 157, "payload": { "tokenUsage": {
+                "last": { "totalTokens": 10794 }, "total": { "totalTokens": 21530 },
+                "modelContextWindow": 475000 } } },
+            { "kind": "budget.usage", "seq": 155, "payload": { "added": { "tokens": 10736 },
+                "tokens": 10736, "usd": 0.02216 } },
+            { "kind": "tool.requested", "seq": 147, "payload": { "name": "run_code" } },
+            { "kind": "tool.requested", "seq": 120, "payload": { "name": "run_code" } },
+        ]);
+        let activity = Activity::read(&events);
+        assert_eq!(
+            activity,
+            Activity {
+                tokens: Some(10794),
+                window: Some(475000),
+                usd: Some(0.0236104),
+                tools: Some(2),
+            }
+        );
+        assert_eq!(activity.percent(), Some(2));
+    }
+
+    #[test]
+    fn without_codex_the_budget_gives_the_tokens_and_claude_the_window() {
+        let events = json!([
+            { "kind": "engine.claude.usage", "seq": 3, "payload": {
+                "modelUsage": { "claude-x": { "contextWindow": 200000 } } } },
+            { "kind": "budget.usage", "seq": 4, "payload": { "added": { "tokens": 50000 }, "usd": 1.5 } },
+        ]);
+        let activity = Activity::read(&events);
+        assert_eq!(
+            (activity.tokens, activity.window, activity.percent()),
+            (Some(50000), Some(200000), Some(25))
+        );
+        // Nothing journaled yet: nothing known but the tools, none.
+        let empty = Activity::read(&json!([]));
+        assert_eq!(
+            (empty.tokens, empty.usd, empty.percent()),
+            (None, None, None)
+        );
+        assert_eq!(empty.tools, Some(0));
+    }
+
+    #[test]
+    fn counts_and_dollars_follow_the_language() {
+        assert_eq!(with(Lang::En, || count(1234567)), "1,234,567");
+        assert_eq!(with(Lang::Fr, || count(12345)), "12 345");
+        assert_eq!(with(Lang::En, || count(999)), "999");
+        assert_eq!(with(Lang::En, || dollars(0.1234)), "$0.12");
+        assert_eq!(with(Lang::Fr, || dollars(3.0)), "3,00 $");
+    }
+}

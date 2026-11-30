@@ -1,6 +1,8 @@
 //! The state of the interface and what changes it: a key, something the daemon pushed,
 //! the answer to a call. Calls to the daemon run on their own thread and answer with a
 //! message, so the screen never waits for the harness.
+use super::activity::{self, Activity};
+use super::catalog::{self, Catalog};
 use super::dialog::{self, Choice, Dialog, Picker, PickerKind};
 use super::editor::Editor;
 use super::paste;
@@ -35,6 +37,8 @@ pub struct Settings {
 
 /// The permission mode without cards nor sandbox (`--yolo`).
 pub const BYPASS: &str = "full";
+/// The permission mode that reads and plans, and changes nothing (shift+tab).
+pub const PLAN: &str = "plan";
 
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +61,12 @@ pub enum Call {
     Turns,
     Transcript,
     Resume,
+    /// What the task spent and the tools it called, from its journal.
+    Activity,
+    /// The skills and agents of the folder (`harness_catalog`).
+    Catalog,
+    /// The same from the journal of the task, on a harness without `harness_catalog`.
+    CatalogJournal,
 }
 
 /// Where the last frame drew the text of the input, for a click to find its character.
@@ -233,6 +243,16 @@ pub struct App {
     /// The state of each task this daemon has open, as it last said it: a past task that
     /// is still open takes messages, a closed one is resumed.
     states: HashMap<String, String>,
+    /// What the task spent, as its journal last said.
+    pub activity: Activity,
+    /// The skills and agents `$` offers.
+    pub catalog: Catalog,
+    /// The harness has no `harness_catalog`: the list comes from the task's journal.
+    catalog_from_journal: bool,
+    /// The mode shift+tab comes back to from `plan`: the last other one used.
+    build_mode: String,
+    /// The `$` picker opened on a `$` typed in the input, which its choice replaces.
+    dollar_typed: bool,
 }
 
 /// What a command that waits for the turn to end says meanwhile.
@@ -261,6 +281,10 @@ fn new_task_id() -> String {
 impl App {
     /// `daemon`: `None` in a test that only looks at the state and the screen.
     pub fn new(daemon: Option<Arc<Daemon>>, tx: Sender<Msg>, settings: Settings) -> Self {
+        let build_mode = match settings.mode.as_str() {
+            PLAN => "ask".to_owned(),
+            other => other.to_owned(),
+        };
         Self {
             daemon,
             tx,
@@ -306,6 +330,11 @@ impl App {
             sessions_all: false,
             sessions_by_created: false,
             states: HashMap::new(),
+            activity: Activity::default(),
+            catalog: Catalog::default(),
+            catalog_from_journal: false,
+            build_mode,
+            dollar_typed: false,
         }
     }
 
@@ -318,6 +347,37 @@ impl App {
         self.check_folder();
         if self.settings.resume.is_some() {
             self.list_sessions();
+        }
+    }
+
+    /// Asks the journal what the task spent and the tools it called.
+    fn read_activity(&self) {
+        if let Some(task) = &self.task {
+            self.call(Call::Activity, "harness_journal", activity::params(task));
+        }
+    }
+
+    /// Asks for the skills and agents of the folder: from the harness, or from the task's
+    /// journal on a harness without `harness_catalog`.
+    fn load_catalog(&mut self) {
+        match (&self.task, self.catalog_from_journal) {
+            (_, false) => {
+                self.catalog = Catalog::Loading;
+                // With the engine, the agents are those a task on it could run.
+                let mut params = json!({ "folder": self.settings.folder });
+                if let Some(engine) = &self.settings.engine {
+                    params["engine"] = json!(engine);
+                }
+                self.call(Call::Catalog, "harness_catalog", params);
+            }
+            (Some(task), true) => {
+                if !matches!(self.catalog, Catalog::Loaded(_)) {
+                    self.catalog = Catalog::Loading;
+                }
+                let params = catalog::journal_params(task);
+                self.call(Call::CatalogJournal, "harness_journal", params);
+            }
+            (None, true) => self.catalog = Catalog::Unsupported,
         }
     }
 
@@ -436,6 +496,7 @@ impl App {
         self.changes.clear();
         self.cards.clear();
         self.images.clear();
+        self.activity = Activity::default();
         self.scroll = 0;
         self.task = Some(past.id.clone());
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
@@ -461,6 +522,8 @@ impl App {
             json!({ "taskId": past.id }),
         );
         self.past = Some(past);
+        self.read_activity();
+        self.load_catalog();
     }
 
     /// Asks the harness what a task would get in the folder, and whether it would start.
@@ -490,7 +553,18 @@ impl App {
     /// Something on screen moves with time: the spinner and the seconds of a turn, or a
     /// footer message that will go. Otherwise time alone redraws nothing.
     pub fn animated(&self) -> bool {
-        self.busy || self.flash.is_some()
+        self.busy || self.flash.is_some() || self.revealing()
+    }
+
+    /// Text received is still being revealed: frames follow each other (about 60 a second)
+    /// until it is all shown.
+    pub fn revealing(&self) -> bool {
+        self.transcript.pending()
+    }
+
+    /// One frame of the text being revealed; whether the screen changed.
+    pub fn reveal(&mut self, now: Instant) -> bool {
+        self.revealing() && self.transcript.advance(now)
     }
 
     /// No message yet and no task: the opening screen.
@@ -807,6 +881,11 @@ impl App {
         if let Some(task) = &self.task {
             self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
         }
+        self.read_activity();
+        // On a harness without `harness_catalog`, the journal holds the list from now on.
+        if self.catalog_from_journal {
+            self.load_catalog();
+        }
     }
 
     /// The first turn was refused, by the call or by the task as it opened: there is no
@@ -860,6 +939,8 @@ impl App {
                         .map(str::to_owned);
                 }
                 self.load_models();
+                // The engine is known: the skills and agents a task on it would get.
+                self.load_catalog();
             }
             (Call::Models, Ok(models)) => {
                 self.models = models.as_array().cloned().unwrap_or_default()
@@ -914,6 +995,22 @@ impl App {
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
+            (Call::Activity, Ok(events)) => self.activity = Activity::read(&events),
+            (Call::Catalog, Ok(answer)) => self.catalog = Catalog::Loaded(catalog::read(&answer)),
+            // An older harness: the journal of the task has the list.
+            (Call::Catalog, Err(error)) if catalog::unknown_method(&error) => {
+                self.catalog_from_journal = true;
+                self.load_catalog();
+            }
+            (Call::Catalog, Err(_)) => self.catalog = Catalog::Loaded(Vec::new()),
+            (Call::CatalogJournal, Ok(events)) => {
+                self.catalog = Catalog::Loaded(catalog::from_journal(&events))
+            }
+            (Call::CatalogJournal, Err(_)) => {
+                if !matches!(self.catalog, Catalog::Loaded(_)) {
+                    self.catalog = Catalog::Loaded(Vec::new());
+                }
+            }
             (Call::Resume, Err(error)) => {
                 self.busy = false;
                 self.closed = true;
@@ -1089,6 +1186,7 @@ impl App {
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc if self.busy => self.stop(),
+            KeyCode::BackTab => self.toggle_plan(),
             KeyCode::Char('p') if ctrl => self.open_commands(String::new()),
             KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
             KeyCode::Char('d') if ctrl && self.editor.is_empty() => self.quit = true,
@@ -1100,6 +1198,11 @@ impl App {
             KeyCode::Char('a') if ctrl => self.editor.home(),
             KeyCode::Char('e') if ctrl => self.editor.end(),
             KeyCode::Char('/') if self.editor.is_empty() => self.open_commands(String::new()),
+            // At the start of the message or of a word: the skills and agents to name.
+            KeyCode::Char('$') if !ctrl && self.word_starts() => {
+                self.editor.insert('$');
+                self.open_skills(true);
+            }
             KeyCode::Char(ch) if !ctrl => self.editor.insert(ch),
             KeyCode::Enter if newline => self.editor.insert('\n'),
             KeyCode::Enter => self.submit(),
@@ -1130,6 +1233,82 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
             _ => {}
         }
+    }
+
+    /// The cursor is at the start of the message or after a space.
+    fn word_starts(&self) -> bool {
+        let before = self.editor.split().0.chars().next_back();
+        before.is_none_or(char::is_whitespace)
+    }
+
+    /// Shift+tab: `plan`, or back to the mode used before it (`ask` at first). The next
+    /// turn runs with it.
+    fn toggle_plan(&mut self) {
+        if self.settings.mode == PLAN {
+            self.settings.mode = self.build_mode.clone();
+            let mode = &self.settings.mode;
+            self.flash(trf!(
+                "build mode ({mode}): the next turn may change files",
+                "mode construction ({mode}) : le prochain tour peut modifier les fichiers"
+            ));
+        } else {
+            self.build_mode = std::mem::replace(&mut self.settings.mode, PLAN.to_owned());
+            self.flash(tr!(
+                "plan mode: the next turn reads and plans, and changes nothing",
+                "mode plan : le prochain tour lit et planifie, sans rien modifier"
+            ));
+        }
+    }
+
+    /// The list of the skills and agents to name; `typed`: opened on a `$` of the input.
+    fn open_skills(&mut self, typed: bool) {
+        self.dollar_typed = typed;
+        let choices = match &self.catalog {
+            Catalog::Loaded(entries) => entries
+                .iter()
+                .map(|entry| {
+                    let kind = match entry.kind {
+                        catalog::Kind::Skill => tr!("skill", "compétence"),
+                        catalog::Kind::Agent => tr!("agent", "agent"),
+                    };
+                    let hint = match entry.description.is_empty() {
+                        true => kind.to_owned(),
+                        false => format!("{kind} · {}", entry.description),
+                    };
+                    Choice::new(&entry.name, &entry.name, &hint)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let empty = match &self.catalog {
+            Catalog::Loading => tr!("the list is loading…", "la liste se charge…"),
+            Catalog::Unsupported => tr!(
+                "the list comes with the first message, or with a harness update",
+                "la liste vient avec le premier message, ou une mise à jour du harness"
+            ),
+            Catalog::Loaded(_) => tr!(
+                "no skill or agent for this folder",
+                "aucune compétence ni agent pour ce dossier"
+            ),
+        };
+        let mut picker = Picker::new(
+            PickerKind::Skill,
+            tr!("Skills & agents", "Compétences et agents"),
+            choices,
+        );
+        picker.empty = Some(empty);
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    /// The language as a choice, the current one selected.
+    fn open_languages(&mut self) {
+        let choices = vec![
+            Choice::new("en", "English", ""),
+            Choice::new("fr", "Français", ""),
+        ];
+        let mut picker = Picker::new(PickerKind::Lang, "Language / Langue", choices);
+        picker.selected = usize::from(i18n::lang() == Lang::Fr);
+        self.dialog = Some(Dialog::Picker(picker));
     }
 
     /// Ctrl-C: stops the turn, else clears what is typed, else leaves.
@@ -1305,6 +1484,7 @@ impl App {
                 }
                 self.transcript = Transcript::default();
                 self.title = None;
+                self.activity = Activity::default();
                 self.changes.clear();
                 self.cards.clear();
                 self.images.clear();
@@ -1393,14 +1573,9 @@ impl App {
                 self.list_sessions();
             }
             "details" => self.expanded = !self.expanded,
-            "lang" => {
-                let lang = match i18n::lang() {
-                    Lang::En => Lang::Fr,
-                    Lang::Fr => Lang::En,
-                };
-                i18n::set(lang);
-                self.flash(tr!("Language: English", "Langue : français"));
-            }
+            "plan" => self.toggle_plan(),
+            "skills" => self.open_skills(false),
+            "lang" => self.open_languages(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -1448,6 +1623,7 @@ impl App {
                 self.settings.model = None;
                 self.settings.effort = None;
                 self.load_models();
+                self.load_catalog();
             }
             // The effort of the model follows, as Codex asks it.
             PickerKind::Model => {
@@ -1466,7 +1642,27 @@ impl App {
             PickerKind::Effort => {
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
             }
-            PickerKind::Mode => self.settings.mode = choice.id,
+            PickerKind::Mode => {
+                if choice.id != PLAN {
+                    self.build_mode = choice.id.clone();
+                }
+                self.settings.mode = choice.id;
+            }
+            PickerKind::Lang => {
+                i18n::set(if choice.id == "fr" {
+                    Lang::Fr
+                } else {
+                    Lang::En
+                });
+                self.flash(tr!("Language: English", "Langue : français"));
+            }
+            // The `$` typed is replaced by the name, a space after it.
+            PickerKind::Skill => {
+                if self.dollar_typed && self.editor.split().0.ends_with('$') {
+                    self.editor.backspace();
+                }
+                self.editor.insert_str(&format!("${} ", choice.id));
+            }
             PickerKind::Session => {
                 if let Some(past) = self.sessions.iter().find(|past| past.id == choice.id) {
                     let past = past.clone();
@@ -2109,18 +2305,251 @@ mod tests {
     }
 
     #[test]
-    fn the_language_command_switches_english_and_french() {
+    fn the_language_is_a_choice_opened_on_the_current_one() {
         crate::i18n::with(Lang::Fr, || {
             let mut app = app();
             app.editor.set("/langue".into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            // Nothing changes before a choice.
+            assert_eq!(i18n::lang(), Lang::Fr);
+            let Some(Dialog::Picker(picker)) = &app.dialog else {
+                panic!("no list of languages");
+            };
+            assert_eq!(picker.kind, PickerKind::Lang);
+            let labels: Vec<&str> = picker.choices.iter().map(|c| c.label.as_str()).collect();
+            assert_eq!(labels, ["English", "Français"]);
+            assert_eq!(picker.chosen().map(|c| c.id), Some("fr".into()));
+            press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(i18n::lang(), Lang::En);
             assert_eq!(app.flash_text(), Some("Language: English"));
+            // `/lang`, and the palette's entry, open it on English now; `échap` keeps it.
             app.editor.set("/lang".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+                if picker.chosen().map(|c| c.id) == Some("en".into())));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(i18n::lang(), Lang::En);
+            press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+            type_text(&mut app, "langue");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            type_text(&mut app, "fran");
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(i18n::lang(), Lang::Fr);
             assert_eq!(app.flash_text(), Some("Langue : français"));
         });
+    }
+
+    #[test]
+    fn shift_tab_switches_plan_and_back_to_the_last_other_mode() {
+        let back_tab = |app: &mut App| press(app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        let mut app = app();
+        assert_eq!(app.settings.mode, "ask");
+        back_tab(&mut app);
+        assert_eq!(app.settings.mode, PLAN);
+        assert!(app.flash_text().unwrap().starts_with("mode plan"));
+        back_tab(&mut app);
+        assert_eq!(app.settings.mode, "ask");
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .starts_with("mode construction (ask)"));
+        // A mode chosen in the list is the one shift+tab comes back to; `--yolo`'s too.
+        app.pick(PickerKind::Mode, Choice::new(BYPASS, BYPASS, ""));
+        back_tab(&mut app);
+        assert_eq!(app.settings.mode, PLAN);
+        // The mode goes with the turn.
+        type_text(&mut app, "regarde");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.busy = false;
+        back_tab(&mut app);
+        assert_eq!(app.settings.mode, BYPASS);
+        // `/plan` does the same; started in plan, build is `ask`.
+        app.editor.set("/plan".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.mode, PLAN);
+        let (tx, _) = channel();
+        let mut planned = App::new(
+            None,
+            tx,
+            Settings {
+                folder: PathBuf::from("/projets/demo"),
+                engine: None,
+                model: None,
+                mode: PLAN.into(),
+                placement: None,
+                resume: None,
+                effort: None,
+            },
+        );
+        back_tab(&mut planned);
+        assert_eq!(planned.settings.mode, "ask");
+    }
+
+    fn with_catalog(app: &mut App) {
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Ok(json!({
+                "skills": [{ "name": "pdf", "description": "Lire un PDF", "source": "user" }],
+                "agents": [{ "name": "codex-review", "description": "Relit les changements",
+                             "engine": "codex", "access": "read" }],
+            })),
+        ));
+    }
+
+    fn picker_of(app: &App) -> &Picker {
+        match &app.dialog {
+            Some(Dialog::Picker(picker)) => picker,
+            _ => panic!("no list"),
+        }
+    }
+
+    #[test]
+    fn a_dollar_names_a_skill_or_an_agent() {
+        let mut app = app();
+        with_catalog(&mut app);
+        type_text(&mut app, "lis ");
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::NONE);
+        let picker = picker_of(&app);
+        assert_eq!(
+            (picker.kind, picker.title),
+            (PickerKind::Skill, "Compétences et agents")
+        );
+        let shown: Vec<(&str, &str)> = picker
+            .choices
+            .iter()
+            .map(|c| (c.label.as_str(), c.hint.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("pdf", "compétence · Lire un PDF"),
+                ("codex-review", "agent · Relit les changements")
+            ]
+        );
+        // Filtered by what is typed; the `$` typed is replaced by the name.
+        type_text(&mut app, "review");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "lis $codex-review ");
+        // `échap` leaves the `$` as text.
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "lis $codex-review $");
+        // Inside a word, a `$` is only a `$`.
+        type_text(&mut app, "x$");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "lis $codex-review $x$");
+        // From the palette, the name goes at the cursor.
+        app.editor.set("/skills".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "$pdf ");
+    }
+
+    #[test]
+    fn an_older_harness_gives_the_skills_through_the_journal() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Err("méthode inconnue : harness_catalog".into()),
+        ));
+        assert_eq!(app.catalog, Catalog::Unsupported);
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::NONE);
+        let picker = picker_of(&app);
+        assert!(picker.choices.is_empty());
+        assert!(picker.empty.unwrap().contains("premier message"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        // The first turn ends: the journal of the task has the list.
+        app.editor.take();
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        for state in ["running", "idle"] {
+            pushed(
+                &mut app,
+                json!({ "type": "status", "taskId": task, "state": state }),
+            );
+        }
+        assert_eq!(app.catalog, Catalog::Loading);
+        app.update(Msg::Reply(
+            Call::CatalogJournal,
+            Ok(
+                json!([{ "kind": "agents.loaded", "seq": 3, "payload": { "agents": [
+                { "name": "codex-review", "description": "Relit", "engine": "codex" }] } }]),
+            ),
+        ));
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).choices[0].id, "codex-review");
+        // No skill nor agent at all: the list says so.
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Ok(json!({ "skills": [], "agents": [] })),
+        ));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('$'), KeyModifiers::NONE);
+        assert!(picker_of(&app).empty.unwrap().contains("aucune compétence"));
+    }
+
+    #[test]
+    fn the_activity_is_read_from_the_journal_and_cleared_with_the_session() {
+        let mut app = app();
+        assert_eq!(app.activity, Activity::default());
+        app.task = Some("desk-t".into());
+        app.update(Msg::Reply(
+            Call::Activity,
+            Ok(json!([
+                { "kind": "budget.usage", "seq": 2, "payload": { "added": { "tokens": 900 }, "usd": 0.5 } },
+                { "kind": "tool.requested", "seq": 1, "payload": { "name": "run_code" } },
+            ])),
+        ));
+        assert_eq!(
+            (app.activity.tokens, app.activity.usd, app.activity.tools),
+            (Some(900), Some(0.5), Some(1))
+        );
+        app.editor.set("/nouveau".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.activity, Activity::default());
+    }
+
+    #[test]
+    fn streamed_text_animates_until_it_is_shown_and_never_when_idle() {
+        let mut app = app();
+        assert!(!app.revealing() && !app.animated());
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": "Bonjour à toi" }),
+        );
+        assert!(app.revealing());
+        let start = Instant::now();
+        let mut frames = 0;
+        while app.revealing() {
+            frames += 1;
+            assert!(app.reveal(start + super::super::transcript::FRAME * frames));
+        }
+        assert!(frames > 1);
+        // All shown: no frame moves anything any more.
+        assert!(!app.reveal(start + super::super::transcript::FRAME * (frames + 1)));
+        // The end of the turn shows the rest whole.
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": " et au revoir" }),
+        );
+        assert!(app.revealing());
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        );
+        assert!(!app.revealing() && !app.animated());
     }
 
     #[test]

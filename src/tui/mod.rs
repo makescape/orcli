@@ -2,14 +2,19 @@
 //!
 //! - [`app`]: the state, and what a key, a daemon event or a call's answer changes in it
 //! - [`view`]: the screen drawn from that state
-//! - [`transcript`]: the conversation, reduced from what the daemon pushes
+//! - [`transcript`]: the conversation, reduced from what the daemon pushes, its live text
+//!   revealed at a steady pace
+//! - [`activity`]: what the session spent (context, cost, tool calls), from the journal
+//! - [`catalog`]: the skills and agents `$` names
 //! - [`editor`]: the message being typed
 //! - [`dialog`]: lists to pick from, the help, the answers of a permission card
 //! - [`paste`]: a paste told apart from typing, its images and file references
 //! - [`sessions`]: past sessions read from the journal, for `codecli resume`
 //! - [`icon`]: the bot of the opening screen, drawn from `assets/bot-pixel.svg`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
+mod activity;
 mod app;
+mod catalog;
 mod dialog;
 mod editor;
 mod icon;
@@ -33,9 +38,9 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use std::io::IsTerminal;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The spinner's pace, and how often the elapsed time of a turn is redrawn.
 const TICK: Duration = Duration::from_millis(250);
@@ -132,8 +137,10 @@ fn pump(
     messages: &Receiver<Msg>,
 ) -> Result<(), String> {
     let mut redraw = true;
+    let mut drawn_at = Instant::now();
     while !app.quit {
         if redraw {
+            drawn_at = Instant::now();
             // One frame shown at once: without it the terminal shows its cursor going to
             // the spinner and back to the input, a flicker beside the spinner. Terminals that
             // do not know the mode (2026) ignore it.
@@ -147,15 +154,42 @@ fn pump(
             }
             drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
-        let Ok(message) = messages.recv() else {
-            break;
+        let message = match next(app, messages, drawn_at) {
+            Next::Message(message) => Some(message),
+            Next::Frame => None,
+            Next::Closed => break,
         };
         // Everything that waits is taken before the next frame: a burst of deltas is one redraw.
-        let waiting =
-            std::iter::once(message).chain(std::iter::from_fn(|| messages.try_recv().ok()));
+        let waiting = message
+            .into_iter()
+            .chain(std::iter::from_fn(|| messages.try_recv().ok()));
         redraw = redraw_after(app, waiting);
+        // Text waiting to be shown moves on by one frame's share.
+        redraw |= app.reveal(Instant::now());
     }
     Ok(())
+}
+
+enum Next {
+    Message(Msg),
+    /// Time for the next frame of text being revealed.
+    Frame,
+    Closed,
+}
+
+/// What the pump does next: while text is being revealed, a message or the next frame,
+/// whichever comes first (about 60 frames a second); otherwise it waits for a message as
+/// long as it takes, and an idle screen is never drawn again.
+fn next(app: &App, messages: &Receiver<Msg>, drawn_at: Instant) -> Next {
+    if !app.revealing() {
+        return messages.recv().map_or(Next::Closed, Next::Message);
+    }
+    let wait = transcript::FRAME.saturating_sub(drawn_at.elapsed());
+    match messages.recv_timeout(wait) {
+        Ok(message) => Next::Message(message),
+        Err(RecvTimeoutError::Timeout) => Next::Frame,
+        Err(RecvTimeoutError::Disconnected) => Next::Closed,
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +371,8 @@ mod tests {
             assert!(redraw_after(&mut app, ticks()));
         }
         assert!(!redraw_after(&mut app, ticks()));
+        // Nothing is being revealed: no frame of its own either.
+        assert!(!app.revealing() && !app.reveal(Instant::now()));
         app.busy = true;
         assert!(redraw_after(&mut app, ticks()));
     }
@@ -367,6 +403,76 @@ mod tests {
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 130, 30);
         assert!(has(&wide, "Mode     bypass"), "{wide:#?}");
+    }
+
+    #[test]
+    fn plan_mode_is_said_in_blue_under_the_input_and_in_the_sidebar() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        ))));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let home = screen(&mut app, 100, 30);
+        assert!(
+            has(&home, "Codex  modèle par défaut  ·  ⏸ mode plan"),
+            "{home:#?}"
+        );
+        let buffer = terminal.backend().buffer().clone();
+        let blue = (0..30u16)
+            .flat_map(|y| (0..100u16).map(move |x| (x, y)))
+            .any(|(x, y)| buffer[(x, y)].symbol() == "⏸" && buffer[(x, y)].fg == theme::BLUE);
+        assert!(blue, "the plan line is not blue");
+        // The footer says the switch.
+        assert!(has(&home, "mode plan : le prochain tour"));
+        app.transcript.push(Item::User("salut".into()));
+        let wide = screen(&mut app, 160, 30);
+        assert!(has(&wide, "Mode     plan"), "{wide:#?}");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let english = screen(&mut app, 160, 30);
+            assert!(has(&english, "⏸ plan mode"), "{english:#?}");
+            assert!(has(
+                &english,
+                "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit"
+            ));
+        });
+        // Back to build: as before.
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        ))));
+        assert!(has(&screen(&mut app, 160, 30), "·  mode ask"));
+    }
+
+    #[test]
+    fn the_skills_list_says_why_it_is_empty() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Err("méthode inconnue : harness_catalog".into()),
+        ));
+        press(&mut app, KeyCode::Char('$'));
+        let list = screen(&mut app, 100, 30);
+        assert!(has(&list, "Compétences et agents"), "{list:#?}");
+        assert!(has(&list, "la liste vient avec le premier message"));
+        assert_eq!(app.editor.text(), "$");
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Ok(json!({ "skills": [{ "name": "pdf", "description": "Lire un PDF" }], "agents": [] })),
+        ));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('$'));
+        let list = screen(&mut app, 100, 30);
+        assert!(
+            has(&list, "pdf") && has(&list, "compétence · Lire un PDF"),
+            "{list:#?}"
+        );
     }
 
     #[test]
@@ -665,6 +771,36 @@ mod tests {
         assert!(has(&wide, "État     en cours"));
         assert!(has(&wide, "M src/lib.rs +4 −1"));
         assert!(has(&wide, "/appliquer pour les reporter"));
+        // Nothing read from the journal yet: the context is not known.
+        assert!(
+            has(&wide, "Contexte") && has(&wide, "… jetons"),
+            "{wide:#?}"
+        );
+        assert!(has(&wide, "… utilisés") && has(&wide, "… dépensés"));
+        assert!(has(&wide, "Outils   …"));
+        // The turn ends: the journal says what it spent.
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        )));
+        app.update(Msg::Reply(
+            Call::Activity,
+            Ok(json!([
+                { "kind": "engine.codex.usage", "seq": 5, "payload": { "tokenUsage": {
+                    "last": { "totalTokens": 12345 }, "modelContextWindow": 200000 } } },
+                { "kind": "budget.usage", "seq": 6, "payload": { "usd": 0.1234 } },
+                { "kind": "tool.requested", "seq": 3, "payload": { "name": "run_code" } },
+            ])),
+        ));
+        let after = screen(&mut app, 130, 30);
+        assert!(has(&after, "12 345 jetons"), "{after:#?}");
+        assert!(has(&after, "6 % utilisés") && has(&after, "0,12 $ dépensés"));
+        assert!(has(&after, "Outils   1") && !has(&after, "Tours"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let english = screen(&mut app, 130, 30);
+            assert!(has(&english, "Context") && has(&english, "12,345 tokens"));
+            assert!(has(&english, "6% used") && has(&english, "$0.12 spent"));
+            assert!(has(&english, "Tools    1"), "{english:#?}");
+        });
         // Too narrow for the sidebar: the conversation keeps the whole width.
         let narrow = screen(&mut app, 80, 30);
         assert!(has(&narrow, "◆ run_code  ok") && !has(&narrow, "Changements"));

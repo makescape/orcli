@@ -1,5 +1,5 @@
-//! What opens over the session: a list to pick from (commands, engines, models, modes)
-//! and the help. A permission card is not one of them: it takes the place of the input.
+//! What opens over the session: a list to pick from (commands, engines, models, modes,
+//! languages, skills and agents) and the help. A permission card is not one of them: it takes the place of the input.
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -12,6 +12,10 @@ pub enum PickerKind {
     Mode,
     /// A past session to resume (`codecli resume`).
     Session,
+    /// The language of the interface.
+    Lang,
+    /// A skill or an agent to name in the message (`$`).
+    Skill,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +41,8 @@ pub struct Picker {
     pub filter: String,
     pub choices: Vec<Choice>,
     pub selected: usize,
+    /// What the list says when it has no choice at all; `None`: "no result".
+    pub empty: Option<&'static str>,
 }
 
 impl Picker {
@@ -47,6 +53,7 @@ impl Picker {
             filter: String::new(),
             choices,
             selected: 0,
+            empty: None,
         }
     }
 
@@ -122,14 +129,20 @@ pub enum Dialog {
     Help,
 }
 
-/// The commands of the palette, as `(id, label, hint)`: the hint is the slash name in the
-/// language of the interface (or the key of a command that has one).
+/// The commands of the palette, as `(id, label, hint)`, in this order: the session, what
+/// the next turn runs with, what the message may name, then the rest. The hint is the
+/// slash name in the language of the interface, or the key of a command that has one.
 pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
             "new",
             tr!("New session", "Nouvelle session"),
             tr!("/new", "/nouveau"),
+        ),
+        (
+            "resume",
+            tr!("Resume a session", "Reprendre une session"),
+            tr!("/resume", "/reprendre"),
         ),
         (
             "engine",
@@ -152,9 +165,14 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/mode",
         ),
         (
-            "resume",
-            tr!("Resume a session", "Reprendre une session"),
-            tr!("/resume", "/reprendre"),
+            "plan",
+            tr!("Plan / build", "Plan / construction"),
+            tr!("shift+tab", "maj+tab"),
+        ),
+        (
+            "skills",
+            tr!("Skills & agents", "Compétences et agents"),
+            "$",
         ),
         (
             "apply",
@@ -183,11 +201,16 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
 /// its id (the English name) and its French name.
 const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
+    ("resume", &["resume", "reprendre"]),
     ("engine", &["engine", "moteur"]),
     ("model", &["model", "modele", "modèle"]),
     ("effort", &["effort"]),
     ("mode", &["mode"]),
-    ("resume", &["resume", "reprendre"]),
+    ("plan", &["plan", "build", "construction"]),
+    (
+        "skills",
+        &["skills", "agents", "competences", "compétences"],
+    ),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
     ("lang", &["lang", "langue", "language"]),
@@ -257,6 +280,20 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
         (
             tr!("ctrl+p or /", "ctrl+p ou /"),
             tr!("commands", "commandes"),
+        ),
+        (
+            tr!("shift+tab, /plan", "maj+tab, /plan"),
+            tr!(
+                "plan mode, or back to build",
+                "mode plan, ou retour à la construction"
+            ),
+        ),
+        (
+            tr!("$ at the start of a word", "$ en début de mot"),
+            tr!(
+                "name a skill or an agent",
+                "nommer une compétence ou un agent"
+            ),
         ),
         (
             "ctrl+o",
@@ -386,6 +423,11 @@ mod tests {
                     ("/mode", "mode"),
                     ("/details", "details"),
                     ("/lang", "lang"),
+                    ("/langue", "lang"),
+                    ("/plan", "plan"),
+                    ("/skills", "skills"),
+                    ("/competences", "skills"),
+                    ("/compétences", "skills"),
                 ] {
                     assert_eq!(command_of(alias), Some(id), "{alias}");
                 }
@@ -394,5 +436,27 @@ mod tests {
         let hints = |lang| with(lang, || commands().iter().map(|c| c.2).collect::<Vec<_>>());
         assert!(hints(Lang::En).contains(&"/new") && !hints(Lang::En).contains(&"/nouveau"));
         assert!(hints(Lang::Fr).contains(&"/nouveau"));
+    }
+
+    #[test]
+    fn the_palette_goes_from_the_session_to_the_turn_then_the_rest() {
+        let ids: Vec<&str> = commands().iter().map(|command| command.0).collect();
+        assert_eq!(
+            ids,
+            [
+                "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
+                "details", "lang", "help", "quit"
+            ]
+        );
+        let hint = |lang, id| {
+            crate::i18n::with(lang, || {
+                commands()
+                    .into_iter()
+                    .find(|command| command.0 == id)
+                    .map(|command| command.2)
+            })
+        };
+        assert_eq!(hint(crate::i18n::Lang::En, "plan"), Some("shift+tab"));
+        assert_eq!(hint(crate::i18n::Lang::Fr, "skills"), Some("$"));
     }
 }

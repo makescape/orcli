@@ -3,11 +3,19 @@
 //!
 //! Everything is read from the JSON as the daemon wrote it: an unknown block or field is
 //! skipped, so a newer harness never breaks the display.
+//!
+//! Text being written is revealed at a steady pace rather than in the jumps its deltas
+//! come in: a live item keeps all the text received and shows a part of it that grows each
+//! frame (see [`Transcript::advance`]). Each item's lines are kept until it changes, so a
+//! frame wraps only the text that moved.
 use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, TEXT};
 use super::wrap::{pad, wrap};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Lines of a tool's code or output shown while tools are collapsed.
 const EXCERPT: usize = 6;
@@ -46,9 +54,48 @@ pub enum Item {
     Info(String),
 }
 
+/// The pace of the frames while text is being revealed (about 60 a second).
+pub const FRAME: Duration = Duration::from_millis(16);
+/// Text received is shown within this time, however it came.
+const MOST_LAG: Duration = Duration::from_millis(250);
+/// The text waiting is revealed as a share of it each frame: a steady stream shows about
+/// this many seconds after it arrived.
+const SMOOTHING: f64 = 0.15;
+/// Characters a second revealed at least, so that the end of a message never crawls.
+const LEAST_RATE: f64 = 80.0;
+
+/// A live item's text, shown up to `shown` (a byte index on a character boundary).
+#[derive(Debug)]
+struct Reveal {
+    at: usize,
+    shown: usize,
+    /// Where each delta ended in the text, and when it came: what came [`MOST_LAG`] ago
+    /// is shown by then.
+    marks: VecDeque<(usize, Instant)>,
+}
+
+/// What an item's lines were drawn from: the same key, the same lines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Key {
+    width: usize,
+    expanded: bool,
+    shown: Option<usize>,
+    len: usize,
+    more: usize,
+    flags: u8,
+}
+
+/// An item's lines and what they were drawn from.
+type Drawn = Option<(Key, Vec<Line<'static>>)>;
+
 #[derive(Default)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    reveals: Vec<Reveal>,
+    /// The last frame that revealed text.
+    stepped: Option<Instant>,
+    /// Each item's lines, as last drawn.
+    cache: RefCell<Vec<Drawn>>,
 }
 
 /// The code of a tool call when it has one, else its input as compact JSON.
@@ -69,36 +116,133 @@ impl Transcript {
         self.items.push(item);
     }
 
+    #[cfg(test)]
     pub fn tools(&self) -> usize {
         let is_tool = |item: &&Item| matches!(item, Item::Tool(_));
         self.items.iter().filter(is_tool).count()
     }
 
-    /// Text as the model writes it: appended to the message being written.
+    /// Text as the model writes it: appended to the message being written, revealed
+    /// from where it was.
     pub fn delta(&mut self, kind: &str, text: &str) {
-        match (kind, self.items.last_mut()) {
-            (
-                "reasoning",
-                Some(Item::Reasoning {
-                    text: so_far,
-                    live: true,
-                }),
-            ) => so_far.push_str(text),
-            ("reasoning", _) => self.push(Item::Reasoning {
-                text: text.to_owned(),
-                live: true,
-            }),
-            (
-                _,
-                Some(Item::Assistant {
-                    text: so_far,
-                    live: true,
-                }),
-            ) => so_far.push_str(text),
-            _ => self.push(Item::Assistant {
-                text: text.to_owned(),
-                live: true,
-            }),
+        self.delta_at(kind, text, Instant::now());
+    }
+
+    pub fn delta_at(&mut self, kind: &str, text: &str, now: Instant) {
+        let reasoning = kind == "reasoning";
+        let live = match self.items.last() {
+            Some(Item::Reasoning { live: true, .. }) => reasoning,
+            Some(Item::Assistant { live: true, .. }) => !reasoning,
+            _ => false,
+        };
+        if !live {
+            let text = String::new();
+            self.push(match reasoning {
+                true => Item::Reasoning { text, live: true },
+                false => Item::Assistant { text, live: true },
+            });
+        }
+        let at = self.items.len() - 1;
+        let end = match &mut self.items[at] {
+            Item::Reasoning { text: so_far, .. } | Item::Assistant { text: so_far, .. } => {
+                so_far.push_str(text);
+                so_far.len()
+            }
+            _ => return,
+        };
+        let found = self.reveals.iter().position(|reveal| reveal.at == at);
+        let found = found.unwrap_or_else(|| {
+            self.reveals.push(Reveal {
+                at,
+                shown: 0,
+                marks: VecDeque::new(),
+            });
+            self.reveals.len() - 1
+        });
+        self.reveals[found].marks.push_back((end, now));
+    }
+
+    /// The text of the item at `at`, if it is a message or a reasoning.
+    fn live_text(&self, at: usize) -> Option<&str> {
+        match self.items.get(at)? {
+            Item::Assistant { text, .. } | Item::Reasoning { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Text received and not shown yet: frames follow each other until it is.
+    pub fn pending(&self) -> bool {
+        self.reveals.iter().any(|reveal| {
+            self.live_text(reveal.at)
+                .is_some_and(|text| reveal.shown < text.len())
+        })
+    }
+
+    /// One frame of the reveal at `now`. Each live item shows a share of what waits (so
+    /// that a steady stream shows [`SMOOTHING`] seconds after it came), at least
+    /// [`LEAST_RATE`] characters a second, and fast enough that no text is shown more
+    /// than [`MOST_LAG`] after it came. Whether anything more is shown.
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let elapsed = self
+            .stepped
+            .map_or(FRAME, |before| now.saturating_duration_since(before))
+            .as_secs_f64();
+        let mut moved = false;
+        let mut reveals = std::mem::take(&mut self.reveals);
+        for reveal in &mut reveals {
+            let Some(text) = self.live_text(reveal.at) else {
+                continue;
+            };
+            let rest = &text[reveal.shown..];
+            let waiting = rest.chars().count();
+            if waiting == 0 {
+                continue;
+            }
+            while reveal
+                .marks
+                .front()
+                .is_some_and(|(end, _)| *end <= reveal.shown)
+            {
+                reveal.marks.pop_front();
+            }
+            let share = waiting as f64 * (elapsed / SMOOTHING).min(1.0);
+            let least = LEAST_RATE * elapsed;
+            // The oldest text waiting is shown by the time it is MOST_LAG old: faster as
+            // that time nears, so that it never comes in one jump.
+            let due = reveal.marks.front().map_or(0.0, |&(end, came)| {
+                let left = MOST_LAG.saturating_sub(now.saturating_duration_since(came));
+                let before = text[reveal.shown..end.min(text.len())].chars().count() as f64;
+                match left.as_secs_f64() {
+                    left if left <= elapsed => before,
+                    left => before * elapsed / left,
+                }
+            });
+            let step = (share.max(least).max(due).ceil() as usize).clamp(1, waiting);
+            let shown = rest
+                .char_indices()
+                .nth(step)
+                .map_or(text.len(), |(at, _)| reveal.shown + at);
+            moved |= shown != reveal.shown;
+            reveal.shown = shown;
+        }
+        self.reveals = reveals;
+        self.stepped = self.pending().then_some(now);
+        moved
+    }
+
+    /// How much of the item at `at` is shown, when it is being revealed.
+    fn shown(&self, at: usize) -> Option<usize> {
+        self.reveals
+            .iter()
+            .find(|reveal| reveal.at == at)
+            .map(|reveal| reveal.shown)
+    }
+
+    /// The item at `at` changed in place: its text shows whole, its lines are drawn again.
+    fn changed(&mut self, at: usize) {
+        self.reveals.retain(|reveal| reveal.at != at);
+        if let Some(slot) = self.cache.get_mut().get_mut(at) {
+            *slot = None;
         }
     }
 
@@ -145,7 +289,8 @@ impl Transcript {
                         self.items[at] = Item::Assistant {
                             text: text("text"),
                             live: false,
-                        }
+                        };
+                        self.changed(at);
                     }
                     None => self.push(Item::Assistant {
                         text: text("text"),
@@ -160,7 +305,8 @@ impl Transcript {
                         self.items[at] = Item::Reasoning {
                             text: text("text"),
                             live: false,
-                        }
+                        };
+                        self.changed(at);
                     }
                     None => self.push(Item::Reasoning {
                         text: text("text"),
@@ -195,6 +341,7 @@ impl Transcript {
                     tool.output = text("output");
                     tool.error = block["error"].as_str().map(str::to_owned);
                 }
+                self.changed(at);
             }
             ("notice", _) => self.push(Item::Notice(text("text"))),
             ("agent", _) => {
@@ -213,9 +360,12 @@ impl Transcript {
         }
     }
 
-    /// The turn ended: nothing is being written any more, and a tool without a result
-    /// did not return.
+    /// The turn ended: nothing is being written any more, what was is shown whole, and a
+    /// tool without a result did not return.
     pub fn settle(&mut self) {
+        self.reveals.clear();
+        self.stepped = None;
+        self.cache.get_mut().clear();
         for item in &mut self.items {
             match item {
                 Item::Assistant { live, .. } | Item::Reasoning { live, .. } => *live = false,
@@ -227,20 +377,117 @@ impl Transcript {
         }
     }
 
-    /// Every item as lines `width` columns wide, a blank line between two items; the steps
-    /// of a sub-agent follow each other as one block.
-    pub fn lines(&self, width: usize, expanded: bool) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
-        let mut previous: Option<&Item> = None;
-        for item in &self.items {
-            let same_agent = matches!((previous, item), (Some(Item::Agent(_)), Item::Agent(_)));
-            if !lines.is_empty() && !same_agent {
-                lines.push(Line::default());
+    /// What the lines of the item at `at` are drawn from.
+    fn key(&self, at: usize, width: usize, expanded: bool) -> Key {
+        let (len, more, flags) = match &self.items[at] {
+            Item::User(text)
+            | Item::Notice(text)
+            | Item::Agent(text)
+            | Item::Error(text)
+            | Item::Info(text) => (text.len(), 0, 0),
+            Item::Assistant { text, live } | Item::Reasoning { text, live } => {
+                (text.len(), 0, u8::from(*live))
             }
-            previous = Some(item);
-            item_lines(item, width.max(8), expanded, &mut lines);
+            Item::Tool(tool) => (
+                tool.input.len() + tool.name.len(),
+                tool.output.len() + tool.error.as_ref().map_or(0, |error| error.len() + 1),
+                match tool.status.as_deref() {
+                    None => 0,
+                    Some("ok") => 1,
+                    Some(_) => 2,
+                },
+            ),
+        };
+        Key {
+            width,
+            expanded,
+            shown: self.shown(at),
+            len,
+            more,
+            flags,
         }
+    }
+
+    /// Each item's lines, drawn again only where they changed.
+    fn draw_items(&self, width: usize, expanded: bool) {
+        let mut cache = self.cache.borrow_mut();
+        cache.resize_with(self.items.len(), || None);
+        for (at, slot) in cache.iter_mut().enumerate() {
+            let key = self.key(at, width, expanded);
+            if slot.as_ref().is_some_and(|(drawn, _)| *drawn == key) {
+                continue;
+            }
+            let mut lines = Vec::new();
+            item_lines(
+                &self.items[at],
+                key.shown,
+                width.max(8),
+                expanded,
+                &mut lines,
+            );
+            *slot = Some((key, lines));
+        }
+    }
+
+    /// Calls `each` with the lines of the conversation from `skip` on, `take` of them, a
+    /// blank line between two items (the steps of a sub-agent follow each other as one
+    /// block); the number of lines of the whole conversation.
+    fn walk(
+        &self,
+        width: usize,
+        expanded: bool,
+        skip: usize,
+        take: usize,
+        mut each: impl FnMut(&Line<'static>),
+    ) -> usize {
+        self.draw_items(width, expanded);
+        let cache = self.cache.borrow();
+        let blank = Line::default();
+        let wanted = skip..skip.saturating_add(take);
+        let mut total = 0;
+        let mut previous: Option<&Item> = None;
+        for (item, slot) in self.items.iter().zip(cache.iter()) {
+            let same_agent = matches!((previous, item), (Some(Item::Agent(_)), Item::Agent(_)));
+            previous = Some(item);
+            if total > 0 && !same_agent {
+                if wanted.contains(&total) {
+                    each(&blank);
+                }
+                total += 1;
+            }
+            let lines = slot.as_ref().map(|(_, lines)| lines.as_slice());
+            for line in lines.unwrap_or_default() {
+                if wanted.contains(&total) {
+                    each(line);
+                }
+                total += 1;
+            }
+        }
+        total
+    }
+
+    /// Lines of the whole conversation, `width` columns wide.
+    pub fn line_count(&self, width: usize, expanded: bool) -> usize {
+        self.walk(width, expanded, 0, 0, |_| {})
+    }
+
+    /// `take` lines of the conversation from `skip` on: only what the screen shows is copied.
+    pub fn window(
+        &self,
+        width: usize,
+        expanded: bool,
+        skip: usize,
+        take: usize,
+    ) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        self.walk(width, expanded, skip, take, |line| lines.push(line.clone()));
         lines
+    }
+
+    /// Every item as lines `width` columns wide.
+    #[cfg(test)]
+    pub fn lines(&self, width: usize, expanded: bool) -> Vec<Line<'static>> {
+        self.window(width, expanded, 0, usize::MAX)
     }
 }
 
@@ -311,8 +558,19 @@ fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) {
     }
 }
 
-fn item_lines(item: &Item, width: usize, expanded: bool, lines: &mut Vec<Line<'static>>) {
+/// The lines of `item`; of a text being revealed, its first `shown` bytes only.
+fn item_lines(
+    item: &Item,
+    shown: Option<usize>,
+    width: usize,
+    expanded: bool,
+    lines: &mut Vec<Line<'static>>,
+) {
     let limit = if expanded { EXPANDED } else { EXCERPT };
+    let part = |text: &str| -> String {
+        let end = shown.unwrap_or(text.len()).min(text.len());
+        text[..end].to_owned()
+    };
     match item {
         Item::User(text) => {
             let room = width.saturating_sub(3);
@@ -326,11 +584,11 @@ fn item_lines(item: &Item, width: usize, expanded: bool, lines: &mut Vec<Line<'s
                 lines.push(Line::from(spans));
             }
         }
-        Item::Assistant { text, .. } => answer(text, width, lines),
+        Item::Assistant { text, .. } => answer(&part(text), width, lines),
         Item::Reasoning { text, live } => {
             let style = theme::fg(MUTED).add_modifier(Modifier::ITALIC);
             let limit = if *live || expanded { EXPANDED } else { 2 };
-            excerpt(text, "  ┊ ", width, limit, style, lines);
+            excerpt(&part(text), "  ┊ ", width, limit, style, lines);
         }
         Item::Tool(tool) => {
             let (mark, color, state) = match tool.status.as_deref() {
@@ -395,6 +653,120 @@ mod tests {
                 text: "Bonjour !".into(),
                 live: false
             }]
+        );
+    }
+
+    /// The text of the item at `at` as the screen shows it now.
+    fn shown_text(transcript: &Transcript, at: usize) -> String {
+        let text = transcript.live_text(at).unwrap_or_default();
+        text[..transcript.shown(at).unwrap_or(text.len())].to_owned()
+    }
+
+    #[test]
+    fn streamed_text_is_revealed_at_a_steady_pace_and_catches_up() {
+        let start = Instant::now();
+        let mut transcript = Transcript::default();
+        // A burst of 400 characters, with a multi-byte one in it.
+        let burst = "é".repeat(10) + &"a".repeat(390);
+        transcript.delta_at("text", &burst, start);
+        assert!(transcript.pending());
+        assert_eq!(shown_text(&transcript, 0), "");
+        let mut previous = 0;
+        let mut frames = 0;
+        let mut at = start;
+        while transcript.pending() {
+            at += FRAME;
+            frames += 1;
+            assert!(
+                transcript.advance(at),
+                "a frame with text waiting shows more"
+            );
+            let shown = shown_text(&transcript, 0).chars().count();
+            assert!(shown > previous, "the reveal never stalls");
+            // A share at a time, never a jump of more than a sixth of the burst.
+            assert!(shown - previous < 70, "{} at once", shown - previous);
+            previous = shown;
+        }
+        // Not in one jump, and never later than the longest lag.
+        assert!(frames > 3, "{frames} frames");
+        assert!(at - start <= MOST_LAG + FRAME, "{:?}", at - start);
+        // Nothing waits: nothing moves, and no frame is asked for.
+        assert!(!transcript.advance(at + FRAME));
+        // A later delta is revealed from where the text was.
+        transcript.delta_at("text", " suite", at + FRAME);
+        assert!(transcript.pending());
+        assert_eq!(shown_text(&transcript, 0).chars().count(), 400);
+        transcript.advance(at + FRAME * 2);
+        assert!(shown_text(&transcript, 0).chars().count() > 400);
+    }
+
+    #[test]
+    fn a_steady_stream_is_shown_a_little_after_it_comes() {
+        let start = Instant::now();
+        let mut transcript = Transcript::default();
+        // Ten characters every 50 ms, a frame every 16 ms, for two seconds.
+        let mut received = 0;
+        for frame in 1..=125u32 {
+            let now = start + FRAME * frame;
+            if frame % 3 == 0 {
+                transcript.delta_at("text", "abcdefghij", now);
+                received += 10;
+            }
+            transcript.advance(now);
+            let lag = received - shown_text(&transcript, 0).len();
+            // 250 ms of a stream of 200 characters a second.
+            assert!(lag <= 50, "frame {frame}: {lag} characters behind");
+        }
+    }
+
+    #[test]
+    fn committed_or_settled_text_shows_whole_at_once() {
+        let start = Instant::now();
+        let mut transcript = Transcript::default();
+        transcript.delta_at("reasoning", "je réfléchis", start);
+        transcript.delta_at("text", "Bonjour, voici", start);
+        transcript.advance(start + FRAME);
+        assert!(shown_text(&transcript, 1).len() < "Bonjour, voici".len());
+        transcript.entries(&json!([
+            { "role": "assistant", "content": [{ "type": "text", "text": "Bonjour, voici tout." }] },
+        ]));
+        assert_eq!(shown_text(&transcript, 1), "Bonjour, voici tout.");
+        assert_eq!(
+            plain(&transcript.lines(40, false))[2],
+            "  Bonjour, voici tout."
+        );
+        // The reasoning is still being revealed until the turn ends.
+        assert!(transcript.pending());
+        transcript.settle();
+        assert!(!transcript.pending());
+        assert_eq!(shown_text(&transcript, 0), "je réfléchis");
+    }
+
+    #[test]
+    fn only_the_lines_asked_for_are_given_and_they_follow_changes() {
+        let mut transcript = Transcript::default();
+        for n in 0..50 {
+            transcript.push(Item::Info(format!("ligne {n}")));
+        }
+        assert_eq!(transcript.line_count(40, false), 99);
+        assert_eq!(
+            plain(&transcript.window(40, false, 96, 10)),
+            ["  · ligne 48", "", "  · ligne 49"]
+        );
+        // A tool's result changes its lines, kept until then.
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "t1", "name": "run_code", "input": null },
+        ] }]));
+        assert_eq!(
+            plain(&transcript.window(40, false, 100, 5)),
+            ["  ◇ run_code  en cours"]
+        );
+        transcript.entries(&json!([{ "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "" },
+        ] }]));
+        assert_eq!(
+            plain(&transcript.window(40, false, 100, 5)),
+            ["  ◆ run_code  ok"]
         );
     }
 

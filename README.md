@@ -30,11 +30,15 @@ codecli call <method> [JSON] One raw RPC call, its answer on stdout
 ```
 
 The session is a full-screen interface (ratatui): the conversation, a status line, the input, and
-on a wide terminal a sidebar with the session, its activity and the files it changed. The model's
-text is shown as it comes, tool calls and results as the journal commits them, and a permission card
-takes the place of the input until it is answered. `ctrl+p` or `/` opens the commands (new session,
-engine, model, permission mode, apply changes), `esc` stops the running turn, `ctrl+o` expands the
-tools. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
+on a wide terminal a sidebar with the session, its context (tokens, share of the model's context
+window, cost, tool calls, read from the task's journal after each turn) and the files it changed. The
+model's text is revealed smoothly as it comes, tool calls and results as the journal commits them,
+and a permission card takes the place of the input until it is answered. `ctrl+p` or `/` opens the
+commands (new session, resume, engine, model, effort, permission mode, plan / build, skills and
+agents, apply changes, language), `esc` stops the running turn, `ctrl+o` expands the tools.
+`shift+tab` (or `/plan`) switches between plan mode and the mode used before it. `$` at the start of
+a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
+harness) and inserts the one chosen as `$name`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
 back; elsewhere it works in the folder itself. codecli refuses to open outside a terminal.
 
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
@@ -44,7 +48,7 @@ permission card and no sandbox, with the user's own rights, said in red under th
 package; `--data <dir>` uses another data folder.
 
 The interface speaks English by default; `--lang fr` (or `CODECLI_LANG=fr`) switches it to French, and
-`/lang` does at runtime. Slash commands answer to their names in both languages (`/new` and
+`/lang` opens a choice of the two at runtime. Slash commands answer to their names in both languages (`/new` and
 `/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
 
 The interface follows [DESIGN.md](DESIGN.md); the bot of the opening screen is `assets/bot-pixel.svg`.
