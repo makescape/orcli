@@ -30,6 +30,7 @@ codecli <command> [options]
 Session
   --engine <id>          Engine (default: the first one the harness announces)
   --model <id>           Model (default: the engine's own)
+  --effort <level>       Reasoning effort: low, medium, high, xhigh, max (default: the model's)
   --mode <mode>          Permissions: ask (default), auto, plan or full
   --yolo                 No card and no sandbox (full mode), with your rights: at your own risk
   --last                 resume: the most recent one, without a list
@@ -54,6 +55,7 @@ codecli <commande> [options]
 Session
   --engine <id>          Moteur (défaut : le premier que le harness annonce)
   --model <id>           Modèle (défaut : celui du moteur)
+  --effort <niveau>      Effort de raisonnement : low, medium, high, xhigh, max (défaut : celui du modèle)
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
   --yolo                 Ni carte ni sandbox (mode full), avec tes droits : à tes risques
   --last                 resume : la plus récente, sans liste
@@ -75,6 +77,7 @@ struct Options {
     data: Option<PathBuf>,
     engine: Option<String>,
     model: Option<String>,
+    effort: Option<String>,
     mode: Option<String>,
     placement: Option<String>,
     lang: Option<i18n::Lang>,
@@ -134,6 +137,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--data" => options.data = Some(value()?.into()),
             "--engine" => options.engine = Some(value()?),
             "--model" => options.model = Some(value()?),
+            "--effort" => {
+                let efforts = ["minimal", "low", "medium", "high", "xhigh", "max"];
+                options.effort = one_of(&arg, value()?, &efforts)?
+            }
             "--mode" => options.mode = one_of(&arg, value()?, &["ask", "auto", "plan", "full"])?,
             "--placement" => options.placement = one_of(&arg, value()?, &["worktree", "folder"])?,
             "--lang" => options.lang = Some(lang_of(&arg, &value()?)?),
@@ -260,6 +267,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
             folder,
             engine: options.engine.clone(),
             model: options.model.clone(),
+            effort: options.effort.clone(),
             mode: match options.yolo {
                 true => "full".to_owned(),
                 false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),

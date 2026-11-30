@@ -28,6 +28,7 @@ use app::{App, Msg};
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
@@ -122,9 +123,13 @@ fn pump(
     let mut redraw = true;
     while !app.quit {
         if redraw {
-            terminal
-                .draw(|frame| view::draw(frame, app))
-                .map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
+            // One frame shown at once: without it the terminal shows its cursor going to
+            // the spinner and back to the input, a flicker beside the spinner. Terminals that
+            // do not know the mode (2026) ignore it.
+            let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
+            let drawn = terminal.draw(|frame| view::draw(frame, app));
+            let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
+            drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
         let Ok(message) = messages.recv() else {
             break;
@@ -157,6 +162,7 @@ mod tests {
             mode: "ask".into(),
             placement: Some("worktree".into()),
             resume: None,
+            effort: None,
         }
     }
 
@@ -392,6 +398,39 @@ mod tests {
             has(&everywhere, "projet") && has(&everywhere, "1 / 2"),
             "{everywhere:#?}"
         );
+    }
+
+    #[test]
+    fn the_effort_is_shown_right_of_the_model() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(
+            None,
+            tx,
+            Settings {
+                model: Some("gpt-sol".into()),
+                effort: Some("high".into()),
+                ..settings()
+            },
+        );
+        app.update(engines());
+        app.update(Msg::Reply(
+            Call::Models,
+            Ok(
+                json!([{ "id": "gpt-sol", "name": "GPT-Sol", "defaultEffort": "low",
+                "efforts": ["low", "high"] }]),
+            ),
+        ));
+        let home = screen(&mut app, 100, 30);
+        assert!(
+            has(&home, "Codex  GPT-Sol · high  ·  mode ask"),
+            "{home:#?}"
+        );
+        // Not chosen: the model's own default, as it will run.
+        app.settings.effort = None;
+        app.transcript.push(Item::User("salut".into()));
+        let wide = screen(&mut app, 130, 30);
+        assert!(has(&wide, "GPT-Sol · low"), "{wide:#?}");
+        assert!(has(&wide, "Effort   low"), "{wide:#?}");
     }
 
     #[test]

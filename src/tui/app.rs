@@ -20,6 +20,8 @@ pub struct Settings {
     pub folder: PathBuf,
     pub engine: Option<String>,
     pub model: Option<String>,
+    /// The reasoning effort; `None`: the model's own default.
+    pub effort: Option<String>,
     pub mode: String,
     /// `worktree` or `folder`. `None` until the harness says what the folder gets, unless
     /// the user chose.
@@ -331,6 +333,7 @@ impl App {
         self.settings.folder = past.repo.clone();
         self.settings.engine = Some(past.engine.clone());
         self.settings.model = None;
+        self.settings.effort = None;
         self.settings.placement = Some(past.placement.clone());
         self.placement_given = true;
         self.folder_error = None;
@@ -393,6 +396,74 @@ impl App {
             .and_then(|engine| engine["name"].as_str())
             .unwrap_or(if id.is_empty() { "…" } else { id })
             .to_owned()
+    }
+
+    /// What the harness says of the model in use. Without a model chosen, the engine's
+    /// default is the first it lists.
+    fn model_entry(&self) -> Option<&Value> {
+        match &self.settings.model {
+            Some(id) => self.models.iter().find(|model| model["id"] == id.as_str()),
+            None => self.models.first(),
+        }
+    }
+
+    /// The reasoning efforts the model takes, in the harness's order.
+    pub fn efforts(&self) -> Vec<String> {
+        let entry = self.model_entry();
+        let listed = entry.and_then(|model| model["efforts"].as_array());
+        listed
+            .into_iter()
+            .flatten()
+            .filter_map(|effort| effort.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// The effort the next turn runs with, when it is known: the one chosen, else the
+    /// model's default.
+    pub fn effort_name(&self) -> Option<String> {
+        self.settings.effort.clone().or_else(|| {
+            self.model_entry()
+                .and_then(|model| model["defaultEffort"].as_str())
+                .map(str::to_owned)
+        })
+    }
+
+    /// The list of the model's efforts; `None` when the model has none to choose.
+    fn open_efforts(&mut self) -> bool {
+        let efforts = self.efforts();
+        if efforts.is_empty() {
+            return false;
+        }
+        let default = self
+            .model_entry()
+            .and_then(|model| model["defaultEffort"].as_str())
+            .map(str::to_owned);
+        let first = match &default {
+            Some(effort) => trf!("Model’s default ({effort})", "Défaut du modèle ({effort})"),
+            None => tr!("Model’s default", "Défaut du modèle").to_owned(),
+        };
+        let mut choices = vec![Choice::new("", &first, "")];
+        choices.extend(efforts.iter().map(|effort| {
+            let hint = match default.as_deref() == Some(effort.as_str()) {
+                true => tr!("default", "défaut"),
+                false => "",
+            };
+            Choice::new(effort, effort, hint)
+        }));
+        let mut picker = Picker::new(
+            PickerKind::Effort,
+            tr!("Reasoning effort", "Effort de raisonnement"),
+            choices,
+        );
+        // The current one is where the list opens.
+        picker.selected = self
+            .settings
+            .effort
+            .as_ref()
+            .and_then(|effort| efforts.iter().position(|known| known == effort))
+            .map_or(0, |at| at + 1);
+        self.dialog = Some(Dialog::Picker(picker));
+        true
     }
 
     pub fn model_name(&self) -> String {
@@ -880,6 +951,9 @@ impl App {
         if let Some(model) = &self.settings.model {
             params["model"] = json!(model);
         }
+        if let Some(effort) = &self.settings.effort {
+            params["effort"] = json!(effort);
+        }
         match &self.task {
             // A past task: the harness opens it again with this message.
             Some(task) if self.closed => {
@@ -982,6 +1056,14 @@ impl App {
                     choices,
                 )));
             }
+            "effort" => {
+                if !self.open_efforts() {
+                    self.flash(tr!(
+                        "this model has no reasoning effort to choose",
+                        "ce modèle n’a pas d’effort de raisonnement à choisir"
+                    ));
+                }
+            }
             "mode" => {
                 let choices = dialog::modes()
                     .into_iter()
@@ -1067,10 +1149,25 @@ impl App {
             PickerKind::Engine => {
                 self.settings.engine = Some(choice.id);
                 self.settings.model = None;
+                self.settings.effort = None;
                 self.load_models();
             }
+            // The effort of the model follows, as Codex asks it.
             PickerKind::Model => {
                 self.settings.model = Some(choice.id).filter(|id| !id.is_empty());
+                let efforts = self.efforts();
+                if self
+                    .settings
+                    .effort
+                    .as_ref()
+                    .is_some_and(|effort| !efforts.contains(effort))
+                {
+                    self.settings.effort = None;
+                }
+                self.open_efforts();
+            }
+            PickerKind::Effort => {
+                self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
             }
             PickerKind::Mode => self.settings.mode = choice.id,
             PickerKind::Session => {
@@ -1130,6 +1227,7 @@ mod tests {
                 mode: "ask".into(),
                 placement: Some("worktree".into()),
                 resume: None,
+                effort: None,
             },
         );
         app.update(Msg::Reply(
@@ -1476,6 +1574,83 @@ mod tests {
         let app = none_here(Resume::Last { all: false });
         assert!(app.dialog.is_none() && app.task.is_none());
         assert!(app.flash_text().unwrap().contains("--all"));
+    }
+
+    fn with_models(app: &mut App) {
+        app.update(Msg::Reply(
+            Call::Models,
+            Ok(json!([
+                { "id": "gpt-sol", "name": "GPT-Sol", "defaultEffort": "low",
+                  "efforts": ["low", "medium", "high", "xhigh"] },
+                { "id": "gpt-luna", "name": "GPT-Luna", "defaultEffort": "medium",
+                  "efforts": ["low", "medium"] },
+                { "id": "plain", "name": "Plain", "efforts": [] },
+            ])),
+        ));
+    }
+
+    fn pick_in_list(app: &mut App, typed: &str) {
+        type_text(app, typed);
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn choosing_a_model_then_asks_its_effort() {
+        let mut app = app();
+        with_models(&mut app);
+        assert_eq!(app.effort_name().as_deref(), Some("low"));
+        app.editor.set("/model".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pick_in_list(&mut app, "gpt-sol");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no effort list after the model");
+        };
+        assert_eq!(picker.kind, PickerKind::Effort);
+        let ids: Vec<&str> = picker
+            .choices
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect();
+        assert_eq!(ids, ["", "low", "medium", "high", "xhigh"]);
+        assert_eq!(picker.choices[0].label, "Défaut du modèle (low)");
+        assert_eq!(picker.choices[1].hint, "défaut");
+        pick_in_list(&mut app, "xhigh");
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-sol"));
+        assert_eq!(app.settings.effort.as_deref(), Some("xhigh"));
+        // A model without that effort comes back to its own default; `échap` keeps it.
+        app.editor.set("/modele".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pick_in_list(&mut app, "gpt-luna");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.settings.effort, None);
+        assert_eq!(app.effort_name().as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn effort_opens_on_the_current_one_and_a_model_without_efforts_says_so() {
+        let mut app = app();
+        with_models(&mut app);
+        app.settings.effort = Some("high".into());
+        app.editor.set("/effort".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no effort list");
+        };
+        assert_eq!(picker.chosen().map(|choice| choice.id), Some("high".into()));
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.effort, None);
+        app.settings.model = Some("plain".into());
+        app.editor.set("/effort".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(app.flash_text().unwrap().contains("effort"));
+        // Another engine: its own models, its own default effort.
+        app.settings.effort = Some("high".into());
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude", ""));
+        assert_eq!(app.settings.effort, None);
     }
 
     #[test]

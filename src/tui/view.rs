@@ -18,7 +18,8 @@ const INPUT_ROWS: usize = 8;
 /// Columns from which the session shows its sidebar.
 const WIDE: u16 = 110;
 const SIDEBAR: u16 = 40;
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// The same number of dots in every frame: frames of 3 and 4 dots read as a blink.
+const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -99,11 +100,14 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), text);
     let mut spans = vec![
         Span::styled(app.engine_name(), theme::on_surface(ACCENT)),
-        Span::styled(
-            format!("  {}  ·  ", app.model_name()),
-            theme::on_surface(MUTED),
-        ),
+        Span::styled(format!("  {}", app.model_name()), theme::on_surface(MUTED)),
     ];
+    // The effort right of the model it belongs to.
+    if let Some(effort) = app.effort_name() {
+        spans.push(Span::styled(" · ", theme::on_surface(FAINT)));
+        spans.push(Span::styled(effort, theme::on_surface(TEXT)));
+    }
+    spans.push(Span::styled("  ·  ", theme::on_surface(MUTED)));
     spans.push(match app.settings.mode == BYPASS {
         // No card and no sandbox: said where the eye goes before each message.
         true => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
@@ -384,6 +388,11 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         pair(tr!("Folder", "Dossier"), &folder, room),
         pair(tr!("Engine", "Moteur"), &app.engine_name(), room),
         pair(tr!("Model", "Modèle"), &app.model_name(), room),
+        pair(
+            "Effort",
+            &app.effort_name().unwrap_or_else(|| "…".to_owned()),
+            room,
+        ),
         match app.settings.mode == BYPASS {
             true => Line::from(vec![
                 Span::styled(pad("Mode", 9), theme::fg(MUTED)),

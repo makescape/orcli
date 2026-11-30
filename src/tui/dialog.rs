@@ -7,6 +7,8 @@ pub enum PickerKind {
     Command,
     Engine,
     Model,
+    /// The reasoning effort of the model, after it or with `/effort`.
+    Effort,
     Mode,
     /// A past session to resume (`codecli resume`).
     Session,
@@ -140,6 +142,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/model", "/modele"),
         ),
         (
+            "effort",
+            tr!("Reasoning effort", "Effort de raisonnement"),
+            "/effort",
+        ),
+        (
             "mode",
             tr!("Permission mode", "Mode de permissions"),
             "/mode",
@@ -178,6 +185,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("engine", &["engine", "moteur"]),
     ("model", &["model", "modele", "modèle"]),
+    ("effort", &["effort"]),
     ("mode", &["mode"]),
     ("resume", &["resume", "reprendre"]),
     ("apply", &["apply", "appliquer"]),
