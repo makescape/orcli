@@ -1,12 +1,13 @@
 //! The client's end of the daemon's JSON lines: one call per line, its answer by `id`,
 //! and the events (`{"event": …}`) pushed in between.
+use crate::trace::Trace;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// The longest a call may take: an engine's catalog, an installation, a sign-in.
 pub const CALL_LIMIT: Duration = Duration::from_secs(300);
@@ -25,7 +26,10 @@ pub struct Client {
     /// `None` once closed: the daemon reads the end of its stdin and exits.
     input: Mutex<Option<Box<dyn Write + Send>>>,
     next: AtomicU64,
-    pending: Mutex<HashMap<u64, Answer>>,
+    /// Each call waiting for its answer, and when it left.
+    pending: Mutex<HashMap<u64, (Answer, Instant)>>,
+    /// Where every line goes as well, under `--debug`.
+    trace: Option<Arc<Trace>>,
 }
 
 /// What a call says when the connection to the daemon is gone.
@@ -46,11 +50,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Client {
+    #[cfg(test)]
     pub fn new(input: impl Write + Send + 'static) -> Self {
+        Self::traced(input, None)
+    }
+
+    /// A client whose lines, sent and received, are also kept in `trace`.
+    pub fn traced(input: impl Write + Send + 'static, trace: Option<Arc<Trace>>) -> Self {
         Self {
             input: Mutex::new(Some(Box::new(input))),
             next: AtomicU64::new(1),
             pending: Mutex::default(),
+            trace,
         }
     }
 
@@ -58,8 +69,11 @@ impl Client {
     pub fn call(&self, method: &str, params: Value, limit: Duration) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (sender, answer) = mpsc::channel();
-        lock(&self.pending).insert(id, sender);
+        lock(&self.pending).insert(id, (sender, Instant::now()));
         let mut line = json!({ "id": id, "method": method, "params": params }).to_string();
+        if let Some(trace) = &self.trace {
+            trace.line("out", &line, None);
+        }
         line.push('\n');
         let written = match lock(&self.input).as_mut() {
             Some(input) => input
@@ -95,19 +109,28 @@ impl Client {
     pub fn read(&self, output: impl Read, mut on_event: impl FnMut(Value)) {
         for line in BufReader::new(output).lines() {
             let Ok(line) = line else { break };
-            let Ok(message) = serde_json::from_str::<Line>(&line) else {
-                continue;
-            };
+            let message = serde_json::from_str::<Line>(&line);
+            let waiting = message
+                .as_ref()
+                .ok()
+                .filter(|message| message.event.is_none())
+                .and_then(|message| message.id)
+                .and_then(|id| lock(&self.pending).remove(&id));
+            if let Some(trace) = &self.trace {
+                let took = waiting.as_ref().map(|(_, left)| left.elapsed());
+                trace.line("in", &line, took);
+            }
+            let Ok(message) = message else { continue };
             if let Some(event) = message.event {
                 on_event(event);
-            } else if let Some(sender) = message.id.and_then(|id| lock(&self.pending).remove(&id)) {
+            } else if let Some((sender, _)) = waiting {
                 let _ = sender.send(match message.error {
                     Some(error) => Err(error),
                     None => Ok(message.result.unwrap_or(Value::Null)),
                 });
             }
         }
-        for (_, sender) in lock(&self.pending).drain() {
+        for (_, (sender, _)) in lock(&self.pending).drain() {
             let _ = sender.send(Err(lost().into()));
         }
     }
@@ -155,6 +178,35 @@ mod tests {
         let (_, call) = pending_call(&client, "harness_status");
         client.read(&b""[..], |_| {});
         assert_eq!(call.join().unwrap(), Err("connexion perdue".into()));
+    }
+
+    #[test]
+    fn a_traced_client_keeps_what_it_sends_and_receives() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("debug.log");
+        let trace = Arc::new(Trace::open(&path, json!({})).unwrap());
+        let client = Arc::new(Client::traced(std::io::sink(), Some(trace)));
+        let (id, call) = pending_call(&client, "harness_engines");
+        let lines =
+            format!("{{\"event\":{{\"kind\":\"x\"}}}}\nnot json\n{{\"id\":{id},\"result\":[]}}\n");
+        client.read(lines.as_bytes(), |_| {});
+        assert_eq!(call.join().unwrap(), Ok(json!([])));
+        let written: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let said: Vec<(&str, bool)> = written[1..]
+            .iter()
+            .map(|line| (line["dir"].as_str().unwrap(), line.get("ms").is_some()))
+            .collect();
+        // The call, an event, a line that is no JSON, then the answer with its duration.
+        assert_eq!(
+            said,
+            [("out", false), ("in", false), ("in", false), ("in", true)]
+        );
+        assert_eq!(written[1]["line"]["method"], "harness_engines");
+        assert_eq!(written[3]["line"], "not json");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
 use super::app::{App, Area, InputArea, LinkArea, BYPASS, PLAN};
-use super::dialog::{self, Dialog, Picker, PickerKind, SignIn, SignInKind};
+use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
 use super::icon;
 use super::paste;
 use super::sessions;
@@ -22,6 +22,8 @@ const INPUT_ROWS: usize = 8;
 /// Columns from which the session shows its sidebar.
 const WIDE: u16 = 110;
 const SIDEBAR: u16 = 40;
+/// Columns the diagnosis takes at most: its longest rows are paths and verdicts.
+const REPORT_WIDTH: u16 = 100;
 /// Messages in line shown above the status line; the rest are counted.
 const QUEUE_SHOWN: usize = 3;
 
@@ -55,6 +57,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.dialog {
         Some(Dialog::Picker(picker)) => picker_box(frame, area, picker),
         Some(Dialog::SignIn(sign_in)) => sign_in_box(frame, area, sign_in),
+        Some(Dialog::Report(report)) => report_box(frame, area, report),
         Some(Dialog::Help) => help_box(frame, area),
         None => {}
     }
@@ -632,7 +635,19 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
             theme::fg(FAINT),
         ),
     };
-    let hints = Rect::new(area.x, top + 3 + height + 1, area.width, 3).intersection(area);
+    let hints = Rect::new(area.x, top + 3 + height + 1, area.width, 5).intersection(area);
+    // Under `--debug`, where every RPC line of this session is kept.
+    let trace_line = match crate::trace::path() {
+        Some(path) => {
+            let path = path.display();
+            let text = trf!("debug: trace in {path}", "debug : trace dans {path}");
+            Line::styled(
+                truncate(&text, usize::from(area.width.saturating_sub(4))),
+                theme::fg(YELLOW),
+            )
+        }
+        None => Line::default(),
+    };
     frame.render_widget(
         Paragraph::new(vec![
             centered(Line::styled(
@@ -644,6 +659,8 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
             )),
             Line::default(),
             centered(where_line),
+            Line::default(),
+            centered(trace_line),
         ]),
         hints,
     );
@@ -1222,6 +1239,71 @@ fn sign_in_box(frame: &mut Frame, area: Rect, sign_in: &SignIn) {
     if let Some((row, column)) = cursor {
         frame.set_cursor_position(Position::new(inner.x + column as u16, inner.y + row as u16));
     }
+}
+
+/// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
+/// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
+fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
+    let title = tr!("Diagnosis", "Diagnostic");
+    let text: Vec<String> = match &report.answers {
+        Some(answers) => {
+            let head: Vec<(String, String)> = crate::trace::path()
+                .map(|path| ("trace".to_owned(), path.display().to_string()))
+                .into_iter()
+                .collect();
+            crate::doctor::render(answers, &head)
+        }
+        None => vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
+    };
+    // The width `overlay` leaves inside its box: its borders and a column each side.
+    let room = usize::from(
+        area.width
+            .saturating_sub(4)
+            .min(REPORT_WIDTH)
+            .saturating_sub(4),
+    );
+    let usable = format!("{}{}", crate::doctor::VERDICT, tr!("usable", "utilisable"));
+    // Each line of the report with its style, then wrapped: what goes on to a next row
+    // keeps the style and stays under its value.
+    let mut rows: Vec<Line> = Vec::new();
+    for line in &text {
+        let trimmed = line.trim_start();
+        let indented = line.len() > trimmed.len();
+        let style = match trimmed.starts_with(crate::doctor::VERDICT) {
+            true if trimmed == usable => theme::on_surface(GREEN),
+            true => theme::on_surface(RED),
+            // An engine's name, the head of its block.
+            false if !indented && trimmed.ends_with(')') => {
+                theme::on_surface(TEXT).add_modifier(Modifier::BOLD)
+            }
+            false => theme::on_surface(TEXT),
+        };
+        let hang = if indented { 4 } else { 0 };
+        for (at, row) in wrap(line, room.saturating_sub(hang))
+            .into_iter()
+            .enumerate()
+        {
+            let row = match at {
+                0 => row,
+                _ => format!("{}{}", " ".repeat(hang), row.trim_start()),
+            };
+            rows.push(Line::styled(row, style));
+        }
+    }
+    // From a fifth of the way down to two rows above the footer, borders and keys aside.
+    let most = area.height.saturating_sub(area.height / 5 + 2);
+    let height = most.min(rows.len().min(usize::from(u16::MAX) - 4) as u16 + 4);
+    let inner = overlay(frame, area, REPORT_WIDTH, height, title);
+    let shown = usize::from(inner.height.saturating_sub(2));
+    let scroll = report.scroll.min(rows.len().saturating_sub(shown));
+    let mut lines: Vec<Line> = rows.into_iter().skip(scroll).take(shown).collect();
+    lines.resize(shown, Line::default());
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        tr!("↑↓ scroll · esc close", "↑↓ défiler · esc fermer"),
+        theme::on_surface(FAINT),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn help_box(frame: &mut Frame, area: Rect) {

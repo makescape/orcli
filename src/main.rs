@@ -9,8 +9,10 @@
 mod i18n;
 mod client;
 mod daemon;
+mod doctor;
 mod install;
 mod print;
+mod trace;
 mod tui;
 
 use serde_json::Value;
@@ -27,6 +29,7 @@ codecli -p <prompt>          One turn without the interface, its answer on stand
 codecli <command> [options]
 
   status                 Start the harness and show its version, sandbox and RPC protocol
+  doctor                 What the harness says of itself and of each engine, and why one cannot run
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
   help, --help, -h       This help
 
@@ -45,7 +48,8 @@ Options
   --data <folder>        Data folder (default: <codecli folder>/data)
   --lang <en|fr>         Language of the interface (default: en; also CODECLI_LANG)
   -p, --print            One turn, no interface; the prompt as argument or on stdin
-  --json                 status: the raw answer of harness_status; -p: one JSON object
+  --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
+  --debug                Keep every RPC line in <codecli folder>/debug.log (also CODECLI_DEBUG=1)
   --version              Version of codecli",
         "\
 codecli [options]            Ouvre une session interactive dans le dossier courant
@@ -54,6 +58,7 @@ codecli -p <consigne>        Un tour sans l’interface, sa réponse sur la sort
 codecli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
+  doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
   help, --help, -h       Cette aide
 
@@ -72,7 +77,8 @@ Options
   --data <dossier>       Dossier de données (défaut : <dossier de codecli>/data)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi CODECLI_LANG)
   -p, --print            Un tour, sans interface ; la consigne en argument ou sur stdin
-  --json                 status : réponse brute de harness_status ; -p : un objet JSON
+  --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
+  --debug                Garde chaque ligne RPC dans <dossier de codecli>/debug.log (aussi CODECLI_DEBUG=1)
   --version              Version de codecli"
     )
 }
@@ -92,6 +98,7 @@ struct Options {
     all: bool,
     json: bool,
     print: bool,
+    debug: bool,
     positional: Vec<String>,
 }
 
@@ -156,6 +163,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--last" => options.last = true,
             "--all" => options.all = true,
             "--json" => options.json = true,
+            "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
             flag if flag.starts_with("--") => {
                 return Err(trf!("unknown option: {flag}", "option inconnue : {flag}"))
@@ -248,6 +256,78 @@ fn status(options: &Options) -> Result<(), String> {
             None => unknown,
         },
     );
+    Ok(())
+}
+
+/// Whether this run keeps a trace: `--debug`, or `CODECLI_DEBUG` set to anything but `0`.
+fn debug_asked(options: &Options, env: Option<&str>) -> bool {
+    options.debug || env.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Turns the trace on. A trace that cannot be opened is said and the command goes on
+/// without it: a diagnosis must not fail for want of its own log.
+fn start_trace(options: &Options) {
+    // The words of a prompt stay out of the header; the trace holds its call anyway.
+    let positional = match options.print {
+        true => Vec::new(),
+        false => options.positional.clone(),
+    };
+    let header = serde_json::json!({
+        "codecli": env!("CARGO_PKG_VERSION"),
+        "command": positional,
+        "print": options.print,
+        "engine": options.engine,
+        "model": options.model,
+        "mode": options.mode,
+        "yolo": options.yolo,
+    });
+    let started = install::home().and_then(|home| trace::start(&home.join("debug.log"), header));
+    if let Err(error) = started {
+        eprintln!("{}", trf!("no trace: {error}", "pas de trace : {error}"));
+    }
+}
+
+/// `codecli doctor`: the diagnosis on a daemon of its own. While a session holds the data
+/// folder that daemon stops at once: its log says why, and `/doctor` there gives the report.
+fn doctor(options: &Options) -> Result<(), String> {
+    let harness = harness(options)?;
+    let data = data_dir(options)?;
+    let daemon = daemon::Daemon::start(&harness.program, &data, |_| {})?;
+    let report = doctor::collect(&|method, params| daemon.call(method, params));
+    if let Some(error) = report["version"]["error"]
+        .as_str()
+        .filter(|error| client::is_lost(error))
+    {
+        let last = daemon::log_tail(&data, 1).pop().unwrap_or_default();
+        return Err(trf!(
+            "{error}\nthe daemon stopped as it started; its log ends with:\n  {last}\nIf a \
+             codecli session is open on this data folder, type /doctor in it: one harness \
+             per data folder.",
+            "{error}\nle daemon s’est arrêté en démarrant ; son journal finit par :\n  {last}\nSi \
+             une session codecli est ouverte sur ce dossier de données, tape /diagnostic \
+             dedans : un seul harness par dossier de données."
+        ));
+    }
+    if options.json {
+        println!("{report}");
+        return Ok(());
+    }
+    let mut head = vec![
+        (
+            tr!("program", "programme").to_owned(),
+            harness.program.display().to_string(),
+        ),
+        (
+            tr!("data", "données").to_owned(),
+            data.display().to_string(),
+        ),
+    ];
+    if let Some(path) = trace::path() {
+        head.push(("trace".to_owned(), path.display().to_string()));
+    }
+    for line in doctor::render(&report, &head) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -348,6 +428,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if debug_asked(&options, std::env::var("CODECLI_DEBUG").ok().as_deref()) {
+        start_trace(&options);
+    }
     if options.print {
         return match print_turn(&options) {
             Ok(true) => ExitCode::SUCCESS,
@@ -370,6 +453,7 @@ fn main() -> ExitCode {
         ),
         ["resume", id] => interactive(&options, Some(tui::Resume::Id((*id).to_owned()))),
         ["status"] => status(&options),
+        ["doctor"] => doctor(&options),
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
         ["help"] => {
@@ -446,6 +530,18 @@ mod tests {
         assert!(parse(["--data".to_owned()]).is_err());
         assert!(parse(["--mode", "yolo"].map(String::from)).is_err());
         assert!(parse(["--placement", "cloud"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn debug_is_asked_by_its_option_or_its_variable() {
+        let options = parse(["doctor", "--debug"].map(String::from)).unwrap();
+        assert!(options.debug);
+        assert_eq!(options.positional, ["doctor"]);
+        assert!(debug_asked(&options, None));
+        let plain = Options::default();
+        assert!(!debug_asked(&plain, None));
+        assert!(!debug_asked(&plain, Some("")) && !debug_asked(&plain, Some("0")));
+        assert!(debug_asked(&plain, Some("1")));
     }
 
     #[test]

@@ -52,7 +52,7 @@ impl Daemon {
             .map_err(|e| failed(program, e))?;
         let input = child.stdin.take().expect("stdin is piped");
         let output = child.stdout.take().expect("stdout is piped");
-        let client = Arc::new(Client::new(input));
+        let client = Arc::new(Client::traced(input, crate::trace::active()));
         let reader = Arc::clone(&client);
         std::thread::spawn(move || {
             reader.read(output, |event| on_incoming(Incoming::Event(event)));
@@ -74,6 +74,20 @@ impl Daemon {
                 false => error,
             })
     }
+}
+
+/// The last lines of the daemon's log in `data`: where it says why it stopped.
+pub fn log_tail(data: &Path, lines: usize) -> Vec<String> {
+    let text = std::fs::read(data.join("codeharnessd.log")).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    kept[kept.len().saturating_sub(lines)..]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect()
 }
 
 impl Drop for Daemon {

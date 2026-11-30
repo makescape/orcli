@@ -1,5 +1,6 @@
 //! What opens over the session: a list to pick from (commands, engines, models, modes,
-//! languages, skills and agents), a sign-in to a provider and the help. A permission card is not one of them: it takes the place of the input.
+//! languages, skills and agents), a sign-in to a provider, the diagnosis and the help. A
+//! permission card is not one of them: it takes the place of the input.
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,7 +133,18 @@ impl Picker {
 pub enum Dialog {
     Picker(Picker),
     SignIn(SignIn),
+    Report(Report),
     Help,
+}
+
+/// The diagnosis of `/doctor`: what the harness answered, read once, and how far down
+/// its text is scrolled.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Report {
+    /// The raw answers (`doctor::collect`); `None` while the harness is asked.
+    pub answers: Option<Value>,
+    /// Lines scrolled off the top; the view stops it at the end of the text.
+    pub scroll: usize,
 }
 
 /// How a provider signs in from the app.
@@ -252,6 +264,14 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("lang", "Language / Langue", tr!("/lang", "/langue")),
         (
+            "doctor",
+            tr!(
+                "Diagnose the engines and the harness",
+                "Diagnostiquer les moteurs et le harness"
+            ),
+            tr!("/doctor", "/diagnostic"),
+        ),
+        (
             "help",
             tr!("Help and shortcuts", "Aide et raccourcis"),
             tr!("/help", "/aide"),
@@ -278,6 +298,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
     ("lang", &["lang", "langue", "language"]),
+    ("doctor", &["doctor", "diagnostic", "debug"]),
     ("help", &["help", "aide"]),
     ("quit", &["quit", "quitter"]),
 ];
@@ -503,6 +524,8 @@ mod tests {
                     ("/mode", "mode"),
                     ("/details", "details"),
                     ("/lang", "lang"),
+                    ("/doctor", "doctor"),
+                    ("/diagnostic", "doctor"),
                     ("/langue", "lang"),
                     ("/plan", "plan"),
                     ("/skills", "skills"),
@@ -525,7 +548,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "login", "lang", "help", "quit"
+                "details", "login", "lang", "doctor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

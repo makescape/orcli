@@ -3,7 +3,7 @@
 //! message, so the screen never waits for the harness.
 use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
-use super::dialog::{self, Choice, Dialog, Picker, PickerKind, SignIn, SignInKind};
+use super::dialog::{self, Choice, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
 use super::editor::Editor;
 use super::paste;
 use super::sessions::{self, Past, Resume};
@@ -53,6 +53,8 @@ pub enum Call {
     Engines,
     /// Whether the account of the engine at this index of `engines` is signed in.
     Account(usize),
+    /// The diagnosis of `/doctor`: every answer it reads, as one object.
+    Doctor,
     /// The provider instances (`harness_provider_instances`): the API keys kept.
     Instances,
     /// A sign-in in the browser (`harness_login`): answers once it is over.
@@ -751,6 +753,37 @@ impl App {
         self.call(Call::Instances, "harness_provider_instances", Value::Null);
     }
 
+    /// Opens the diagnosis and asks the session's own daemon for it: another codecli
+    /// could not, one harness holding the data folder.
+    fn open_doctor(&mut self) {
+        self.dialog = Some(Dialog::Report(Report::default()));
+        let Some(daemon) = self.daemon.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let report = crate::doctor::collect(&|method, params| daemon.call(method, params));
+            let _ = tx.send(Msg::Reply(Call::Doctor, Ok(report)));
+        });
+    }
+
+    /// The keys of the diagnosis: the arrows and the page keys scroll it, Esc, Enter or
+    /// `q` close it.
+    fn report_key(&mut self, key: KeyEvent) {
+        let Some(Dialog::Report(report)) = &mut self.dialog else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.dialog = None,
+            KeyCode::Up => report.scroll = report.scroll.saturating_sub(1),
+            KeyCode::Down => report.scroll += 1,
+            KeyCode::PageUp => report.scroll = report.scroll.saturating_sub(10),
+            KeyCode::PageDown => report.scroll += 10,
+            KeyCode::Home => report.scroll = 0,
+            _ => {}
+        }
+    }
+
     /// The providers to sign in to: every engine, with its state.
     fn open_login(&mut self) {
         let choices = self
@@ -1425,6 +1458,12 @@ impl App {
                     self.signed_in.insert(id.to_owned(), connected);
                 }
             }
+            // Closed meanwhile: the answers are for nobody.
+            (Call::Doctor, Ok(answers)) => {
+                if let Some(Dialog::Report(report)) = &mut self.dialog {
+                    report.answers = Some(answers);
+                }
+            }
             (Call::Instances, Ok(instances)) => {
                 let before = self.instance();
                 self.instances = instances.as_array().cloned().unwrap_or_default();
@@ -1603,6 +1642,10 @@ impl App {
                 let up = mouse.kind == MouseEventKind::ScrollUp;
                 match &mut self.dialog {
                     Some(Dialog::Picker(picker)) => picker.step_within(!up),
+                    Some(Dialog::Report(report)) if up => {
+                        report.scroll = report.scroll.saturating_sub(WHEEL_ROWS)
+                    }
+                    Some(Dialog::Report(report)) => report.scroll += WHEEL_ROWS,
                     Some(_) => {}
                     None if up => self.scroll += WHEEL_ROWS,
                     None => self.scroll = self.scroll.saturating_sub(WHEEL_ROWS),
@@ -2357,6 +2400,7 @@ impl App {
             "skills" => self.open_skills(false),
             "lang" => self.open_languages(),
             "login" => self.open_login(),
+            "doctor" => self.open_doctor(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -2377,6 +2421,9 @@ impl App {
         }
         if matches!(self.dialog, Some(Dialog::SignIn(_))) {
             return self.sign_in_key(key);
+        }
+        if matches!(self.dialog, Some(Dialog::Report(_))) {
+            return self.report_key(key);
         }
         // In the list of skills and agents, Tab takes the one selected, as Enter does.
         let is_skill_list = matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Skill);
@@ -2614,6 +2661,40 @@ mod tests {
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
         assert_eq!(app.settings.engine.as_deref(), Some("claude"));
         assert!(app.flash_text().unwrap().contains("non connecté"));
+    }
+
+    #[test]
+    fn doctor_opens_the_diagnosis_in_both_languages_and_esc_closes_it() {
+        for name in ["/doctor", "/diagnostic"] {
+            let mut app = app();
+            app.editor.set(name.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let Some(Dialog::Report(report)) = &app.dialog else {
+                panic!("no diagnosis for {name}");
+            };
+            // Asked, not answered yet.
+            assert_eq!(report, &Report::default());
+            app.update(Msg::Reply(
+                Call::Doctor,
+                Ok(json!({ "version": { "ok": "0.2.4" } })),
+            ));
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+            let Some(Dialog::Report(report)) = &app.dialog else {
+                panic!("the diagnosis closed on a scroll key");
+            };
+            assert_eq!(report.scroll, 10);
+            assert_eq!(report.answers.as_ref().unwrap()["version"]["ok"], "0.2.4");
+            // A letter is not typed behind it, and Esc closes it.
+            press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+            assert!(app.dialog.is_some() && app.editor.text().is_empty());
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(app.dialog.is_none());
+            // Answers that come after it closed open nothing.
+            app.update(Msg::Reply(Call::Doctor, Ok(json!({}))));
+            assert!(app.dialog.is_none());
+        }
     }
 
     fn sign_in(app: &App) -> &SignIn {

@@ -276,6 +276,87 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn the_diagnosis_shows_each_engine_with_its_verdict_and_scrolls() {
+        let mut app = App::new(None, channel().0, settings());
+        app.update(engines());
+        app.editor.set("/diagnostic".into());
+        press(&mut app, KeyCode::Enter);
+        let asking = screen(&mut app, 100, 30);
+        assert!(has(&asking, "Diagnostic"), "{asking:#?}");
+        assert!(has(&asking, "interrogation du harness…"), "{asking:#?}");
+        let answers = json!({
+            "version": { "ok": "0.2.4" },
+            "status": { "ok": { "sandbox": "appcontainer", "rpcProtocol": 1 } },
+            "engines": { "ok": [
+                { "id": "codex", "name": "Codex", "accounts": true, "provider": "chatgpt" },
+                { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
+            ] },
+            "instances": { "ok": [] },
+            "accounts": {
+                "codex": { "own": { "ok": { "connected": true, "plan": "pro" } }, "cli": {} },
+                "claude": { "own": { "ok": { "connected": false } },
+                    "cli": { "claude-cli": { "ok": { "connected": true, "plan": "max" } } } },
+            },
+            "models": { "codex": { "ok": [{ "id": "a" }] }, "claude": { "ok": [] } },
+        });
+        app.update(Msg::Reply(app::Call::Doctor, Ok(answers)));
+        let buffer = {
+            let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+            terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let report = screen(&mut app, 100, 40);
+        assert!(has(&report, "harness        0.2.4"), "{report:#?}");
+        assert!(has(&report, "Codex (codex)"), "{report:#?}");
+        assert!(
+            has(&report, "  compte         connecté · pro"),
+            "{report:#?}"
+        );
+        assert!(has(&report, "  → utilisable"), "{report:#?}");
+        assert!(
+            has(&report, "  compte du CLI  claude-cli: connecté · max"),
+            "{report:#?}"
+        );
+        assert!(
+            has(&report, "→ inutilisable : aucun compte propre à codecli"),
+            "{report:#?}"
+        );
+        assert!(has(&report, "↑↓ défiler · esc fermer"), "{report:#?}");
+        // The verdict that runs on to a second row keeps its red; the usable one is green.
+        let colour = |text: &str| {
+            let (y, row) = report
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.contains(text))
+                .unwrap();
+            let x = row
+                .chars()
+                .take_while(|ch| !ch.is_alphanumeric() && *ch != '→')
+                .count();
+            buffer[(x as u16, y as u16)].fg
+        };
+        assert_eq!(colour("→ utilisable"), theme::GREEN);
+        assert_eq!(colour("→ inutilisable"), theme::RED);
+        let next = report
+            .iter()
+            .position(|row| row.contains("→ inutilisable"))
+            .map(|at| report[at + 1].clone())
+            .unwrap();
+        let words = next.trim_matches(|ch: char| !ch.is_alphanumeric());
+        assert!(words.len() > 20, "the verdict did not wrap: {next}");
+        assert_eq!(colour(words), theme::RED);
+        // Too low for all of it: the wheel of the keyboard brings the end.
+        let low = screen(&mut app, 100, 20);
+        assert!(!has(&low, "→ inutilisable"), "{low:#?}");
+        for _ in 0..30 {
+            press(&mut app, KeyCode::Down);
+        }
+        let end = screen(&mut app, 100, 20);
+        assert!(has(&end, "→ inutilisable"), "{end:#?}");
+        assert!(!has(&end, "harness        0.2.4"), "{end:#?}");
+    }
+
     fn press(app: &mut App, code: KeyCode) {
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             code,

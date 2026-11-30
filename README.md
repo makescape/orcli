@@ -26,6 +26,7 @@ codecli                      Opens an interactive session in the current folder
 codecli resume [id]          Resumes a past session: a list of this folder's, the last one
                              (--last), all folders' (--all), or the one of this id
 codecli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
+codecli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 codecli call <method> [JSON] One raw RPC call, its answer on stdout
 ```
 
@@ -57,6 +58,22 @@ package; `--data <dir>` uses another data folder.
 The interface speaks English by default; `--lang fr` (or `CODECLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Slash commands answer to their names in both languages (`/new` and
 `/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
+
+### When an engine cannot be used
+
+`codecli doctor` reads, in one go, the harness (version, sandbox, RPC protocol) and each engine it
+announces: whether it is enabled, its account, the sign-in of its own CLI when the harness sees one,
+its program, its provider instances and its models. Each engine ends with a verdict: usable, or the
+first check that fails and what to do. What the harness says is shown as received; `--json` gives
+every raw answer. One harness holds a data folder: while a session is open, `codecli doctor` cannot
+start its own and says so, and `/doctor` (`/diagnostic`) gives the same report from inside the session.
+
+`--debug` (or `CODECLI_DEBUG=1`), on any command, appends every line exchanged with the daemon to
+`<codecli folder>/debug.log`, one JSON object per line: its time (`t`, milliseconds), its direction
+(`dir`: `out` or `in`), the line itself (`line`) and, for an answer, how long its call took (`ms`).
+API keys, sign-in codes and tokens are replaced by `***`; prompts, answers, file contents and account
+emails are not, so read the file before sharing it. Past 5 MB it starts again and the previous one is
+kept as `debug.log.1`.
 
 The interface follows [DESIGN.md](DESIGN.md); the bot of the opening screen is `assets/bot-pixel.svg`.
 

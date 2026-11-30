@@ -1,0 +1,253 @@
+//! The trace of `--debug`: every line exchanged with the daemon, appended to
+//! `<codecli folder>/debug.log` as one JSON line with its time, its direction and, for an
+//! answer, how long its call took. Secrets are masked before anything is written.
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Past this size the trace starts again, the previous one kept as `debug.log.1`.
+const ROTATE_AT: u64 = 5 * 1024 * 1024;
+
+/// What stands for a secret in the trace.
+const MASKED: &str = "***";
+
+/// The calls whose parameters carry a secret under a name a later harness may change:
+/// every text of theirs is masked, the names below aside.
+const SECRET_METHODS: [&str; 2] = ["harness_provider_instance_add", "harness_login_code"];
+
+/// What the calls above say that is no secret, and tells them apart in a trace.
+const PLAIN_PARAMS: [&str; 5] = ["provider", "driver", "endpoint", "auth", "label"];
+
+pub struct Trace {
+    path: PathBuf,
+    /// `None` once a write failed: the trace is off, and said so once.
+    file: Mutex<Option<File>>,
+}
+
+static ACTIVE: OnceLock<Arc<Trace>> = OnceLock::new();
+
+/// Turns the trace on for this run of codecli, on `path`.
+pub fn start(path: &Path, header: Value) -> Result<(), String> {
+    let trace = Trace::open(path, header)?;
+    let _ = ACTIVE.set(Arc::new(trace));
+    Ok(())
+}
+
+/// The trace of this run, when `--debug` asked for one.
+pub fn active() -> Option<Arc<Trace>> {
+    ACTIVE.get().cloned()
+}
+
+/// Where the trace of this run goes.
+pub fn path() -> Option<PathBuf> {
+    ACTIVE.get().map(|trace| trace.path.clone())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Whether a text under this name is a secret, whatever the call.
+fn secret_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["apikey", "token", "secret", "password", "authorization"]
+        .iter()
+        .any(|part| name.contains(part))
+        || name == "key"
+        || name == "code"
+}
+
+/// Replaces every secret text of `value`, at any depth. Only texts are: a count of tokens
+/// stays a number. `all` masks every text but the plain names of a secret call.
+fn mask_in(value: &mut Value, all: bool) {
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields.iter_mut() {
+                let secret = secret_name(name) || (all && !PLAIN_PARAMS.contains(&name.as_str()));
+                match field {
+                    Value::String(text) if secret => *text = MASKED.to_owned(),
+                    other => mask_in(other, all),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| mask_in(item, all)),
+        _ => {}
+    }
+}
+
+/// One RPC line without its secrets: a call (`method`, `params`), an answer or an event.
+pub fn mask(line: &mut Value) {
+    let secret_call = line["method"]
+        .as_str()
+        .is_some_and(|method| SECRET_METHODS.contains(&method));
+    if secret_call {
+        if let Some(params) = line.get_mut("params") {
+            match params {
+                Value::String(text) => *text = MASKED.to_owned(),
+                other => mask_in(other, true),
+            }
+        }
+    }
+    mask_in(line, false);
+}
+
+impl Trace {
+    /// Opens the trace of a run: appended to what is there, after a first line that says
+    /// which codecli ran and how.
+    pub fn open(path: &Path, header: Value) -> Result<Self, String> {
+        let failed = |e: std::io::Error| {
+            let path = path.display();
+            trf!("{path}: {e}", "{path} : {e}")
+        };
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(failed)?;
+        }
+        if std::fs::metadata(path).is_ok_and(|file| file.len() > ROTATE_AT) {
+            let mut kept = path.as_os_str().to_owned();
+            kept.push(".1");
+            let _ = std::fs::rename(path, kept);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(failed)?;
+        let trace = Self {
+            path: path.to_owned(),
+            file: Mutex::new(Some(file)),
+        };
+        trace.write(json!({ "t": now_ms(), "start": header }));
+        Ok(trace)
+    }
+
+    /// One line sent to (`out`) or received from (`in`) the daemon, as it was on the wire
+    /// but for its secrets; a line that is not JSON is kept as text.
+    pub fn line(&self, direction: &str, raw: &str, took: Option<Duration>) {
+        let line = match serde_json::from_str::<Value>(raw) {
+            Ok(mut line) => {
+                mask(&mut line);
+                line
+            }
+            Err(_) => Value::String(raw.to_owned()),
+        };
+        let mut entry = json!({ "t": now_ms(), "dir": direction, "line": line });
+        if let Some(took) = took {
+            entry["ms"] = json!(took.as_millis() as u64);
+        }
+        self.write(entry);
+    }
+
+    fn write(&self, entry: Value) {
+        let mut file = self
+            .file
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(open) = file.as_mut() else { return };
+        if let Err(error) = writeln!(open, "{entry}") {
+            // Never a failed call for a trace: it stops, and says so once.
+            let path = self.path.display();
+            eprintln!(
+                "{}",
+                trf!(
+                    "trace stopped: {path}: {error}",
+                    "trace arrêtée : {path} : {error}"
+                )
+            );
+            *file = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn each_line_is_kept_with_its_direction_and_an_answer_with_its_duration() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("deep").join("debug.log");
+        let trace = Trace::open(&path, json!({ "codecli": "0.1.0" })).unwrap();
+        trace.line(
+            "out",
+            r#"{"id":1,"method":"harness_engines","params":null}"#,
+            None,
+        );
+        trace.line(
+            "in",
+            r#"{"id":1,"result":[]}"#,
+            Some(Duration::from_millis(42)),
+        );
+        trace.line("in", "not json", None);
+        let written = lines(&path);
+        assert_eq!(written[0]["start"]["codecli"], "0.1.0");
+        assert_eq!(written[1]["dir"], "out");
+        assert_eq!(written[1]["line"]["method"], "harness_engines");
+        assert!(written[1].get("ms").is_none());
+        assert_eq!(written[2]["ms"], 42);
+        assert_eq!(written[2]["line"]["result"], json!([]));
+        assert_eq!(written[3]["line"], "not json");
+        assert!(written.iter().all(|line| line["t"].as_u64().unwrap() > 0));
+        // A second run adds to the first.
+        Trace::open(&path, json!({})).unwrap();
+        assert_eq!(lines(&path).len(), 5);
+    }
+
+    #[test]
+    fn an_api_key_and_a_sign_in_code_never_reach_the_trace() {
+        let mut key = json!({ "id": 3, "method": "harness_provider_instance_add", "params": {
+            "driver": "openrouter", "label": "OpenRouter", "auth": "api-key",
+            "endpoint": "openrouter", "apiKey": "sk-or-v1-secret", "later": "also secret",
+        } });
+        mask(&mut key);
+        assert_eq!(
+            key["params"],
+            json!({ "driver": "openrouter", "label": "OpenRouter", "auth": "api-key",
+                "endpoint": "openrouter", "apiKey": "***", "later": "***" })
+        );
+        let mut code = json!({ "id": 4, "method": "harness_login_code",
+            "params": { "provider": "claude", "code": "abc#def" } });
+        mask(&mut code);
+        assert_eq!(
+            code["params"],
+            json!({ "provider": "claude", "code": "***" })
+        );
+        // Whatever the call, at any depth; a number of tokens is no secret.
+        let mut answer = json!({ "id": 5, "result": { "contextTokens": 1200, "email": "a@b.c",
+            "accounts": [{ "accessToken": "eyJ", "plan": "max" }] } });
+        mask(&mut answer);
+        assert_eq!(
+            answer["result"],
+            json!({ "contextTokens": 1200, "email": "a@b.c",
+                "accounts": [{ "accessToken": "***", "plan": "max" }] })
+        );
+        let text = format!("{key}{code}{answer}");
+        assert!(!text.contains("sk-or") && !text.contains("abc#def") && !text.contains("eyJ"));
+    }
+
+    #[test]
+    fn a_trace_too_big_starts_again_beside_the_previous_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("debug.log");
+        let big = File::create(&path).unwrap();
+        big.set_len(ROTATE_AT + 1).unwrap();
+        drop(big);
+        Trace::open(&path, json!({})).unwrap();
+        assert_eq!(lines(&path).len(), 1);
+        let kept = std::fs::metadata(folder.path().join("debug.log.1")).unwrap();
+        assert_eq!(kept.len(), ROTATE_AT + 1);
+    }
+}

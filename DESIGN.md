@@ -94,6 +94,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in
   `FAINT` closes it. Engines that sign in through their own terminal (OpenCode) open nothing here:
   the footer says where to go.
+- **Diagnosis** (`/doctor`, `/diagnostic`): a box as wide as 100 columns, from a fifth of the way down
+  to two rows above the footer at most, titled `Diagnosis`. `asking the harness…` until its answers
+  are in, then the report of `codecli doctor` in `TEXT`: the installation, then one block per engine,
+  its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
+  usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
+  the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
+- **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
+  folder line, cut at the width of the terminal. Nothing else changes on screen.
 
 ## Components
 
@@ -121,7 +129,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   revealed whole. The committed message, or the end of the turn, shows it whole at once. Each item's
   lines are kept until it changes, so a frame wraps only the text that moved.
 - **Palette** (`ctrl+p` or `/`): the session (new, resume), what the next turn runs with (engine,
-  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, language, help,
+  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, language, diagnosis, help,
   quit). Each row's hint is its slash name in the language of the interface, or its key (`shift+tab`,
   `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
 - **Skills and agents** (`$` at the start of the message or after a space): a dialog of the folder's
