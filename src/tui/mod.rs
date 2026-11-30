@@ -254,6 +254,7 @@ mod tests {
             resume: None,
             effort: None,
             history: None,
+            last: None,
         }
     }
 

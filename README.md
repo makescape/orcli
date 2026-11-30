@@ -14,6 +14,8 @@ updated separately.
       harness.json           version, rpcProtocol, launch program, SHA-256 of each file
       bin/codeharnessd
   data/                      journal, tasks, accounts: codecli's own, never shared
+  history.jsonl              the messages sent, for the arrows of the composer
+  last.json                  the engine last used: the next session opens on it
 ```
 
 `<home>` is `%LOCALAPPDATA%\codecli` on Windows, `~/Library/Application Support/codecli` on macOS,
@@ -51,7 +53,10 @@ back; elsewhere it works in the folder itself. codecli refuses to open outside a
 
 As soon as the engine and the folder are known, codecli asks the harness to prepare the session
 (`harness_prepare`): the task, its worktree, its sandbox and the engine's own program are then ready
-when the first message is sent, as Claude Code's CLI is by the time one has typed. Another engine
+when the first message is sent, as Claude Code's CLI is by the time one has typed. A session opens
+on the engine last used (`last.json`; `--engine` wins), so that this starts with codecli and not when
+the engine is picked again: an engine's own start takes seconds (about seven for Claude Code under
+the sandbox on Windows), and a message sent before it is over waits for the rest. Another engine
 prepares another task; one never used is removed (on `/new`, on leaving, or by the harness itself
 after 15 minutes). A harness without `harness_prepare`, or an engine it does not prepare (OpenCode),
 starts with the first message as before.

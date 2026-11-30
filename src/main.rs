@@ -34,7 +34,7 @@ codecli <command> [options]
   help, --help, -h       This help
 
 Session
-  --engine <id>          Engine (default: the first one the harness announces)
+  --engine <id>          Engine (default: the one last used, else the first announced)
   --model <id>           Model (default: the engine's own)
   --effort <level>       Reasoning effort: low, medium, high, xhigh, max (default: the model's)
   --mode <mode>          Permissions: ask (default), auto, plan or full
@@ -63,7 +63,7 @@ codecli <commande> [options]
   help, --help, -h       Cette aide
 
 Session
-  --engine <id>          Moteur (défaut : le premier que le harness annonce)
+  --engine <id>          Moteur (défaut : le dernier utilisé, sinon le premier annoncé)
   --model <id>           Modèle (défaut : celui du moteur)
   --effort <niveau>      Effort de raisonnement : low, medium, high, xhigh, max (défaut : celui du modèle)
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
@@ -363,6 +363,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
             resume,
             // Kept in codecli's own folder, as Codex keeps `~/.codex/history.jsonl`.
             history: install::home().ok().map(|home| home.join("history.jsonl")),
+            last: install::home().ok().map(|home| home.join("last.json")),
         },
     )
 }

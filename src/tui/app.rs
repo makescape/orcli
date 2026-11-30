@@ -36,6 +36,9 @@ pub struct Settings {
     pub resume: Option<Resume>,
     /// Where the messages sent are kept across sessions; `None`: this session only.
     pub history: Option<PathBuf>,
+    /// Where the engine last used is kept: the next codecli opens on it, and prepares its
+    /// session at once. `None`: every session opens on the first engine announced.
+    pub last: Option<PathBuf>,
 }
 
 /// The permission mode without cards nor sandbox (`--yolo`).
@@ -1461,6 +1464,21 @@ impl App {
         });
     }
 
+    /// The engine the last session ran on or chose, if codecli kept it.
+    fn last_engine(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.settings.last.as_ref()?).ok()?;
+        let kept: Value = serde_json::from_str(&text).ok()?;
+        kept["engine"].as_str().map(str::to_owned)
+    }
+
+    /// Keeps `engine` as the one the next codecli opens on. A file that cannot be
+    /// written only costs that: the next session opens on the first engine announced.
+    fn remember_engine(&self, engine: &str) {
+        if let Some(path) = &self.settings.last {
+            let _ = std::fs::write(path, format!("{}\n", json!({ "engine": engine })));
+        }
+    }
+
     /// codecli leaves: the task prepared and never used is removed before the daemon
     /// goes, rather than at the next harness that opens the data folder.
     pub fn leave(&mut self) {
@@ -1633,10 +1651,17 @@ impl App {
                 self.load_accounts();
                 if self.settings.engine.is_none() {
                     let usable = |engine: &&Value| engine["enabled"] != false;
+                    // The engine of last time, when it is still there: its session is
+                    // prepared from the start, not from the moment it is picked again.
+                    let last = self.last_engine();
+                    let again = |engine: &&Value| {
+                        usable(engine) && last.is_some() && engine["id"].as_str() == last.as_deref()
+                    };
                     self.settings.engine = self
                         .engines
                         .iter()
-                        .find(usable)
+                        .find(again)
+                        .or_else(|| self.engines.iter().find(usable))
                         .and_then(|engine| engine["id"].as_str())
                         .map(str::to_owned);
                 }
@@ -2469,6 +2494,7 @@ impl App {
                 if let Some(instance) = self.instance() {
                     params["instance"] = json!(instance);
                 }
+                self.remember_engine(&engine);
                 self.title = text.lines().next().map(str::to_owned);
                 self.task = Some(task);
                 self.call(Call::Start, "harness_start", params);
@@ -2714,6 +2740,7 @@ impl App {
                         choice.label
                     ));
                 }
+                self.remember_engine(&choice.id);
                 self.settings.engine = Some(choice.id);
                 self.settings.model = None;
                 self.settings.effort = None;
@@ -2817,6 +2844,7 @@ mod tests {
                 resume: None,
                 effort: None,
                 history: None,
+                last: None,
             },
         );
         app.update(Msg::Reply(
@@ -2986,6 +3014,52 @@ mod tests {
         assert_ne!(third.task, second.task);
         app.update(Msg::Reply(Call::Folder, Err("trop gros".into())));
         assert_eq!(app.prepared, None);
+    }
+
+    #[test]
+    fn the_next_session_opens_on_the_engine_last_used() {
+        let folder = tempfile::tempdir().unwrap();
+        let last = folder.path().join("last.json");
+        let open = || {
+            let mut app = app();
+            app.settings.last = Some(last.clone());
+            app.settings.engine = None;
+            app
+        };
+        let announced = || {
+            Msg::Reply(
+                Call::Engines,
+                Ok(json!([
+                    { "id": "opencode", "name": "OpenCode", "enabled": false },
+                    { "id": "codex", "name": "Codex" },
+                    { "id": "claude", "name": "Claude Code" },
+                ])),
+            )
+        };
+        // Nothing kept yet: the first engine that is not off.
+        let mut app = open();
+        app.update(announced());
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        // The next one opens on Claude; an engine named on the command line wins.
+        let mut app = open();
+        app.update(announced());
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        let mut app = open();
+        app.settings.engine = Some("codex".into());
+        app.update(announced());
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        // One kept that is off, gone, or unreadable: the first usable again.
+        for kept in [
+            r#"{"engine":"opencode"}"#,
+            r#"{"engine":"grok"}"#,
+            "pas du json",
+        ] {
+            std::fs::write(&last, kept).unwrap();
+            let mut app = open();
+            app.update(announced());
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"), "{kept}");
+        }
     }
 
     #[test]
@@ -4137,6 +4211,7 @@ mod tests {
                 resume: None,
                 effort: None,
                 history: None,
+                last: None,
             },
         );
         back_tab(&mut planned);
