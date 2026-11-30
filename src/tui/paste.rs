@@ -186,15 +186,33 @@ fn words(text: &str) -> Vec<(bool, String)> {
     parts
 }
 
+/// Whether `text` may name an image file: the cheap test before the disk is asked.
+pub fn may_name_image(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    IMAGES
+        .iter()
+        .any(|(extension, _)| text.contains(&format!(".{extension}")))
+}
+
 /// The paste as it goes into the message: each word naming an image file becomes
 /// `[Image #N]`, numbered after `first`, and each other file reference its plain path.
 /// Returns the text and the images in their order.
 pub fn resolve(text: &str, first: usize) -> (String, Vec<PathBuf>) {
+    resolve_words(text, first, false)
+}
+
+/// The images that `text` names, made `[Image #N]`; every other word is left as it is.
+/// For what was typed, or pasted in pieces the terminal did not mark as a paste.
+pub fn resolve_images(text: &str, first: usize) -> (String, Vec<PathBuf>) {
+    resolve_words(text, first, true)
+}
+
+fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<PathBuf>) {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut images = Vec::new();
     let mut out = String::with_capacity(text.len());
     for (space, word) in words(&text) {
-        if space {
+        if space || (images_only && !may_name_image(&word)) {
             out.push_str(&word);
             continue;
         }
@@ -209,8 +227,8 @@ pub fn resolve(text: &str, first: usize) -> (String, Vec<PathBuf>) {
                 images.push(path);
                 out.push_str(&format!("[Image #{}]", first + images.len()));
             }
-            Some(path) => out.push_str(&path.display().to_string()),
-            None => out.push_str(&word),
+            Some(path) if !images_only => out.push_str(&path.display().to_string()),
+            _ => out.push_str(&word),
         }
     }
     (out, images)

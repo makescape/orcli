@@ -59,8 +59,8 @@ pub struct Change {
     pub del: u64,
 }
 
-/// Ticks a footer message stays on screen (a tick is about 120 ms).
-const FLASH_TICKS: usize = 40;
+/// Ticks a footer message stays on screen (a tick is about 250 ms).
+const FLASH_TICKS: usize = 20;
 
 pub struct App {
     daemon: Option<Arc<Daemon>>,
@@ -184,6 +184,12 @@ impl App {
         self.flash.as_ref().map(|(text, _)| text.as_str())
     }
 
+    /// Something on screen moves with time: the spinner and the seconds of a turn, or a
+    /// footer message that will go. Otherwise time alone redraws nothing.
+    pub fn animated(&self) -> bool {
+        self.busy || self.flash.is_some()
+    }
+
     /// No message yet and no task: the opening screen.
     pub fn home(&self) -> bool {
         self.task.is_none() && self.transcript.is_empty()
@@ -224,9 +230,13 @@ impl App {
                     self.flash = None;
                 }
             }
-            Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
+            Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                self.key(key);
+                self.absorb_images();
+            }
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
-                self.paste(&text)
+                self.paste(&text);
+                self.absorb_images();
             }
             Msg::Term(_) => {}
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
@@ -240,6 +250,24 @@ impl App {
             }
             Msg::Reply(call, result) => self.reply(call, result),
         }
+    }
+
+    /// A path of an image in the message becomes `[Image #N]`, however it came: typed, or
+    /// pasted in pieces (Windows Terminal hands a paste over in chunks). Each side of the
+    /// cursor is read apart, so a path being typed is taken once the cursor leaves its end.
+    fn absorb_images(&mut self) {
+        let (before, after) = self.editor.split();
+        if !paste::may_name_image(before) && !paste::may_name_image(after) {
+            return;
+        }
+        let (before, mut found) = paste::resolve_images(before, self.images.len());
+        let (after, more) = paste::resolve_images(after, self.images.len() + found.len());
+        if found.is_empty() && more.is_empty() {
+            return;
+        }
+        found.extend(more);
+        self.images.extend(found);
+        self.editor.replace(before, &after);
     }
 
     /// A paste goes into the message, its images as `[Image #N]`.

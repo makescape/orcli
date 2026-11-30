@@ -20,6 +20,7 @@ pub use app::Settings;
 
 use crate::daemon::Daemon;
 use app::{App, Msg};
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::execute;
 use std::io::IsTerminal;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The spinner's pace, and how often the elapsed time of a turn is redrawn.
-const TICK: Duration = Duration::from_millis(120);
+const TICK: Duration = Duration::from_millis(250);
 
 /// Opens the session on `program` and `data` and runs it until the user leaves.
 pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String> {
@@ -78,11 +79,33 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
 
     // `init` also restores the terminal if codecli panics.
     let mut terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    // A steady bar: a blinking cursor restarts its blink at each frame and flickers.
+    let _ = execute!(
+        std::io::stdout(),
+        EnableBracketedPaste,
+        SetCursorStyle::SteadyBar
+    );
     let outcome = pump(&mut terminal, &mut app, &rx);
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableBracketedPaste,
+        SetCursorStyle::DefaultUserShape
+    );
     ratatui::restore();
     outcome
+}
+
+/// Whether what `messages` did calls for a new frame: anything but time passing, or
+/// time passing while something on screen moves with it.
+fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool {
+    let mut redraw = false;
+    for message in messages {
+        let tick = matches!(message, Msg::Tick);
+        // A footer message that goes on this tick still needs the frame without it.
+        redraw |= !tick || app.animated();
+        app.update(message);
+    }
+    redraw
 }
 
 fn pump(
@@ -90,18 +113,20 @@ fn pump(
     app: &mut App,
     messages: &Receiver<Msg>,
 ) -> Result<(), String> {
+    let mut redraw = true;
     while !app.quit {
-        terminal
-            .draw(|frame| view::draw(frame, app))
-            .map_err(|e| format!("terminal : {e}"))?;
+        if redraw {
+            terminal
+                .draw(|frame| view::draw(frame, app))
+                .map_err(|e| format!("terminal : {e}"))?;
+        }
         let Ok(message) = messages.recv() else {
             break;
         };
-        app.update(message);
         // Everything that waits is taken before the next frame: a burst of deltas is one redraw.
-        while let Ok(message) = messages.try_recv() {
-            app.update(message);
-        }
+        let waiting =
+            std::iter::once(message).chain(std::iter::from_fn(|| messages.try_recv().ok()));
+        redraw = redraw_after(app, waiting);
     }
     Ok(())
 }
@@ -185,6 +210,60 @@ mod tests {
         let screen = screen(&mut app, 100, 30);
         assert!(has(&screen, "demo est trop gros"), "{screen:#?}");
         assert!(!has(&screen, "worktree isolé"));
+    }
+
+    /// Windows Terminal hands a paste over in pieces, none of them a whole path.
+    #[test]
+    fn an_image_path_pasted_in_pieces_or_typed_becomes_a_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("{8A5E}.png");
+        std::fs::write(&image, b"png").unwrap();
+        let path = image.display().to_string();
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let (head, tail) = path.split_at(path.len() / 2);
+        for piece in [head, tail] {
+            app.update(Msg::Term(Event::Paste(piece.into())));
+        }
+        assert_eq!(app.editor.text(), "[Image #1]");
+        // Typed key by key, then a word after it.
+        type_text(&mut app, " puis ");
+        type_text(&mut app, &path);
+        type_text(&mut app, " ok");
+        assert_eq!(app.editor.text(), "[Image #1] puis [Image #2] ok");
+        assert_eq!(app.images, [image.clone(), image]);
+        // A path that names no file stays text.
+        type_text(&mut app, " C:\\nulle.png");
+        assert!(app.editor.text().ends_with(" C:\\nulle.png"));
+    }
+
+    #[test]
+    fn time_alone_redraws_only_what_moves() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        assert!(!redraw_after(&mut app, [Msg::Tick, Msg::Tick]));
+        assert!(redraw_after(
+            &mut app,
+            [
+                Msg::Tick,
+                Msg::Term(Event::Key(KeyEvent::new(
+                    KeyCode::Char('a'),
+                    KeyModifiers::NONE
+                )))
+            ]
+        ));
+        app.flash("note");
+        let ticks = || std::iter::repeat_with(|| Msg::Tick).take(1);
+        assert!(redraw_after(&mut app, ticks()));
+        // The tick that takes the message away still redraws, the next one does not.
+        while app.flash_text().is_some() {
+            assert!(redraw_after(&mut app, ticks()));
+        }
+        assert!(!redraw_after(&mut app, ticks()));
+        app.busy = true;
+        assert!(redraw_after(&mut app, ticks()));
     }
 
     #[test]

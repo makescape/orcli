@@ -27,6 +27,17 @@ impl Editor {
         std::mem::take(&mut self.text)
     }
 
+    /// The text before the cursor and the text after it.
+    pub fn split(&self) -> (&str, &str) {
+        self.text.split_at(self.cursor)
+    }
+
+    /// Replaces the text on each side of the cursor, which stays between them.
+    pub fn replace(&mut self, before: String, after: &str) {
+        self.cursor = before.len();
+        self.text = before + after;
+    }
+
     pub fn insert(&mut self, ch: char) {
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
