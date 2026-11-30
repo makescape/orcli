@@ -3,6 +3,7 @@
 //! message, so the screen never waits for the harness.
 use super::dialog::{self, Choice, Dialog, Picker, PickerKind};
 use super::editor::Editor;
+use super::paste;
 use super::transcript::{Item, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -76,6 +77,8 @@ pub struct App {
     pub sandbox: Option<String>,
     pub transcript: Transcript,
     pub editor: Editor,
+    /// Images pasted since the last message: `[Image #N]` is the N-th.
+    pub images: Vec<PathBuf>,
     history: Vec<String>,
     history_at: Option<usize>,
     /// The task of this session, from the moment its first turn is sent.
@@ -125,6 +128,7 @@ impl App {
             sandbox: None,
             transcript: Transcript::default(),
             editor: Editor::default(),
+            images: Vec::new(),
             history: Vec::new(),
             history_at: None,
             task: None,
@@ -222,7 +226,7 @@ impl App {
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => self.key(key),
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
-                self.editor.insert_str(&text);
+                self.paste(&text)
             }
             Msg::Term(_) => {}
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
@@ -236,6 +240,37 @@ impl App {
             }
             Msg::Reply(call, result) => self.reply(call, result),
         }
+    }
+
+    /// A paste goes into the message, its images as `[Image #N]`.
+    fn paste(&mut self, text: &str) {
+        let (text, images) = paste::resolve(text, self.images.len());
+        self.images.extend(images);
+        self.editor.insert_str(&text);
+    }
+
+    /// The images the message still names, as the harness takes them: `data:` URLs.
+    fn attachments(&self, text: &str) -> Result<Vec<Value>, String> {
+        let mut attachments = Vec::new();
+        for (at, path) in self.images.iter().enumerate() {
+            let number = at + 1;
+            if !text.contains(&format!("[Image #{number}]")) {
+                continue;
+            }
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("image #{number} illisible ({}) : {e}", path.display()))?;
+            let media = paste::image_type(path).unwrap_or("image/png");
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("png")
+                .to_ascii_lowercase();
+            attachments.push(json!({
+                "name": format!("image-{number}.{extension}"),
+                "content": format!("data:{media};base64,{}", paste::base64(&bytes)),
+            }));
+        }
+        Ok(attachments)
     }
 
     fn mine(&self, event: &Value) -> bool {
@@ -387,7 +422,8 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         if ctrl && key.code == KeyCode::Char('c') {
             return self.interrupt_or_quit();
         }
@@ -528,7 +564,12 @@ impl App {
                 }
             };
         }
+        let attachments = match self.attachments(&text) {
+            Ok(attachments) => attachments,
+            Err(error) => return self.flash(error),
+        };
         self.editor.take();
+        self.images.clear();
         self.history.push(text.clone());
         self.history_at = None;
         self.transcript.push(Item::User(text.clone()));
@@ -536,7 +577,7 @@ impl App {
         self.turn_started = Some(Instant::now());
         let mut params = json!({
             "consigne": text,
-            "attachments": [],
+            "attachments": attachments,
             "permissionMode": self.settings.mode,
         });
         if let Some(model) = &self.settings.model {
@@ -583,6 +624,7 @@ impl App {
                 self.title = None;
                 self.changes.clear();
                 self.cards.clear();
+                self.images.clear();
                 (self.turns, self.scroll) = (0, 0);
             }
             "engine" if self.task.is_some() => {
@@ -661,7 +703,9 @@ impl App {
             KeyCode::Down | KeyCode::Tab => picker.step(true),
             KeyCode::Backspace if picker.filter.is_empty() => self.dialog = None,
             KeyCode::Backspace => picker.erase(),
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(ch)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) =>
+            {
                 picker.type_char(ch)
             }
             KeyCode::Enter => {
@@ -865,6 +909,49 @@ mod tests {
         assert_eq!(app.folder_error, None);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.task.is_some() && app.busy);
+    }
+
+    #[test]
+    fn altgr_characters_are_typed_and_not_taken_for_shortcuts() {
+        let mut app = app();
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for ch in ['C', ':'] {
+            press(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        for ch in ['\\', '@', '#', '{'] {
+            press(&mut app, KeyCode::Char(ch), altgr);
+        }
+        assert_eq!(app.editor.text(), "C:\\@#{");
+        // Ctrl alone keeps its shortcuts.
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn a_pasted_image_is_numbered_and_only_a_named_one_is_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("a.png"), dir.path().join("b.jpg"));
+        std::fs::write(&first, b"png").unwrap();
+        std::fs::write(&second, b"jpg").unwrap();
+        let mut app = app();
+        app.update(Msg::Term(Event::Paste(first.display().to_string())));
+        type_text(&mut app, " et ");
+        app.update(Msg::Term(Event::Paste(format!("\"{}\"", second.display()))));
+        assert_eq!(app.editor.text(), "[Image #1] et [Image #2]");
+        let attachments = app.attachments("seulement [Image #2]").unwrap();
+        assert_eq!(
+            attachments,
+            [json!({ "name": "image-2.jpg", "content": "data:image/jpeg;base64,anBn" })]
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.images.is_empty() && app.busy);
+        // A file gone since the paste: the message stays, with what went wrong.
+        app.busy = false;
+        app.update(Msg::Term(Event::Paste(first.display().to_string())));
+        std::fs::remove_file(&first).unwrap();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "[Image #1]");
+        assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
     }
 
     #[test]

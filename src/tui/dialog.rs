@@ -114,6 +114,10 @@ pub const MODES: &[(&str, &str)] = &[
 
 pub const HELP: &[(&str, &str)] = &[
     ("entrée", "envoyer le message"),
+    (
+        "coller un chemin d’image",
+        "l’ajoute au message en [Image #N]",
+    ),
     ("maj+entrée, alt+entrée, ctrl+j", "nouvelle ligne"),
     ("échap", "interrompre le tour en cours"),
     ("ctrl+p ou /", "commandes"),

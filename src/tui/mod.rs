@@ -5,10 +5,12 @@
 //! - [`transcript`]: the conversation, reduced from what the daemon pushes
 //! - [`editor`]: the message being typed
 //! - [`dialog`]: lists to pick from, the help, the answers of a permission card
+//! - [`paste`]: a paste told apart from typing, its images and file references
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 mod app;
 mod dialog;
 mod editor;
+mod paste;
 mod theme;
 mod transcript;
 mod view;
@@ -46,10 +48,21 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     app.boot();
 
     let keys = tx.clone();
+    // What waits is read with what came first: a paste that arrives as keys (Windows)
+    // is one burst, told apart from typing.
     std::thread::spawn(move || {
-        while let Ok(event) = event::read() {
-            if keys.send(Msg::Term(event)).is_err() {
-                break;
+        while let Ok(first) = event::read() {
+            let mut batch = vec![first];
+            while matches!(event::poll(Duration::ZERO), Ok(true)) {
+                match event::read() {
+                    Ok(event) => batch.push(event),
+                    Err(_) => break,
+                }
+            }
+            for event in paste::coalesce(batch) {
+                if keys.send(Msg::Term(event)).is_err() {
+                    return;
+                }
             }
         }
     });
@@ -304,5 +317,73 @@ mod tests {
             "bonjour"
         );
         assert!(app.transcript.tools() >= 1);
+    }
+
+    /// A pasted image reaches the model through the real daemon: run by hand as
+    /// [`a_real_turn_reaches_the_screen`]. It spends one small turn.
+    #[test]
+    #[ignore]
+    fn a_pasted_image_reaches_the_model() {
+        // 32 × 32 pixels, all red.
+        const RED_PNG: [u8; 96] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0, 0, 32,
+            8, 2, 0, 0, 0, 252, 24, 237, 163, 0, 0, 0, 39, 73, 68, 65, 84, 120, 218, 237, 205, 177,
+            9, 0, 0, 8, 192, 176, 254, 255, 180, 94, 225, 32, 4, 178, 167, 169, 83, 9, 4, 2, 129,
+            64, 32, 16, 8, 4, 130, 47, 193, 2, 50, 195, 252, 46, 112, 253, 35, 61, 0, 0, 0, 0, 73,
+            69, 78, 68, 174, 66, 96, 130,
+        ];
+        let program = PathBuf::from(std::env::var_os("CODECLI_HARNESS").expect("CODECLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("CODECLI_E2E_DATA").expect("CODECLI_E2E_DATA"));
+        let folder = tempfile::tempdir().unwrap();
+        let pictures = tempfile::tempdir().unwrap();
+        let image = pictures.path().join("carré rouge.png");
+        std::fs::write(&image, RED_PNG).unwrap();
+        let (tx, rx) = channel();
+        let events = tx.clone();
+        let daemon = Arc::new(
+            Daemon::start(&program, &data, move |incoming| {
+                let _ = events.send(Msg::Daemon(incoming));
+            })
+            .unwrap(),
+        );
+        let mut app = App::new(
+            Some(daemon),
+            tx,
+            Settings {
+                folder: folder.path().to_owned(),
+                placement: Some("folder".into()),
+                mode: "auto".into(),
+                ..settings()
+            },
+        );
+        app.boot();
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(180);
+            while !done(app) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                app.update(rx.recv_timeout(left).expect("the harness answers in time"));
+            }
+        };
+        wait(&mut app, &|app| app.settings.engine.is_some());
+        // Pasted as a Windows terminal pastes a path with a space: quoted.
+        app.update(Msg::Term(Event::Paste(format!("\"{}\"", image.display()))));
+        type_text(
+            &mut app,
+            " De quelle couleur est cette image ? Regarde-la, puis réponds en un seul mot.",
+        );
+        assert!(app.editor.text().starts_with("[Image #1] "));
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, &|app| !app.busy);
+        println!("{}", screen(&mut app, 130, 20).join("\n"));
+        let answer = app
+            .transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Assistant { text, .. } => Some(text.to_lowercase()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(answer.contains("rouge"), "{answer}");
     }
 }

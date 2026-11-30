@@ -1,0 +1,333 @@
+//! What reaches the input as a paste: a burst of keys told apart from typing, and the
+//! file references in it. A path or `file://` URL of an image becomes `[Image #N]` and
+//! is joined to the message; any other file reference is written as a plain path.
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::path::{Path, PathBuf};
+
+/// Keys read at once from which a burst is a paste, not typing. Windows hands a paste to
+/// the console as keys, one by one, all already waiting.
+const BURST: usize = 3;
+/// Image formats the engines read.
+const IMAGES: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+];
+
+/// AltGr reaches a Windows console as Ctrl+Alt: a character typed with it is text.
+pub fn altgr(key: &KeyEvent) -> bool {
+    key.modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// The text a key adds when it is part of a paste, if any.
+fn text_of(key: &KeyEvent) -> Option<char> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char(ch) if !ctrl || altgr(key) => Some(ch),
+        KeyCode::Enter => Some('\n'),
+        KeyCode::Tab => Some('\t'),
+        _ => None,
+    }
+}
+
+/// Events read in one go, a burst of text keys turned into one paste. A release is part of
+/// the burst; anything else ends it. A short run stays keys: that is typing.
+pub fn coalesce(events: Vec<Event>) -> Vec<Event> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut run: Vec<Event> = Vec::new();
+    let mut text = String::new();
+    let flush = |run: &mut Vec<Event>, text: &mut String, out: &mut Vec<Event>| {
+        let presses = text.chars().count();
+        if presses >= BURST {
+            out.push(Event::Paste(std::mem::take(text)));
+            run.clear();
+        } else {
+            out.append(run);
+            text.clear();
+        }
+    };
+    for event in events {
+        match &event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => run.push(event),
+            Event::Key(key) => match text_of(key) {
+                Some(ch) => {
+                    text.push(ch);
+                    run.push(event);
+                }
+                None => {
+                    flush(&mut run, &mut text, &mut out);
+                    out.push(event);
+                }
+            },
+            _ => {
+                flush(&mut run, &mut text, &mut out);
+                out.push(event);
+            }
+        }
+    }
+    flush(&mut run, &mut text, &mut out);
+    out
+}
+
+/// The media type of an image file, by its extension.
+pub fn image_type(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    IMAGES
+        .iter()
+        .find(|(known, _)| *known == extension)
+        .map(|(_, media)| *media)
+}
+
+/// `%XX` escapes of a URL decoded; an invalid one is kept as it is.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[at], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The path a pasted reference names: quotes off, a `file://` URL decoded, the
+/// separators of the system. `None` for a URL of another scheme.
+pub fn path_of(reference: &str) -> Option<PathBuf> {
+    let unquoted = reference
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            reference
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(reference);
+    let text = match unquoted.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("file://") => {
+            let rest = &unquoted[7..];
+            // `file://localhost/…` and `file:///…` name this machine.
+            let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            let decoded = percent_decoded(rest);
+            // `/C:/…` on Windows is `C:/…`.
+            match decoded.as_bytes() {
+                [b'/', drive, b':', ..] if cfg!(windows) && drive.is_ascii_alphabetic() => {
+                    decoded[1..].to_owned()
+                }
+                _ => decoded,
+            }
+        }
+        _ if unquoted.contains("://") => return None,
+        _ => unquoted.to_owned(),
+    };
+    Some(PathBuf::from(if cfg!(windows) {
+        text.replace('/', "\\")
+    } else {
+        text
+    }))
+}
+
+/// Splits a paste into words and the spaces between them, a quoted word kept whole
+/// with its quotes, and `\ ` kept inside a word outside Windows (a shell's escaped space).
+fn words(text: &str) -> Vec<(bool, String)> {
+    let mut parts = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&first) = chars.peek() {
+        let mut part = String::new();
+        if first.is_whitespace() {
+            while let Some(ch) = chars.next_if(|ch| ch.is_whitespace()) {
+                part.push(ch);
+            }
+            parts.push((true, part));
+            continue;
+        }
+        let mut quote = None;
+        while let Some(&ch) = chars.peek() {
+            match quote {
+                Some(open) if ch == open => quote = None,
+                Some(_) => {}
+                None if ch.is_whitespace() => break,
+                None if part.is_empty() && (ch == '"' || ch == '\'') => quote = Some(ch),
+                None => {}
+            }
+            part.push(ch);
+            chars.next();
+            if ch == '\\' && !cfg!(windows) && quote.is_none() {
+                if let Some(space) = chars.next_if_eq(&' ') {
+                    part.push(space);
+                }
+            }
+        }
+        parts.push((false, part));
+    }
+    parts
+}
+
+/// The paste as it goes into the message: each word naming an image file becomes
+/// `[Image #N]`, numbered after `first`, and each other file reference its plain path.
+/// Returns the text and the images in their order.
+pub fn resolve(text: &str, first: usize) -> (String, Vec<PathBuf>) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut images = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    for (space, word) in words(&text) {
+        if space {
+            out.push_str(&word);
+            continue;
+        }
+        let unescaped = if cfg!(windows) {
+            word.clone()
+        } else {
+            word.replace("\\ ", " ")
+        };
+        let found = path_of(&unescaped).filter(|path| path.exists());
+        match found {
+            Some(path) if path.is_file() && image_type(&path).is_some() => {
+                images.push(path);
+                out.push_str(&format!("[Image #{}]", first + images.len()));
+            }
+            Some(path) => out.push_str(&path.display().to_string()),
+            None => out.push_str(&word),
+        }
+    }
+    (out, images)
+}
+
+/// Standard base64, for a `data:` URL.
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let value = chunk.iter().enumerate().fold(0u32, |value, (at, byte)| {
+            value | u32::from(*byte) << (16 - 8 * at)
+        });
+        for at in 0..4 {
+            match at <= chunk.len() {
+                true => out.push(ALPHABET[(value >> (18 - 6 * at) & 63) as usize] as char),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    fn chars(text: &str) -> Vec<Event> {
+        text.chars()
+            .map(|ch| key(KeyCode::Char(ch), KeyModifiers::NONE))
+            .collect()
+    }
+
+    #[test]
+    fn a_burst_of_keys_is_a_paste_with_its_altgr_characters_and_line_ends() {
+        let mut events = chars("C:");
+        // `\` typed with AltGr, as a French keyboard gives it.
+        events.push(key(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        events.push(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyEventKind::Release,
+        )));
+        events.extend(chars("a"));
+        events.push(key(KeyCode::Enter, KeyModifiers::NONE));
+        events.extend(chars("b"));
+        assert_eq!(coalesce(events), [Event::Paste("C:\\a\nb".into())]);
+    }
+
+    #[test]
+    fn typing_stays_keys() {
+        let mut typed = chars("o");
+        typed.push(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(coalesce(typed.clone()), typed);
+        // A shortcut ends a burst and stays itself.
+        let mut events = chars("abc");
+        let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        events.push(ctrl_c.clone());
+        assert_eq!(coalesce(events), [Event::Paste("abc".into()), ctrl_c]);
+    }
+
+    #[test]
+    fn a_reference_names_its_path_quoted_or_as_a_file_url() {
+        let expected = |text: &str| Some(PathBuf::from(text));
+        if cfg!(windows) {
+            assert_eq!(
+                path_of(r#""C:\Mes images\a.png""#),
+                expected(r"C:\Mes images\a.png")
+            );
+            assert_eq!(
+                path_of("file:///C:/Mes%20images/a.png"),
+                expected(r"C:\Mes images\a.png")
+            );
+        } else {
+            assert_eq!(path_of("'/tmp/a b.png'"), expected("/tmp/a b.png"));
+            assert_eq!(path_of("file:///tmp/a%20b.png"), expected("/tmp/a b.png"));
+        }
+        assert_eq!(path_of("https://example.com/a.png"), None);
+    }
+
+    #[test]
+    fn images_become_placeholders_and_other_files_plain_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("capture écran.PNG");
+        let note = dir.path().join("notes.txt");
+        std::fs::write(&image, b"png").unwrap();
+        std::fs::write(&note, b"txt").unwrap();
+        let url = |path: &Path| {
+            let text = path.display().to_string().replace('\\', "/");
+            let text = text.replace(' ', "%20");
+            match text.starts_with('/') {
+                true => format!("file://{text}"),
+                false => format!("file:///{text}"),
+            }
+        };
+        let pasted = format!(
+            "\"{}\" vois {} et https://example.com/x.png\r\nfin",
+            image.display(),
+            url(&note)
+        );
+        let (text, images) = resolve(&pasted, 2);
+        assert_eq!(
+            text,
+            format!(
+                "[Image #3] vois {} et https://example.com/x.png\nfin",
+                note.display()
+            )
+        );
+        assert_eq!(images, [image]);
+        // A path that names nothing stays as it was pasted.
+        assert_eq!(resolve("C:\\nulle\\part.png", 0).0, "C:\\nulle\\part.png");
+    }
+
+    #[test]
+    fn base64_pads_its_last_group() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foob"), "Zm9vYg==");
+    }
+}
