@@ -1,5 +1,5 @@
 //! What opens over the session: a list to pick from (commands, engines, models, modes,
-//! languages, skills and agents) and the help. A permission card is not one of them: it takes the place of the input.
+//! languages, skills and agents), a sign-in to a provider and the help. A permission card is not one of them: it takes the place of the input.
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -16,6 +16,8 @@ pub enum PickerKind {
     Lang,
     /// A skill or an agent to name in the message (`$`).
     Skill,
+    /// The provider to sign in to (`/login`).
+    Login,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,7 +128,60 @@ impl Picker {
 
 pub enum Dialog {
     Picker(Picker),
+    SignIn(SignIn),
     Help,
+}
+
+/// How a provider signs in from the app.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SignInKind {
+    /// Its own page in the browser (Claude, ChatGPT), opened by the harness on this
+    /// machine; Claude may then give a code to paste here.
+    Browser { provider: String },
+    /// An API key, kept by the harness in its vault (OpenRouter).
+    ApiKey {
+        endpoint: String,
+        endpoint_name: String,
+    },
+}
+
+/// A sign-in in progress: what it waits for, what is typed, what went wrong.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignIn {
+    pub engine: String,
+    pub name: String,
+    pub kind: SignInKind,
+    /// The page of the sign-in, once the harness has it: to open by hand when no
+    /// browser opened.
+    pub url: Option<String>,
+    /// The code (browser) or the key (API key) typed or pasted; a key is never shown.
+    pub input: String,
+    /// Why the last step failed, as the harness said it.
+    pub error: Option<String>,
+    /// A key is being saved: Enter waits for the answer.
+    pub saving: bool,
+}
+
+impl SignIn {
+    pub fn new(engine: &str, name: &str, kind: SignInKind) -> Self {
+        Self {
+            engine: engine.to_owned(),
+            name: name.to_owned(),
+            kind,
+            url: None,
+            input: String::new(),
+            error: None,
+            saving: false,
+        }
+    }
+
+    /// The provider of a sign-in in the browser, as the harness names it.
+    pub fn provider(&self) -> Option<&str> {
+        match &self.kind {
+            SignInKind::Browser { provider } => Some(provider),
+            SignInKind::ApiKey { .. } => None,
+        }
+    }
 }
 
 /// The commands of the palette, as `(id, label, hint)`, in this order: the session, what
@@ -187,6 +242,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Expand or collapse tools", "Déplier ou replier les outils"),
             "ctrl+o",
         ),
+        (
+            "login",
+            tr!("Sign in to a provider", "Se connecter à un fournisseur"),
+            tr!("/login", "/connexion"),
+        ),
         ("lang", "Language / Langue", tr!("/lang", "/langue")),
         (
             "help",
@@ -203,6 +263,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("resume", &["resume", "reprendre"]),
     ("engine", &["engine", "moteur"]),
+    ("login", &["login", "connexion", "signin"]),
     ("model", &["model", "modele", "modèle"]),
     ("effort", &["effort"]),
     ("mode", &["mode"]),
@@ -406,6 +467,8 @@ mod tests {
         assert_eq!(command_of("/details"), Some("details"));
         assert_eq!(command_of("/tmp/fichier"), None);
         assert_eq!(command_of("/langue"), Some("lang"));
+        assert_eq!(command_of("/connexion"), Some("login"));
+        assert_eq!(command_of("/login"), Some("login"));
     }
 
     #[test]
@@ -459,7 +522,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "lang", "help", "quit"
+                "details", "login", "lang", "help", "quit"
             ]
         );
         let hint = |lang, id| {

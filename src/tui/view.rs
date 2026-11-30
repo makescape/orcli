@@ -2,7 +2,7 @@
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
 use super::app::{App, Area, InputArea, BYPASS, PLAN};
-use super::dialog::{self, Dialog, Picker, PickerKind};
+use super::dialog::{self, Dialog, Picker, PickerKind, SignIn, SignInKind};
 use super::icon;
 use super::paste;
 use super::sessions;
@@ -54,6 +54,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     footer(frame, bottom, app);
     match &app.dialog {
         Some(Dialog::Picker(picker)) => picker_box(frame, area, picker),
+        Some(Dialog::SignIn(sign_in)) => sign_in_box(frame, area, sign_in),
         Some(Dialog::Help) => help_box(frame, area),
         None => {}
     }
@@ -1065,6 +1066,106 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             ..foot
         },
     );
+}
+
+/// A sign-in to a provider: its page in the browser and the code it may give, or the
+/// API key to paste, never shown.
+fn sign_in_box(frame: &mut Frame, area: Rect, sign_in: &SignIn) {
+    let room = usize::from(area.width.saturating_sub(8).min(66)).max(1);
+    let say = |text: &str, colour| -> Vec<Line<'static>> {
+        wrap(text, room)
+            .into_iter()
+            .map(|line| Line::styled(line, theme::on_surface(colour)))
+            .collect()
+    };
+    let mut lines = Vec::new();
+    let prompt = match &sign_in.kind {
+        SignInKind::Browser { provider } => {
+            lines.extend(say(
+                tr!(
+                    "A page opens in your browser to sign in.",
+                    "Une page s’ouvre dans ton navigateur pour te connecter."
+                ),
+                TEXT,
+            ));
+            match &sign_in.url {
+                None => lines.extend(say(
+                    tr!("waiting for its link…", "en attente de son lien…"),
+                    FAINT,
+                )),
+                // The link whole, cut at the width of the box: ctrl+y copies it in one piece.
+                Some(url) => {
+                    lines.extend(say(
+                        tr!(
+                            "If it did not open, go to (ctrl+y copies it):",
+                            "Si elle ne s’est pas ouverte, va sur (ctrl+y le copie) :"
+                        ),
+                        MUTED,
+                    ));
+                    let chars: Vec<char> = url.chars().collect();
+                    for piece in chars.chunks(room).take(8) {
+                        let piece: String = piece.iter().collect();
+                        lines.push(Line::styled(piece, theme::on_surface(BLUE)));
+                    }
+                }
+            }
+            // Claude may end on a page that gives a code to paste back.
+            (provider == "claude").then(|| {
+                tr!(
+                    "If the page gives a code, paste it here:",
+                    "Si la page donne un code, colle-le ici :"
+                )
+            })
+        }
+        SignInKind::ApiKey { endpoint_name, .. } => {
+            lines.extend(say(
+                &trf!(
+                    "Paste your {endpoint_name} API key. The harness keeps it in its vault; it is never shown.",
+                    "Colle ta clé d’API {endpoint_name}. Le harness la garde dans son coffre ; elle n’est jamais affichée."
+                ),
+                TEXT,
+            ));
+            Some(tr!("Key:", "Clé :"))
+        }
+    };
+    let mut cursor = None;
+    if let Some(prompt) = prompt {
+        lines.push(Line::default());
+        lines.extend(say(prompt, MUTED));
+        let shown = match sign_in.kind {
+            SignInKind::ApiKey { .. } => "•".repeat(sign_in.input.chars().count()),
+            SignInKind::Browser { .. } => sign_in.input.clone(),
+        };
+        let shown = truncate(&shown, room.saturating_sub(3));
+        cursor = Some((lines.len(), 2 + width(&shown)));
+        lines.push(Line::from(vec![
+            Span::styled("› ", theme::on_surface(ACCENT)),
+            Span::styled(shown, theme::on_surface(TEXT)),
+        ]));
+    }
+    if sign_in.saving {
+        lines.extend(say(tr!("saving…", "enregistrement…"), FAINT));
+    }
+    if let Some(error) = &sign_in.error {
+        lines.extend(say(error, RED));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        match prompt {
+            Some(_) => tr!(
+                "enter to send · esc to cancel",
+                "entrée pour envoyer · échap pour annuler"
+            ),
+            None => tr!("esc to cancel", "échap pour annuler"),
+        },
+        theme::on_surface(FAINT),
+    ));
+    let title = trf!("Sign in to {}", "Connexion à {}", sign_in.name);
+    let inner = overlay(frame, area, 70, lines.len() as u16 + 2, &title);
+    frame.render_widget(Paragraph::new(lines), inner);
+    if let Some((row, column)) = cursor {
+        frame.set_cursor_position(Position::new(inner.x + column as u16, inner.y + row as u16));
+    }
 }
 
 fn help_box(frame: &mut Frame, area: Rect) {

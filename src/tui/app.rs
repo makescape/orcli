@@ -3,7 +3,7 @@
 //! message, so the screen never waits for the harness.
 use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
-use super::dialog::{self, Choice, Dialog, Picker, PickerKind};
+use super::dialog::{self, Choice, Dialog, Picker, PickerKind, SignIn, SignInKind};
 use super::editor::Editor;
 use super::paste;
 use super::sessions::{self, Past, Resume};
@@ -53,6 +53,20 @@ pub enum Call {
     Engines,
     /// Whether the account of the engine at this index of `engines` is signed in.
     Account(usize),
+    /// The provider instances (`harness_provider_instances`): the API keys kept.
+    Instances,
+    /// A sign-in in the browser (`harness_login`): answers once it is over.
+    Login,
+    /// The page of the sign-in in progress, once the harness has it.
+    LoginUrl,
+    /// The sign-in in progress stopped (Esc).
+    LoginCancel,
+    /// The code pasted for the sign-in in progress.
+    LoginCode,
+    /// The sign-in of an agent's providers, in a terminal (OpenCode).
+    LoginTerminal,
+    /// An API key kept as a new provider instance.
+    KeyAdd,
     Models,
     Start,
     Send,
@@ -196,6 +210,8 @@ pub struct App {
     pub engines: Vec<Value>,
     /// Whether each engine with accounts is signed in, by its id, as `harness_account` said.
     pub signed_in: HashMap<String, bool>,
+    /// The provider instances of the machine, as the harness listed them.
+    pub instances: Vec<Value>,
     pub models: Vec<Value>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
@@ -324,6 +340,7 @@ impl App {
             engines: Vec::new(),
             signed_in: HashMap::new(),
             models_error: None,
+            instances: Vec::new(),
             models: Vec::new(),
             harness_version: None,
             sandbox: None,
@@ -626,8 +643,11 @@ impl App {
     /// it is off or signed in, once the harness said it.
     fn engine_hint(&self, engine: &Value) -> String {
         let id = engine["id"].as_str().unwrap_or_default();
+        let key = (engine["api"] == true).then(|| self.key_instance(id).is_some());
         let state = match (engine["enabled"] == false, self.signed_in.get(id)) {
             (true, _) => Some(tr!("off", "désactivé")),
+            (false, _) if key == Some(true) => Some(tr!("key saved", "clé enregistrée")),
+            (false, _) if key == Some(false) => Some(tr!("no API key", "pas de clé d’API")),
             (false, Some(true)) => Some(tr!("signed in", "connecté")),
             (false, Some(false)) => Some(tr!("not signed in", "non connecté")),
             (false, None) => None,
@@ -640,6 +660,239 @@ impl App {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ")
+    }
+
+    /// The instance holding an API key for `engine`, ready to run: what its sessions and
+    /// its models go through. Only an engine billed to the API (`api`) has one.
+    fn key_instance(&self, engine: &str) -> Option<&str> {
+        self.instances
+            .iter()
+            .find(|instance| {
+                instance["driver"] == engine
+                    && instance["auth"] == "api-key"
+                    && instance["availability"]["state"] == "ready"
+            })
+            .and_then(|instance| instance["id"].as_str())
+    }
+
+    /// The instance the engine in use runs on, when it is billed to the API.
+    fn instance(&self) -> Option<String> {
+        let id = self.settings.engine.as_deref()?;
+        let engine = self.engines.iter().find(|engine| engine["id"] == id)?;
+        (engine["api"] == true)
+            .then(|| self.key_instance(id))
+            .flatten()
+            .map(str::to_owned)
+    }
+
+    /// Whether each engine that signs in is, and the keys kept: the engine and sign-in
+    /// lists say it.
+    fn load_accounts(&mut self) {
+        for (at, engine) in self.engines.iter().enumerate() {
+            if let (true, Some(provider)) =
+                (engine["accounts"] == true, engine["provider"].as_str())
+            {
+                self.call(
+                    Call::Account(at),
+                    "harness_account",
+                    json!({ "provider": provider }),
+                );
+            }
+        }
+        self.call(Call::Instances, "harness_provider_instances", Value::Null);
+    }
+
+    /// The providers to sign in to: every engine, with its state.
+    fn open_login(&mut self) {
+        let choices = self
+            .engines
+            .iter()
+            .map(|engine| {
+                Choice::new(
+                    engine["id"].as_str().unwrap_or_default(),
+                    engine["name"].as_str().unwrap_or_default(),
+                    &self.engine_hint(engine),
+                )
+            })
+            .collect();
+        let mut picker = Picker::new(
+            PickerKind::Login,
+            tr!("Sign in to a provider", "Se connecter à un fournisseur"),
+            choices,
+        );
+        picker.empty = Some(tr!(
+            "the harness announced no engine",
+            "le harness n’a annoncé aucun moteur"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    /// Signs in to the provider of engine `id` the way it signs in: its page in the
+    /// browser, an API key typed here, or its own terminal.
+    fn sign_in(&mut self, id: &str) {
+        let Some(engine) = self
+            .engines
+            .iter()
+            .find(|engine| engine["id"] == id)
+            .cloned()
+        else {
+            return;
+        };
+        let name = engine["name"].as_str().unwrap_or(id).to_owned();
+        if engine["api"] == true {
+            let endpoint = &engine["apiEndpoints"][0];
+            let (Some(endpoint), Some(endpoint_name)) =
+                (endpoint["id"].as_str(), endpoint["name"].as_str())
+            else {
+                return self.flash(trf!(
+                    "{name} names no address for its key",
+                    "{name} ne donne aucune adresse pour sa clé"
+                ));
+            };
+            let kind = SignInKind::ApiKey {
+                endpoint: endpoint.to_owned(),
+                endpoint_name: endpoint_name.to_owned(),
+            };
+            self.dialog = Some(Dialog::SignIn(SignIn::new(id, &name, kind)));
+        } else if let (true, Some(provider)) =
+            (engine["accounts"] == true, engine["provider"].as_str())
+        {
+            let kind = SignInKind::Browser {
+                provider: provider.to_owned(),
+            };
+            self.dialog = Some(Dialog::SignIn(SignIn::new(id, &name, kind)));
+            self.call(
+                Call::Login,
+                "harness_login",
+                json!({ "provider": provider }),
+            );
+        } else if engine["native"] == true && engine["enabled"] != false {
+            self.call(
+                Call::LoginTerminal,
+                "harness_engine_login_terminal",
+                json!({ "engine": id }),
+            );
+        } else if engine["enabled"] == false {
+            self.flash(trf!(
+                "{name} is not installed or is off on this machine: nothing to sign in to",
+                "{name} n’est pas installé ou est désactivé sur cette machine : rien à connecter"
+            ));
+        } else {
+            self.flash(trf!(
+                "{name} does not sign in from codecli",
+                "{name} ne se connecte pas depuis codecli"
+            ));
+        }
+    }
+
+    /// The keys of a sign-in: a code or a key typed, Enter to send it, ctrl+y to copy its
+    /// page, Esc to leave (a sign-in in the browser stops with it).
+    fn sign_in_key(&mut self, key: KeyEvent) {
+        let Some(Dialog::SignIn(sign_in)) = &mut self.dialog else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(provider) = sign_in.provider() {
+                    let params = json!({ "provider": provider });
+                    self.call(Call::LoginCancel, "harness_login_cancel", params);
+                }
+                self.dialog = None;
+            }
+            KeyCode::Char('y') if ctrl => {
+                if let Some(url) = sign_in.url.clone() {
+                    self.copied(url);
+                }
+            }
+            KeyCode::Char(ch) if !ctrl && !sign_in.saving => {
+                sign_in.input.push(ch);
+                sign_in.error = None;
+            }
+            KeyCode::Backspace if !sign_in.saving => {
+                sign_in.input.pop();
+            }
+            KeyCode::Enter if !sign_in.saving && !sign_in.input.trim().is_empty() => {
+                let typed = std::mem::take(&mut sign_in.input).trim().to_owned();
+                sign_in.error = None;
+                match sign_in.kind.clone() {
+                    SignInKind::Browser { provider } => self.call(
+                        Call::LoginCode,
+                        "harness_login_code",
+                        json!({ "provider": provider, "code": typed }),
+                    ),
+                    SignInKind::ApiKey { endpoint, .. } => {
+                        sign_in.saving = true;
+                        let params = json!({
+                            "driver": sign_in.engine,
+                            "label": sign_in.name,
+                            "auth": "api-key",
+                            "endpoint": endpoint,
+                            "apiKey": typed,
+                        });
+                        self.call(Call::KeyAdd, "harness_provider_instance_add", params);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What a step of a sign-in answered.
+    fn signed(&mut self, call: Call, result: Result<Value, String>) {
+        let sign_in = match &mut self.dialog {
+            Some(Dialog::SignIn(sign_in)) => Some(sign_in),
+            _ => None,
+        };
+        match (call, result) {
+            (Call::LoginUrl, Ok(url)) => {
+                if let (Some(sign_in), Some(url)) = (sign_in, url.as_str()) {
+                    sign_in.url = Some(url.to_owned());
+                }
+            }
+            // Left with Esc: nothing more to say.
+            (Call::Login, Ok(end)) if end == "cancelled" => {}
+            (Call::Login | Call::KeyAdd, Ok(_)) => {
+                let name = sign_in.map(|sign_in| sign_in.name.clone());
+                if matches!(self.dialog, Some(Dialog::SignIn(_))) {
+                    self.dialog = None;
+                }
+                self.flash(match (call, name) {
+                    (Call::KeyAdd, Some(name)) => trf!(
+                        "{name}: key saved, its sessions use it",
+                        "{name} : clé enregistrée, ses sessions l’utilisent"
+                    ),
+                    (_, Some(name)) => trf!("signed in to {name}", "connecté à {name}"),
+                    _ => tr!("signed in", "connecté").to_owned(),
+                });
+                self.load_accounts();
+                self.load_models();
+            }
+            (Call::Login | Call::LoginCode | Call::KeyAdd, Err(error)) => match sign_in {
+                Some(sign_in) => {
+                    sign_in.saving = false;
+                    sign_in.error = Some(error);
+                }
+                None => self.flash(error),
+            },
+            (Call::LoginTerminal, Ok(login)) => {
+                let shown = match (login["terminal"].as_str(), login["command"].as_str()) {
+                    (Some(_), _) => tr!(
+                        "a terminal opened to sign in to the agent’s providers",
+                        "un terminal s’est ouvert pour connecter les fournisseurs de l’agent"
+                    )
+                    .to_owned(),
+                    (None, Some(command)) => trf!(
+                        "run in a terminal to sign in: {command}",
+                        "lance dans un terminal pour te connecter : {command}"
+                    ),
+                    (None, None) => login["error"].as_str().unwrap_or_default().to_owned(),
+                };
+                self.flash(shown);
+            }
+            (Call::LoginTerminal, Err(error)) => self.flash(error),
+            _ => {}
+        }
     }
 
     /// The family of the engine in use: its colour, the word of its reasoning.
@@ -780,6 +1033,15 @@ impl App {
         match msg {
             Msg::Tick => {
                 self.tick += 1;
+                // The page of a sign-in in the browser, asked each second until known.
+                if let Some(Dialog::SignIn(sign_in)) = &self.dialog {
+                    if let (Some(provider), None, 0) =
+                        (sign_in.provider(), &sign_in.url, self.tick % 4)
+                    {
+                        let params = json!({ "provider": provider });
+                        self.call(Call::LoginUrl, "harness_login_url", params);
+                    }
+                }
                 if self
                     .flash
                     .as_ref()
@@ -794,6 +1056,15 @@ impl App {
                 self.number_images();
             }
             Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
+            // A code or a key pasted in a sign-in: one line, its spaces around dropped.
+            Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::SignIn(_))) => {
+                if let Some(Dialog::SignIn(sign_in)) = &mut self.dialog {
+                    if !sign_in.saving {
+                        sign_in.input.push_str(text.trim());
+                        sign_in.error = None;
+                    }
+                }
+            }
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
                 self.editor.delete_selection();
                 self.paste(&text);
@@ -1075,18 +1346,7 @@ impl App {
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 self.signed_in.clear();
-                // Whether each engine that signs in is: its row in the engine list says it.
-                for (at, engine) in self.engines.iter().enumerate() {
-                    if let (true, Some(provider)) =
-                        (engine["accounts"] == true, engine["provider"].as_str())
-                    {
-                        self.call(
-                            Call::Account(at),
-                            "harness_account",
-                            json!({ "provider": provider }),
-                        );
-                    }
-                }
+                self.load_accounts();
                 if self.settings.engine.is_none() {
                     let usable = |engine: &&Value| engine["enabled"] != false;
                     self.settings.engine = self
@@ -1110,6 +1370,22 @@ impl App {
                     self.signed_in.insert(id.to_owned(), connected);
                 }
             }
+            (Call::Instances, Ok(instances)) => {
+                let before = self.instance();
+                self.instances = instances.as_array().cloned().unwrap_or_default();
+                // The models of an engine billed to the API come through its key.
+                if self.instance() != before {
+                    self.load_models();
+                }
+            }
+            (
+                call @ (Call::Login
+                | Call::LoginUrl
+                | Call::LoginCode
+                | Call::LoginTerminal
+                | Call::KeyAdd),
+                result,
+            ) => self.signed(call, result),
             (Call::Models, Ok(models)) => {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
@@ -1232,7 +1508,11 @@ impl App {
         self.models.clear();
         self.models_error = None;
         if let Some(engine) = &self.settings.engine {
-            self.call(Call::Models, "harness_models", json!({ "engine": engine }));
+            let mut params = json!({ "engine": engine });
+            if let Some(instance) = self.instance() {
+                params["instance"] = json!(instance);
+            }
+            self.call(Call::Models, "harness_models", params);
         }
     }
 
@@ -1783,6 +2063,9 @@ impl App {
                 params["repo"] = json!(self.settings.folder);
                 params["engine"] = json!(engine);
                 params["placement"] = json!(placement);
+                if let Some(instance) = self.instance() {
+                    params["instance"] = json!(instance);
+                }
                 self.title = text.lines().next().map(str::to_owned);
                 self.task = Some(task);
                 self.call(Call::Start, "harness_start", params);
@@ -1937,6 +2220,7 @@ impl App {
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "lang" => self.open_languages(),
+            "login" => self.open_login(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -1954,6 +2238,9 @@ impl App {
     fn dialog_key(&mut self, key: KeyEvent) {
         if self.sessions_key(key) {
             return;
+        }
+        if matches!(self.dialog, Some(Dialog::SignIn(_))) {
+            return self.sign_in_key(key);
         }
         // In the list of skills and agents, Tab takes the one selected, as Enter does.
         let is_skill_list = matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Skill);
@@ -1993,6 +2280,7 @@ impl App {
     fn pick(&mut self, kind: PickerKind, choice: Choice) {
         match kind {
             PickerKind::Command => self.command(&choice.id),
+            PickerKind::Login => self.sign_in(&choice.id),
             PickerKind::Engine => {
                 let engine = self.engines.iter().find(|engine| engine["id"] == choice.id);
                 if engine.is_some_and(|engine| engine["enabled"] == false) {
@@ -2003,10 +2291,12 @@ impl App {
                     ));
                     return;
                 }
-                if self.signed_in.get(&choice.id) == Some(&false) {
+                let no_key = engine.is_some_and(|engine| engine["api"] == true)
+                    && self.key_instance(&choice.id).is_none();
+                if self.signed_in.get(&choice.id) == Some(&false) || no_key {
                     self.flash(trf!(
-                        "{}: no account signed in in the harness, its turns will be refused",
-                        "{} : aucun compte connecté dans le harness, ses tours seront refusés",
+                        "{}: not signed in, its turns will be refused: /login",
+                        "{} : non connecté, ses tours seront refusés : /connexion",
                         choice.label
                     ));
                 }
@@ -2180,7 +2470,133 @@ mod tests {
         // One that is not signed in is, with a warning.
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
         assert_eq!(app.settings.engine.as_deref(), Some("claude"));
-        assert!(app.flash_text().unwrap().contains("aucun compte"));
+        assert!(app.flash_text().unwrap().contains("non connecté"));
+    }
+
+    fn sign_in(app: &App) -> &SignIn {
+        match &app.dialog {
+            Some(Dialog::SignIn(sign_in)) => sign_in,
+            _ => panic!("no sign-in"),
+        }
+    }
+
+    #[test]
+    fn login_lists_every_engine_and_signs_in_to_claude_in_the_browser() {
+        let mut app = app();
+        app.engines[2]["accounts"] = json!(true);
+        app.engines[2]["provider"] = json!("claude");
+        app.update(Msg::Reply(
+            Call::Account(2),
+            Ok(json!({ "connected": false })),
+        ));
+        app.editor.set("/connexion".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no provider list");
+        };
+        assert_eq!(picker.kind, PickerKind::Login);
+        assert_eq!(picker.choices.len(), 3);
+        assert_eq!(picker.choices[2].hint, "Claude · non connecté");
+        // Claude: its page in the browser, its link once the harness has it.
+        app.dialog = None;
+        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        assert_eq!(sign_in(&app).provider(), Some("claude"));
+        assert_eq!(sign_in(&app).url, None);
+        let url = "https://claude.ai/oauth/authorize?code=true";
+        app.update(Msg::Reply(Call::LoginUrl, Ok(json!(url))));
+        assert_eq!(sign_in(&app).url.as_deref(), Some(url));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.copy.borrow().as_deref(), Some(url));
+        // The code the page gives, typed or pasted, goes on Enter.
+        app.update(Msg::Term(Event::Paste("  abc#def \n".into())));
+        assert_eq!(sign_in(&app).input, "abc#def");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sign_in(&app).input, "");
+        // A refusal stays in the dialog, as the harness said it.
+        app.update(Msg::Reply(Call::LoginCode, Err("code refusé".into())));
+        assert_eq!(sign_in(&app).error.as_deref(), Some("code refusé"));
+        app.update(Msg::Reply(Call::Login, Ok(json!("connected"))));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.flash_text(), Some("connecté à Claude Code"));
+        crate::i18n::with(Lang::En, || {
+            assert_eq!(
+                trf!("signed in to {}", "connecté à {}", "Claude Code"),
+                "signed in to Claude Code"
+            );
+        });
+    }
+
+    #[test]
+    fn esc_stops_a_sign_in_and_its_late_end_says_nothing() {
+        let mut app = app();
+        app.engines[1]["accounts"] = json!(true);
+        app.engines[1]["provider"] = json!("chatgpt");
+        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        assert_eq!(sign_in(&app).provider(), Some("chatgpt"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        app.update(Msg::Reply(Call::Login, Ok(json!("cancelled"))));
+        assert!(app.dialog.is_none() && app.flash_text().is_none());
+    }
+
+    #[test]
+    fn an_api_key_is_pasted_hidden_saved_and_then_used_by_the_engine() {
+        let mut app = app();
+        app.engines.push(json!({
+            "id": "openrouter", "name": "OpenRouter", "providerName": "OpenRouter",
+            "api": true, "enabled": true,
+            "apiEndpoints": [{ "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" }],
+        }));
+        assert_eq!(
+            app.engine_hint(&app.engines[3]),
+            "OpenRouter · pas de clé d’API"
+        );
+        app.pick(
+            PickerKind::Login,
+            Choice::new("openrouter", "OpenRouter", ""),
+        );
+        assert!(matches!(sign_in(&app).kind, SignInKind::ApiKey { .. }));
+        app.update(Msg::Term(Event::Paste("sk-or-v1-secret\n".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(sign_in(&app).saving && sign_in(&app).input.is_empty());
+        // Nothing typed while it saves.
+        type_text(&mut app, "x");
+        assert!(sign_in(&app).input.is_empty());
+        app.update(Msg::Reply(Call::KeyAdd, Err("clé refusée".into())));
+        assert!(!sign_in(&app).saving);
+        assert_eq!(sign_in(&app).error.as_deref(), Some("clé refusée"));
+        app.update(Msg::Reply(
+            Call::KeyAdd,
+            Ok(json!({ "id": "openrouter-perso" })),
+        ));
+        assert!(app.dialog.is_none());
+        assert!(app.flash_text().unwrap().contains("clé enregistrée"));
+        // Once listed, the key is what the engine's models and sessions go through.
+        app.update(Msg::Reply(
+            Call::Instances,
+            Ok(json!([
+                { "id": "codex", "driver": "codex", "auth": "subscription", "availability": { "state": "ready" } },
+                { "id": "openrouter-perso", "driver": "openrouter", "auth": "api-key", "availability": { "state": "ready" } },
+            ])),
+        ));
+        assert_eq!(
+            app.engine_hint(&app.engines[3]),
+            "OpenRouter · clé enregistrée"
+        );
+        assert_eq!(app.instance(), None);
+        app.pick(
+            PickerKind::Engine,
+            Choice::new("openrouter", "OpenRouter", ""),
+        );
+        assert_eq!(app.instance().as_deref(), Some("openrouter-perso"));
+    }
+
+    #[test]
+    fn an_engine_that_is_off_has_nothing_to_sign_in_to() {
+        let mut app = app();
+        app.pick(PickerKind::Login, Choice::new("opencode", "OpenCode", ""));
+        assert!(app.dialog.is_none());
+        assert!(app.flash_text().unwrap().contains("rien à connecter"));
     }
 
     #[test]
