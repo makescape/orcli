@@ -88,7 +88,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   the footer says why. A model list the harness refused opens nothing: the footer gives its reason.
 - **Sign-in** (`/login`, `/connexion`): the engine list again, titled for signing in, then a box
   `Sign in to <engine>` as wide as 70 columns. Claude and ChatGPT: one `TEXT` line saying a page opens
-  in the browser, then its link in `BLUE`, cut at the width of the box (`ctrl+y` copies it whole),
+  in the browser, then its link in `BLUE`, cut at the width of the box: one link over every row it
+  takes, underlined whole under the mouse, opened whole by `ctrl+click` and copied whole by `ctrl+y`;
   `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`ACCENT`)
   for the code its page may give. An engine billed to the API (OpenRouter): its key in the same
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in

@@ -56,7 +56,9 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     footer(frame, bottom, app);
     match &app.dialog {
         Some(Dialog::Picker(picker)) => picker_box(frame, area, picker),
-        Some(Dialog::SignIn(sign_in)) => sign_in_box(frame, area, sign_in),
+        Some(Dialog::SignIn(sign_in)) => {
+            sign_in_box(frame, area, sign_in, app.hover.as_ref(), &app.drawn)
+        }
         Some(Dialog::Report(report)) => report_box(frame, area, report),
         Some(Dialog::Help) => help_box(frame, area),
         None => {}
@@ -1143,7 +1145,15 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 
 /// A sign-in to a provider: its page in the browser and the code it may give, or the
 /// API key to paste, never shown.
-fn sign_in_box(frame: &mut Frame, area: Rect, sign_in: &SignIn) {
+fn sign_in_box(
+    frame: &mut Frame,
+    area: Rect,
+    sign_in: &SignIn,
+    hover: Option<&LinkArea>,
+    drawn: &std::cell::RefCell<super::app::Drawn>,
+) {
+    // The rows the link takes, as `(row among the lines, columns)`.
+    let mut link_rows: Vec<(usize, usize)> = Vec::new();
     let room = usize::from(area.width.saturating_sub(8).min(66)).max(1);
     let say = |text: &str, colour| -> Vec<Line<'static>> {
         wrap(text, room)
@@ -1170,13 +1180,14 @@ fn sign_in_box(frame: &mut Frame, area: Rect, sign_in: &SignIn) {
                 Some(url) => {
                     lines.extend(say(
                         tr!(
-                            "If it did not open, go to (ctrl+y copies it):",
-                            "Si elle ne s’est pas ouverte, va sur (ctrl+y le copie) :"
+                            "If it did not open: ctrl+click opens it, ctrl+y copies it:",
+                            "Si elle ne s’est pas ouverte : ctrl+clic l’ouvre, ctrl+y la copie :"
                         ),
                         MUTED,
                     ));
                     let chars: Vec<char> = url.chars().collect();
                     for piece in chars.chunks(room).take(8) {
+                        link_rows.push((lines.len(), piece.len()));
                         let piece: String = piece.iter().collect();
                         lines.push(Line::styled(piece, theme::on_surface(BLUE)));
                     }
@@ -1236,6 +1247,34 @@ fn sign_in_box(frame: &mut Frame, area: Rect, sign_in: &SignIn) {
     let title = trf!("Sign in to {}", "Connexion à {}", sign_in.name);
     let inner = overlay(frame, area, 70, lines.len() as u16 + 2, &title);
     frame.render_widget(Paragraph::new(lines), inner);
+    // The link is one link over every row it takes: the terminal, which sees rows, would
+    // open only the piece under the mouse. Nothing behind the box is a link meanwhile.
+    let links: Vec<LinkArea> = match &sign_in.url {
+        Some(url) => link_rows
+            .iter()
+            .map(|(row, columns)| LinkArea {
+                row: inner.y + *row as u16,
+                from: inner.x,
+                to: inner.x + (*columns as u16).min(inner.width),
+                url: url.clone(),
+            })
+            .filter(|link| link.row < inner.y + inner.height)
+            .collect(),
+        None => Vec::new(),
+    };
+    if hover.is_some_and(|hover| links.contains(hover)) {
+        let buffer = frame.buffer_mut();
+        for link in &links {
+            for x in link.from..link.to {
+                let cell = &mut buffer[(x, link.row)];
+                cell.set_style(cell.style().add_modifier(Modifier::UNDERLINED));
+            }
+        }
+    }
+    let mut drawn = drawn.borrow_mut();
+    drawn.links = links;
+    drawn.hovered = None;
+    drop(drawn);
     if let Some((row, column)) = cursor {
         frame.set_cursor_position(Position::new(inner.x + column as u16, inner.y + row as u16));
     }

@@ -165,10 +165,12 @@ impl Verdict {
             .to_owned(),
             Self::SignedOut { cli: Some(cli) } => trf!(
                 "not usable: no account of codecli's own is signed in: /login. Its CLI is \
-                 signed in ({cli}), but a session of codecli does not run on that sign-in",
+                 signed in ({cli}), but a session of codecli does not run on that sign-in, and \
+                 the harness lists an account once: sign in to another account than its CLI’s",
                 "inutilisable : aucun compte propre à codecli n’est connecté : /connexion. Son \
                  CLI est connecté ({cli}), mais une session de codecli ne tourne pas sur cette \
-                 connexion"
+                 connexion, et le harness ne liste un compte qu’une fois : connecte un autre \
+                 compte que celui de son CLI"
             ),
             Self::AccountUnknown(error) => trf!(
                 "unknown: the harness did not say whether it is signed in: {error}",

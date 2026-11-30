@@ -1610,6 +1610,12 @@ impl App {
         }
     }
 
+    /// Whether the links on screen answer the mouse: those of the conversation, or the
+    /// page of a sign-in in its box. Under any other dialog none does.
+    fn links_live(&self) -> bool {
+        matches!(self.dialog, None | Some(Dialog::SignIn(_)))
+    }
+
     /// The mouse, as in OpenCode: the wheel scrolls the conversation (or moves in a list); a
     /// click in the input selects the placeholder under it or puts the cursor there; a drag
     /// selects text, in the input or the conversation, and its release copies it.
@@ -1623,11 +1629,11 @@ impl App {
         match mouse.kind {
             // Over a link: it is underlined and the footer says where it leads.
             MouseEventKind::Moved => {
-                self.hover = link(self).filter(|_| self.dialog.is_none());
+                self.hover = link(self).filter(|_| self.links_live());
             }
             // A click on a link with ctrl held opens its page, as a terminal does.
             MouseEventKind::Down(MouseButton::Left)
-                if self.dialog.is_none()
+                if self.links_live()
                     && mouse.modifiers.contains(KeyModifiers::CONTROL)
                     && link(self).is_some() =>
             {

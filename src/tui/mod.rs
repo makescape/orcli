@@ -900,6 +900,61 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_link_over_two_rows_is_one_link_under_the_mouse() {
+        use super::dialog::{Dialog, SignIn, SignInKind};
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::style::Modifier;
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let mut sign_in = SignIn::new(
+            "claude",
+            "Claude Code",
+            SignInKind::Browser {
+                provider: "claude".into(),
+            },
+        );
+        // As long as the one Claude Code gives: more than the box is wide.
+        let url = "https://claude.ai/oauth/authorize?z-du5KIPDqoRUNso3xvRccVweoghi1dAllEIbSFOcf2xo";
+        sign_in.url = Some(url.to_owned());
+        app.dialog = Some(Dialog::SignIn(sign_in));
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "https://claude.ai").unwrap();
+        let (tail_x, tail_y) = locate(&buffer, "SFOcf2xo").unwrap();
+        assert_eq!(
+            (tail_y, tail_x > x),
+            (y + 1, true),
+            "the link is on two rows"
+        );
+        let underlined = |buffer: &ratatui::buffer::Buffer, x: u16, y: u16| {
+            buffer[(x, y)].modifier.contains(Modifier::UNDERLINED)
+        };
+        assert!(!underlined(&buffer, x, y));
+        // The mouse over its second row: both rows are underlined, to their last letter.
+        mouse(&mut app, MouseEventKind::Moved, tail_x, tail_y);
+        let buffer = frame(&mut app, 100, 30);
+        assert!(underlined(&buffer, x, y) && underlined(&buffer, x + 65, y));
+        assert!(underlined(&buffer, x, tail_y) && underlined(&buffer, tail_x + 7, tail_y));
+        assert!(!underlined(&buffer, tail_x + 8, tail_y));
+        // ctrl+click on either row opens the whole address.
+        app.update(Msg::Term(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tail_x,
+            row: tail_y,
+            modifiers: KeyModifiers::CONTROL,
+        })));
+        assert_eq!(app.opened.as_deref(), Some(url));
+        assert!(matches!(app.dialog, Some(Dialog::SignIn(_))));
+        // Away from it nothing is underlined, and under another dialog nothing is a link.
+        mouse(&mut app, MouseEventKind::Moved, 0, 0);
+        assert!(!underlined(&frame(&mut app, 100, 30), x, y));
+        app.dialog = Some(Dialog::Help);
+        frame(&mut app, 100, 30);
+        mouse(&mut app, MouseEventKind::Moved, tail_x, tail_y);
+        assert!(app.hover.is_none());
+    }
+
+    #[test]
     fn the_wheel_scrolls_the_conversation_and_moves_in_a_list() {
         use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
         let wheel = |kind| {
