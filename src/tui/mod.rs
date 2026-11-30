@@ -292,7 +292,8 @@ mod tests {
                 { "id": "codex", "name": "Codex", "accounts": true, "provider": "chatgpt" },
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
             ] },
-            "instances": { "ok": [] },
+            "instances": { "ok": [{ "id": "claude-cli", "driver": "claude",
+                "auth": "subscription", "availability": { "state": "ready" } }] },
             "accounts": {
                 "codex": { "own": { "ok": { "connected": true, "plan": "pro" } }, "cli": {} },
                 "claude": { "own": { "ok": { "connected": false } },

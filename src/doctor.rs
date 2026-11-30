@@ -122,10 +122,18 @@ pub fn verdict(engine: &Value, report: &Value) -> Verdict {
         }
         let own = &account["own"]["ok"];
         if own["connected"] != true {
+            // The sign-in of its CLI holds its account only where the harness lists that
+            // instance ready: one it says it cannot run (Claude's under the sandbox on
+            // Windows and Linux) leaves the same account free to sign in here.
+            let ready = |instance: &str| {
+                list(&report["instances"]).iter().any(|listed| {
+                    listed["id"] == instance && listed["availability"]["state"] == "ready"
+                })
+            };
             let cli = account["cli"].as_object().and_then(|instances| {
                 instances
                     .iter()
-                    .find(|(_, answer)| answer["ok"]["connected"] == true)
+                    .find(|(instance, answer)| answer["ok"]["connected"] == true && ready(instance))
                     .map(|(instance, _)| instance.clone())
             });
             return Verdict::SignedOut { cli };
@@ -417,6 +425,17 @@ mod tests {
     fn the_checks_come_in_order_and_an_unknown_account_is_said_unknown() {
         let mut report = collect(&harness);
         let claude = engine(&report, "claude").clone();
+        // A CLI sign-in the harness lists as one it cannot run holds no account: /login.
+        report["instances"]["ok"][1]["availability"] =
+            json!({ "state": "unavailable", "reason": "pas sous le sandbox" });
+        assert_eq!(verdict(&claude, &report), Verdict::SignedOut { cli: None });
+        let lines = render(&report, &[]);
+        assert!(lines
+            .iter()
+            .any(|line| line == "  → inutilisable : non connecté : /connexion"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("claude-cli subscription unavailable")));
         report["accounts"]["claude"]["cli"] = json!({});
         assert_eq!(verdict(&claude, &report), Verdict::SignedOut { cli: None });
         report["accounts"]["claude"]["own"]["ok"]["connected"] = json!(true);
