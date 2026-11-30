@@ -51,6 +51,8 @@ pub enum Call {
     Status,
     Folder,
     Engines,
+    /// Whether the account of the engine at this index of `engines` is signed in.
+    Account(usize),
     Models,
     Start,
     Send,
@@ -192,7 +194,11 @@ pub struct App {
     pub folder_error: Option<String>,
     /// The engines the harness announced, as it described them.
     pub engines: Vec<Value>,
+    /// Whether each engine with accounts is signed in, by its id, as `harness_account` said.
+    pub signed_in: HashMap<String, bool>,
     pub models: Vec<Value>,
+    /// Why the harness gave no model for the engine, as it said it.
+    pub models_error: Option<String>,
     pub harness_version: Option<String>,
     pub sandbox: Option<String>,
     pub transcript: Transcript,
@@ -315,6 +321,8 @@ impl App {
             folder_error: None,
             settings,
             engines: Vec::new(),
+            signed_in: HashMap::new(),
+            models_error: None,
             models: Vec::new(),
             harness_version: None,
             sandbox: None,
@@ -610,6 +618,26 @@ impl App {
             .and_then(|engine| engine["name"].as_str())
             .unwrap_or(if id.is_empty() { "…" } else { id })
             .to_owned()
+    }
+
+    /// What the engine list says of an engine beside its name: its provider, then whether
+    /// it is off or signed in, once the harness said it.
+    fn engine_hint(&self, engine: &Value) -> String {
+        let id = engine["id"].as_str().unwrap_or_default();
+        let state = match (engine["enabled"] == false, self.signed_in.get(id)) {
+            (true, _) => Some(tr!("off", "désactivé")),
+            (false, Some(true)) => Some(tr!("signed in", "connecté")),
+            (false, Some(false)) => Some(tr!("not signed in", "non connecté")),
+            (false, None) => None,
+        };
+        let provider = engine["providerName"]
+            .as_str()
+            .filter(|name| !name.is_empty());
+        [provider, state]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     /// The family of the engine in use: its colour, the word of its reasoning.
@@ -1038,6 +1066,19 @@ impl App {
             (Call::Folder, Err(error)) => self.folder_error = Some(error),
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
+                self.signed_in.clear();
+                // Whether each engine that signs in is: its row in the engine list says it.
+                for (at, engine) in self.engines.iter().enumerate() {
+                    if let (true, Some(provider)) =
+                        (engine["accounts"] == true, engine["provider"].as_str())
+                    {
+                        self.call(
+                            Call::Account(at),
+                            "harness_account",
+                            json!({ "provider": provider }),
+                        );
+                    }
+                }
                 if self.settings.engine.is_none() {
                     let usable = |engine: &&Value| engine["enabled"] != false;
                     self.settings.engine = self
@@ -1051,11 +1092,26 @@ impl App {
                 // The engine is known: the skills and agents a task on it would get.
                 self.load_catalog();
             }
-            (Call::Models, Ok(models)) => {
-                self.models = models.as_array().cloned().unwrap_or_default()
+            (Call::Account(at), Ok(account)) => {
+                if let (Some(id), Some(connected)) = (
+                    self.engines
+                        .get(at)
+                        .and_then(|engine| engine["id"].as_str()),
+                    account["connected"].as_bool(),
+                ) {
+                    self.signed_in.insert(id.to_owned(), connected);
+                }
             }
-            // The models of an engine that is not signed in: the picker says there are none.
-            (Call::Models, Err(_)) => self.models.clear(),
+            (Call::Models, Ok(models)) => {
+                self.models = models.as_array().cloned().unwrap_or_default();
+                self.models_error = None;
+            }
+            // The models of an engine that is not signed in, or is off: the model list
+            // says why, as the harness said it.
+            (Call::Models, Err(error)) => {
+                self.models.clear();
+                self.models_error = Some(error);
+            }
             (Call::Changes, Ok(changes)) => {
                 self.changes = changes["files"]
                     .as_array()
@@ -1164,6 +1220,7 @@ impl App {
 
     fn load_models(&mut self) {
         self.models.clear();
+        self.models_error = None;
         if let Some(engine) = &self.settings.engine {
             self.call(Call::Models, "harness_models", json!({ "engine": engine }));
         }
@@ -1702,15 +1759,16 @@ impl App {
                 "le moteur vaut pour toute la session : /nouveau d’abord"
             )),
             "engine" => {
+                // Every engine the harness announced: one that is off or not signed in
+                // says so, rather than missing from the list.
                 let choices = self
                     .engines
                     .iter()
-                    .filter(|engine| engine["enabled"] != false)
                     .map(|engine| {
                         Choice::new(
                             engine["id"].as_str().unwrap_or_default(),
                             engine["name"].as_str().unwrap_or_default(),
-                            engine["providerName"].as_str().unwrap_or_default(),
+                            &self.engine_hint(engine),
                         )
                     })
                     .collect();
@@ -1721,6 +1779,10 @@ impl App {
                 )));
             }
             "model" => {
+                if let (true, Some(error)) = (self.models.is_empty(), &self.models_error) {
+                    self.flash(error.clone());
+                    return;
+                }
                 let mut choices = vec![Choice::new(
                     "",
                     tr!("Engine’s default model", "Modèle par défaut du moteur"),
@@ -1839,6 +1901,22 @@ impl App {
         match kind {
             PickerKind::Command => self.command(&choice.id),
             PickerKind::Engine => {
+                let engine = self.engines.iter().find(|engine| engine["id"] == choice.id);
+                if engine.is_some_and(|engine| engine["enabled"] == false) {
+                    self.flash(trf!(
+                        "{} is off on this machine",
+                        "{} est désactivé sur cette machine",
+                        choice.label
+                    ));
+                    return;
+                }
+                if self.signed_in.get(&choice.id) == Some(&false) {
+                    self.flash(trf!(
+                        "{}: no account signed in in the harness, its turns will be refused",
+                        "{} : aucun compte connecté dans le harness, ses tours seront refusés",
+                        choice.label
+                    ));
+                }
                 self.settings.engine = Some(choice.id);
                 self.settings.model = None;
                 self.settings.effort = None;
@@ -1967,6 +2045,59 @@ mod tests {
 
     fn pushed(app: &mut App, event: Value) {
         app.update(Msg::Daemon(Incoming::Event(event)));
+    }
+
+    #[test]
+    fn the_engine_list_shows_every_engine_with_why_it_cannot_run() {
+        let mut app = app();
+        // Claude Code (index 2) is not signed in, Codex (index 1) is.
+        app.update(Msg::Reply(
+            Call::Account(2),
+            Ok(json!({ "connected": false })),
+        ));
+        app.update(Msg::Reply(
+            Call::Account(1),
+            Ok(json!({ "connected": true })),
+        ));
+        app.command("engine");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no engine list");
+        };
+        let rows: Vec<_> = picker
+            .choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.hint.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("opencode", "désactivé"),
+                ("codex", "ChatGPT · connecté"),
+                ("claude", "Claude · non connecté"),
+            ]
+        );
+        crate::i18n::with(Lang::En, || {
+            assert_eq!(app.engine_hint(&app.engines[2]), "Claude · not signed in");
+        });
+        // An engine that is off is not chosen: the footer says why.
+        app.dialog = None;
+        app.pick(PickerKind::Engine, Choice::new("opencode", "OpenCode", ""));
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert!(app.flash_text().unwrap().contains("désactivé"));
+        // One that is not signed in is, with a warning.
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        assert!(app.flash_text().unwrap().contains("aucun compte"));
+    }
+
+    #[test]
+    fn the_model_list_of_an_engine_without_models_says_why_as_the_harness_did() {
+        let mut app = app();
+        let why = "OpenRouter demande une connexion avec sa propre clé d’API dans Fournisseurs";
+        app.update(Msg::Reply(Call::Models, Err(why.into())));
+        app.command("model");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.flash_text(), Some(why));
     }
 
     #[test]
