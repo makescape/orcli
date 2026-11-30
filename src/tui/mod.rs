@@ -115,6 +115,40 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
     redraw
 }
 
+/// The placeholders of the frame written again where they are, each inside an OSC 8 link
+/// to its image: the terminal shows the file on hover and opens it on ctrl+click. ratatui
+/// cannot hold the link in a cell (it would count its URL as columns), so it is written
+/// after the frame. A terminal without links shows the same text.
+fn write_links(out: &mut impl std::io::Write, drawn: &app::Drawn) -> std::io::Result<()> {
+    use ratatui::crossterm::cursor::MoveTo;
+    use ratatui::crossterm::queue;
+    use ratatui::crossterm::style::{Print, ResetColor, SetBackgroundColor, SetForegroundColor};
+    if drawn.links.is_empty() {
+        return Ok(());
+    }
+    let color = |color: ratatui::style::Color| match color {
+        ratatui::style::Color::Rgb(r, g, b) => ratatui::crossterm::style::Color::Rgb { r, g, b },
+        _ => ratatui::crossterm::style::Color::Reset,
+    };
+    for link in &drawn.links {
+        queue!(
+            out,
+            MoveTo(link.x, link.y),
+            SetForegroundColor(color(theme::BLUE)),
+            SetBackgroundColor(color(theme::SURFACE)),
+            Print(format!(
+                "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
+                link.url, link.text
+            )),
+            ResetColor
+        )?;
+    }
+    if let Some((x, y)) = drawn.cursor {
+        queue!(out, MoveTo(x, y))?;
+    }
+    out.flush()
+}
+
 fn pump(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -128,6 +162,8 @@ fn pump(
             // do not know the mode (2026) ignore it.
             let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
             let drawn = terminal.draw(|frame| view::draw(frame, app));
+            // In the same update: the placeholders drawn again as links, the cursor back.
+            let _ = write_links(&mut std::io::stdout(), &app.drawn.borrow());
             let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
             drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
@@ -285,11 +321,11 @@ mod tests {
         for piece in [head, tail] {
             app.update(Msg::Term(Event::Paste(piece.into())));
         }
-        assert_eq!(app.editor.text(), "[Image #1]");
+        assert_eq!(app.editor.text(), "[Image #1] ");
         // Typed key by key, then a word after it.
-        type_text(&mut app, " puis ");
+        type_text(&mut app, "puis ");
         type_text(&mut app, &path);
-        type_text(&mut app, " ok");
+        type_text(&mut app, "ok");
         assert_eq!(app.editor.text(), "[Image #1] puis [Image #2] ok");
         assert_eq!(app.images, [image.clone(), image]);
         // A path that names no file stays text.
@@ -431,6 +467,44 @@ mod tests {
         let wide = screen(&mut app, 130, 30);
         assert!(has(&wide, "GPT-Sol · low"), "{wide:#?}");
         assert!(has(&wide, "Effort   low"), "{wide:#?}");
+    }
+
+    #[test]
+    fn a_pasted_image_is_blue_and_a_link_to_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("capture.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(Msg::Term(Event::Paste(image.display().to_string())));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let drawn = app.drawn.borrow();
+        let [link] = drawn.links.as_slice() else {
+            panic!("{:?}", drawn.links);
+        };
+        assert_eq!(link.text, "[Image #1]");
+        assert!(link.url.starts_with("file://") && link.url.ends_with("/capture.png"));
+        // Where the link goes is where the frame drew the placeholder, in blue.
+        let cell = &buffer[(link.x, link.y)];
+        assert_eq!((cell.symbol(), cell.fg), ("[", theme::BLUE));
+        let mut out = Vec::new();
+        write_links(&mut out, &drawn).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(&format!(
+            "\x1b]8;;{}\x1b\\[Image #1]\x1b]8;;\x1b\\",
+            link.url
+        )));
+        // A dialog over the input: no link drawn over it.
+        drop(drawn);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ))));
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        assert!(app.drawn.borrow().links.is_empty());
     }
 
     #[test]
@@ -619,7 +693,7 @@ mod tests {
         app.update(Msg::Term(Event::Paste(format!("\"{}\"", image.display()))));
         type_text(
             &mut app,
-            " De quelle couleur est cette image ? Regarde-la, puis réponds en un seul mot.",
+            "De quelle couleur est cette image ? Regarde-la, puis réponds en un seul mot.",
         );
         assert!(app.editor.text().starts_with("[Image #1] "));
         press(&mut app, KeyCode::Enter);

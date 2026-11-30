@@ -1,10 +1,11 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
-use super::app::{App, BYPASS};
+use super::app::{App, Link, BYPASS};
 use super::dialog::{self, Dialog, Picker, PickerKind};
 use super::icon;
+use super::paste;
 use super::sessions;
-use super::theme::{self, ACCENT, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
+use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
 use super::wrap::{pad, truncate, width, wrap};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -23,6 +24,7 @@ const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "�
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    *app.drawn.borrow_mut() = Default::default();
     // Resuming is a screen of its own, as in Codex: nothing of a session behind it.
     if let Some(Dialog::Picker(picker)) = &app.dialog {
         if picker.kind == PickerKind::Session {
@@ -91,13 +93,31 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
             theme::on_surface(FAINT),
         )],
         false => rows
-            .into_iter()
+            .iter()
             .skip(first)
             .take(shown)
-            .map(Line::from)
+            .map(|row| Line::from(paste::spans(row, Style::default(), theme::on_surface(BLUE))))
             .collect(),
     };
     frame.render_widget(Paragraph::new(lines), text);
+    // Each placeholder whose image is known becomes a link once the frame is drawn; not
+    // under a dialog, which the link would draw over.
+    if app.dialog.is_none() {
+        let mut drawn = app.drawn.borrow_mut();
+        for (at, row) in rows.iter().skip(first).take(shown).enumerate() {
+            for (range, number) in paste::placeholders(row) {
+                let Some(image) = app.images.get(number.wrapping_sub(1)) else {
+                    continue;
+                };
+                drawn.links.push(Link {
+                    x: text.x + width(&row[..range.start]) as u16,
+                    y: text.y + at as u16,
+                    text: row[range].to_owned(),
+                    url: paste::file_url(image),
+                });
+            }
+        }
+    }
     let mut spans = vec![
         Span::styled(app.engine_name(), theme::on_surface(ACCENT)),
         Span::styled(format!("  {}", app.model_name()), theme::on_surface(MUTED)),
@@ -124,10 +144,9 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
     };
     frame.render_widget(Paragraph::new(meta), last);
     if app.dialog.is_none() {
-        frame.set_cursor_position(Position::new(
-            text.x + column as u16,
-            text.y + (row - first) as u16,
-        ));
+        let cursor = (text.x + column as u16, text.y + (row - first) as u16);
+        frame.set_cursor_position(Position::new(cursor.0, cursor.1));
+        app.drawn.borrow_mut().cursor = Some(cursor);
     }
 }
 

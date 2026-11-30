@@ -1,4 +1,7 @@
-//! The text being typed: a buffer of several lines and its cursor.
+//! The text being typed: a buffer of several lines and its cursor. An `[Image #N]` is one
+//! block: one key deletes it, the cursor crosses it whole and never stops inside.
+use super::paste::placeholders;
+use std::ops::Range;
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Default)]
@@ -50,6 +53,21 @@ impl Editor {
         self.cursor += text.len();
     }
 
+    /// The placeholder that `inside` says of the cursor, if any.
+    fn block(&self, inside: impl Fn(&Range<usize>, usize) -> bool) -> Option<Range<usize>> {
+        placeholders(&self.text)
+            .into_iter()
+            .map(|(range, _)| range)
+            .find(|range| inside(range, self.cursor))
+    }
+
+    /// A cursor left inside a placeholder goes to its start, or to its end.
+    fn out_of_blocks(&mut self, to_end: bool) {
+        if let Some(range) = self.block(|range, at| range.start < at && at < range.end) {
+            self.cursor = if to_end { range.end } else { range.start };
+        }
+    }
+
     fn before(&self) -> Option<char> {
         self.text[..self.cursor].chars().next_back()
     }
@@ -59,26 +77,36 @@ impl Editor {
     }
 
     pub fn left(&mut self) {
-        if let Some(ch) = self.before() {
+        if let Some(range) = self.block(|range, at| range.end == at) {
+            self.cursor = range.start;
+        } else if let Some(ch) = self.before() {
             self.cursor -= ch.len_utf8();
         }
     }
 
     pub fn right(&mut self) {
-        if let Some(ch) = self.after() {
+        if let Some(range) = self.block(|range, at| range.start == at) {
+            self.cursor = range.end;
+        } else if let Some(ch) = self.after() {
             self.cursor += ch.len_utf8();
         }
     }
 
     pub fn backspace(&mut self) {
-        if let Some(ch) = self.before() {
+        if let Some(range) = self.block(|range, at| range.start < at && at <= range.end) {
+            self.cursor = range.start;
+            self.text.replace_range(range, "");
+        } else if let Some(ch) = self.before() {
             self.cursor -= ch.len_utf8();
             self.text.remove(self.cursor);
         }
     }
 
     pub fn delete(&mut self) {
-        if self.after().is_some() {
+        if let Some(range) = self.block(|range, at| range.start <= at && at < range.end) {
+            self.cursor = range.start;
+            self.text.replace_range(range, "");
+        } else if self.after().is_some() {
             self.text.remove(self.cursor);
         }
     }
@@ -90,6 +118,7 @@ impl Editor {
         while self.before().is_some_and(|ch| !ch.is_whitespace()) {
             self.left();
         }
+        self.out_of_blocks(false);
     }
 
     pub fn word_right(&mut self) {
@@ -99,6 +128,7 @@ impl Editor {
         while self.after().is_some_and(|ch| !ch.is_whitespace()) {
             self.right();
         }
+        self.out_of_blocks(true);
     }
 
     pub fn delete_word(&mut self) {
@@ -125,6 +155,11 @@ impl Editor {
         self.cursor = self.line_end();
     }
 
+    /// Up or down may land inside a placeholder: the cursor goes to its end.
+    pub fn settle(&mut self) {
+        self.out_of_blocks(true);
+    }
+
     /// The byte index `column` characters into the line that starts at `start`.
     fn at_column(&self, start: usize, column: usize) -> usize {
         let line = self.text[start..].split('\n').next().unwrap_or_default();
@@ -142,6 +177,7 @@ impl Editor {
         let column = self.text[start..self.cursor].chars().count();
         let previous = self.text[..start - 1].rfind('\n').map_or(0, |at| at + 1);
         self.cursor = self.at_column(previous, column);
+        self.settle();
         true
     }
 
@@ -153,6 +189,7 @@ impl Editor {
         }
         let column = self.text[self.line_start()..self.cursor].chars().count();
         self.cursor = self.at_column(end + 1, column);
+        self.settle();
         true
     }
 
@@ -203,6 +240,34 @@ mod tests {
         let mut editor = Editor::default();
         editor.insert_str(text);
         editor
+    }
+
+    #[test]
+    fn a_placeholder_is_one_block_for_keys() {
+        let mut editor = Editor::default();
+        editor.set("a [Image #1] b".into());
+        // From the end: ` b` one by one, then the whole placeholder.
+        editor.backspace();
+        editor.backspace();
+        assert_eq!(editor.text(), "a [Image #1]");
+        editor.backspace();
+        assert_eq!(editor.text(), "a ");
+        editor.set("[Image #1][Image #2]".into());
+        editor.home();
+        editor.right();
+        assert_eq!(editor.split().0, "[Image #1]");
+        editor.delete();
+        assert_eq!(editor.text(), "[Image #1]");
+        editor.left();
+        assert_eq!(editor.split(), ("", "[Image #1]"));
+        // A word move never stops inside.
+        editor.set("x [Image #1] y".into());
+        editor.end();
+        editor.word_left();
+        editor.word_left();
+        assert_eq!(editor.split().0, "x ");
+        editor.delete_word();
+        assert_eq!(editor.text(), "[Image #1] y");
     }
 
     #[test]

@@ -317,10 +317,13 @@ fn item_lines(item: &Item, width: usize, expanded: bool, lines: &mut Vec<Line<'s
         Item::User(text) => {
             let room = width.saturating_sub(3);
             for line in wrap(text, room) {
-                lines.push(Line::from(vec![
-                    Span::styled("▌ ", theme::on_surface(ACCENT)),
-                    Span::styled(pad(&line, room + 1), theme::on_surface(TEXT)),
-                ]));
+                let mut spans = vec![Span::styled("▌ ", theme::on_surface(ACCENT))];
+                spans.extend(super::paste::spans(
+                    &pad(&line, room + 1),
+                    theme::on_surface(TEXT),
+                    theme::on_surface(BLUE),
+                ));
+                lines.push(Line::from(spans));
             }
         }
         Item::Assistant { text, .. } => answer(text, width, lines),

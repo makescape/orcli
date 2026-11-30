@@ -30,7 +30,7 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 | `SURFACE` | `#1E2025` | raised panels: the input, a card, a dialog, a user message, the bot's face |
 | `GREEN`   | `#7EBE78` | a tool that succeeded, an added file                        |
 | `RED`     | `#E06C6C` | errors, failed tools, deleted files, `--yolo`               |
-| `BLUE`    | `#7AACE0` | code inside an answer                                       |
+| `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` placeholders            |
 
 The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 
@@ -48,22 +48,29 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Resume** (`codecli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
   when all are shown), a separator, the keys and `n / N`.
-- **Dialogs** (commands, engine, model, mode, language, help): a box a fifth of the way down, as wide
+- **Dialogs** (commands, engine, model then its effort, mode, language, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line and at most 12 rows.
 
 ## Components
 
 - **Input**: a `SURFACE` panel with a thick `ACCENT` bar on its left; the placeholder in `FAINT`;
-  below the text, the engine in `ACCENT` then the model and the mode in `MUTED`, or the red bypass line.
-  It grows with the text up to 8 rows. A pasted image path becomes `[Image #N]`.
+  below the text, the engine in `ACCENT`, the model in `MUTED` and its reasoning effort right of it in
+  `TEXT` (`GPT-6.2-Sol · high`), then the mode in `MUTED` or the red bypass line. It grows with the
+  text up to 8 rows.
+- **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
+  It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others
+  are numbered again from 1. In the input it is also a terminal link (OSC 8) to the image: hovering
+  shows the file, ctrl+click opens it, where the terminal supports links. Thumbnails (Kitty, Sixel)
+  are not drawn yet.
 - **User message**: a `SURFACE` row with an `ACCENT` `▌`.
 - **Tool**: `◇ name  running` in `ACCENT`, then `◆ name  ok` in `GREEN` or `◆ name  error` in `RED`; its
   code after `│`, its output after `╎`, six lines until `ctrl+o` expands them.
 - **Permission card**: replaces the input; `Permission requested` in bold `ACCENT`, the tool and its
   summary, its code, then the answers as buttons, the chosen one in the selected style.
 - **Selected row**: dark text on an `ACCENT` background, bold.
-- **Spinner**: braille frames in `ACCENT`, one frame per 250 ms tick, with the engine's name and the
-  seconds of the turn in `MUTED`.
+- **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
+  blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in
+  `MUTED`. Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
 
 ## Icon
 

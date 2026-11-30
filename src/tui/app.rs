@@ -10,6 +10,7 @@ use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -56,6 +57,23 @@ pub enum Call {
     Resume,
 }
 
+/// A placeholder of the input on screen, made a link to its image after each frame: the
+/// terminal shows the file on hover and opens it on ctrl+click (OSC 8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub x: u16,
+    pub y: u16,
+    pub text: String,
+    pub url: String,
+}
+
+/// What a frame leaves for after it: the links of its placeholders and the cursor.
+#[derive(Debug, Default)]
+pub struct Drawn {
+    pub links: Vec<Link>,
+    pub cursor: Option<(u16, u16)>,
+}
+
 pub enum Msg {
     Term(Event),
     Daemon(Incoming),
@@ -93,6 +111,8 @@ pub struct App {
     pub editor: Editor,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
     pub images: Vec<PathBuf>,
+    /// What the last frame drew of the placeholders, and where it left the cursor.
+    pub drawn: RefCell<Drawn>,
     history: Vec<String>,
     history_at: Option<usize>,
     /// The task of this session, from the moment its first turn is sent.
@@ -145,6 +165,13 @@ fn busy() -> &'static str {
     )
 }
 
+/// Whether `text` ends with an `[Image #N]`.
+fn placeholders_end(text: &str) -> bool {
+    paste::placeholders(text)
+        .last()
+        .is_some_and(|(range, _)| range.end == text.len())
+}
+
 /// `desk-…`, as the harness names the tasks of a client.
 fn new_task_id() -> String {
     let millis = std::time::SystemTime::now()
@@ -169,6 +196,7 @@ impl App {
             transcript: Transcript::default(),
             editor: Editor::default(),
             images: Vec::new(),
+            drawn: RefCell::default(),
             history: Vec::new(),
             history_at: None,
             task: None,
@@ -494,10 +522,12 @@ impl App {
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 self.key(key);
                 self.absorb_images();
+                self.number_images();
             }
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
                 self.paste(&text);
                 self.absorb_images();
+                self.number_images();
             }
             Msg::Term(_) => {}
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
@@ -532,12 +562,65 @@ impl App {
         }
         found.extend(more);
         self.images.extend(found);
+        let mut before = before;
+        // A space after the new placeholder, as Codex leaves one: the next paste is its own word.
+        let ends_with_one = placeholders_end(&before);
+        if ends_with_one && !after.starts_with(char::is_whitespace) {
+            before.push(' ');
+        }
+        self.editor.replace(before, &after);
+    }
+
+    /// The images follow the placeholders the message still holds: a deleted one goes, and
+    /// the others are numbered again from 1, in their order in the message.
+    fn number_images(&mut self) {
+        let (before, after) = self.editor.split();
+        let found: Vec<usize> = paste::placeholders(before)
+            .into_iter()
+            .chain(paste::placeholders(after))
+            .map(|(_, number)| number)
+            .collect();
+        let in_order = found
+            .iter()
+            .enumerate()
+            .all(|(at, number)| *number == at + 1);
+        if in_order && found.len() == self.images.len() {
+            return;
+        }
+        // A number with no image (typed by hand) stays as it is.
+        let mut images = Vec::new();
+        let renumbered: Vec<Option<usize>> = found
+            .iter()
+            .map(|number| {
+                let image = self.images.get(number.wrapping_sub(1))?;
+                images.push(image.clone());
+                Some(images.len())
+            })
+            .collect();
+        let mut next = renumbered.into_iter();
+        let mut rewrite = |side: &str| {
+            let mut out = String::with_capacity(side.len());
+            let mut at = 0;
+            for (range, number) in paste::placeholders(side) {
+                out.push_str(&side[at..range.start]);
+                let number = next.next().flatten().unwrap_or(number);
+                out.push_str(&format!("[Image #{number}]"));
+                at = range.end;
+            }
+            out.push_str(&side[at..]);
+            out
+        };
+        let (before, after) = (rewrite(before), rewrite(after));
+        self.images = images;
         self.editor.replace(before, &after);
     }
 
     /// A paste goes into the message, its images as `[Image #N]`.
     fn paste(&mut self, text: &str) {
-        let (text, images) = paste::resolve(text, self.images.len());
+        let (mut text, images) = paste::resolve(text, self.images.len());
+        if !images.is_empty() && placeholders_end(&text) {
+            text.push(' ');
+        }
         self.images.extend(images);
         self.editor.insert_str(&text);
     }
@@ -1383,9 +1466,9 @@ mod tests {
         std::fs::write(&second, b"jpg").unwrap();
         let mut app = app();
         app.update(Msg::Term(Event::Paste(first.display().to_string())));
-        type_text(&mut app, " et ");
+        type_text(&mut app, "et ");
         app.update(Msg::Term(Event::Paste(format!("\"{}\"", second.display()))));
-        assert_eq!(app.editor.text(), "[Image #1] et [Image #2]");
+        assert_eq!(app.editor.text(), "[Image #1] et [Image #2] ");
         let attachments = app.attachments("seulement [Image #2]").unwrap();
         assert_eq!(
             attachments,
@@ -1398,7 +1481,7 @@ mod tests {
         app.update(Msg::Term(Event::Paste(first.display().to_string())));
         std::fs::remove_file(&first).unwrap();
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "[Image #1]");
+        assert_eq!(app.editor.text(), "[Image #1] ");
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
     }
 
@@ -1651,6 +1734,37 @@ mod tests {
         app.settings.effort = Some("high".into());
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude", ""));
         assert_eq!(app.settings.effort, None);
+    }
+
+    #[test]
+    fn images_pasted_one_after_another_stay_apart_and_numbered() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["a.png", "b.png", "c.png"]
+            .iter()
+            .map(|name| dir.path().join(name))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, b"png").unwrap();
+        }
+        let mut app = app();
+        for path in &paths {
+            // In pieces, as Windows Terminal hands a paste over.
+            let text = path.display().to_string();
+            let (head, tail) = text.split_at(4);
+            app.update(Msg::Term(Event::Paste(head.into())));
+            app.update(Msg::Term(Event::Paste(tail.into())));
+        }
+        assert_eq!(app.editor.text(), "[Image #1] [Image #2] [Image #3] ");
+        // Backspace: the space, then the whole third placeholder.
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "[Image #1] [Image #2] ");
+        assert_eq!(app.images, paths[..2]);
+        // The first one goes: the second is #1 now, with its own image.
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), " [Image #1] ");
+        assert_eq!(app.images, [paths[1].clone()]);
     }
 
     #[test]

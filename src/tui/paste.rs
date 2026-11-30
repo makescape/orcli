@@ -2,6 +2,9 @@
 //! file references in it. A path or `file://` URL of an image becomes `[Image #N]` and
 //! is joined to the message; any other file reference is written as a plain path.
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Keys read at once from which a burst is a paste, not typing. Windows hands a paste to
@@ -186,6 +189,72 @@ fn words(text: &str) -> Vec<(bool, String)> {
     parts
 }
 
+/// The byte ranges of the `[Image #N]` of `text`, in order, and their numbers. Each is one
+/// block: the input deletes it and the cursor crosses it whole.
+pub fn placeholders(text: &str) -> Vec<(Range<usize>, usize)> {
+    const OPEN: &str = "[Image #";
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(OPEN) {
+        let start = from + at;
+        let digits = start + OPEN.len();
+        let count = text[digits..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        let end = digits + count;
+        match (
+            count,
+            text[end..].starts_with(']'),
+            text[digits..end].parse(),
+        ) {
+            (1.., true, Ok(number)) => {
+                found.push((start..end + 1, number));
+                from = end + 1;
+            }
+            _ => from = start + 1,
+        }
+    }
+    found
+}
+
+/// `text` as spans, its placeholders in `image`, the rest in `base`.
+pub fn spans(text: &str, base: Style, image: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (range, _) in placeholders(text) {
+        if range.start > at {
+            spans.push(Span::styled(text[at..range.start].to_owned(), base));
+        }
+        spans.push(Span::styled(text[range.clone()].to_owned(), image));
+        at = range.end;
+    }
+    if at < text.len() || spans.is_empty() {
+        spans.push(Span::styled(text[at..].to_owned(), base));
+    }
+    spans
+}
+
+/// A `file://` URL of `path`, as a terminal opens it: `/` separators, the rest of what a
+/// URL may not hold escaped.
+pub fn file_url(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    let mut url = String::from(if text.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => {
+                url.push(byte as char)
+            }
+            other => url.push_str(&format!("%{other:02X}")),
+        }
+    }
+    url
+}
+
 /// Whether `text` may name an image file: the cheap test before the disk is asked.
 pub fn may_name_image(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -207,13 +276,36 @@ pub fn resolve_images(text: &str, first: usize) -> (String, Vec<PathBuf>) {
     resolve_words(text, first, true)
 }
 
+/// Stands for the space of a placeholder while a paste is split into words.
+const KEPT_SPACE: char = '\u{E000}';
+
 fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<PathBuf>) {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut images = Vec::new();
     let mut out = String::with_capacity(text.len());
-    for (space, word) in words(&text) {
+    // The space inside `[Image #N]` is not between two words.
+    let mut protected = text.clone();
+    for (range, _) in placeholders(&text).into_iter().rev() {
+        let inside = text[range.clone()].replace(' ', &KEPT_SPACE.to_string());
+        protected.replace_range(range, &inside);
+    }
+    for (space, word) in words(&protected) {
+        let word = word.replace(KEPT_SPACE, " ");
         if space || (images_only && !may_name_image(&word)) {
             out.push_str(&word);
+            continue;
+        }
+        // `[Image #1]C:\b.png`: a path pasted right after a placeholder is a word of its own.
+        let mut rest = word.as_str();
+        while let Some((range, _)) = placeholders(rest).first().filter(|(r, _)| r.start == 0) {
+            out.push_str(&rest[..range.end]);
+            rest = &rest[range.end..];
+            if !rest.is_empty() {
+                out.push(' ');
+            }
+        }
+        let word = rest.to_owned();
+        if word.is_empty() {
             continue;
         }
         let unescaped = if cfg!(windows) {
@@ -370,6 +462,38 @@ mod tests {
         assert_eq!(images, [image]);
         // A path that names nothing stays as it was pasted.
         assert_eq!(resolve("C:\\nulle\\part.png", 0).0, "C:\\nulle\\part.png");
+    }
+
+    #[test]
+    fn placeholders_are_found_with_their_numbers() {
+        let text = "a [Image #1][Image #12] [Image #] [Image #3";
+        let found: Vec<(&str, usize)> = placeholders(text)
+            .into_iter()
+            .map(|(range, number)| (&text[range], number))
+            .collect();
+        assert_eq!(found, [("[Image #1]", 1), ("[Image #12]", 12)]);
+    }
+
+    #[test]
+    fn a_file_url_escapes_what_a_url_cannot_hold() {
+        if cfg!(windows) {
+            assert_eq!(
+                file_url(Path::new(r"C:\Mes images\{8A}.png")),
+                "file:///C:/Mes%20images/%7B8A%7D.png"
+            );
+        } else {
+            assert_eq!(file_url(Path::new("/tmp/a b.png")), "file:///tmp/a%20b.png");
+        }
+    }
+
+    #[test]
+    fn a_path_glued_to_a_placeholder_is_read_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("b.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (text, images) = resolve_images(&format!("[Image #1]{}", image.display()), 1);
+        assert_eq!(text, "[Image #1] [Image #2]");
+        assert_eq!(images, [image]);
     }
 
     #[test]
