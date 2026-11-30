@@ -996,7 +996,10 @@ impl App {
                 "conversation illisible : {error}"
             ))),
             (Call::Activity, Ok(events)) => self.activity = Activity::read(&events),
-            (Call::Catalog, Ok(answer)) => self.catalog = Catalog::Loaded(catalog::read(&answer)),
+            (Call::Catalog, Ok(answer)) => {
+                self.catalog = Catalog::Loaded(catalog::read(&answer));
+                self.transcript.set_mentions(self.mention_names());
+            }
             // An older harness: the journal of the task has the list.
             (Call::Catalog, Err(error)) if catalog::unknown_method(&error) => {
                 self.catalog_from_journal = true;
@@ -1004,7 +1007,8 @@ impl App {
             }
             (Call::Catalog, Err(_)) => self.catalog = Catalog::Loaded(Vec::new()),
             (Call::CatalogJournal, Ok(events)) => {
-                self.catalog = Catalog::Loaded(catalog::from_journal(&events))
+                self.catalog = Catalog::Loaded(catalog::from_journal(&events));
+                self.transcript.set_mentions(self.mention_names());
             }
             (Call::CatalogJournal, Err(_)) => {
                 if !matches!(self.catalog, Catalog::Loaded(_)) {
@@ -1582,10 +1586,24 @@ impl App {
         }
     }
 
+    /// The names of the skills and agents known: a `$name` of them is drawn in blue.
+    pub fn mention_names(&self) -> Vec<String> {
+        match &self.catalog {
+            Catalog::Loaded(entries) => entries.iter().map(|entry| entry.name.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn dialog_key(&mut self, key: KeyEvent) {
         if self.sessions_key(key) {
             return;
         }
+        // In the list of skills and agents, Tab takes the one selected, as Enter does.
+        let is_skill_list = matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Skill);
+        let key = match (key.code, is_skill_list) {
+            (KeyCode::Tab, true) => KeyEvent::new(KeyCode::Enter, key.modifiers),
+            _ => key,
+        };
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             // The help closes on any key.
             self.dialog = None;
@@ -2175,6 +2193,25 @@ mod tests {
         press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), " [Image #1] ");
         assert_eq!(app.images, [paths[1].clone()]);
+    }
+
+    #[test]
+    fn tab_takes_a_skill_and_its_mention_is_known() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Ok(
+                json!({ "skills": [{ "name": "relire", "description": "Relit", "source": "user" }],
+                       "agents": [{ "name": "codex-review", "description": "Revue",
+                                    "engine": "codex", "access": "read" }] }),
+            ),
+        ));
+        assert_eq!(app.mention_names().len(), 2);
+        type_text(&mut app, "$");
+        type_text(&mut app, "codex");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "$codex-review ");
     }
 
     #[test]

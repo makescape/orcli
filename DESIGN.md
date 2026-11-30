@@ -18,7 +18,7 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 - **Both languages fit.** Every label exists in English (default) and French; layouts leave room for
   the longer of the two and truncate with `…` rather than wrap a label.
 - **Same on Windows, Linux and macOS.** Only Unicode that the default fonts of the three systems draw:
-  box drawing, block elements (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ✗ · › ⏵ ⏸`.
+  box drawing, block elements (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ✗ · › ⏵ ❚`. Not `⏸`: Windows Terminal draws it as a two-cell emoji over the space after it.
 
 ## Colours
 
@@ -64,7 +64,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 
 - **Input**: a `SURFACE` panel with a thick `ACCENT` bar on its left; the placeholder in `FAINT`;
   below the text, the engine in `ACCENT`, the model in `MUTED` and its reasoning effort right of it in
-  `TEXT` (`GPT-6.2-Sol · high`), then the mode: `mode ask` in `MUTED`, `⏸ plan mode` in `BLUE`, or the
+  `TEXT` (`GPT-6.2-Sol · high`), then the mode: `mode ask` in `MUTED`, `❚❚ plan mode` in `BLUE`, or the
   red bypass line. Shift+tab switches plan and build (the last other mode, `ask` at first) and the
   footer says which. It grows with the text up to 8 rows.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.

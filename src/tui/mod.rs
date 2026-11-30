@@ -418,13 +418,13 @@ mod tests {
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
         assert!(
-            has(&home, "Codex  modèle par défaut  ·  ⏸ mode plan"),
+            has(&home, "Codex  modèle par défaut  ·  ❚❚ mode plan"),
             "{home:#?}"
         );
         let buffer = terminal.backend().buffer().clone();
         let blue = (0..30u16)
             .flat_map(|y| (0..100u16).map(move |x| (x, y)))
-            .any(|(x, y)| buffer[(x, y)].symbol() == "⏸" && buffer[(x, y)].fg == theme::BLUE);
+            .any(|(x, y)| buffer[(x, y)].symbol() == "❚" && buffer[(x, y)].fg == theme::BLUE);
         assert!(blue, "the plan line is not blue");
         // The footer says the switch.
         assert!(has(&home, "mode plan : le prochain tour"));
@@ -433,7 +433,7 @@ mod tests {
         assert!(has(&wide, "Mode     plan"), "{wide:#?}");
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 160, 30);
-            assert!(has(&english, "⏸ plan mode"), "{english:#?}");
+            assert!(has(&english, "❚❚ plan mode"), "{english:#?}");
             assert!(has(
                 &english,
                 "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit"
@@ -733,6 +733,30 @@ mod tests {
             panic!("the palette closed");
         };
         assert_eq!(picker.selected, 1);
+    }
+
+    #[test]
+    fn a_mention_of_a_known_skill_is_blue_in_the_input() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Ok(
+                json!({ "skills": [], "agents": [{ "name": "codex-review", "description": "Revue",
+                        "engine": "codex", "access": "read" }] }),
+            ),
+        ));
+        app.editor.set("vois $codex-review et $autre".into());
+        let (x, y) = find(&mut app, "$codex-review");
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        assert_eq!(buffer[(x, y)].fg, theme::BLUE);
+        assert_eq!(buffer[(x + 12, y)].fg, theme::BLUE);
+        // An unknown name stays text.
+        let (x, y) = find(&mut app, "$autre");
+        assert_ne!(buffer[(x, y)].fg, theme::BLUE);
     }
 
     #[test]

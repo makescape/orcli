@@ -273,11 +273,43 @@ pub fn placeholders(text: &str) -> Vec<(Range<usize>, usize)> {
     found
 }
 
-/// `text` as spans, its placeholders in `image`, the rest in `base`.
-pub fn spans(text: &str, base: Style, image: Style) -> Vec<Span<'static>> {
+/// The byte ranges of the `$name` of `text` that name one of `names` (a skill or an agent):
+/// a `$` at the start or after a space, then the name, then the end, a space or punctuation.
+pub fn mentions(text: &str, names: &[String]) -> Vec<Range<usize>> {
+    let name_char = |ch: char| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':');
+    let mut found = Vec::new();
+    for (at, ch) in text.char_indices() {
+        let starts = at == 0 || text[..at].ends_with(char::is_whitespace);
+        if ch != '$' || !starts {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let length = rest.find(|ch: char| !name_char(ch)).unwrap_or(rest.len());
+        // A name ends on a letter or a digit: `$review.` is `$review` then a full stop.
+        let name = rest[..length].trim_end_matches(['.', ':']);
+        if !name.is_empty() && names.iter().any(|known| known == name) {
+            found.push(at..at + 1 + name.len());
+        }
+    }
+    found
+}
+
+/// The placeholders and the mentions of `text`, in order: what is drawn in blue.
+pub fn tokens(text: &str, names: &[String]) -> Vec<Range<usize>> {
+    let mut tokens: Vec<Range<usize>> = placeholders(text)
+        .into_iter()
+        .map(|(range, _)| range)
+        .chain(mentions(text, names))
+        .collect();
+    tokens.sort_by_key(|range| range.start);
+    tokens
+}
+
+/// `text` as spans, its placeholders and mentions in `image`, the rest in `base`.
+pub fn spans(text: &str, base: Style, image: Style, names: &[String]) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut at = 0;
-    for (range, _) in placeholders(text) {
+    for range in tokens(text, names) {
         if range.start > at {
             spans.push(Span::styled(text[at..range.start].to_owned(), base));
         }
@@ -581,6 +613,17 @@ mod tests {
         assert_eq!(images, [image]);
         // A path that names nothing stays as it was pasted.
         assert_eq!(resolve("C:\\nulle\\part.png", 0).0, "C:\\nulle\\part.png");
+    }
+
+    #[test]
+    fn mentions_are_known_names_after_a_dollar() {
+        let names = vec!["codex-review".to_owned(), "plan".to_owned()];
+        let text = "$codex-review puis $plan. et $inconnu, prix$plan $plan";
+        let found: Vec<&str> = mentions(text, &names)
+            .into_iter()
+            .map(|range| &text[range])
+            .collect();
+        assert_eq!(found, ["$codex-review", "$plan", "$plan"]);
     }
 
     #[test]

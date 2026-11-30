@@ -103,13 +103,14 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
         false => {
             let starts = app.editor.row_starts(columns);
             let selected = app.editor.selection();
+            let names = app.mention_names();
             rows.iter()
                 .enumerate()
                 .skip(first)
                 .take(shown)
                 .map(|(at, row)| {
                     let start = starts.get(at).copied().unwrap_or_default();
-                    input_row(row, start, selected.as_ref())
+                    input_row(row, start, selected.as_ref(), &names)
                 })
                 .collect()
         }
@@ -140,7 +141,7 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
         // No card and no sandbox: said where the eye goes before each message.
         BYPASS => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
         // Shift+tab's other side: the next turn changes nothing.
-        PLAN => Span::styled(tr!("⏸ plan mode", "⏸ mode plan"), theme::on_surface(BLUE)),
+        PLAN => Span::styled(tr!("❚❚ plan mode", "❚❚ mode plan"), theme::on_surface(BLUE)),
         mode => Span::styled(format!("mode {mode}"), theme::on_surface(MUTED)),
     });
     let meta = Line::from(spans);
@@ -161,15 +162,23 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
 /// A row of the input: its placeholders in blue, the text selected with the mouse on the
 /// selection's background, a placeholder selected alone reversed. `start`: where the row
 /// starts in the text.
-fn input_row(row: &str, start: usize, selected: Option<&std::ops::Range<usize>>) -> Line<'static> {
+fn input_row(
+    row: &str,
+    start: usize,
+    selected: Option<&std::ops::Range<usize>>,
+    names: &[String],
+) -> Line<'static> {
     let placeholders = paste::placeholders(row);
+    let mentions = paste::mentions(row, names);
     let only_one = selected.is_some_and(|range| {
         placeholders
             .iter()
             .any(|(found, _)| start + found.start == range.start && start + found.end == range.end)
     });
     let style_at = |at: usize| {
-        let image = placeholders.iter().any(|(range, _)| range.contains(&at));
+        // A placeholder or a `$name` of a skill or an agent: drawn in blue.
+        let image = placeholders.iter().any(|(range, _)| range.contains(&at))
+            || mentions.iter().any(|range| range.contains(&at));
         let chosen = selected.is_some_and(|range| range.contains(&(start + at)));
         match (image, chosen) {
             (true, true) if only_one => Style::new()

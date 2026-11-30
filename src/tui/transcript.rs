@@ -96,6 +96,8 @@ pub struct Transcript {
     stepped: Option<Instant>,
     /// Each item's lines, as last drawn.
     cache: RefCell<Vec<Drawn>>,
+    /// The skills and agents a `$name` of a message names, drawn in blue.
+    mentions: Vec<String>,
 }
 
 /// The code of a tool call when it has one, else its input as compact JSON.
@@ -360,6 +362,14 @@ impl Transcript {
         }
     }
 
+    /// The names a `$` mention may take; the messages are drawn again when they change.
+    pub fn set_mentions(&mut self, names: Vec<String>) {
+        if self.mentions != names {
+            self.mentions = names;
+            self.cache.get_mut().clear();
+        }
+    }
+
     /// The turn ended: nothing is being written any more, what was is shown whole, and a
     /// tool without a result did not return.
     pub fn settle(&mut self) {
@@ -423,6 +433,7 @@ impl Transcript {
                 key.shown,
                 width.max(8),
                 expanded,
+                &self.mentions,
                 &mut lines,
             );
             *slot = Some((key, lines));
@@ -564,6 +575,7 @@ fn item_lines(
     shown: Option<usize>,
     width: usize,
     expanded: bool,
+    mentions: &[String],
     lines: &mut Vec<Line<'static>>,
 ) {
     let limit = if expanded { EXPANDED } else { EXCERPT };
@@ -580,6 +592,7 @@ fn item_lines(
                     &pad(&line, room + 1),
                     theme::on_surface(TEXT),
                     theme::on_surface(BLUE),
+                    mentions,
                 ));
                 lines.push(Line::from(spans));
             }
