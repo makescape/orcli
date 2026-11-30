@@ -177,8 +177,8 @@ dependencies = [
 
 [[package]]
 name = "codeharness-rpc"
-version = "0.2.3"
-source = "git+https://github.com/makescape/codeharness.git?rev=cd15a7d9f1141157bc276559f17e5d7a5a7e23d6#cd15a7d9f1141157bc276559f17e5d7a5a7e23d6"
+version = "0.2.4"
+source = "git+https://github.com/makescape/codeharness.git?rev=55d95d70c46f6e456e68789bcfe2b8b9e64cd9c5#55d95d70c46f6e456e68789bcfe2b8b9e64cd9c5"
 dependencies = [
  "serde",
  "serde_json",

@@ -113,6 +113,7 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     );
     let enhanced = enhance_keys();
     let outcome = pump(&mut terminal, &mut app, &rx);
+    app.leave();
     if enhanced {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
@@ -1415,11 +1416,24 @@ mod tests {
         wait(&mut app, &|app| {
             app.settings.engine.is_some() && app.harness_version.is_some()
         });
+        // As a user who types: the session has time to be prepared ahead, on a harness
+        // that prepares. The first message then runs on that very task.
+        let typed = std::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(message) =
+            rx.recv_timeout(typed.saturating_duration_since(std::time::Instant::now()))
+        {
+            app.update(message);
+        }
+        let prepared = app.prepared.clone().map(|prepared| prepared.task);
+        println!("prepared ahead: {prepared:?}");
         type_text(
             &mut app,
             "Écris hello.txt contenant bonjour, puis réponds « fait ».",
         );
         press(&mut app, KeyCode::Enter);
+        if prepared.is_some() {
+            assert_eq!(app.task, prepared);
+        }
         wait(&mut app, &|app| !app.busy);
         // The list of changes follows the end of the turn.
         let _ = rx

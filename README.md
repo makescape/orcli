@@ -49,6 +49,13 @@ a word lists the skills and agents of the folder (`harness_catalog`, or the task
 harness) and inserts the one chosen as `$name`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
 back; elsewhere it works in the folder itself. codecli refuses to open outside a terminal.
 
+As soon as the engine and the folder are known, codecli asks the harness to prepare the session
+(`harness_prepare`): the task, its worktree, its sandbox and the engine's own program are then ready
+when the first message is sent, as Claude Code's CLI is by the time one has typed. Another engine
+prepares another task; one never used is removed (on `/new`, on leaving, or by the harness itself
+after 15 minutes). A harness without `harness_prepare`, or an engine it does not prepare (OpenCode),
+starts with the first message as before.
+
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
 `--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: no
 permission card and no sandbox, with the user's own rights, said in red in the composer;

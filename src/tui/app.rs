@@ -87,6 +87,26 @@ pub fn phase_of(events: &Value, since_ms: u64) -> Phase {
     }
 }
 
+/// A task the harness set up before the first message (`harness_prepare`): its worktree,
+/// its sandbox and its engine's own program are ready when the message comes, as Claude
+/// Code's CLI is by the time one has typed. `harness_start` under the same id uses it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepared {
+    pub task: String,
+    /// What it was prepared for: another engine, instance or placement needs another.
+    engine: String,
+    instance: Option<String>,
+    placement: String,
+}
+
+impl Prepared {
+    fn is_for(&self, engine: &str, instance: &Option<String>, placement: &Option<String>) -> bool {
+        self.engine == engine
+            && self.instance == *instance
+            && Some(&self.placement) == placement.as_ref()
+    }
+}
+
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Call {
@@ -97,6 +117,8 @@ pub enum Call {
     Engines,
     /// Whether the account of the engine at this index of `engines` is signed in.
     Account(usize),
+    /// A task set up ahead of its first message (`harness_prepare`), or one removed.
+    Prepare,
     /// The last events of the task's journal, while a turn has shown nothing yet.
     Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
@@ -305,6 +327,10 @@ pub struct App {
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
     pub sandbox: Option<String>,
+    /// The harness prepares sessions ahead (`prepareProtocol` in `harness_status`).
+    can_prepare: bool,
+    /// The task prepared for the next first message, if any.
+    pub prepared: Option<Prepared>,
     pub transcript: Transcript,
     pub editor: Editor,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
@@ -470,6 +496,8 @@ impl App {
             forcing: false,
             turn_started: None,
             turn_sent_ms: 0,
+            can_prepare: false,
+            prepared: None,
             waiting: false,
             phase: None,
             phase_asked: Some(0),
@@ -1235,7 +1263,10 @@ impl App {
                     .to_owned(),
                 ));
             }
-            Msg::Reply(call, result) => self.reply(call, result),
+            Msg::Reply(call, result) => {
+                self.reply(call, result);
+                self.prepare_ahead();
+            }
         }
     }
 
@@ -1359,6 +1390,90 @@ impl App {
             self.phase_asked = None;
             let params = json!({ "taskId": task, "limit": 12 });
             self.call(Call::Phase, "harness_journal", params);
+        }
+    }
+
+    /// Keeps one task prepared for the first message of this session, on the engine, the
+    /// instance and the placement it would start with: asked as soon as they are known and
+    /// again when one of them changes, the previous one removed. Nothing is prepared for
+    /// a session that has its task, resumes a past one, or on a harness that cannot.
+    /// What the harness refuses (an engine it does not prepare, one not signed in) is
+    /// left to the first message, which then starts as it always did.
+    pub fn prepare_ahead(&mut self) {
+        let wanted = (|| {
+            // The list of past sessions is open: one of them may be what runs next.
+            let resuming = self.settings.resume.is_some()
+                || matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session);
+            let fresh = self.task.is_none()
+                && self.past.is_none()
+                && !resuming
+                && self.folder_error.is_none();
+            if !(self.can_prepare && fresh) {
+                return None;
+            }
+            let engine = self.settings.engine.clone()?;
+            let described = self
+                .engines
+                .iter()
+                .find(|one| one["id"] == engine.as_str())?;
+            if described["enabled"] == false {
+                return None;
+            }
+            Some((engine, self.instance(), self.settings.placement.clone()?))
+        })();
+        let kept = match (&self.prepared, &wanted) {
+            (Some(prepared), Some((engine, instance, placement))) => {
+                prepared.is_for(engine, instance, &Some(placement.clone()))
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if kept {
+            return;
+        }
+        self.drop_prepared();
+        let Some((engine, instance, placement)) = wanted else {
+            return;
+        };
+        let task = new_task_id();
+        let mut params = json!({
+            "taskId": task,
+            "repo": self.settings.folder,
+            "engine": engine,
+            "placement": placement,
+            "permissionMode": self.settings.mode,
+        });
+        if let Some(instance) = &instance {
+            params["instance"] = json!(instance);
+        }
+        if let Some(model) = &self.settings.model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.settings.effort {
+            params["effort"] = json!(effort);
+        }
+        self.call(Call::Prepare, "harness_prepare", params);
+        self.prepared = Some(Prepared {
+            task,
+            engine,
+            instance,
+            placement,
+        });
+    }
+
+    /// codecli leaves: the task prepared and never used is removed before the daemon
+    /// goes, rather than at the next harness that opens the data folder.
+    pub fn leave(&mut self) {
+        if let (Some(prepared), Some(daemon)) = (self.prepared.take(), &self.daemon) {
+            let _ = daemon.call("harness_delete", json!({ "taskId": prepared.task }));
+        }
+    }
+
+    /// Removes the task prepared ahead, if any: the harness keeps nothing of it.
+    fn drop_prepared(&mut self) {
+        if let Some(prepared) = self.prepared.take() {
+            let params = json!({ "taskId": prepared.task });
+            self.call(Call::Prepare, "harness_delete", params);
         }
     }
 
@@ -1502,7 +1617,8 @@ impl App {
                 }
             }
             (Call::Status, Ok(status)) => {
-                self.sandbox = status["sandbox"].as_str().map(str::to_owned)
+                self.sandbox = status["sandbox"].as_str().map(str::to_owned);
+                self.can_prepare = status["prepareProtocol"].as_u64().is_some();
             }
             (Call::Folder, Ok(info)) => {
                 self.folder_error = None;
@@ -2332,8 +2448,20 @@ impl App {
         match &self.task {
             Some(_) => self.send_turn(params),
             None => {
-                // Named before the call answers: the first events of the task come first.
-                let task = new_task_id();
+                // The task prepared ahead for exactly this start, else a new one. Named
+                // before the call answers: the first events of the task come first.
+                // One prepared for something else is removed, and none is asked for now:
+                // a preparation sent beside its own first message would race it.
+                let task = match self.prepared.take() {
+                    Some(prepared) if prepared.is_for(&engine, &self.instance(), &placement) => {
+                        prepared.task
+                    }
+                    other => {
+                        self.prepared = other;
+                        self.drop_prepared();
+                        new_task_id()
+                    }
+                };
                 params["taskId"] = json!(task);
                 params["repo"] = json!(self.settings.folder);
                 params["engine"] = json!(engine);
@@ -2815,6 +2943,49 @@ mod tests {
         assert_eq!(app.phase, None);
         app.update(Msg::Reply(Call::Phase, Ok(json!([]))));
         assert_eq!(app.phase, None);
+    }
+
+    #[test]
+    fn a_session_prepares_its_task_ahead_and_the_first_message_uses_it() {
+        let mut app = app();
+        // A harness that does not prepare: nothing is asked of it.
+        app.update(Msg::Reply(Call::Status, Ok(json!({ "sandbox": "x" }))));
+        assert_eq!(app.prepared, None);
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "sandbox": "x", "prepareProtocol": 1 })),
+        ));
+        let first = app.prepared.clone().expect("a task prepared for Codex");
+        assert_eq!(
+            (first.engine.as_str(), first.placement.as_str()),
+            ("codex", "worktree")
+        );
+        // Nothing changed: the same task stays prepared, whatever answers come.
+        app.update(Msg::Reply(Call::Prepare, Err("refusé".into())));
+        app.update(Msg::Reply(Call::Models, Ok(json!([]))));
+        assert_eq!(app.prepared.as_ref(), Some(&first));
+        // Another engine: another task is prepared for it.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        app.update(Msg::Reply(Call::Models, Ok(json!([]))));
+        let second = app.prepared.clone().expect("a task prepared for Claude");
+        assert_eq!(second.engine, "claude");
+        assert_ne!(second.task, first.task);
+        // The first message starts the prepared task; none is prepared behind it.
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.task.as_deref(), Some(second.task.as_str()));
+        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
+        assert_eq!(app.prepared, None);
+        // A new session prepares again; a folder the harness refuses prepares nothing.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.busy = false;
+        app.command("new");
+        app.update(Msg::Reply(Call::Models, Ok(json!([]))));
+        let third = app.prepared.clone().expect("a task prepared after /new");
+        assert_ne!(third.task, second.task);
+        app.update(Msg::Reply(Call::Folder, Err("trop gros".into())));
+        assert_eq!(app.prepared, None);
     }
 
     #[test]
