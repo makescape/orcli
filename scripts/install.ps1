@@ -45,10 +45,23 @@ function Invoke-Cargo([string]$dir, [string[]]$arguments) {
     }
 }
 
-# A file copied over an installed one; a running program holds its file on Windows.
+# A file copied over an installed one. A running program holds its file on Windows: it
+# cannot be overwritten, but it can be renamed. The old one is put aside, the session that
+# runs it keeps it, and a later run of this script removes it once nothing holds it.
 function Copy-Program([string]$from, [string]$to) {
+    $dir = Split-Path -Parent $to
+    $name = Split-Path -Leaf $to
+    Get-ChildItem -LiteralPath $dir -Filter "$name.old-*" -ErrorAction SilentlyContinue |
+        ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
     try {
-        Copy-Item -LiteralPath $from -Destination $to -Force
+        Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
+        return
+    } catch {}
+    try {
+        $aside = "$to.old-$([DateTime]::Now.Ticks)"
+        Rename-Item -LiteralPath $to -NewName (Split-Path -Leaf $aside) -ErrorAction Stop
+        Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
+        Write-Host "    $name en cours d'utilisation : remplacé, les sessions ouvertes gardent l'ancien jusqu'à leur fin" -ForegroundColor DarkGray
     } catch {
         throw "impossible de remplacer $to : ferme les sessions codecli ouvertes, puis relance ce script ($($_.Exception.Message))"
     }
