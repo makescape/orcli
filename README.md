@@ -29,13 +29,20 @@ codecli status [--json]      Starts the harness and prints its version, sandbox 
 codecli call <method> [JSON] One raw RPC call, its answer on stdout
 ```
 
-The session is a full-screen interface (ratatui): the conversation, a status line, the input, and
-on a wide terminal a sidebar with the session, its context (tokens, share of the model's context
-window, cost, tool calls, read from the task's journal after each turn) and the files it changed. The
-model's text is revealed smoothly as it comes, tool calls and results as the journal commits them,
-and a permission card takes the place of the input until it is answered. `ctrl+p` or `/` opens the
+The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
+line, the composer, and on a wide terminal a sidebar with the session (its values in colour), its
+context (tokens, share of the model's context window, cost, tool calls, read from the task's journal
+after each turn) and the files it changed. The user's messages are bubbles on the right; each turn of
+the model starts with a header in the engine's colour (`◆ Codex · model · effort`) and ends with a
+footer (`✓ done in 12s · 3 tools · 11.2k tokens · $0.02`, or stopped, or failed). Its reasoning shows
+live (`⣾ Thinking… 4s` and its last lines), then folds into one row (`▸ Thought for 6s`); its tool
+calls are a timeline of steps, one row each with their state, kind, target and duration, sub-agents
+under their delegation. A click on a reasoning or a step opens it, `ctrl+o` opens them all. The
+model's text is revealed smoothly as it comes, and a permission card takes the place of the composer
+until it is answered. The composer shows the message's images and `$names` as chips, and a toolbar
+whose engine, model, effort and mode each open their list on a click. `ctrl+p` or `/` opens the
 commands (new session, resume, engine, model, effort, permission mode, plan / build, skills and
-agents, apply changes, language), `esc` stops the running turn, `ctrl+o` expands the tools.
+agents, apply changes, language), `esc` stops the running turn.
 `shift+tab` (or `/plan`) switches between plan mode and the mode used before it. `$` at the start of
 a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
 harness) and inserts the one chosen as `$name`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
@@ -43,7 +50,7 @@ back; elsewhere it works in the folder itself. codecli refuses to open outside a
 
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
 `--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: no
-permission card and no sandbox, with the user's own rights, said in red under the input;
+permission card and no sandbox, with the user's own rights, said in red in the composer;
 `--harness <path>` (or `CODECLI_HARNESS`) runs a given `codeharnessd` instead of the installed
 package; `--data <dir>` uses another data folder.
 

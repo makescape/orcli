@@ -49,12 +49,12 @@ fn syntax(language: &str) -> Option<&'static SyntaxReference> {
 }
 
 /// Each line of `code` as `(text, colour)` pieces: highlighted when its language is known,
-/// else plain.
-pub fn highlight(code: &[&str], language: &str) -> Vec<Vec<(String, Color)>> {
+/// else in `plain`.
+pub fn highlight(code: &[&str], language: &str, plain: Color) -> Vec<Vec<(String, Color)>> {
     let Some(syntax) = syntax(language) else {
         return code
             .iter()
-            .map(|line| vec![((*line).to_owned(), TEXT)])
+            .map(|line| vec![((*line).to_owned(), plain)])
             .collect();
     };
     let mut highlighter = HighlightLines::new(syntax, highlighting());
@@ -73,7 +73,7 @@ pub fn highlight(code: &[&str], language: &str) -> Vec<Vec<(String, Color)>> {
                     })
                     .filter(|(text, _)| !text.is_empty())
                     .collect(),
-                Err(_) => vec![((*line).to_owned(), TEXT)],
+                Err(_) => vec![((*line).to_owned(), plain)],
             }
         })
         .collect()
@@ -111,11 +111,12 @@ fn wrap_pieces(pieces: &[(String, Color)], room: usize) -> Vec<Vec<(String, Colo
     rows
 }
 
-/// A row of the panel: its margins and `content` on the surface, filled to `inner`.
-fn panel_row(content: Vec<Span<'static>>, inner: usize) -> Line<'static> {
+/// A row of the panel: `indent` columns, its margins and `content` on the surface, filled
+/// to `inner`.
+fn panel_row(content: Vec<Span<'static>>, inner: usize, indent: usize) -> Line<'static> {
     let used: usize = content.iter().map(Span::width).sum();
     let mut spans = vec![
-        Span::raw(" ".repeat(INDENT)),
+        Span::raw(" ".repeat(indent)),
         Span::styled(" ", theme::on_surface(TEXT)),
     ];
     spans.extend(content);
@@ -129,23 +130,38 @@ fn panel_row(content: Vec<Span<'static>>, inner: usize) -> Line<'static> {
 /// A fenced block of an answer `width` columns wide: its language, then its code, on the
 /// panel colour from the indent to the right edge.
 pub fn block(language: &str, code: &[&str], width: usize, lines: &mut Vec<Line<'static>>) {
-    // The indent, then one column of margin on each side of the code.
-    let inner = width.saturating_sub(INDENT + 2).max(1);
     let label = language.trim();
+    panel(label, label, code, width, INDENT, TEXT, lines);
+}
+
+/// A panel `width` columns wide from `indent` on: `label` in its first row, then `code`
+/// highlighted by `language` (in `plain` when it is not known), then a margin row.
+pub fn panel(
+    label: &str,
+    language: &str,
+    code: &[&str],
+    width: usize,
+    indent: usize,
+    plain: Color,
+    lines: &mut Vec<Line<'static>>,
+) {
+    // The indent, then one column of margin on each side of the code.
+    let inner = width.saturating_sub(indent + 2).max(1);
     lines.push(panel_row(
         vec![Span::styled(label.to_owned(), theme::on_surface(FAINT))],
         inner,
+        indent,
     ));
-    for pieces in highlight(code, label) {
+    for pieces in highlight(code, language, plain) {
         for row in wrap_pieces(&pieces, inner) {
             let content = row
                 .into_iter()
                 .map(|(text, colour)| Span::styled(text, Style::new().fg(colour).bg(SURFACE)))
                 .collect();
-            lines.push(panel_row(content, inner));
+            lines.push(panel_row(content, inner, indent));
         }
     }
-    lines.push(panel_row(Vec::new(), inner));
+    lines.push(panel_row(Vec::new(), inner, indent));
 }
 
 /// A row of prose, its `inline code` drawn on the panel colour without its backticks. A

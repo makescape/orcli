@@ -6,8 +6,9 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 
 ## Principles
 
-- **One accent.** Orange marks what can be acted on or what is ours: the input bar, the selected row, the
-  engine's name, the bot's antenna. Everything else is text, muted text or faint text.
+- **One accent.** Orange marks what can be acted on or what is ours: the selected row, the bot's
+  antenna, a running step. Everything else is text, muted text or faint text, and the few colours
+  that carry a meaning: the engine's own colour, green for done, red for risk, blue for what is named.
 - **Red means risk or failure, nothing else.** An error, a refused folder, a failed tool, and the
   `⏵⏵ bypass permissions on` line of `--yolo`.
 - **Nothing moves without a reason.** The screen is redrawn when something changes. Time alone redraws
@@ -18,21 +19,31 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 - **Both languages fit.** Every label exists in English (default) and French; layouts leave room for
   the longer of the two and truncate with `…` rather than wrap a label.
 - **Same on Windows, Linux and macOS.** Only Unicode that the default fonts of the three systems draw:
-  box drawing, block elements (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ✗ · › ⏵ ❚`. Not `⏸`: Windows Terminal draws it as a two-cell emoji over the space after it.
+  box drawing (rounded corners `╭╮╰╯` too), block elements (`▌ ▀ ▄ ━`), braille for the spinner,
+  `◆ ◇ ✓ ✗ ■ · › ▸ ▾ ⏵ ❚ ⏎ ⇧ ⇥` and the icons of the steps (`⌘ ▤ ✎ ⌕ ◍ ⑂ •`). Not `⏸`: Windows
+  Terminal draws it as a two-cell emoji over the space after it; no character of emoji presentation.
 
 ## Colours
 
 | Token     | Hex       | Use                                                         |
 |-----------|-----------|-------------------------------------------------------------|
-| `ACCENT`  | `#E8A33D` | input bar, selected row (as background), engine, headings of cards, the bot's antenna and mouth |
+| `ACCENT`  | `#E8A33D` | selected row (as background), a running step, headings of cards, the folder and a running session in the sidebar, the bot's antenna and mouth |
 | `TEXT`    | `#E2E2DE` | messages, values, the bot's eyes                            |
-| `MUTED`   | `#8A8E96` | labels, hints, key help, the bot's frame                    |
-| `FAINT`   | `#585C64` | placeholders, folder line, separators, counters             |
-| `SURFACE` | `#1E2025` | raised panels: the input, a card, a dialog, a user message, the bot's face |
-| `GREEN`   | `#7EBE78` | a tool that succeeded, an added file                        |
-| `RED`     | `#E06C6C` | errors, failed tools, deleted files, `--yolo`               |
-| `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` placeholders, plan mode |
+| `MUTED`   | `#8A8E96` | labels, hints, key help, a turn's model and effort, reasoning, a step's target, the bot's frame |
+| `FAINT`   | `#585C64` | placeholders, folder line, separators, the composer's border, the rule between steps, a turn's footer, durations |
+| `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's bubble, a code panel, the bot's face |
+| `GREEN`   | `#7EBE78` | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
+| `RED`     | `#E06C6C` | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
+| `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` and `$name`, plan mode, the model and effort in the sidebar, Grok |
+| `YELLOW`  | `#E5C07B` | a session waiting for an answer, a context over 70 %       |
+| `VIOLET`  | `#B48EDE` | OpenCode                                                    |
+| `CHIP`    | `#263246` | background of a chip of the composer, under `BLUE`          |
 | `SELECTION` | `#3A4A66` | background of text selected with the mouse                |
+
+**Engine colours** (`theme::Family`, read from the engine's id or name): Codex (or OpenAI) `GREEN`,
+Claude `ACCENT`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `ACCENT`. The engine's
+colour is its name in the composer, in the sidebar and in the header of its turns, and the spinner of
+its reasoning.
 
 The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 
@@ -42,12 +53,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `▌codecli` and its tagline, the input (at most 78 columns), the key hints, then the folder and where
   the task will work. A folder the harness refuses replaces that last line, in red. The bot is left
   out when the terminal is too low for the whole block.
-- **Session**: the conversation on the left, a status line, then the input or a permission card in its
-  place. From 110 columns, a 40-column sidebar: the session (folder, engine, model, mode, place, state),
-  its context, the files it changed, and the harness build at the bottom.
+- **Session**: the conversation on the left, read as a chat, a status line, then the composer or a
+  permission card in its place. From 110 columns, a 40-column sidebar: the session (folder, engine,
+  model, effort, mode, place, state), its context, the files it changed, and the harness build at the
+  bottom. Its labels are `MUTED`; its values carry their meaning in colour: the folder `ACCENT`, the
+  engine in its colour, model and effort `BLUE`, mode `plan` `BLUE` and bypass `RED` (else `TEXT`),
+  place isolated worktree `GREEN` and the folder itself `ACCENT`, state ready `GREEN`, running
+  `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
   `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools  4`. The
-  value in `TEXT`, its unit or label in `MUTED`, `…` while it is not known. They are read from the
+  value in `TEXT` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
+  `MUTED`, `…` while it is not known. They are read from the
   task's journal when a turn ends and when a past session opens: the tokens of the last request to the
   model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
   the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
@@ -62,11 +78,15 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 
 ## Components
 
-- **Input**: a `SURFACE` panel with a thick `ACCENT` bar on its left; the placeholder in `FAINT`;
-  below the text, the engine in `ACCENT`, the model in `MUTED` and its reasoning effort right of it in
-  `TEXT` (`GPT-6.2-Sol · high`), then the mode: `mode ask` in `MUTED`, `❚❚ plan mode` in `BLUE`, or the
-  red bypass line. Shift+tab switches plan and build (the last other mode, `ask` at first) and the
-  footer says which. It grows with the text up to 8 rows.
+- **Composer** (the input): a `SURFACE` panel in a rounded `FAINT` border. Above the text, when the
+  message has some, a row of chips: each `[Image #N]` as `Image #N` and each known `$name`, in
+  `BLUE` on `CHIP`. The text, its placeholder `Ask anything…` in `FAINT`. Then a blank row and the
+  toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
+  `TEXT`, the effort in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
+  `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send · ⇧⇥ mode` on the right in `FAINT` when it
+  fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
+  Shift+tab switches plan and build (the last other mode, `ask` at first) and the footer says which.
+  It grows with the text up to 8 rows.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
   The live item keeps all the text received and shows a part that grows each frame (about 60 a second,
   only while text waits): a share of what waits, so that a steady stream shows about 150 ms after it
@@ -94,16 +114,42 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
   stays at hand with shift held.
-- **User message**: a `SURFACE` row with an `ACCENT` `▌`.
+- **User message**: a bubble on `SURFACE` at the right of the conversation, one column of margin
+  each side, at most three quarters of its width and wrapped inside; its `[Image #N]` and known
+  `$name` in `BLUE`.
+- **Turn header**: before what the model does first in a turn, `◆ Codex · GPT-6.2-Sol · high`: `◆`
+  and the engine bold in the engine's colour, the model and the effort in `MUTED`. The answer, its
+  reasoning and its steps follow it with no blank row. A past session's turns name the engine only.
+- **Reasoning**, as Grok shows it: while the model reasons, `⣾ Thinking… 4s` (the spinner in the
+  engine's colour, the label and the seconds `MUTED`), then its last three lines in `MUTED` italic
+  behind a `│` in `FAINT`. Once anything else comes, one row: `▸ Thought for 6s` (French
+  `▸ Réflexion : 6 s`), timed from its first delta to the first item after it. Codex reasons
+  (`Reasoning…`, `▸ Reasoned for 6s`, `Raisonnement`); the others think. A reasoning committed
+  without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text
+  behind the rule. An engine that sends no reasoning shows none.
+- **Steps** (tool calls) as a timeline, one row each: the state (the spinner in `ACCENT` while it
+  runs, `✓` `GREEN`, `✗` `RED`), the icon of its kind (`⌘` run or shell, `▤` read, `✎` write, edit or
+  patch, `⌕` search, grep or glob, `◍` web or fetch, `⑂` delegate or sub-agent, `•` other, read from
+  its name), the name bold in `TEXT`, its target in `MUTED` (the first line of its code or its main
+  argument, cut with `…`), and its duration at the right edge in `FAINT` (from the call to its result,
+  on the client's clock). Two steps in a row are joined by a `│` row in `FAINT`. A failed step says
+  why on a `╰` row in `RED`. A click on a step, or `ctrl+o` for all, opens it: its input on a code
+  panel (Python for `run_code`, highlighted), its output, its error in `RED`. A Grok web step is
+  `BLUE`. The sub-agents of a `delegate` call are rows under it, indented, each with its state and
+  its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
+  the turn gather under a `⑂ sub-agents` step of their own.
+- **Turn footer**: the last row of a turn, in `FAINT`: `✓ done in 12s · 3 tools · 11.2k tokens ·
+  $0.02` (French `✓ terminé en 12 s · 3 outils · 11,2 k jetons · 0,02 $`): the turn's time, the
+  tools it called, the context of its last request and what the turn cost, as the activity says
+  them (completed when the journal is read after it). `■ stopped after 4s` in `FAINT`, `✗ failed
+  after 4s` in `RED`.
 - **Code block** of an answer: a neutral panel on `SURFACE` from the indent to the right edge, one
   column of margin each side; its first row names the language in `FAINT`, then the code highlighted
   by its fence's language (syntect, the grammars `bat` uses, theme `base16-ocean.dark`; TypeScript and
   JSX read as JavaScript), then a margin row. An unknown language is plain `TEXT`. A block still being
   written is drawn as far as it goes. `inline code` in prose is `BLUE` on `SURFACE`, without its
   backticks.
-- **Tool**: `◇ name  running` in `ACCENT`, then `◆ name  ok` in `GREEN` or `◆ name  error` in `RED`; its
-  code after `│`, its output after `╎`, six lines until `ctrl+o` expands them.
-- **Permission card**: replaces the input; `Permission requested` in bold `ACCENT`, the tool and its
+- **Permission card**: replaces the composer; a `SURFACE` panel with a thick `ACCENT` bar on its left; `Permission requested` in bold `ACCENT`, the tool and its
   summary, its code, then the answers as buttons, the chosen one in the selected style.
 - **Selected row**: dark text on an `ACCENT` background, bold.
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a

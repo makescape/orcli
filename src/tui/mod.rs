@@ -264,7 +264,8 @@ mod tests {
         let screen = screen(&mut app, 100, 30);
         assert!(has(&screen, "▌codecli"), "{screen:#?}");
         assert!(has(&screen, "Demande quelque chose…"));
-        assert!(has(&screen, "Codex  modèle par défaut  ·  mode ask"));
+        assert!(has(&screen, "Codex ▾  modèle par défaut ▾  mode ask"));
+        assert!(has(&screen, "⏎ envoyer · ⇧⇥ mode"));
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert!(has(&screen, "ctrl+p commandes"));
     }
@@ -278,7 +279,8 @@ mod tests {
             let screen = screen(&mut app, 100, 30);
             assert!(has(&screen, "Ask anything…"), "{screen:#?}");
             assert!(has(&screen, "a coding agent in your terminal"));
-            assert!(has(&screen, "Codex  default model  ·  mode ask"));
+            assert!(has(&screen, "Codex ▾  default model ▾  mode ask"));
+            assert!(has(&screen, "⏎ send · ⇧⇥ mode"));
             assert!(has(&screen, "/projets/demo · isolated worktree"));
             assert!(has(
                 &screen,
@@ -423,7 +425,7 @@ mod tests {
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
         assert!(
-            has(&home, "Codex  modèle par défaut  ·  ❚❚ mode plan"),
+            has(&home, "Codex ▾  modèle par défaut ▾  ❚❚ plan"),
             "{home:#?}"
         );
         let buffer = terminal.backend().buffer().clone();
@@ -438,7 +440,7 @@ mod tests {
         assert!(has(&wide, "Mode     plan"), "{wide:#?}");
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 160, 30);
-            assert!(has(&english, "❚❚ plan mode"), "{english:#?}");
+            assert!(has(&english, "❚❚ plan"), "{english:#?}");
             assert!(has(
                 &english,
                 "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit"
@@ -449,7 +451,7 @@ mod tests {
             KeyCode::BackTab,
             KeyModifiers::SHIFT,
         ))));
-        assert!(has(&screen(&mut app, 160, 30), "·  mode ask"));
+        assert!(has(&screen(&mut app, 160, 30), "▾  mode ask"));
     }
 
     #[test]
@@ -549,14 +551,14 @@ mod tests {
         ));
         let home = screen(&mut app, 100, 30);
         assert!(
-            has(&home, "Codex  GPT-Sol · high  ·  mode ask"),
+            has(&home, "Codex ▾  GPT-Sol ▾  high ▾  mode ask"),
             "{home:#?}"
         );
         // Not chosen: the model's own default, as it will run.
         app.settings.effort = None;
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 130, 30);
-        assert!(has(&wide, "GPT-Sol · low"), "{wide:#?}");
+        assert!(has(&wide, "GPT-Sol ▾  low ▾"), "{wide:#?}");
         assert!(has(&wide, "Effort   low"), "{wide:#?}");
     }
 
@@ -793,9 +795,9 @@ mod tests {
             del: 1,
         }];
         let wide = screen(&mut app, 130, 30);
-        assert!(has(&wide, "▌ ajoute un test"), "{wide:#?}");
-        assert!(has(&wide, "◆ run_code  ok"));
-        assert!(has(&wide, "│ print(1)"));
+        assert!(has(&wide, " ajoute un test "), "{wide:#?}");
+        assert!(has(&wide, "◆ Codex"));
+        assert!(has(&wide, "✓ ⌘ run_code  print(1)"));
         assert!(has(&wide, "Codex travaille"));
         assert!(has(&wide, "État     en cours"));
         assert!(has(&wide, "M src/lib.rs +4 −1"));
@@ -832,7 +834,7 @@ mod tests {
         });
         // Too narrow for the sidebar: the conversation keeps the whole width.
         let narrow = screen(&mut app, 80, 30);
-        assert!(has(&narrow, "◆ run_code  ok") && !has(&narrow, "Changements"));
+        assert!(has(&narrow, "✓ ⌘ run_code") && !has(&narrow, "Changements"));
     }
 
     #[test]
@@ -870,6 +872,259 @@ mod tests {
             "{palette:#?}"
         );
         assert!(has(&palette, "Changer de moteur") && !has(&palette, "Quitter"));
+    }
+
+    /// The frame `app` draws on a terminal `columns` × `rows`.
+    fn frame(app: &mut App, columns: u16, rows: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        terminal.draw(|frame| view::draw(frame, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// Where `text` is in `buffer`: its first cell.
+    fn locate(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
+        let area = buffer.area;
+        (0..area.height).find_map(|y| {
+            let cells: Vec<&str> = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+            let row: String = cells.concat();
+            let at = row.find(text)?;
+            // The column of the cell, not the byte.
+            let column = row[..at].chars().count();
+            Some((column as u16, y))
+        })
+    }
+
+    /// A press and a release of the left button on the same cell.
+    fn tap(app: &mut App, column: u16, row: u16) {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        mouse(app, MouseEventKind::Down(MouseButton::Left), column, row);
+        mouse(app, MouseEventKind::Up(MouseButton::Left), column, row);
+    }
+
+    /// A session of `engine` whose turn reasoned, ran a tool and answered.
+    fn a_turn(engine: (&str, &str)) -> App {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(json!([{ "id": engine.0, "name": engine.1 }])),
+        ));
+        type_text(&mut app, "vérifie");
+        press(&mut app, KeyCode::Enter);
+        let task = app.task.clone().unwrap();
+        for event in [
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+            json!({ "type": "delta", "taskId": task, "kind": "reasoning", "text": "Je lis d'abord.\nPuis je teste." }),
+            json!({ "type": "entries", "taskId": task, "entries": [
+                { "role": "assistant", "content": [
+                    { "type": "reasoning", "text": "Je lis d'abord.\nPuis je teste." },
+                    { "type": "tool_use", "id": "t1", "name": "run_code", "input": { "code": "print(40 + 2)" } },
+                ] },
+                { "role": "tool", "content": [
+                    { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "42" },
+                ] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "C'est 42." }] },
+            ] }),
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        ] {
+            app.update(Msg::Daemon(Incoming::Event(event)));
+        }
+        app
+    }
+
+    #[test]
+    fn a_turn_reads_as_a_chat_bubble_header_steps_and_footer() {
+        let mut app = a_turn(("codex", "Codex"));
+        let shown = screen(&mut app, 100, 30);
+        // The user's bubble at the right of the conversation, on the surface.
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "vérifie").unwrap();
+        assert!(x > 80, "{shown:#?}");
+        assert_eq!(buffer[(x, y)].bg, theme::SURFACE);
+        assert_eq!(buffer[(x - 1, y)].bg, theme::SURFACE);
+        assert_ne!(buffer[(x - 2, y)].bg, theme::SURFACE);
+        // The header in Codex's green, the reasoning in one row, the step, the answer.
+        let (x, y) = locate(&buffer, "◆ Codex").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::GREEN);
+        assert!(has(&shown, "▸ Raisonnement : 0 s"), "{shown:#?}");
+        assert!(has(&shown, "✓ ⌘ run_code  print(40 + 2)"));
+        assert!(has(&shown, "C'est 42."));
+        // The footer, quiet.
+        let (x, y) = locate(&buffer, "✓ terminé en").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::FAINT);
+        assert!(has(&shown, "· 1 outil"), "{shown:#?}");
+        // Claude's header is orange and it thinks.
+        let mut claude = a_turn(("claude", "Claude Code"));
+        let buffer = frame(&mut claude, 100, 30);
+        let (x, y) = locate(&buffer, "◆ Claude Code").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::ACCENT);
+        assert!(has(&screen(&mut claude, 100, 30), "▸ Réflexion : 0 s"));
+    }
+
+    #[test]
+    fn ctrl_o_and_a_click_open_the_reasoning_and_the_steps() {
+        let mut app = a_turn(("claude", "Claude Code"));
+        let closed = screen(&mut app, 100, 30);
+        assert!(!has(&closed, "│ Je lis d'abord."));
+        // ctrl+o opens every one.
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        ))));
+        let open = screen(&mut app, 100, 40);
+        assert!(has(&open, "▾ Réflexion : 0 s"), "{open:#?}");
+        assert!(has(&open, "│ Je lis d'abord.") && has(&open, "│ Puis je teste."));
+        assert!(has(&open, "python") && has(&open, "sortie"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        ))));
+        // A click on the reasoning's row opens it alone; another closes it.
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "▸ Réflexion").unwrap();
+        tap(&mut app, x + 3, y);
+        let one = screen(&mut app, 100, 30);
+        assert!(
+            has(&one, "▾ Réflexion") && has(&one, "│ Puis je teste."),
+            "{one:#?}"
+        );
+        assert!(!has(&one, "sortie"));
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "▾ Réflexion").unwrap();
+        tap(&mut app, x, y);
+        assert!(!has(&screen(&mut app, 100, 30), "│ Puis je teste."));
+        // A click on the step opens its code and its output.
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "run_code").unwrap();
+        tap(&mut app, x, y);
+        let step = screen(&mut app, 100, 30);
+        assert!(has(&step, "python") && has(&step, "sortie"), "{step:#?}");
+        assert!(has(&step, "print(40 + 2)") && has(&step, "     42"));
+        // A click elsewhere opens nothing, and a drag still selects.
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "C'est 42.").unwrap();
+        tap(&mut app, x, y);
+        assert!(app.screen_selection.is_none());
+        assert_eq!(screen(&mut app, 100, 30), step);
+    }
+
+    #[test]
+    fn a_stopped_turn_and_a_failed_one_say_so_in_their_footer() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        type_text(&mut app, "long");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "■ arrêté après 0 s").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::FAINT);
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "status", "taskId": app.task.clone().unwrap(), "state": "idle" }),
+        )));
+        type_text(&mut app, "encore");
+        press(&mut app, KeyCode::Enter);
+        let task = app.task.clone().unwrap();
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        )));
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "status", "taskId": task, "state": "failed", "error": "quota" }),
+        )));
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "✗ échec après 0 s").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::RED);
+    }
+
+    #[test]
+    fn the_composer_shows_chips_and_its_toolbar_opens_the_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("a.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(Msg::Reply(
+            Call::Catalog,
+            Ok(json!({ "skills": [{ "name": "pdf", "description": "PDF" }], "agents": [] })),
+        ));
+        app.update(Msg::Term(Event::Paste(image.display().to_string())));
+        // Typed, `$` would open the list of skills.
+        type_text(&mut app, "lis ");
+        app.editor.insert_str("$pdf");
+        let shown = screen(&mut app, 100, 30);
+        // The panel is rounded; the chips above the text.
+        assert!(has(&shown, "╭") && has(&shown, "╰"), "{shown:#?}");
+        assert!(has(&shown, " Image #1   $pdf "), "{shown:#?}");
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "Image #1   $pdf").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::BLUE);
+        assert_eq!(buffer[(x, y)].bg, theme::CHIP);
+        assert!(has(&shown, "[Image #1] lis $pdf"));
+        // Each part of the toolbar opens its list.
+        for (part, title) in [
+            ("Codex ▾", "Moteur"),
+            ("modèle par défaut ▾", "Modèle"),
+            ("mode ask", "Mode de permissions"),
+        ] {
+            let buffer = frame(&mut app, 100, 30);
+            let (x, y) = locate(&buffer, part).unwrap();
+            tap(&mut app, x + 1, y);
+            assert!(
+                matches!(&app.dialog, Some(dialog::Dialog::Picker(picker)) if picker.title == title),
+                "{part}"
+            );
+            press(&mut app, KeyCode::Esc);
+        }
+        // The engine in its colour; the keys at the right.
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "Codex ▾").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::GREEN);
+        assert!(locate(&buffer, "⏎ envoyer · ⇧⇥ mode").is_some());
+        // The text kept all it had.
+        assert_eq!(app.editor.text(), "[Image #1] lis $pdf");
+    }
+
+    #[test]
+    fn the_sidebar_gives_its_values_colours_and_its_labels_stay_grey() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter);
+        let colour = |app: &mut App, text: &str| {
+            let buffer = frame(app, 130, 30);
+            let (x, y) = locate(&buffer, text).unwrap_or_else(|| panic!("{text}"));
+            buffer[(x, y)].fg
+        };
+        assert_eq!(colour(&mut app, "Dossier"), theme::MUTED);
+        assert_eq!(colour(&mut app, "demo"), theme::ACCENT);
+        assert_eq!(colour(&mut app, "Moteur   Codex"), theme::MUTED);
+        let buffer = frame(&mut app, 130, 30);
+        let (x, y) = locate(&buffer, "Moteur   Codex").unwrap();
+        assert_eq!(buffer[(x + 9, y)].fg, theme::GREEN);
+        assert_eq!(buffer[(x + 9, y + 1)].fg, theme::BLUE);
+        assert_eq!(colour(&mut app, "worktree isolé"), theme::GREEN);
+        assert_eq!(colour(&mut app, "en cours"), theme::ACCENT);
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "card", "card": { "id": "c1", "name": "run_code", "summary": "x" } }),
+        )));
+        assert_eq!(colour(&mut app, "attend ta réponse"), theme::YELLOW);
+        app.cards.clear();
+        app.busy = false;
+        assert_eq!(colour(&mut app, "prêt"), theme::GREEN);
+        app.settings.placement = Some("folder".into());
+        let buffer = frame(&mut app, 130, 30);
+        let (x, y) = locate(&buffer, "Lieu").unwrap();
+        assert_eq!(buffer[(x + 9, y)].fg, theme::ACCENT);
+        // The context: yellow from 70 %, red from 90 %.
+        for (tokens, expected) in [(50, theme::TEXT), (75, theme::YELLOW), (95, theme::RED)] {
+            app.activity.tokens = Some(tokens);
+            app.activity.window = Some(100);
+            assert_eq!(colour(&mut app, &format!("{tokens} % utilisés")), expected);
+        }
+        app.lost = true;
+        assert_eq!(colour(&mut app, "arrêté"), theme::RED);
     }
 
     /// A real turn through the real daemon, on the screen of a test: run by hand with

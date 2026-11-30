@@ -7,7 +7,8 @@ use super::dialog::{self, Choice, Dialog, Picker, PickerKind};
 use super::editor::Editor;
 use super::paste;
 use super::sessions::{self, Past, Resume};
-use super::transcript::{Item, Transcript};
+use super::theme::Family;
+use super::transcript::{Head, Item, Outcome, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -145,11 +146,15 @@ enum Drag {
 }
 
 /// What a frame leaves for the next input and for after it: where the input's text and the
-/// conversation are, and text to copy to the clipboard.
+/// conversation are, what a click there does, and text to copy to the clipboard.
 #[derive(Debug, Default)]
 pub struct Drawn {
     pub input: Option<InputArea>,
     pub conversation: Option<Area>,
+    /// The parts of the composer's toolbar, each with the command a click on it runs.
+    pub toolbar: Vec<(Area, &'static str)>,
+    /// The rows of the conversation a click opens or closes, with their item.
+    pub opens: Vec<(u16, usize)>,
     /// Read from the frame's own cells when a selection of the conversation ends.
     pub copy: Option<String>,
 }
@@ -218,6 +223,10 @@ pub struct App {
     ran: bool,
     stop_asked: bool,
     pub turn_started: Option<Instant>,
+    /// What the task had cost when the turn started: the turn's own cost is the rest.
+    turn_usd: Option<f64>,
+    /// The footer of the last turn still takes the activity read after it.
+    footer_open: bool,
     pub turns: u32,
     pub cards: VecDeque<Value>,
     pub card_selected: usize,
@@ -329,6 +338,8 @@ impl App {
             halting: false,
             queued: None,
             turn_started: None,
+            turn_usd: None,
+            footer_open: false,
             turns: 0,
             cards: VecDeque::new(),
             card_selected: 0,
@@ -601,6 +612,59 @@ impl App {
             .to_owned()
     }
 
+    /// The family of the engine in use: its colour, the word of its reasoning.
+    pub fn family(&self) -> Family {
+        let id = self.settings.engine.as_deref().unwrap_or_default();
+        Family::of(id, &self.engine_name())
+    }
+
+    /// The header of a turn run now: the engine, the model as it will run (the engine's
+    /// default named when it is known), the effort.
+    fn head(&self) -> Head {
+        let model = match &self.settings.model {
+            Some(_) => self.model_name(),
+            None => self
+                .model_entry()
+                .and_then(|model| model["name"].as_str().or(model["id"].as_str()))
+                .map_or_else(|| self.model_name(), str::to_owned),
+        };
+        Head {
+            family: self.family(),
+            engine: self.engine_name(),
+            model,
+            effort: self.effort_name(),
+        }
+    }
+
+    /// The live activity changed, or was read: the footer of the turn that just ended
+    /// says what it cost.
+    fn activity_read(&mut self) {
+        if self.footer_open {
+            let (tokens, usd) = self.turn_spent();
+            self.transcript.update_footer(tokens, usd);
+        }
+    }
+
+    /// The context of the last request, and what the turn cost so far.
+    fn turn_spent(&self) -> (Option<u64>, Option<f64>) {
+        let usd = self
+            .activity
+            .usd
+            .zip(self.turn_usd)
+            .map(|(now, before)| (now - before).max(0.0));
+        (self.activity.tokens, usd)
+    }
+
+    /// The turn is over on screen: its footer says how it ended.
+    fn close_turn(&mut self, outcome: Outcome) {
+        let took = self
+            .turn_started
+            .map_or(std::time::Duration::ZERO, |at| at.elapsed());
+        let (tokens, usd) = self.turn_spent();
+        self.transcript.end_turn(outcome, took, tokens, usd);
+        self.footer_open = outcome == Outcome::Done;
+    }
+
     /// What the harness says of the model in use. Without a model chosen, the engine's
     /// default is the first it lists.
     fn model_entry(&self) -> Option<&Value> {
@@ -710,8 +774,10 @@ impl App {
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
                 self.lost = true;
-                self.busy = false;
-                self.transcript.settle();
+                match std::mem::take(&mut self.busy) {
+                    true => self.close_turn(Outcome::Failed),
+                    false => self.transcript.settle(),
+                }
                 self.transcript.push(Item::Error(
                     tr!(
                         "the codeharnessd daemon stopped; restart codecli",
@@ -859,6 +925,7 @@ impl App {
                 {
                     self.activity_events.push(event.clone());
                     self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
+                    self.activity_read();
                 }
             }
             "status" if self.mine(event) && self.halting => self.halted(event),
@@ -874,12 +941,15 @@ impl App {
                 match event["state"].as_str() {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
-                    Some("idle") if self.ran => self.turn_ended(),
+                    Some("idle") if self.ran => self.turn_ended(Outcome::Done),
                     // A new task could not start: nothing of it is left to send to.
                     Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
                     // A task of the journal stays: the next message resumes it.
-                    Some("failed" | "closed") => {
-                        self.turn_ended();
+                    Some(state @ ("failed" | "closed")) => {
+                        self.turn_ended(match state {
+                            "failed" => Outcome::Failed,
+                            _ => Outcome::Stopped,
+                        });
                         self.busy = false;
                         self.closed = true;
                         self.transcript.push(Item::Info(
@@ -908,13 +978,13 @@ impl App {
         }
     }
 
-    fn turn_ended(&mut self) {
+    fn turn_ended(&mut self, outcome: Outcome) {
         if !self.busy {
             return;
         }
         self.busy = false;
         self.turns += u32::from(self.ran);
-        self.transcript.settle();
+        self.close_turn(outcome);
         if let Some(task) = &self.task {
             self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
         }
@@ -930,8 +1000,10 @@ impl App {
     fn start_failed(&mut self) {
         self.task = None;
         self.title = None;
-        self.busy = false;
-        self.transcript.settle();
+        match std::mem::take(&mut self.busy) {
+            true => self.close_turn(Outcome::Failed),
+            false => self.transcript.settle(),
+        }
         if !self.placement_given {
             self.settings.placement = None;
         }
@@ -1025,8 +1097,14 @@ impl App {
             (Call::Transcript, Ok(entries)) => {
                 // What was sent meanwhile stays after the past conversation.
                 let typed = std::mem::take(&mut self.transcript);
-                self.transcript.history(&entries);
-                self.transcript.items.extend(typed.items);
+                let head = Head {
+                    // The model of a past turn is not journaled with it.
+                    model: String::new(),
+                    effort: None,
+                    ..self.head()
+                };
+                self.transcript.history(&entries, Some(head));
+                self.transcript.append(typed);
             }
             (Call::Transcript, Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
@@ -1035,6 +1113,7 @@ impl App {
             (Call::Activity, Ok(events)) => {
                 self.activity_events = events.as_array().cloned().unwrap_or_default();
                 self.activity = Activity::read(&events);
+                self.activity_read();
             }
             (Call::Catalog, Ok(answer)) => {
                 self.catalog = Catalog::Loaded(catalog::read(&answer));
@@ -1061,12 +1140,14 @@ impl App {
                 self.transcript.push(Item::Error(error));
             }
             (Call::Start, Err(error)) => {
-                self.start_failed();
                 self.transcript.push(Item::Error(error));
+                self.start_failed();
             }
             (Call::Send, Err(error)) => {
-                self.busy = false;
                 self.transcript.push(Item::Error(error));
+                if std::mem::take(&mut self.busy) {
+                    self.close_turn(Outcome::Failed);
+                }
             }
             (Call::Apply, Err(error)) => self.transcript.push(Item::Error(error)),
             (Call::Stop, Err(error)) if catalog::unknown_method(&error) => {
@@ -1107,10 +1188,19 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
                 self.screen_selection = None;
                 self.drag = None;
-                let (input, conversation) = {
+                let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
-                    (drawn.input, drawn.conversation)
+                    let tool = drawn
+                        .toolbar
+                        .iter()
+                        .find(|(area, _)| area.contains(column, row))
+                        .map(|(_, command)| *command);
+                    (drawn.input, drawn.conversation, tool)
                 };
+                // A part of the toolbar opens its list, as its command does.
+                if let Some(command) = tool.filter(|_| self.cards.is_empty()) {
+                    return self.command(command);
+                }
                 if let Some(at) = input.and_then(|area| self.input_index(&area, column, row)) {
                     if !self.cards.is_empty() {
                         return;
@@ -1176,6 +1266,20 @@ impl App {
                 }
                 Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
                     self.copy_screen.set(true);
+                }
+                // A click without a drag on the row of a reasoning or a step opens or
+                // closes it.
+                Some(Drag::Screen { area, from }) if from == (column, row) => {
+                    let found = self
+                        .drawn
+                        .borrow()
+                        .opens
+                        .iter()
+                        .find(|(at, _)| *at == row)
+                        .map(|(_, item)| *item);
+                    if let Some(item) = found.filter(|_| area.contains(column, row)) {
+                        self.transcript.toggle(item);
+                    }
                 }
                 _ => {}
             },
@@ -1420,9 +1524,7 @@ impl App {
         self.busy = false;
         self.halting = true;
         self.turns += u32::from(self.ran);
-        self.transcript.settle();
-        self.transcript
-            .push(Item::Info(tr!("turn stopped", "tour arrêté").to_owned()));
+        self.close_turn(Outcome::Stopped);
         if let Some(task) = &self.task {
             self.call(Call::Stop, "harness_stop", json!({ "taskId": task }));
         }
@@ -1504,8 +1606,12 @@ impl App {
         self.history_at = None;
         self.draft = None;
         self.transcript.push(Item::User(text.clone()));
+        self.transcript.begin_turn(self.head());
         (self.scroll, self.busy, self.ran, self.stop_asked) = (0, true, false, false);
         self.turn_started = Some(Instant::now());
+        // A new task has spent nothing yet; a past one, what its journal says once read.
+        self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
+        self.footer_open = false;
         let mut params = json!({
             "consigne": text,
             "attachments": attachments,
@@ -1907,13 +2013,19 @@ mod tests {
         );
         assert!(!app.busy);
         assert_eq!(app.turns, 1);
+        // The turn's header, its answer, its footer.
+        assert!(matches!(&app.transcript.items[1], Item::Head(head) if head.engine == "Codex"));
         assert_eq!(
-            app.transcript.items[1],
+            app.transcript.items[2],
             Item::Assistant {
                 text: "Bonjour".into(),
                 live: false
             }
         );
+        assert!(matches!(
+            &app.transcript.items[3],
+            Item::Footer(footer) if footer.outcome == Outcome::Done
+        ));
     }
 
     #[test]
@@ -1927,6 +2039,11 @@ mod tests {
             app.transcript.items[1],
             Item::Error("compte non connecté".into())
         );
+        // Then the turn's footer: it failed.
+        assert!(matches!(
+            &app.transcript.items[2],
+            Item::Footer(footer) if footer.outcome == Outcome::Failed
+        ));
     }
 
     /// The harness answers the start, then the task fails as it opens (a folder too big).
@@ -2327,10 +2444,11 @@ mod tests {
         );
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(!app.busy);
-        assert_eq!(
+        // The turn's footer says it stopped.
+        assert!(matches!(
             app.transcript.items.last(),
-            Some(&Item::Info("tour arrêté".into()))
-        );
+            Some(Item::Footer(footer)) if footer.outcome == Outcome::Stopped
+        ));
         // What the harness still sends of that turn is left out.
         pushed(
             &mut app,

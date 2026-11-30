@@ -6,7 +6,8 @@ use super::dialog::{self, Dialog, Picker, PickerKind};
 use super::icon;
 use super::paste;
 use super::sessions;
-use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
+use super::theme::{self, ACCENT, BLUE, CHIP, FAINT, GREEN, MUTED, RED, SURFACE, TEXT, YELLOW};
+use super::transcript::SPINNER;
 use super::wrap::{pad, truncate, width, wrap};
 use crate::i18n;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -21,8 +22,6 @@ const INPUT_ROWS: usize = 8;
 /// Columns from which the session shows its sidebar.
 const WIDE: u16 = 110;
 const SIDEBAR: u16 = 40;
-/// The same number of dots in every frame: frames of 3 and 4 dots read as a blink.
-const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -58,17 +57,42 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// The columns of text an input box `outer` columns wide holds: its bar and its margins off.
+/// The columns of text an input box `outer` columns wide holds: its borders and its
+/// margins off.
 fn input_text_width(outer: u16) -> usize {
     usize::from(outer.saturating_sub(4)).max(1)
 }
 
-fn input_height(app: &App, outer: u16) -> u16 {
-    let rows = app.editor.layout(input_text_width(outer)).0.len();
-    rows.min(INPUT_ROWS) as u16 + 4
+/// The images and the `$name`s of the message, as the chips above its text show them.
+fn chips(app: &App) -> Vec<String> {
+    let text = app.editor.text();
+    let names = app.mention_names();
+    let mut found: Vec<(usize, String)> = paste::placeholders(text)
+        .into_iter()
+        .map(|(range, number)| (range.start, format!("Image #{number}")))
+        .chain(
+            paste::mentions(text, &names)
+                .into_iter()
+                .map(|range| (range.start, text[range].to_owned())),
+        )
+        .collect();
+    found.sort_by_key(|(at, _)| *at);
+    let mut chips: Vec<String> = Vec::new();
+    for (_, chip) in found {
+        if !chips.contains(&chip) {
+            chips.push(chip);
+        }
+    }
+    chips
 }
 
-/// A raised panel with the accent bar on its left: the input, a card.
+fn input_height(app: &App, outer: u16) -> u16 {
+    let rows = app.editor.layout(input_text_width(outer)).0.len();
+    let chips = u16::from(!chips(app).is_empty());
+    rows.min(INPUT_ROWS) as u16 + 4 + chips
+}
+
+/// A raised panel with the accent bar on its left: a card.
 fn panel(frame: &mut Frame, area: Rect) -> Rect {
     let block = Block::new()
         .borders(Borders::LEFT)
@@ -85,10 +109,44 @@ fn panel(frame: &mut Frame, area: Rect) -> Rect {
     }
 }
 
+/// The composer: a rounded panel on the surface; the chips of the message's images and
+/// mentions, its text, then a toolbar (engine, model, effort, mode, each a click away from
+/// its list) and the keys.
 fn input(frame: &mut Frame, area: Rect, app: &App) {
-    let inner = panel(frame, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::on_surface(FAINT))
+        .style(theme::on_surface(TEXT));
+    let inside = block.inner(area);
+    frame.render_widget(block, area);
+    let inner = Rect {
+        x: inside.x + 1,
+        width: inside.width.saturating_sub(2),
+        ..inside
+    };
+    let chips = chips(app);
+    let chip_rows = u16::from(!chips.is_empty());
+    if chip_rows > 0 {
+        let room = usize::from(inner.width);
+        let mut used = 0;
+        let mut spans = Vec::new();
+        for chip in &chips {
+            let shown = format!(" {chip} ");
+            if used + width(&shown) > room {
+                break;
+            }
+            used += width(&shown) + 1;
+            spans.push(Span::styled(shown, Style::new().fg(BLUE).bg(CHIP)));
+            spans.push(Span::styled(" ", theme::on_surface(TEXT)));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect { height: 1, ..inner },
+        );
+    }
     let text = Rect {
-        height: inner.height.saturating_sub(1),
+        y: inner.y + chip_rows,
+        height: inner.height.saturating_sub(2 + chip_rows),
         ..inner
     };
     let columns = input_text_width(area.width);
@@ -127,35 +185,90 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
             columns,
         });
     }
-    let mut spans = vec![
-        Span::styled(app.engine_name(), theme::on_surface(ACCENT)),
-        Span::styled(format!("  {}", app.model_name()), theme::on_surface(MUTED)),
-    ];
-    // The effort right of the model it belongs to.
-    if let Some(effort) = app.effort_name() {
-        spans.push(Span::styled(" · ", theme::on_surface(FAINT)));
-        spans.push(Span::styled(effort, theme::on_surface(TEXT)));
-    }
-    spans.push(Span::styled("  ·  ", theme::on_surface(MUTED)));
-    spans.push(match app.settings.mode.as_str() {
-        // No card and no sandbox: said where the eye goes before each message.
-        BYPASS => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
-        // Shift+tab's other side: the next turn changes nothing.
-        PLAN => Span::styled(tr!("❚❚ plan mode", "❚❚ mode plan"), theme::on_surface(BLUE)),
-        mode => Span::styled(format!("mode {mode}"), theme::on_surface(MUTED)),
-    });
-    let meta = Line::from(spans);
-    let last = Rect {
+    let bar = Rect {
         y: inner.y + inner.height.saturating_sub(1),
         height: 1,
         ..inner
     };
-    frame.render_widget(Paragraph::new(meta), last);
+    toolbar(frame, bar, app);
     if app.dialog.is_none() {
         frame.set_cursor_position(Position::new(
             text.x + column as u16,
             text.y + (row - first) as u16,
         ));
+    }
+}
+
+/// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a
+/// click; `⏎ send · ⇧⇥ mode` on the right when it fits.
+fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
+    let arrow = || Span::styled(" ▾", theme::on_surface(FAINT));
+    let mut parts: Vec<(Vec<Span<'static>>, &'static str)> = vec![
+        (
+            vec![
+                Span::styled(
+                    app.engine_name(),
+                    theme::bold(app.family().color()).bg(SURFACE),
+                ),
+                arrow(),
+            ],
+            "engine",
+        ),
+        (
+            vec![
+                Span::styled(app.model_name(), theme::on_surface(TEXT)),
+                arrow(),
+            ],
+            "model",
+        ),
+    ];
+    if let Some(effort) = app.effort_name() {
+        parts.push((
+            vec![Span::styled(effort, theme::on_surface(MUTED)), arrow()],
+            "effort",
+        ));
+    }
+    parts.push((
+        vec![match app.settings.mode.as_str() {
+            // No card and no sandbox: said where the eye goes before each message.
+            BYPASS => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
+            // Shift+tab's other side: the next turn changes nothing.
+            PLAN => Span::styled("❚❚ plan", theme::on_surface(BLUE)),
+            mode => Span::styled(format!("mode {mode}"), theme::on_surface(MUTED)),
+        }],
+        "mode",
+    ));
+    let mut spans = Vec::new();
+    let mut x = bar.x;
+    let end = bar.x + bar.width;
+    for (at, (part, command)) in parts.into_iter().enumerate() {
+        if at > 0 {
+            spans.push(Span::styled("  ", theme::on_surface(TEXT)));
+            x = x.saturating_add(2);
+        }
+        let wide: u16 = part.iter().map(|span| span.width() as u16).sum();
+        if app.dialog.is_none() && x < end {
+            app.drawn.borrow_mut().toolbar.push((
+                Area {
+                    x,
+                    y: bar.y,
+                    width: wide.min(end - x),
+                    height: 1,
+                },
+                command,
+            ));
+        }
+        x = x.saturating_add(wide);
+        spans.extend(part);
+    }
+    let left = usize::from(x.saturating_sub(bar.x));
+    frame.render_widget(Paragraph::new(Line::from(spans)), bar);
+    let keys = tr!("⏎ send · ⇧⇥ mode", "⏎ envoyer · ⇧⇥ mode");
+    if left + width(keys) + 4 <= usize::from(bar.width) {
+        frame.render_widget(
+            Paragraph::new(Line::styled(keys, theme::on_surface(FAINT)).right_aligned()),
+            bar,
+        );
     }
 }
 
@@ -262,16 +375,24 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
 
 fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = usize::from(area.width);
+    app.transcript.set_tick(app.tick);
     // Only the rows on screen are copied out of the transcript's lines.
     let total = app.transcript.line_count(width, app.expanded);
     let shown = usize::from(area.height);
     let most = total.saturating_sub(shown);
     app.scroll = app.scroll.min(most);
-    let visible = app
+    let (visible, opens) = app
         .transcript
         .window(width, app.expanded, most - app.scroll, shown);
     frame.render_widget(Paragraph::new(visible), area);
-    app.drawn.borrow_mut().conversation = Some(Area {
+    let mut drawn = app.drawn.borrow_mut();
+    // The rows a click opens or closes: a reasoning, a step.
+    drawn.opens = opens
+        .iter()
+        .enumerate()
+        .filter_map(|(row, item)| item.map(|item| (area.y + row as u16, item)))
+        .collect();
+    drawn.conversation = Some(Area {
         x: area.x,
         y: area.y,
         width: area.width,
@@ -455,10 +576,11 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn pair(label: &str, value: &str, room: usize) -> Line<'static> {
+/// A label in grey and its value in `color`.
+fn pair(label: &str, value: &str, room: usize, color: ratatui::style::Color) -> Line<'static> {
     Line::from(vec![
         Span::styled(pad(label, 9), theme::fg(MUTED)),
-        Span::styled(truncate(value, room.saturating_sub(9)), theme::fg(TEXT)),
+        Span::styled(truncate(value, room.saturating_sub(9)), theme::fg(color)),
     ])
 }
 
@@ -474,6 +596,12 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
         ])
     };
     let percent = known.percent().unwrap_or(0);
+    // A window filling up: yellow from 70 %, red from 90 %.
+    let percent_color = match percent {
+        90.. => RED,
+        70.. => YELLOW,
+        _ => TEXT,
+    };
     let percent = match i18n::lang() {
         i18n::Lang::En => format!("{percent}%"),
         i18n::Lang::Fr => format!("{percent} %"),
@@ -484,7 +612,10 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
             activity::count(known.tokens.unwrap_or(0)),
             tr!(" tokens", " jetons").to_owned(),
         ),
-        value(percent, tr!(" used", " utilisés").to_owned()),
+        Line::from(vec![
+            Span::styled(percent, theme::fg(percent_color)),
+            Span::styled(tr!(" used", " utilisés").to_owned(), theme::fg(MUTED)),
+        ]),
         value(
             activity::dollars(known.usd.unwrap_or(0.0)),
             tr!(" spent", " dépensés").to_owned(),
@@ -524,27 +655,33 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         || app.settings.folder.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let state = match (app.lost, !app.cards.is_empty(), app.busy) {
-        (true, _, _) => tr!("stopped", "arrêté"),
-        (_, true, _) => tr!("waiting for you", "attend ta réponse"),
-        (_, _, true) => tr!("running", "en cours"),
-        _ => tr!("ready", "prêt"),
+    let (state, state_color) = match (app.lost, !app.cards.is_empty(), app.busy) {
+        (true, _, _) => (tr!("stopped", "arrêté"), RED),
+        (_, true, _) => (tr!("waiting for you", "attend ta réponse"), YELLOW),
+        (_, _, true) => (tr!("running", "en cours"), ACCENT),
+        _ => (tr!("ready", "prêt"), GREEN),
     };
-    let place = match app.settings.placement.as_deref() {
-        Some("worktree") => tr!("isolated worktree", "worktree isolé"),
-        Some(_) => tr!("folder", "dossier"),
-        None => "…",
+    let (place, place_color) = match app.settings.placement.as_deref() {
+        Some("worktree") => (tr!("isolated worktree", "worktree isolé"), GREEN),
+        Some(_) => (tr!("folder", "dossier"), ACCENT),
+        None => ("…", TEXT),
     };
     lines.extend([
         Line::default(),
         heading("Session"),
-        pair(tr!("Folder", "Dossier"), &folder, room),
-        pair(tr!("Engine", "Moteur"), &app.engine_name(), room),
-        pair(tr!("Model", "Modèle"), &app.model_name(), room),
+        pair(tr!("Folder", "Dossier"), &folder, room, ACCENT),
+        pair(
+            tr!("Engine", "Moteur"),
+            &app.engine_name(),
+            room,
+            app.family().color(),
+        ),
+        pair(tr!("Model", "Modèle"), &app.model_name(), room, BLUE),
         pair(
             "Effort",
             &app.effort_name().unwrap_or_else(|| "…".to_owned()),
             room,
+            BLUE,
         ),
         match app.settings.mode.as_str() {
             BYPASS => Line::from(vec![
@@ -564,10 +701,10 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
                     theme::fg(BLUE),
                 ),
             ]),
-            mode => pair("Mode", mode, room),
+            mode => pair("Mode", mode, room, TEXT),
         },
-        pair(tr!("Place", "Lieu"), place, room),
-        pair(tr!("State", "État"), state, room),
+        pair(tr!("Place", "Lieu"), place, room, place_color),
+        pair(tr!("State", "État"), state, room, state_color),
         Line::default(),
     ]);
     lines.extend(context_lines(app));
