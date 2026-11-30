@@ -1,0 +1,147 @@
+//! The client's end of the daemon's JSON lines: one call per line, its answer by `id`,
+//! and the events (`{"event": …}`) pushed in between.
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// The longest a call may take: an engine's catalog, an installation, a sign-in.
+pub const CALL_LIMIT: Duration = Duration::from_secs(300);
+
+type Answer = mpsc::Sender<Result<Value, String>>;
+
+#[derive(Deserialize)]
+struct Line {
+    id: Option<u64>,
+    event: Option<Value>,
+    result: Option<Value>,
+    error: Option<String>,
+}
+
+pub struct Client {
+    /// `None` once closed: the daemon reads the end of its stdin and exits.
+    input: Mutex<Option<Box<dyn Write + Send>>>,
+    next: AtomicU64,
+    pending: Mutex<HashMap<u64, Answer>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Client {
+    pub fn new(input: impl Write + Send + 'static) -> Self {
+        Self {
+            input: Mutex::new(Some(Box::new(input))),
+            next: AtomicU64::new(1),
+            pending: Mutex::default(),
+        }
+    }
+
+    /// One call, answered within `limit` or given up.
+    pub fn call(&self, method: &str, params: Value, limit: Duration) -> Result<Value, String> {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let (sender, answer) = mpsc::channel();
+        lock(&self.pending).insert(id, sender);
+        let mut line = json!({ "id": id, "method": method, "params": params }).to_string();
+        line.push('\n');
+        let written = match lock(&self.input).as_mut() {
+            Some(input) => input
+                .write_all(line.as_bytes())
+                .and_then(|()| input.flush()),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        };
+        if let Err(error) = written {
+            lock(&self.pending).remove(&id);
+            return Err(format!("connexion perdue : {error}"));
+        }
+        let result = answer.recv_timeout(limit);
+        lock(&self.pending).remove(&id);
+        result.map_err(|_| "le daemon codeharnessd n’a pas répondu".to_owned())?
+    }
+
+    /// Closes the daemon's stdin: it exits by itself, as when its client goes away.
+    pub fn close(&self) {
+        lock(&self.input).take();
+    }
+
+    /// Reads answers and events until the connection ends; then every call still
+    /// waiting fails at once instead of waiting out its limit.
+    pub fn read(&self, output: impl Read, mut on_event: impl FnMut(Value)) {
+        for line in BufReader::new(output).lines() {
+            let Ok(line) = line else { break };
+            let Ok(message) = serde_json::from_str::<Line>(&line) else {
+                continue;
+            };
+            if let Some(event) = message.event {
+                on_event(event);
+            } else if let Some(sender) = message.id.and_then(|id| lock(&self.pending).remove(&id)) {
+                let _ = sender.send(match message.error {
+                    Some(error) => Err(error),
+                    None => Ok(message.result.unwrap_or(Value::Null)),
+                });
+            }
+        }
+        for (_, sender) in lock(&self.pending).drain() {
+            let _ = sender.send(Err("connexion perdue".into()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A call registered by another thread, and its id.
+    fn pending_call(
+        client: &Arc<Client>,
+        method: &'static str,
+    ) -> (u64, std::thread::JoinHandle<Result<Value, String>>) {
+        let before = lock(&client.pending).len();
+        let caller = Arc::clone(client);
+        let call =
+            std::thread::spawn(move || caller.call(method, Value::Null, Duration::from_secs(30)));
+        while lock(&client.pending).len() == before {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let id = *lock(&client.pending).keys().max().unwrap();
+        (id, call)
+    }
+
+    #[test]
+    fn answers_out_of_order_reach_their_own_call_between_events() {
+        let client = Arc::new(Client::new(std::io::sink()));
+        let (a, first) = pending_call(&client, "a");
+        let (b, second) = pending_call(&client, "b");
+        let lines = format!(
+            "{{\"id\":{b},\"result\":\"for b\"}}\n{{\"event\":1}}\nnot json\n{{\"id\":{a},\"error\":\"non\"}}\n"
+        );
+        let mut events = Vec::new();
+        client.read(lines.as_bytes(), |event| events.push(event));
+        assert_eq!(events, vec![json!(1)]);
+        assert_eq!(first.join().unwrap(), Err("non".into()));
+        assert_eq!(second.join().unwrap(), Ok(json!("for b")));
+    }
+
+    #[test]
+    fn a_closed_connection_fails_the_calls_waiting() {
+        let client = Arc::new(Client::new(std::io::sink()));
+        let (_, call) = pending_call(&client, "harness_status");
+        client.read(&b""[..], |_| {});
+        assert_eq!(call.join().unwrap(), Err("connexion perdue".into()));
+    }
+
+    #[test]
+    fn a_call_after_close_is_refused_at_once() {
+        let client = Client::new(std::io::sink());
+        client.close();
+        let answer = client.call("x", Value::Null, Duration::from_secs(30));
+        assert!(answer.unwrap_err().starts_with("connexion perdue"));
+    }
+}

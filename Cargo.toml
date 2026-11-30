@@ -1,0 +1,16 @@
+[package]
+name = "codecli"
+description = "Terminal client of the codeharness daemon: installs a harness package, starts it and drives it over its RPC."
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The wire contract only (serde and serde_json): the harness itself is never linked in, it is
+# the installed package this program starts. Pinned to an immutable revision of codeharness.
+codeharness-rpc = { git = "https://github.com/makescape/codeharness.git", rev = "cd15a7d9f1141157bc276559f17e5d7a5a7e23d6" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
