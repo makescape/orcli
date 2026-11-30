@@ -1,7 +1,7 @@
 //! Code in an answer: a fenced block on a neutral panel with its syntax highlighted (syntect,
 //! the grammars `bat` uses), its language in its first row; `inline code` on the same panel
 //! colour, without its backticks.
-use super::theme::{self, BLUE, FAINT, SURFACE, TEXT};
+use super::theme::{self, FAINT, SURFACE, TEXT};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::sync::OnceLock;
@@ -183,25 +183,6 @@ pub fn panel(
     lines.push(panel_row(Vec::new(), inner, indent));
 }
 
-/// A row of prose, its `inline code` drawn on the panel colour without its backticks. A
-/// backtick without its pair stays as it is.
-pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
-    let parts: Vec<&str> = text.split('`').collect();
-    // An even count of backticks: every code piece is closed on this row.
-    if parts.len() < 3 || parts.len().is_multiple_of(2) {
-        return vec![Span::styled(text.to_owned(), base)];
-    }
-    parts
-        .iter()
-        .enumerate()
-        .filter(|(_, part)| !part.is_empty())
-        .map(|(at, part)| match at % 2 {
-            1 => Span::styled((*part).to_owned(), Style::new().fg(BLUE).bg(SURFACE)),
-            _ => Span::styled((*part).to_owned(), base),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,14 +244,5 @@ mod tests {
             .iter()
             .any(|span| span.style.fg == Some(TEXT)));
         assert!(syntax("tsx").is_some() && syntax("klingon").is_none());
-    }
-
-    #[test]
-    fn inline_code_loses_its_backticks_and_an_odd_one_stays() {
-        let spans = inline("lance `rustc main.rs` puis `./main`", theme::fg(TEXT));
-        let shown: String = spans.iter().map(|span| span.content.as_ref()).collect();
-        assert_eq!(shown, "lance rustc main.rs puis ./main");
-        assert_eq!(spans[1].style.bg, Some(SURFACE));
-        assert_eq!(inline("un ` seul", theme::fg(TEXT)).len(), 1);
     }
 }

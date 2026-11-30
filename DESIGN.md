@@ -141,7 +141,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
   stays at hand with shift held.
 - **User message**: on the left, as the thread always read: an `ACCENT` `▌` then the message on
-  `SURFACE` across the conversation's width, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
+  `SURFACE` across the reading column, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
   Right-aligned bubbles were tried and left out: the user prefers one reading column.
 - **Turn header**: before what the model does first in a turn, `◆ Codex · GPT-6.2-Sol · high`: `◆`
   and the engine bold in the engine's colour, the model and the effort in `MUTED`. The answer, its
@@ -161,7 +161,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   on the client's clock). Two steps in a row are joined by a `│` row in `FAINT`. A failed step says
   why on a `╰` row in `RED`. A click on a step, or `ctrl+o` for all, opens it: its input on a code
   panel (Python for `run_code`, highlighted), its output, its error in `RED`. A Grok web step is
-  `BLUE`. The sub-agents of a `delegate` call are rows under it, indented, each with its state and
+  `BLUE`. Code that searches the web or fetches pages (`codeharness.web_search("…")`, `.fetch(…)`)
+  is a web step, named `web_search` with what it looks for or `fetch` with the hosts of its pages,
+  and says what it brought back before its duration: `6 results · 20s`, `2 pages · 2.8s`. Opened, a
+  search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`), at most 12; a
+  page shows its code then its first 12 rows within the reading column. The sub-agents of a `delegate` call are rows under it, indented, each with its state and
   its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
   the turn gather under a `⑂ sub-agents` step of their own.
 - **Turn footer**: the last row of a turn, in `FAINT`: `✓ done in 12s · 3 tools · 11.2k tokens ·
@@ -169,6 +173,21 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   tools it called, the context of its last request and what the turn cost, as the activity says
   them (completed when the journal is read after it). `■ stopped after 4s` in `FAINT`, `✗ failed
   after 4s` in `RED`.
+- **Reading column**: prose (an answer, a user's message, a page a web step read) is at most 100
+  columns wide, however wide the terminal: a line read from one edge of a wide screen to the other is
+  lost on the way back. Code panels, steps and the turn's footer keep the conversation's width.
+- **Answer**: read as Markdown (`src/tui/markdown.rs`), its marks never shown. `**bold**` bold,
+  `*italic*` italic, `~~struck~~` crossed out, a heading bold. A list item after `•` (or its number)
+  in `MUTED`, what wraps hanging under its text, a nested item at its depth. A quote in `MUTED`
+  behind a `│` in `FAINT`. A rule (`---`) as `─` in `FAINT`. A table with its header bold over a
+  `─┼─` rule, columns as wide as their widest cell and separated by ` │ ` in `FAINT`; too wide for
+  the reading column, its widest columns narrow and their cells wrap. A mark without its pair stays
+  as text, so text being written never loses characters.
+- **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
+  `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`
+  with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide
+  enough (the terminal then opens it on its own click), cut with `…` otherwise. The same address has
+  one number; an address that is its own label is just `BLUE`.
 - **Code block** of an answer: a neutral panel on `SURFACE` after the indent, as wide as its longest
   row (at least 24 columns, never wider than the conversation), one column of margin each side, so a
   short block is not a wide box; its first row names the language in `FAINT`, then the code highlighted

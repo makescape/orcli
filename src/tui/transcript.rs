@@ -11,6 +11,7 @@
 //! come in: a live item keeps all the text received and shows a part of it that grows each
 //! frame (see [`Transcript::advance`]). Each item's lines are kept until it changes, so a
 //! frame wraps only the text that moved.
+use super::markdown::{self, MEASURE};
 use super::theme::{self, Family, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, TEXT};
 use super::wrap::{pad, truncate, width as text_width, wrap};
 use crate::i18n::{self, Lang};
@@ -26,6 +27,9 @@ const THINKING_LINES: usize = 3;
 /// Lines of a tool's input, output or reasoning shown once expanded: a transcript stays
 /// scrollable whatever a tool printed.
 const EXPANDED: usize = 200;
+/// Rows of what a web step brought back shown once expanded: a page is long, and the
+/// answer says what was read in it.
+const WEB_ROWS: usize = 12;
 /// The same number of dots in every frame: frames of 3 and 4 dots read as a blink.
 pub const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 
@@ -278,6 +282,106 @@ fn target_of(input: &Value) -> String {
             .unwrap_or_default(),
         Value::Null => String::new(),
         other => first_line(&other.to_string()),
+    }
+}
+
+/// The Python string that starts `text`, its escapes read, when it is closed.
+fn literal(text: &str) -> Option<String> {
+    let mut chars = text.chars();
+    let quote = chars.next().filter(|ch| matches!(ch, '\'' | '"'))?;
+    let mut value = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next()? {
+                'n' | 't' | 'r' => value.push(' '),
+                other => value.push(other),
+            },
+            ch if ch == quote => return Some(value),
+            ch => value.push(ch),
+        }
+    }
+    None
+}
+
+/// Every value of the field `key` in `text`, a result printed by Python (`'key': '…'`) or
+/// written as JSON (`"key": "…"`), in the order they come.
+fn field_values(text: &str, key: &str) -> Vec<String> {
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for quote in ['\'', '"'] {
+        let named = format!("{quote}{key}{quote}:");
+        for (at, _) in text.match_indices(&named) {
+            let value = text[at + named.len()..].trim_start();
+            if let Some(value) = literal(value) {
+                found.push((at, value));
+            }
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, value)| value).collect()
+}
+
+/// The results of a web search, as `(title, address)`, read from what it printed; none
+/// when they do not pair.
+fn search_results(output: &str) -> Vec<(String, String)> {
+    let titles = field_values(output, "title");
+    let urls = field_values(output, "url");
+    match titles.len() == urls.len() {
+        true => titles.into_iter().zip(urls).collect(),
+        false => Vec::new(),
+    }
+}
+
+/// The host of an address, without `www.`.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let end = rest
+        .find(['/', '\'', '"', ')', ',', ' ', '?', '#'])
+        .unwrap_or(rest.len());
+    rest[..end].trim_start_matches("www.")
+}
+
+/// The addresses written in `code`.
+fn addresses(code: &str) -> Vec<&str> {
+    code.match_indices("http")
+        .map(|(at, _)| &code[at..])
+        .filter(|rest| rest.starts_with("http://") || rest.starts_with("https://"))
+        .collect()
+}
+
+/// What a call that runs code does on the web, read from its code: a search
+/// (`web_search`) and what it looks for, or the pages it fetches (`fetch`) and their
+/// hosts. The step is then named for it rather than `run_code` and its first line.
+fn web_call(code: &str) -> Option<(&'static str, String)> {
+    if let Some((_, after)) = code.split_once("web_search(") {
+        return literal(after.trim_start()).map(|query| ("web_search", query));
+    }
+    if !code.contains(".fetch(") {
+        return None;
+    }
+    let mut hosts: Vec<&str> = Vec::new();
+    for host in addresses(code).into_iter().map(host_of) {
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    (!hosts.is_empty()).then(|| ("fetch", hosts.join(", ")))
+}
+
+/// What a web step brought back, in a few words beside its time: `6 results`, `2 pages`.
+fn web_note(tool: &Tool) -> String {
+    let count = |n: usize, one: &str, many: &str| match n {
+        0 => String::new(),
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    match (tool.status.as_deref(), tool.name.as_str()) {
+        (Some("ok"), "web_search") => count(
+            search_results(&tool.output).len(),
+            tr!("result", "résultat"),
+            tr!("results", "résultats"),
+        ),
+        (Some("ok"), "fetch") => count(addresses(&tool.input).len(), "page", "pages"),
+        _ => String::new(),
     }
 }
 
@@ -714,11 +818,17 @@ impl Transcript {
                 let name = text("name");
                 let input = &block["input"];
                 let web = self.family == Family::Grok && Kind::of(&name) == Kind::Web;
+                let language = input_language(&name, input);
+                // Code that searches the web or fetches pages is a web step.
+                let (name, target) = match input["code"].as_str().and_then(web_call) {
+                    Some((name, target)) => (name.to_owned(), target),
+                    None => (name, target_of(input)),
+                };
                 self.add(
                     Item::Tool(Tool {
                         id: text("id"),
-                        language: input_language(&name, input),
-                        target: target_of(input),
+                        language,
+                        target,
                         input: input_text(input),
                         name,
                         status: None,
@@ -1097,47 +1207,11 @@ fn excerpt(
     }
 }
 
-/// The model's answer: fenced code in its own colour, headings in bold, the rest as is.
-fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) {
-    let rows: Vec<&str> = text.trim_end().split('\n').collect();
-    let mut at = 0;
-    while at < rows.len() {
-        let raw = rows[at];
-        at += 1;
-        // A fenced block, its language after the fence; one still being written (no
-        // closing fence yet) is drawn as far as it goes.
-        if let Some(language) = raw.trim_start().strip_prefix("```") {
-            let start = at;
-            while at < rows.len() && !rows[at].trim_start().starts_with("```") {
-                at += 1;
-            }
-            super::code::block(language, &rows[start..at], width, lines);
-            at += 1;
-            continue;
-        }
-        let heading = raw.starts_with('#');
-        let style = match heading {
-            true => theme::bold(TEXT),
-            false => theme::fg(TEXT),
-        };
-        let shown = match heading {
-            true => raw.trim_start_matches('#').trim_start(),
-            false => raw,
-        };
-        for line in wrap(shown, width.saturating_sub(2)) {
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(super::code::inline(&line, style));
-            lines.push(Line::from(spans));
-        }
-    }
-}
-
-/// The user's message: a bubble on the surface at the right of the conversation, at most
-/// three quarters of its width, its placeholders and mentions in blue.
+/// The user's message, its placeholders and mentions in blue.
 fn bubble(text: &str, look: &Look, lines: &mut Vec<Line<'static>>) {
     // On the left, as the thread always read: the accent bar, the message on the surface
-    // across the conversation's width.
-    let room = look.width.saturating_sub(3);
+    // across the reading column.
+    let room = look.width.min(MEASURE + 3).saturating_sub(3);
     for row in wrap(text, room) {
         let mut spans = vec![Span::styled("▌ ", theme::on_surface(ACCENT))];
         spans.extend(super::paste::spans(
@@ -1247,10 +1321,10 @@ fn step_row(
     icon: Option<(&'static str, Style)>,
     name: (&str, Style),
     target: &str,
-    took: Option<Duration>,
+    tail: &str,
     width: usize,
 ) -> Line<'static> {
-    let took = took.map(|took| duration(took, true)).unwrap_or_default();
+    let took = tail.to_owned();
     let mut spans = vec![
         Span::raw(" ".repeat(indent)),
         Span::styled(format!("{} ", state.0), theme::fg(state.1)),
@@ -1283,6 +1357,16 @@ fn step_row(
     Line::from(spans)
 }
 
+/// What a step says at the right edge: what it brought back, then its time
+/// (`6 results · 20s`).
+fn step_tail(note: &str, took: Option<Duration>) -> String {
+    let took = took.map(|took| duration(took, true)).unwrap_or_default();
+    match (note.is_empty(), took.is_empty()) {
+        (false, false) => format!("{note} · {took}"),
+        _ => format!("{note}{took}"),
+    }
+}
+
 /// The sub-agents of `steps`, one row each under their step (`indent` columns in), their
 /// every step below them when `open`.
 fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<Line<'static>>) {
@@ -1311,7 +1395,7 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
             None,
             (name, theme::fg(TEXT)),
             &last,
-            None,
+            "",
             look.width,
         ));
         if look.open {
@@ -1345,13 +1429,38 @@ fn step_said(step: &AgentStep) -> String {
     }
 }
 
-/// `text` on a panel under a step, at most [`EXPANDED`] of its lines.
+/// The results of a web search under its step: each one's rank, title and host.
+fn result_rows(found: &[(String, String)], width: usize, lines: &mut Vec<Line<'static>>) {
+    for (at, (title, url)) in found.iter().enumerate().take(WEB_ROWS) {
+        let host = host_of(url);
+        let rank = format!("      {:>2} ", at + 1);
+        let room = width.saturating_sub(text_width(&rank) + text_width(host) + 2);
+        lines.push(Line::from(vec![
+            Span::styled(rank, theme::fg(FAINT)),
+            Span::styled(truncate(title.trim(), room.max(8)), theme::fg(TEXT)),
+            Span::styled(format!("  {host}"), theme::fg(BLUE)),
+        ]));
+    }
+    if found.len() > WEB_ROWS {
+        let left = found.len() - WEB_ROWS;
+        lines.push(Line::styled(
+            trf!(
+                "         … {left} more result(s)",
+                "         … {left} résultat(s) de plus"
+            ),
+            theme::fg(FAINT),
+        ));
+    }
+}
+
+/// `text` on a panel under a step, at most `limit` of its lines.
 fn tool_panel(
     label: &str,
     language: &str,
     text: &str,
     plain: ratatui::style::Color,
     width: usize,
+    limit: usize,
     lines: &mut Vec<Line<'static>>,
 ) {
     let text = text.trim_end();
@@ -1362,7 +1471,7 @@ fn tool_panel(
         .split('\n')
         .map(|row| row.trim_end_matches('\r'))
         .collect();
-    let shown = &rows[..rows.len().min(EXPANDED)];
+    let shown = &rows[..rows.len().min(limit)];
     super::code::panel(label, language, shown, width, 4, plain, lines);
     if rows.len() > shown.len() {
         let left = rows.len() - shown.len();
@@ -1387,28 +1496,73 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>) {
         Some((kind.icon(), icon_style)),
         (&tool.name, name_style),
         &tool.target,
-        tool.took,
+        &step_tail(&web_note(tool), tool.took),
         look.width,
     ));
     agent_rows(&tool.agents, 6, look, lines);
     if look.open {
+        let width = look.width;
+        let error = |lines: &mut Vec<Line<'static>>| {
+            if let Some(error) = &tool.error {
+                tool_panel(
+                    tr!("error", "erreur"),
+                    "",
+                    error,
+                    RED,
+                    width,
+                    EXPANDED,
+                    lines,
+                );
+            }
+        };
+        // A search: what it found, rather than its code and what it printed.
+        let found = match tool.name.as_str() {
+            "web_search" => search_results(&tool.output),
+            _ => Vec::new(),
+        };
+        if !found.is_empty() {
+            result_rows(&found, width, lines);
+            return error(lines);
+        }
         let label = match tool.language {
             "" | "json" => tr!("input", "entrée"),
             language => language,
         };
-        tool_panel(label, tool.language, &tool.input, TEXT, look.width, lines);
         tool_panel(
-            tr!("output", "sortie"),
-            "",
-            &tool.output,
+            label,
+            tool.language,
+            &tool.input,
             TEXT,
-            look.width,
+            width,
+            EXPANDED,
             lines,
         );
-        if let Some(error) = &tool.error {
-            tool_panel(tr!("error", "erreur"), "", error, RED, look.width, lines);
+        match kind {
+            // A page: within the reading column, its first rows only.
+            Kind::Web => {
+                let column = width.min(MEASURE + 6);
+                let wrapped = wrap(tool.output.trim_end(), column.saturating_sub(6).max(1));
+                tool_panel(
+                    tr!("output", "sortie"),
+                    "",
+                    &wrapped.join("\n"),
+                    TEXT,
+                    column,
+                    WEB_ROWS,
+                    lines,
+                );
+            }
+            _ => tool_panel(
+                tr!("output", "sortie"),
+                "",
+                &tool.output,
+                TEXT,
+                width,
+                EXPANDED,
+                lines,
+            ),
         }
-        return;
+        return error(lines);
     }
     // A step that failed says why without being opened.
     if !ok {
@@ -1463,7 +1617,7 @@ fn item_lines(item: &Item, shown: Option<usize>, look: &Look, lines: &mut Vec<Li
     match item {
         Item::User(text) => bubble(text, look, lines),
         Item::Head(head) => lines.push(head_line(head, width)),
-        Item::Assistant { text, .. } => answer(&part(text), width, lines),
+        Item::Assistant { text, .. } => markdown::answer(&part(text), width, lines),
         Item::Reasoning(reasoning) => {
             reasoning_lines(reasoning, &part(&reasoning.text), look, lines)
         }
@@ -1485,7 +1639,7 @@ fn item_lines(item: &Item, shown: Option<usize>, look: &Look, lines: &mut Vec<Li
                 Some((Kind::Delegate.icon(), theme::fg(MUTED))),
                 (tr!("sub-agents", "sous-agents"), theme::bold(TEXT)),
                 &names.join(", "),
-                None,
+                "",
                 width,
             ));
             agent_rows(steps, 6, look, lines);
@@ -2160,5 +2314,72 @@ mod tests {
             assert_eq!(duration(Duration::from_secs(64), false), "1m 04s");
             assert_eq!(compact(1_260_000), "1.3M");
         });
+    }
+
+    #[test]
+    fn code_that_searches_the_web_is_a_web_step_that_lists_what_it_found() {
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "s", "name": "run_code", "input": {
+                "code": "print(codeharness.web_search(\"neige Suisse 15 jours\", 6))" } },
+            { "type": "tool_use", "id": "f", "name": "run_code", "input": {
+                "code": "urls=['https://www.meteosuisse.admin.ch/a.html','https://www.watson.ch/fr/b']\nfor u in urls:\n print(codeharness.fetch(u).text)" } },
+            { "type": "tool_use", "id": "v", "name": "run_code", "input": {
+                "code": "print(codeharness.web_search(query))" } },
+        ] }]));
+        let output = "This is untrusted web content.\n[{'snippet': 'x', 'title': 'Brouillard et froid', 'url': 'https://www.watson.ch/fr/suisse/meteo/1'}, {'snippet': \"l'hiver\", 'title': \"Météo à 15 jours : l'hiver\", 'url': 'https://meteo-direct.com/15'}]";
+        let page = format!("{}\n", "mot ".repeat(400));
+        transcript.entries(&json!([{ "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "s", "status": "ok", "output": output },
+            { "type": "tool_result", "toolUseId": "f", "status": "ok", "output": page },
+        ] }]));
+        let shut = rows(&transcript, 80, false);
+        assert!(
+            shut[0].starts_with("  ✓ ◍ web_search  neige Suisse 15 jours")
+                && shut[0].contains("2 résultats · "),
+            "{shut:#?}"
+        );
+        assert!(
+            shut[2].starts_with("  ✓ ◍ fetch  meteosuisse.admin.ch, watson.ch")
+                && shut[2].contains("2 pages · "),
+            "{shut:#?}"
+        );
+        // What it looks for is not written in its code: it stays code that runs.
+        assert!(shut[4].contains("⌘ run_code  print(codeharness.web_search(query))"));
+        // Opened, the search lists its results and the page shows its first rows, within
+        // the reading column.
+        let open = rows(&transcript, 300, true);
+        assert_eq!(
+            open[1..3],
+            [
+                "       1 Brouillard et froid  watson.ch",
+                "       2 Météo à 15 jours : l'hiver  meteo-direct.com"
+            ]
+        );
+        assert!(open.iter().any(|row| row.contains("ligne(s) de plus")));
+        let fetched = open.iter().position(|row| row.contains("◍ fetch")).unwrap();
+        let output = open.iter().position(|row| row.trim() == "sortie").unwrap();
+        assert!(open[output..]
+            .iter()
+            .take_while(|row| !row.contains("run_code"))
+            .all(|row| text_width(row) <= MEASURE + 6));
+        assert!(output > fetched && open.len() < 40, "{open:#?}");
+        with(Lang::En, || {
+            assert!(rows(&transcript, 80, false)[0].contains("2 results · "));
+        });
+    }
+
+    #[test]
+    fn a_message_and_an_answer_stay_within_the_reading_column() {
+        let mut transcript = Transcript::default();
+        transcript.push(Item::User("mot ".repeat(100)));
+        transcript.push(Item::Assistant {
+            text: "**mot** ".repeat(100),
+            live: false,
+        });
+        let wide = rows(&transcript, 300, false);
+        assert!(wide.len() > 6);
+        assert!(wide.iter().all(|row| text_width(row) <= MEASURE + 3));
+        assert!(wide.iter().all(|row| !row.contains('*')));
     }
 }

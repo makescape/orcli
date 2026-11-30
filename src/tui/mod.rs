@@ -23,6 +23,7 @@ mod dialog;
 mod editor;
 mod history;
 mod icon;
+mod markdown;
 mod paste;
 mod sessions;
 mod theme;
