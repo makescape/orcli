@@ -10,6 +10,9 @@ use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_width::UnicodeWidthChar;
 
+/// The narrowest a code panel is, in columns of code.
+const MIN_PANEL: usize = 24;
+
 /// Columns of the conversation before a block's panel.
 const INDENT: usize = 2;
 
@@ -145,8 +148,24 @@ pub fn panel(
     plain: Color,
     lines: &mut Vec<Line<'static>>,
 ) {
-    // The indent, then one column of margin on each side of the code.
-    let inner = width.saturating_sub(indent + 2).max(1);
+    // The indent, then one column of margin on each side of the code. The panel is as
+    // wide as its longest row (a tab is four columns), at least MIN_PANEL, and never
+    // wider than the conversation: a short block is not a wide box.
+    let room = width.saturating_sub(indent + 2).max(1);
+    let longest = code
+        .iter()
+        .map(|row| {
+            row.chars()
+                .map(|ch| match ch {
+                    '\t' => 4,
+                    other => other.width().unwrap_or(0),
+                })
+                .sum::<usize>()
+        })
+        .chain([label.chars().count(), MIN_PANEL])
+        .max()
+        .unwrap_or(0);
+    let inner = longest.min(room).max(1);
     lines.push(panel_row(
         vec![Span::styled(label.to_owned(), theme::on_surface(FAINT))],
         inner,
@@ -207,9 +226,10 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert!(text(&lines[0]).starts_with("   rust"));
         assert!(text(&lines[1]).starts_with("   fn main() {"));
-        // Every row fills the width, on the panel colour after the indent.
+        // A short block is as wide as its longest row, at least MIN_PANEL columns: the
+        // indent, a margin, the code, a margin.
         for line in &lines {
-            assert_eq!(line.width(), 40);
+            assert_eq!(line.width(), INDENT + 1 + MIN_PANEL + 1);
             assert!(line.spans[1..]
                 .iter()
                 .all(|span| span.style.bg == Some(SURFACE)));

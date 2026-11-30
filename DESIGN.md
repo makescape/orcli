@@ -31,7 +31,7 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 | `TEXT`    | `#E2E2DE` | messages, values, the bot's eyes                            |
 | `MUTED`   | `#8A8E96` | labels, hints, key help, a turn's model and effort, reasoning, a step's target, the bot's frame |
 | `FAINT`   | `#585C64` | placeholders, folder line, separators, the composer's border, the rule between steps, a turn's footer, durations |
-| `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's bubble, a code panel, the bot's face |
+| `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's message, a code panel, the bot's face |
 | `GREEN`   | `#7EBE78` | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
 | `RED`     | `#E06C6C` | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
 | `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` and `$name`, plan mode, the model and effort in the sidebar, Grok |
@@ -114,9 +114,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
   stays at hand with shift held.
-- **User message**: a bubble on `SURFACE` at the right of the conversation, one column of margin
-  each side, at most three quarters of its width and wrapped inside; its `[Image #N]` and known
-  `$name` in `BLUE`.
+- **User message**: on the left, as the thread always read: an `ACCENT` `▌` then the message on
+  `SURFACE` across the conversation's width, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
+  Right-aligned bubbles were tried and left out: the user prefers one reading column.
 - **Turn header**: before what the model does first in a turn, `◆ Codex · GPT-6.2-Sol · high`: `◆`
   and the engine bold in the engine's colour, the model and the effort in `MUTED`. The answer, its
   reasoning and its steps follow it with no blank row. A past session's turns name the engine only.
@@ -143,8 +143,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   tools it called, the context of its last request and what the turn cost, as the activity says
   them (completed when the journal is read after it). `■ stopped after 4s` in `FAINT`, `✗ failed
   after 4s` in `RED`.
-- **Code block** of an answer: a neutral panel on `SURFACE` from the indent to the right edge, one
-  column of margin each side; its first row names the language in `FAINT`, then the code highlighted
+- **Code block** of an answer: a neutral panel on `SURFACE` after the indent, as wide as its longest
+  row (at least 24 columns, never wider than the conversation), one column of margin each side, so a
+  short block is not a wide box; its first row names the language in `FAINT`, then the code highlighted
   by its fence's language (syntect, the grammars `bat` uses, theme `base16-ocean.dark`; TypeScript and
   JSX read as JavaScript), then a margin row. An unknown language is plain `TEXT`. A block still being
   written is drawn as far as it goes. `inline code` in prose is `BLUE` on `SURFACE`, without its

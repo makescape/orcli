@@ -936,13 +936,12 @@ mod tests {
     fn a_turn_reads_as_a_chat_bubble_header_steps_and_footer() {
         let mut app = a_turn(("codex", "Codex"));
         let shown = screen(&mut app, 100, 30);
-        // The user's bubble at the right of the conversation, on the surface.
+        // The user's message on the left, after the accent bar, on the surface.
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "vérifie").unwrap();
-        assert!(x > 80, "{shown:#?}");
+        assert!(x < 10, "{shown:#?}");
         assert_eq!(buffer[(x, y)].bg, theme::SURFACE);
-        assert_eq!(buffer[(x - 1, y)].bg, theme::SURFACE);
-        assert_ne!(buffer[(x - 2, y)].bg, theme::SURFACE);
+        assert_eq!(buffer[(x - 2, y)].symbol(), "▌");
         // The header in Codex's green, the reasoning in one row, the step, the answer.
         let (x, y) = locate(&buffer, "◆ Codex").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::GREEN);

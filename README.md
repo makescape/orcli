@@ -32,7 +32,7 @@ codecli call <method> [JSON] One raw RPC call, its answer on stdout
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
 line, the composer, and on a wide terminal a sidebar with the session (its values in colour), its
 context (tokens, share of the model's context window, cost, tool calls, read from the task's journal
-after each turn) and the files it changed. The user's messages are bubbles on the right; each turn of
+after each turn) and the files it changed. The user's messages are on the left after an accent bar; each turn of
 the model starts with a header in the engine's colour (`◆ Codex · model · effort`) and ends with a
 footer (`✓ done in 12s · 3 tools · 11.2k tokens · $0.02`, or stopped, or failed). Its reasoning shows
 live (`⣾ Thinking… 4s` and its last lines), then folds into one row (`▸ Thought for 6s`); its tool

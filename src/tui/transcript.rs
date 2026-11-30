@@ -1135,22 +1135,17 @@ fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) {
 /// The user's message: a bubble on the surface at the right of the conversation, at most
 /// three quarters of its width, its placeholders and mentions in blue.
 fn bubble(text: &str, look: &Look, lines: &mut Vec<Line<'static>>) {
-    let most = (look.width * 3 / 4).max(8).min(look.width);
-    let rows = wrap(text, most.saturating_sub(2));
-    let inner = rows.iter().map(|row| text_width(row)).max().unwrap_or(0);
-    let left = look.width.saturating_sub(inner + 2);
-    for row in rows {
-        let mut spans = vec![
-            Span::raw(" ".repeat(left)),
-            Span::styled(" ", theme::on_surface(TEXT)),
-        ];
+    // On the left, as the thread always read: the accent bar, the message on the surface
+    // across the conversation's width.
+    let room = look.width.saturating_sub(3);
+    for row in wrap(text, room) {
+        let mut spans = vec![Span::styled("▌ ", theme::on_surface(ACCENT))];
         spans.extend(super::paste::spans(
-            &pad(&row, inner),
+            &pad(&row, room + 1),
             theme::on_surface(TEXT),
             theme::on_surface(BLUE),
             look.mentions,
         ));
-        spans.push(Span::styled(" ", theme::on_surface(TEXT)));
         lines.push(Line::from(spans));
     }
 }
@@ -2053,27 +2048,27 @@ mod tests {
     }
 
     #[test]
-    fn a_user_message_is_a_bubble_on_the_right() {
+    fn a_user_message_is_on_the_left_after_the_accent_bar() {
         let mut transcript = Transcript::default();
         transcript.set_mentions(vec!["pdf".into()]);
         transcript.push(Item::User("salut $pdf".into()));
         let lines = transcript.lines(40, false);
         let shown = plain(&lines);
-        // Right-aligned: its text with a column of margin each side, ending at the edge.
-        assert_eq!(shown, [format!("{} salut $pdf ", " ".repeat(28))]);
-        assert!(lines[0].spans[1..]
+        // On the left, across the width, on the surface.
+        assert_eq!(shown, [format!("▌ salut $pdf{}", " ".repeat(28))]);
+        assert!(lines[0]
+            .spans
             .iter()
             .all(|span| span.style.bg == Some(theme::SURFACE)));
-        assert_eq!(lines[0].spans[0].style.bg, None);
         assert_eq!(colour_of(&lines[0], "$pdf"), Some(BLUE));
-        // A long one wraps within three quarters of the width.
+        // A long one wraps across the width, each row after the bar.
         let mut long = Transcript::default();
         long.push(Item::User("mot ".repeat(20)));
         let rows = plain(&long.lines(40, false));
         assert!(rows.len() > 1);
         for row in &rows {
             assert_eq!(text_width(row), 40);
-            assert!(row.starts_with(&" ".repeat(10)), "{row:?}");
+            assert!(row.starts_with("▌ "), "{row:?}");
         }
     }
 
