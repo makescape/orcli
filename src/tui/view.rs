@@ -464,38 +464,34 @@ fn pair(label: &str, value: &str, room: usize) -> Line<'static> {
 
 /// The sidebar's Context section, as OpenCode shows it: the tokens of the context, the
 /// share of the model's window they fill, what the task cost, then the tool calls it made.
-/// A value not known yet is `…`.
+/// A value not known yet is 0, until the harness says more (live, as the turn goes).
 fn context_lines(app: &App) -> Vec<Line<'static>> {
     let known = &app.activity;
-    let value = |text: Option<String>, unit: String| {
+    let value = |text: String, unit: String| {
         Line::from(vec![
-            Span::styled(text.unwrap_or_else(|| "…".to_owned()), theme::fg(TEXT)),
+            Span::styled(text, theme::fg(TEXT)),
             Span::styled(unit, theme::fg(MUTED)),
         ])
     };
-    let percent = known.percent().map(|percent| match i18n::lang() {
+    let percent = known.percent().unwrap_or(0);
+    let percent = match i18n::lang() {
         i18n::Lang::En => format!("{percent}%"),
         i18n::Lang::Fr => format!("{percent} %"),
-    });
+    };
     vec![
         Line::styled(tr!("Context", "Contexte").to_owned(), theme::bold(MUTED)),
         value(
-            known.tokens.map(activity::count),
+            activity::count(known.tokens.unwrap_or(0)),
             tr!(" tokens", " jetons").to_owned(),
         ),
         value(percent, tr!(" used", " utilisés").to_owned()),
         value(
-            known.usd.map(activity::dollars),
+            activity::dollars(known.usd.unwrap_or(0.0)),
             tr!(" spent", " dépensés").to_owned(),
         ),
         Line::from(vec![
             Span::styled(pad(tr!("Tools", "Outils"), 9), theme::fg(MUTED)),
-            Span::styled(
-                known
-                    .tools
-                    .map_or_else(|| "…".to_owned(), |tools| tools.to_string()),
-                theme::fg(TEXT),
-            ),
+            Span::styled(known.tools.unwrap_or(0).to_string(), theme::fg(TEXT)),
         ]),
     ]
 }

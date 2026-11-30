@@ -243,8 +243,16 @@ pub struct App {
     /// The state of each task this daemon has open, as it last said it: a past task that
     /// is still open takes messages, a closed one is resumed.
     states: HashMap<String, String>,
-    /// What the task spent, as its journal last said.
+    /// What the task spent, as its journal and the live `activity` updates said.
     pub activity: Activity,
+    /// The task's journal events the activity is counted from, live ones included.
+    activity_events: Vec<Value>,
+    /// A turn stopped on screen whose end the harness has not said yet: what it still
+    /// sends is left out.
+    halting: bool,
+    /// A message sent while the harness was still stopping the turn before: it goes as
+    /// soon as the harness says that turn ended.
+    queued: Option<Value>,
     /// The skills and agents `$` offers.
     pub catalog: Catalog,
     /// The harness has no `harness_catalog`: the list comes from the task's journal.
@@ -310,6 +318,9 @@ impl App {
             busy: false,
             ran: false,
             stop_asked: false,
+            activity_events: Vec::new(),
+            halting: false,
+            queued: None,
             turn_started: None,
             turns: 0,
             cards: VecDeque::new(),
@@ -497,6 +508,7 @@ impl App {
         self.cards.clear();
         self.images.clear();
         self.activity = Activity::default();
+        self.activity_events.clear();
         self.scroll = 0;
         self.task = Some(past.id.clone());
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
@@ -824,7 +836,25 @@ impl App {
         ) {
             self.states.insert(task.to_owned(), state.to_owned());
         }
+        // A stopped turn's tail: its text, its entries, its error.
+        let tail = matches!(event["type"].as_str(), Some("delta" | "entries"));
+        if self.halting && self.mine(event) && tail {
+            return;
+        }
         match event["type"].as_str().unwrap_or_default() {
+            // What the task uses and the tools it calls, live (harness 0.2.4+).
+            "activity" if self.mine(event) => {
+                let seq = event["seq"].as_i64();
+                if !self
+                    .activity_events
+                    .iter()
+                    .any(|known| known["seq"].as_i64() == seq)
+                {
+                    self.activity_events.push(event.clone());
+                    self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
+                }
+            }
+            "status" if self.mine(event) && self.halting => self.halted(event),
             "delta" if self.mine(event) => self.transcript.delta(
                 event["kind"].as_str().unwrap_or("text"),
                 event["text"].as_str().unwrap_or_default(),
@@ -995,7 +1025,10 @@ impl App {
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
-            (Call::Activity, Ok(events)) => self.activity = Activity::read(&events),
+            (Call::Activity, Ok(events)) => {
+                self.activity_events = events.as_array().cloned().unwrap_or_default();
+                self.activity = Activity::read(&events);
+            }
             (Call::Catalog, Ok(answer)) => {
                 self.catalog = Catalog::Loaded(catalog::read(&answer));
                 self.transcript.set_mentions(self.mention_names());
@@ -1029,6 +1062,11 @@ impl App {
                 self.transcript.push(Item::Error(error));
             }
             (Call::Apply, Err(error)) => self.transcript.push(Item::Error(error)),
+            (Call::Stop, Err(error)) if catalog::unknown_method(&error) => {
+                if let Some(task) = &self.task {
+                    self.call(Call::Stop, "harness_interrupt", json!({ "taskId": task }));
+                }
+            }
             (Call::Stop | Call::Answer | Call::Engines | Call::Status, Err(error)) => {
                 self.flash(error)
             }
@@ -1357,18 +1395,46 @@ impl App {
         }
     }
 
+    /// Esc: the turn stops on screen at once, as the user asked; the harness stops it
+    /// meanwhile, and what it still sends of that turn is left out.
     fn stop(&mut self) {
-        // A second request gives the prompt back even if the harness never says the turn ended.
-        if self.stop_asked {
-            self.busy = false;
-            self.transcript.settle();
+        if !self.busy {
             return;
         }
-        self.stop_asked = true;
+        self.busy = false;
+        self.halting = true;
+        self.turns += u32::from(self.ran);
+        self.transcript.settle();
+        self.transcript
+            .push(Item::Info(tr!("turn stopped", "tour arrêté").to_owned()));
         if let Some(task) = &self.task {
             self.call(Call::Stop, "harness_stop", json!({ "taskId": task }));
         }
-        self.flash(tr!("stopping the turn…", "arrêt du tour demandé…"));
+    }
+
+    /// A status of the task while a stopped turn ends: once that turn is over, its
+    /// changes and activity are read, and a message sent meanwhile goes.
+    fn halted(&mut self, event: &Value) {
+        let over = match event["state"].as_str() {
+            Some("idle") => true,
+            // A stopped turn of a task that fails or closes: the next message resumes it.
+            Some("failed" | "closed") => {
+                self.closed = self.task.is_some();
+                true
+            }
+            _ => false,
+        };
+        if !over {
+            return;
+        }
+        self.halting = false;
+        if let Some(task) = &self.task {
+            self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
+        }
+        self.read_activity();
+        if let Some(params) = self.queued.take() {
+            self.send_turn(params);
+        }
     }
 
     fn submit(&mut self) {
@@ -1435,8 +1501,31 @@ impl App {
             params["effort"] = json!(effort);
         }
         match &self.task {
+            // The turn before is still stopping: this one goes once it has.
+            Some(_) if self.halting => self.queued = Some(params),
+            Some(_) => self.send_turn(params),
+            None => {
+                // Named before the call answers: the first events of the task come first.
+                let task = new_task_id();
+                params["taskId"] = json!(task);
+                params["repo"] = json!(self.settings.folder);
+                params["engine"] = json!(engine);
+                params["placement"] = json!(placement);
+                self.title = text.lines().next().map(str::to_owned);
+                self.task = Some(task);
+                self.call(Call::Start, "harness_start", params);
+            }
+        }
+    }
+
+    /// A message to the task of this session: resumed when it is closed, else sent.
+    fn send_turn(&mut self, mut params: Value) {
+        let (Some(task), Some(engine)) = (self.task.clone(), self.settings.engine.clone()) else {
+            return;
+        };
+        match &self.task {
             // A past task: the harness opens it again with this message.
-            Some(task) if self.closed => {
+            Some(_) if self.closed => {
                 params["taskId"] = json!(task);
                 params["engine"] = json!(engine);
                 if let Some(past) = &self.past {
@@ -1450,20 +1539,9 @@ impl App {
                 self.closed = false;
                 self.call(Call::Resume, "harness_resume", params);
             }
-            Some(task) => {
+            _ => {
                 params["taskId"] = json!(task);
                 self.call(Call::Send, "harness_send", params);
-            }
-            None => {
-                // Named before the call answers: the first events of the task come first.
-                let task = new_task_id();
-                params["taskId"] = json!(task);
-                params["repo"] = json!(self.settings.folder);
-                params["engine"] = json!(engine);
-                params["placement"] = json!(placement);
-                self.title = text.lines().next().map(str::to_owned);
-                self.task = Some(task);
-                self.call(Call::Start, "harness_start", params);
             }
         }
     }
@@ -1489,6 +1567,7 @@ impl App {
                 self.transcript = Transcript::default();
                 self.title = None;
                 self.activity = Activity::default();
+                self.activity_events.clear();
                 self.changes.clear();
                 self.cards.clear();
                 self.images.clear();
@@ -2215,6 +2294,101 @@ mod tests {
     }
 
     #[test]
+    fn esc_stops_at_once_drops_the_tail_and_sends_the_next_message_when_ready() {
+        let mut app = app();
+        type_text(&mut app, "long");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": "Je" }),
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.busy);
+        assert_eq!(
+            app.transcript.items.last(),
+            Some(&Item::Info("tour arrêté".into()))
+        );
+        // What the harness still sends of that turn is left out.
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": " continue" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+            { "role": "system", "content": [{ "type": "notice", "text": "tour arrêté avant sa fin" }] }
+        ] }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running",
+                                 "error": "tour arrêté avant sa fin : arrêté par l'utilisateur" }),
+        );
+        let errors = app
+            .transcript
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Error(_) | Item::Notice(_)))
+            .count();
+        assert_eq!(errors, 0);
+        // A message sent before the harness has stopped goes once it has.
+        type_text(&mut app, "suite");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.busy && app.queued.is_some());
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        );
+        assert!(!app.halting && app.queued.is_none() && app.busy);
+        // From then on, the task's events count again.
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": "Ok" }),
+        );
+        assert!(app
+            .transcript
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Assistant { .. })));
+    }
+
+    #[test]
+    fn activity_comes_live_and_starts_at_zero() {
+        let mut app = app();
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "activity", "taskId": task, "seq": 4, "kind": "tool.requested",
+                                 "payload": { "name": "run_code" } }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "activity", "taskId": task, "seq": 4, "kind": "tool.requested",
+                                 "payload": { "name": "run_code" } }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "activity", "taskId": task, "seq": 6, "kind": "budget.usage",
+                                 "payload": { "usd": 0.02, "tokens": 900, "added": { "tokens": 900 } } }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "activity", "taskId": "desk-other", "seq": 7, "kind": "tool.requested",
+                                 "payload": {} }),
+        );
+        assert_eq!(app.activity.tools, Some(1));
+        assert_eq!(app.activity.usd, Some(0.02));
+        assert_eq!(app.activity.tokens, Some(900));
+    }
+
+    #[test]
     fn a_card_is_answered_from_the_keyboard_and_closed_cards_go_away() {
         let mut app = app();
         pushed(
@@ -2299,9 +2473,7 @@ mod tests {
         let mut app = app();
         type_text(&mut app, "salut");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(app.busy && !app.quit);
-        // Asked twice: the prompt comes back whatever the harness says.
+        // The turn stops on screen at once, whatever the harness takes to stop it.
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(!app.busy && !app.quit);
         type_text(&mut app, "brouillon");

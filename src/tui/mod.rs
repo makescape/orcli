@@ -797,11 +797,11 @@ mod tests {
         assert!(has(&wide, "/appliquer pour les reporter"));
         // Nothing read from the journal yet: the context is not known.
         assert!(
-            has(&wide, "Contexte") && has(&wide, "… jetons"),
+            has(&wide, "Contexte") && has(&wide, "0 jetons"),
             "{wide:#?}"
         );
-        assert!(has(&wide, "… utilisés") && has(&wide, "… dépensés"));
-        assert!(has(&wide, "Outils   …"));
+        assert!(has(&wide, "0 % utilisés") && has(&wide, "0,00 $ dépensés"));
+        assert!(has(&wide, "Outils   0"));
         // The turn ends: the journal says what it spent.
         app.update(Msg::Daemon(Incoming::Event(
             json!({ "type": "status", "taskId": task, "state": "idle" }),
