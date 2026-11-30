@@ -276,26 +276,6 @@ pub fn spans(text: &str, base: Style, image: Style) -> Vec<Span<'static>> {
     spans
 }
 
-/// A `file://` URL of `path`, as a terminal opens it: `/` separators, the rest of what a
-/// URL may not hold escaped.
-pub fn file_url(path: &Path) -> String {
-    let text = path.display().to_string().replace('\\', "/");
-    let mut url = String::from(if text.starts_with('/') {
-        "file://"
-    } else {
-        "file:///"
-    });
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => {
-                url.push(byte as char)
-            }
-            other => url.push_str(&format!("%{other:02X}")),
-        }
-    }
-    url
-}
-
 /// Whether `text` may name an image file: the cheap test before the disk is asked.
 pub fn may_name_image(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -565,18 +545,6 @@ mod tests {
             .map(|(range, number)| (&text[range], number))
             .collect();
         assert_eq!(found, [("[Image #1]", 1), ("[Image #12]", 12)]);
-    }
-
-    #[test]
-    fn a_file_url_escapes_what_a_url_cannot_hold() {
-        if cfg!(windows) {
-            assert_eq!(
-                file_url(Path::new(r"C:\Mes images\{8A}.png")),
-                "file:///C:/Mes%20images/%7B8A%7D.png"
-            );
-        } else {
-            assert_eq!(file_url(Path::new("/tmp/a b.png")), "file:///tmp/a%20b.png");
-        }
     }
 
     #[test]

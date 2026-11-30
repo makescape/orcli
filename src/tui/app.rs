@@ -8,7 +8,9 @@ use super::sessions::{self, Past, Resume};
 use super::transcript::{Item, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -57,22 +59,26 @@ pub enum Call {
     Resume,
 }
 
-/// A placeholder of the input on screen, made a link to its image after each frame: the
-/// terminal shows the file on hover and opens it on ctrl+click (OSC 8).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Link {
+/// Where the last frame drew the text of the input, for a click to find its character.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct InputArea {
     pub x: u16,
     pub y: u16,
-    pub text: String,
-    pub url: String,
+    pub width: u16,
+    pub height: u16,
+    /// The editor's row drawn first, and the width its rows are laid out in.
+    pub first: usize,
+    pub columns: usize,
 }
 
-/// What a frame leaves for after it: the links of its placeholders and the cursor.
+/// What a frame leaves for the next input: where the text of the input is.
 #[derive(Debug, Default)]
 pub struct Drawn {
-    pub links: Vec<Link>,
-    pub cursor: Option<(u16, u16)>,
+    pub input: Option<InputArea>,
 }
+
+/// Rows of the conversation one turn of the mouse wheel scrolls.
+const WHEEL_ROWS: usize = 3;
 
 pub enum Msg {
     Term(Event),
@@ -111,7 +117,7 @@ pub struct App {
     pub editor: Editor,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
     pub images: Vec<PathBuf>,
-    /// What the last frame drew of the placeholders, and where it left the cursor.
+    /// Where the last frame drew the input.
     pub drawn: RefCell<Drawn>,
     history: Vec<String>,
     history_at: Option<usize>,
@@ -524,7 +530,9 @@ impl App {
                 self.absorb_images();
                 self.number_images();
             }
+            Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
+                self.editor.delete_selection();
                 self.paste(&text);
                 self.absorb_images();
                 self.number_images();
@@ -858,6 +866,44 @@ impl App {
         }
     }
 
+    /// The wheel scrolls the conversation (or moves in a list); a left click in the input
+    /// selects the placeholder under it, or puts the cursor there.
+    fn mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = mouse.kind == MouseEventKind::ScrollUp;
+                match &mut self.dialog {
+                    Some(Dialog::Picker(picker)) => picker.step_within(!up),
+                    Some(_) => {}
+                    None if up => self.scroll += WHEEL_ROWS,
+                    None => self.scroll = self.scroll.saturating_sub(WHEEL_ROWS),
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
+                let Some(area) = self.drawn.borrow().input else {
+                    return;
+                };
+                let inside = (area.x..area.x + area.width).contains(&mouse.column)
+                    && (area.y..area.y + area.height).contains(&mouse.row);
+                if !inside || !self.cards.is_empty() {
+                    return;
+                }
+                let row = area.first + usize::from(mouse.row - area.y);
+                let column = usize::from(mouse.column - area.x);
+                let at = self.editor.index_at(area.columns, row, column);
+                let text = self.editor.text();
+                match paste::placeholders(text)
+                    .into_iter()
+                    .find(|(range, _)| range.start <= at && at < range.end)
+                {
+                    Some((range, _)) => self.editor.select(range),
+                    None => self.editor.place(at),
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) {
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
@@ -869,6 +915,20 @@ impl App {
         }
         if !self.cards.is_empty() {
             return self.card_key(key);
+        }
+        // A placeholder selected with a click: Backspace and Delete remove it, typed text
+        // takes its place, any other key forgets the selection.
+        if self.editor.selection().is_some() {
+            match key.code {
+                KeyCode::Backspace | KeyCode::Delete => {
+                    self.editor.delete_selection();
+                    return;
+                }
+                KeyCode::Char(_) if !ctrl => {
+                    self.editor.delete_selection();
+                }
+                _ => self.editor.forget_selection(),
+            }
         }
         let newline = key
             .modifiers

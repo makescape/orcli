@@ -53,8 +53,8 @@ The interface follows [DESIGN.md](DESIGN.md); the bot of the opening screen is `
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
 - Updating codecli itself.
-- Signing in to an engine from codecli, attachments other than pasted images, mouse scrolling,
-  Markdown beyond headings and code fences.
+- Signing in to an engine from codecli, attachments other than pasted images, Markdown beyond
+  headings and code fences.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when codecli is killed.
 
@@ -85,7 +85,9 @@ for this system.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
 `[Image #N]` and the image is sent with the message; any other file reference is written as a plain
-path.
+path. A placeholder is one block: Backspace removes it whole, and a click selects it so that
+Backspace or typed text replaces it. The mouse wheel scrolls the conversation; hold shift to select
+text with the terminal.
 
 ## Development
 

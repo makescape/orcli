@@ -1,6 +1,6 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
-use super::app::{App, Link, BYPASS};
+use super::app::{App, InputArea, BYPASS};
 use super::dialog::{self, Dialog, Picker, PickerKind};
 use super::icon;
 use super::paste;
@@ -8,7 +8,7 @@ use super::sessions;
 use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
 use super::wrap::{pad, truncate, width, wrap};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
@@ -84,7 +84,8 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
         height: inner.height.saturating_sub(1),
         ..inner
     };
-    let (rows, (row, column)) = app.editor.layout(input_text_width(area.width));
+    let columns = input_text_width(area.width);
+    let (rows, (row, column)) = app.editor.layout(columns);
     let shown = usize::from(text.height).max(1);
     let first = (row + 1).saturating_sub(shown);
     let lines: Vec<Line> = match app.editor.is_empty() {
@@ -92,31 +93,31 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
             tr!("Ask anything…", "Demande quelque chose…"),
             theme::on_surface(FAINT),
         )],
-        false => rows
-            .iter()
-            .skip(first)
-            .take(shown)
-            .map(|row| Line::from(paste::spans(row, Style::default(), theme::on_surface(BLUE))))
-            .collect(),
+        false => {
+            let starts = app.editor.row_starts(columns);
+            let selected = app.editor.selection();
+            rows.iter()
+                .enumerate()
+                .skip(first)
+                .take(shown)
+                .map(|(at, row)| {
+                    let start = starts.get(at).copied().unwrap_or_default();
+                    input_row(row, start, selected.as_ref())
+                })
+                .collect()
+        }
     };
     frame.render_widget(Paragraph::new(lines), text);
-    // Each placeholder whose image is known becomes a link once the frame is drawn; not
-    // under a dialog, which the link would draw over.
+    // Where a click finds its character; not under a dialog, which draws over the input.
     if app.dialog.is_none() {
-        let mut drawn = app.drawn.borrow_mut();
-        for (at, row) in rows.iter().skip(first).take(shown).enumerate() {
-            for (range, number) in paste::placeholders(row) {
-                let Some(image) = app.images.get(number.wrapping_sub(1)) else {
-                    continue;
-                };
-                drawn.links.push(Link {
-                    x: text.x + width(&row[..range.start]) as u16,
-                    y: text.y + at as u16,
-                    text: row[range].to_owned(),
-                    url: paste::file_url(image),
-                });
-            }
-        }
+        app.drawn.borrow_mut().input = Some(InputArea {
+            x: text.x,
+            y: text.y,
+            width: text.width,
+            height: text.height,
+            first,
+            columns,
+        });
     }
     let mut spans = vec![
         Span::styled(app.engine_name(), theme::on_surface(ACCENT)),
@@ -144,10 +145,37 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
     };
     frame.render_widget(Paragraph::new(meta), last);
     if app.dialog.is_none() {
-        let cursor = (text.x + column as u16, text.y + (row - first) as u16);
-        frame.set_cursor_position(Position::new(cursor.0, cursor.1));
-        app.drawn.borrow_mut().cursor = Some(cursor);
+        frame.set_cursor_position(Position::new(
+            text.x + column as u16,
+            text.y + (row - first) as u16,
+        ));
     }
+}
+
+/// A row of the input, its placeholders in blue, the one selected with a click reversed
+/// (as Codex shows a selected image). `start`: where the row starts in the text.
+fn input_row(row: &str, start: usize, selected: Option<&std::ops::Range<usize>>) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (range, _) in paste::placeholders(row) {
+        if range.start > at {
+            spans.push(Span::raw(row[at..range.start].to_owned()));
+        }
+        let whole = start + range.start..start + range.end;
+        let style = match selected == Some(&whole) {
+            true => Style::new()
+                .fg(SURFACE)
+                .bg(BLUE)
+                .add_modifier(Modifier::BOLD),
+            false => theme::on_surface(BLUE),
+        };
+        spans.push(Span::styled(row[range.clone()].to_owned(), style));
+        at = range.end;
+    }
+    if at < row.len() || spans.is_empty() {
+        spans.push(Span::raw(row[at..].to_owned()));
+    }
+    Line::from(spans)
 }
 
 fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec<Line<'static>> {

@@ -59,9 +59,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   text up to 8 rows.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
   It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others
-  are numbered again from 1. In the input it is also a terminal link (OSC 8) to the image: hovering
-  shows the file, ctrl+click opens it, where the terminal supports links. Thumbnails (Kitty, Sixel)
-  are not drawn yet.
+  are numbered again from 1. As in Codex, a left click selects it (drawn reversed: `SURFACE` on
+  `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts
+  the cursor there. No underline and no link: Windows Terminal underlines every OSC 8 link. Thumbnails
+  were tried (Kitty, Sixel) and left out: they did not render reliably in Windows Terminal.
+- **Mouse**: codecli captures it for clicks in the input and the wheel (the conversation scrolls three
+  rows a turn; in a list, the selection moves). The terminal still selects text with shift held.
 - **User message**: a `SURFACE` row with an `ACCENT` `▌`.
 - **Tool**: `◇ name  running` in `ACCENT`, then `◆ name  ok` in `GREEN` or `◆ name  error` in `RED`; its
   code after `│`, its output after `╎`, six lines until `ctrl+o` expands them.

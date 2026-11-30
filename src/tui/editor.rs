@@ -9,6 +9,9 @@ pub struct Editor {
     text: String,
     /// Byte index in `text`, always on a character boundary.
     cursor: usize,
+    /// A placeholder selected with a click: the next Backspace, Delete or typed text
+    /// replaces it, any other key forgets it.
+    selection: Option<Range<usize>>,
 }
 
 impl Editor {
@@ -23,11 +26,47 @@ impl Editor {
     pub fn set(&mut self, text: String) {
         self.cursor = text.len();
         self.text = text;
+        self.selection = None;
     }
 
     pub fn take(&mut self) -> String {
         self.cursor = 0;
+        self.selection = None;
         std::mem::take(&mut self.text)
+    }
+
+    /// Selects `range` (a placeholder), the cursor at its end.
+    pub fn select(&mut self, range: Range<usize>) {
+        self.cursor = range.end;
+        self.selection = Some(range);
+    }
+
+    pub fn selection(&self) -> Option<Range<usize>> {
+        self.selection.clone()
+    }
+
+    pub fn forget_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Removes what is selected, the cursor where it was; false when nothing is.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(range) = self.selection.take() else {
+            return false;
+        };
+        self.cursor = range.start;
+        self.text.replace_range(range, "");
+        true
+    }
+
+    /// The cursor at `at`, a byte index of the text; out of a placeholder it lands in.
+    pub fn place(&mut self, at: usize) {
+        self.selection = None;
+        self.cursor = at.min(self.text.len());
+        while !self.text.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+        self.out_of_blocks(true);
     }
 
     /// The text before the cursor and the text after it.
@@ -37,6 +76,7 @@ impl Editor {
 
     /// Replaces the text on each side of the cursor, which stays between them.
     pub fn replace(&mut self, before: String, after: &str) {
+        self.selection = None;
         self.cursor = before.len();
         self.text = before + after;
     }
@@ -193,6 +233,61 @@ impl Editor {
         true
     }
 
+    /// Where each row of [`Editor::layout`] starts in the text, as a byte index.
+    pub fn row_starts(&self, width: usize) -> Vec<usize> {
+        let width = width.max(1);
+        let mut starts = vec![0];
+        let mut used = 0;
+        for (at, ch) in self.text.char_indices() {
+            if ch == '\n' {
+                starts.push(at + 1);
+                used = 0;
+                continue;
+            }
+            let w = ch.width().unwrap_or(0);
+            if used + w > width {
+                starts.push(at);
+                used = 0;
+            }
+            used += w;
+        }
+        // The empty row `layout` adds for a cursor at the end of a full row.
+        if self.cursor == self.text.len() && used >= width {
+            starts.push(self.text.len());
+        }
+        starts
+    }
+
+    /// The byte index under the cell `column` of row `row`, as [`Editor::layout`] lays the
+    /// text out `width` columns wide: before the character there, else the row's end.
+    pub fn index_at(&self, width: usize, row: usize, column: usize) -> usize {
+        let width = width.max(1);
+        let (mut current, mut used) = (0, 0);
+        for (at, ch) in self.text.char_indices() {
+            if ch == '\n' {
+                if current == row {
+                    return at;
+                }
+                current += 1;
+                used = 0;
+                continue;
+            }
+            let w = ch.width().unwrap_or(0);
+            if used + w > width {
+                if current == row {
+                    return at;
+                }
+                current += 1;
+                used = 0;
+            }
+            if current == row && column < used + w.max(1) {
+                return at;
+            }
+            used += w;
+        }
+        self.text.len()
+    }
+
     /// The rows the text takes in a box `width` columns wide, and the row and column of
     /// the cursor there. A long line continues on the next row.
     pub fn layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
@@ -240,6 +335,34 @@ mod tests {
         let mut editor = Editor::default();
         editor.insert_str(text);
         editor
+    }
+
+    #[test]
+    fn a_cell_names_its_character_wherever_the_row_wraps() {
+        let mut editor = Editor::default();
+        editor.set("abcdef\nxy".into());
+        // Four columns wide: `abcd`, `ef`, `xy`.
+        assert_eq!(editor.row_starts(4), [0, 4, 7]);
+        assert_eq!(editor.index_at(4, 0, 2), 2);
+        assert_eq!(editor.index_at(4, 1, 1), 5);
+        // Past a row's end: that end.
+        assert_eq!(editor.index_at(4, 1, 3), 6);
+        assert_eq!(editor.index_at(4, 2, 9), 9);
+        assert_eq!(editor.index_at(4, 7, 0), 9);
+    }
+
+    #[test]
+    fn a_selection_is_replaced_by_what_comes_next() {
+        let mut editor = Editor::default();
+        editor.set("a [Image #1] b".into());
+        editor.select(2..12);
+        assert!(editor.delete_selection());
+        assert_eq!((editor.text(), editor.split().0), ("a  b", "a "));
+        assert!(!editor.delete_selection());
+        // A click inside a placeholder never leaves the cursor in it.
+        editor.set("[Image #1]".into());
+        editor.place(3);
+        assert_eq!(editor.split().0, "[Image #1]");
     }
 
     #[test]

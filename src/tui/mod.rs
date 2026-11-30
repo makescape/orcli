@@ -26,7 +26,9 @@ pub use sessions::Resume;
 use crate::daemon::Daemon;
 use app::{App, Msg};
 use ratatui::crossterm::cursor::SetCursorStyle;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use std::io::IsTerminal;
@@ -88,12 +90,16 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     let _ = execute!(
         std::io::stdout(),
         EnableBracketedPaste,
+        // The clicks and the wheel come to codecli; the terminal still selects text with
+        // shift held, as in Codex and OpenCode.
+        EnableMouseCapture,
         SetCursorStyle::SteadyBar
     );
     let outcome = pump(&mut terminal, &mut app, &rx);
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
+        DisableMouseCapture,
         SetCursorStyle::DefaultUserShape
     );
     ratatui::restore();
@@ -113,40 +119,6 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
     redraw
 }
 
-/// The placeholders of the frame written again where they are, each inside an OSC 8 link
-/// to its image: the terminal shows the file on hover and opens it on ctrl+click. ratatui
-/// cannot hold the link in a cell (it would count its URL as columns), so it is written
-/// after the frame. A terminal without links shows the same text.
-fn write_links(out: &mut impl std::io::Write, drawn: &app::Drawn) -> std::io::Result<()> {
-    use ratatui::crossterm::cursor::MoveTo;
-    use ratatui::crossterm::queue;
-    use ratatui::crossterm::style::{Print, ResetColor, SetBackgroundColor, SetForegroundColor};
-    if drawn.links.is_empty() {
-        return Ok(());
-    }
-    let color = |color: ratatui::style::Color| match color {
-        ratatui::style::Color::Rgb(r, g, b) => ratatui::crossterm::style::Color::Rgb { r, g, b },
-        _ => ratatui::crossterm::style::Color::Reset,
-    };
-    for link in &drawn.links {
-        queue!(
-            out,
-            MoveTo(link.x, link.y),
-            SetForegroundColor(color(theme::BLUE)),
-            SetBackgroundColor(color(theme::SURFACE)),
-            Print(format!(
-                "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
-                link.url, link.text
-            )),
-            ResetColor
-        )?;
-    }
-    if let Some((x, y)) = drawn.cursor {
-        queue!(out, MoveTo(x, y))?;
-    }
-    out.flush()
-}
-
 fn pump(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -160,8 +132,6 @@ fn pump(
             // do not know the mode (2026) ignore it.
             let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
             let drawn = terminal.draw(|frame| view::draw(frame, app));
-            // In the same update: the placeholders drawn again as links, the cursor back.
-            let _ = write_links(&mut std::io::stdout(), &app.drawn.borrow());
             let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
             drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
@@ -467,42 +437,101 @@ mod tests {
         assert!(has(&wide, "Effort   low"), "{wide:#?}");
     }
 
+    fn click(app: &mut App, column: u16, row: u16) {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        app.update(Msg::Term(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })));
+    }
+
+    /// Where `text` is on the screen of `app`, as the frame drew it.
+    fn find(app: &mut App, text: &str) -> (u16, u16) {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| view::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        for y in 0..30 {
+            let row: String = (0..100)
+                .map(|x| buffer[(x, y)].symbol().to_owned())
+                .collect();
+            if let Some(at) = row.find(text) {
+                return (row[..at].chars().count() as u16, y);
+            }
+        }
+        panic!("{text} not on screen");
+    }
+
     #[test]
-    fn a_pasted_image_is_blue_and_a_link_to_its_file() {
+    fn a_click_selects_a_placeholder_and_backspace_removes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("capture.png");
-        std::fs::write(&image, b"png").unwrap();
+        let (first, second) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        std::fs::write(&first, b"png").unwrap();
+        std::fs::write(&second, b"png").unwrap();
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
-        app.update(Msg::Term(Event::Paste(image.display().to_string())));
+        for image in [&first, &second] {
+            app.update(Msg::Term(Event::Paste(image.display().to_string())));
+        }
+        assert_eq!(app.editor.text(), "[Image #1] [Image #2] ");
+        // A click on the first one, on its `#`: selected, drawn reversed.
+        let (x, y) = find(&mut app, "[Image #1]");
+        click(&mut app, x + 7, y);
+        assert_eq!(app.editor.selection(), Some(0..10));
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
-        let buffer = terminal.backend().buffer().clone();
-        let drawn = app.drawn.borrow();
-        let [link] = drawn.links.as_slice() else {
-            panic!("{:?}", drawn.links);
+        assert_eq!(terminal.backend().buffer()[(x, y)].bg, theme::BLUE);
+        // Backspace removes it whole; the other one is #1 now, with its own image.
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.editor.text(), " [Image #1] ");
+        assert_eq!(app.images, std::slice::from_ref(&second));
+        // Typed text takes the place of a selection; a click elsewhere puts the cursor there.
+        let (x, y) = find(&mut app, "[Image #1]");
+        click(&mut app, x, y);
+        type_text(&mut app, "x");
+        assert_eq!(app.editor.text(), " x ");
+        assert!(app.images.is_empty());
+        let (x, y) = find(&mut app, " x ");
+        click(&mut app, x, y);
+        assert_eq!((app.editor.split().0, app.editor.selection()), ("", None));
+        // An arrow forgets a selection without touching the text.
+        app.editor.set("[Image #1]".into());
+        app.images = vec![first];
+        let (x, y) = find(&mut app, "[Image #1]");
+        click(&mut app, x, y);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(
+            (app.editor.text(), app.editor.selection()),
+            ("[Image #1]", None)
+        );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_conversation_and_moves_in_a_list() {
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
+        let wheel = |kind| {
+            Msg::Term(Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }))
         };
-        assert_eq!(link.text, "[Image #1]");
-        assert!(link.url.starts_with("file://") && link.url.ends_with("/capture.png"));
-        // Where the link goes is where the frame drew the placeholder, in blue.
-        let cell = &buffer[(link.x, link.y)];
-        assert_eq!((cell.symbol(), cell.fg), ("[", theme::BLUE));
-        let mut out = Vec::new();
-        write_links(&mut out, &drawn).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert!(out.contains(&format!(
-            "\x1b]8;;{}\x1b\\[Image #1]\x1b]8;;\x1b\\",
-            link.url
-        )));
-        // A dialog over the input: no link drawn over it.
-        drop(drawn);
-        app.update(Msg::Term(Event::Key(KeyEvent::new(
-            KeyCode::Char('p'),
-            KeyModifiers::CONTROL,
-        ))));
-        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
-        assert!(app.drawn.borrow().links.is_empty());
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(wheel(MouseEventKind::ScrollUp));
+        app.update(wheel(MouseEventKind::ScrollUp));
+        app.update(wheel(MouseEventKind::ScrollDown));
+        assert_eq!(app.scroll, 3);
+        press(&mut app, KeyCode::Char('/'));
+        app.update(wheel(MouseEventKind::ScrollDown));
+        let Some(dialog::Dialog::Picker(picker)) = &app.dialog else {
+            panic!("the palette closed");
+        };
+        assert_eq!(picker.selected, 1);
     }
 
     #[test]
