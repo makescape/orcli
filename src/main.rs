@@ -4,6 +4,8 @@
 //! - [`daemon`]: `codeharnessd --stdio` as a child, its life and its log
 //! - [`client`]: the JSON lines of the RPC
 //! - [`tui`]: the interactive session, full screen in the terminal
+#[macro_use]
+mod i18n;
 mod client;
 mod daemon;
 mod install;
@@ -13,7 +15,34 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "\
+/// The usage, in the language of the interface.
+fn usage() -> &'static str {
+    tr!(
+        "\
+codecli [options]            Open an interactive session in the current folder
+codecli resume [id]          Resume a past session: this folder's list, or this one
+codecli <command> [options]
+
+  status                 Start the harness and show its version, sandbox and RPC protocol
+  call <method> [JSON]   One raw RPC call, its JSON answer on standard output
+  help, --help, -h       This help
+
+Session
+  --engine <id>          Engine (default: the first one the harness announces)
+  --model <id>           Model (default: the engine's own)
+  --mode <mode>          Permissions: ask (default), auto, plan or full
+  --yolo                 No card and no sandbox (full mode), with your rights: at your own risk
+  --last                 resume: the most recent one, without a list
+  --all                  resume: the sessions of every folder
+  --placement <place>    worktree or folder (default: what the harness says of the folder)
+
+Options
+  --harness <path>       codeharnessd to run instead of the installed package (also CODECLI_HARNESS)
+  --data <folder>        Data folder (default: <codecli folder>/data)
+  --lang <en|fr>         Language of the interface (default: en; also CODECLI_LANG)
+  --json                 status: the raw answer of harness_status
+  --version              Version of codecli",
+        "\
 codecli [options]            Ouvre une session interactive dans le dossier courant
 codecli resume [id]          Reprend une session passée : la liste de ce dossier, ou celle-ci
 codecli <commande> [options]
@@ -34,8 +63,11 @@ Session
 Options
   --harness <chemin>     codeharnessd à lancer au lieu du paquet installé (aussi CODECLI_HARNESS)
   --data <dossier>       Dossier de données (défaut : <dossier de codecli>/data)
+  --lang <en|fr>         Langue de l’interface (défaut : en ; aussi CODECLI_LANG)
   --json                 status : réponse brute de harness_status
-  --version              Version de codecli";
+  --version              Version de codecli"
+    )
+}
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -45,6 +77,7 @@ struct Options {
     model: Option<String>,
     mode: Option<String>,
     placement: Option<String>,
+    lang: Option<i18n::Lang>,
     yolo: bool,
     last: bool,
     all: bool,
@@ -52,21 +85,50 @@ struct Options {
     positional: Vec<String>,
 }
 
+fn unknown(option: &str, value: &str, allowed: &[&str]) -> String {
+    let allowed = allowed.join(", ");
+    trf!(
+        "{option}: unknown {value} ({allowed})",
+        "{option} : {value} inconnu ({allowed})"
+    )
+}
+
 fn one_of(option: &str, value: String, allowed: &[&str]) -> Result<Option<String>, String> {
     match allowed.contains(&value.as_str()) {
         true => Ok(Some(value)),
-        false => Err(format!(
-            "{option} : {value} inconnu ({})",
-            allowed.join(", ")
-        )),
+        false => Err(unknown(option, &value, allowed)),
     }
+}
+
+/// The language `--lang` names: `en` or `fr`.
+fn lang_of(option: &str, value: &str) -> Result<i18n::Lang, String> {
+    i18n::parse(value).ok_or_else(|| unknown(option, value, &["en", "fr"]))
+}
+
+/// The language the command line asks for, read before anything else so that even the
+/// usage and the errors of the other options speak it.
+fn lang_option(args: &[String]) -> Result<Option<i18n::Lang>, String> {
+    let mut chosen = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--lang" {
+            let value = args
+                .next()
+                .ok_or_else(|| trf!("{arg} expects a value", "{arg} attend une valeur"))?;
+            chosen = Some(lang_of(arg, value)?);
+        }
+    }
+    Ok(chosen)
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut options = Options::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} attend une valeur"));
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| trf!("{arg} expects a value", "{arg} attend une valeur"))
+        };
         match arg.as_str() {
             "--harness" => options.harness = Some(value()?.into()),
             "--data" => options.data = Some(value()?.into()),
@@ -74,17 +136,24 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--model" => options.model = Some(value()?),
             "--mode" => options.mode = one_of(&arg, value()?, &["ask", "auto", "plan", "full"])?,
             "--placement" => options.placement = one_of(&arg, value()?, &["worktree", "folder"])?,
+            "--lang" => options.lang = Some(lang_of(&arg, &value()?)?),
             // As Codex names it, too.
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => options.yolo = true,
             "--last" => options.last = true,
             "--all" => options.all = true,
             "--json" => options.json = true,
-            flag if flag.starts_with("--") => return Err(format!("option inconnue : {flag}")),
+            flag if flag.starts_with("--") => {
+                return Err(trf!("unknown option: {flag}", "option inconnue : {flag}"))
+            }
             _ => options.positional.push(arg),
         }
     }
     if options.yolo && options.mode.as_deref().is_some_and(|mode| mode != "full") {
-        return Err("--yolo est le mode full : il ne va pas avec un autre --mode".to_owned());
+        return Err(tr!(
+            "--yolo is the full mode: it does not go with another --mode",
+            "--yolo est le mode full : il ne va pas avec un autre --mode"
+        )
+        .to_owned());
     }
     Ok(options)
 }
@@ -122,34 +191,47 @@ fn status(options: &Options) -> Result<(), String> {
         println!("{status}");
         return Ok(());
     }
+    let unknown = tr!("unknown", "inconnu");
     let text = |value: &Value| match value {
-        Value::Null => "inconnu".to_owned(),
+        Value::Null => unknown.to_owned(),
         Value::String(text) => text.clone(),
         other => other.to_string(),
     };
-    println!("codecli      {}", env!("CARGO_PKG_VERSION"));
-    println!("harness      {}", text(&version));
+    // Each label padded to the same column, in either language.
+    let row = |label: &str, value: &dyn std::fmt::Display| println!("{label:<13}{value}");
+    row("codecli", &env!("CARGO_PKG_VERSION"));
+    row("harness", &text(&version));
     if let Some(announced) = harness
         .version
         .filter(|v| Some(v.as_str()) != version.as_str())
     {
-        println!("             le paquet annonce {announced}");
+        row(
+            "",
+            &trf!(
+                "the package announces {announced}",
+                "le paquet annonce {announced}"
+            ),
+        );
     }
-    println!("programme    {}", harness.program.display());
-    println!("données      {}", data.display());
-    println!("sandbox      {}", text(&status["sandbox"]));
-    println!(
-        "protocole    {} (codecli : {})",
-        text(&status["rpcProtocol"]),
-        codeharness_rpc::PROTOCOL_VERSION
+    row(tr!("program", "programme"), &harness.program.display());
+    row(tr!("data", "données"), &data.display());
+    row("sandbox", &text(&status["sandbox"]));
+    let protocol = text(&status["rpcProtocol"]);
+    let ours = codeharness_rpc::PROTOCOL_VERSION;
+    row(
+        tr!("protocol", "protocole"),
+        &trf!(
+            "{protocol} (codecli: {ours})",
+            "{protocol} (codecli : {ours})"
+        ),
     );
-    println!(
-        "disponible   {}",
-        match status["available"].as_bool() {
-            Some(true) => "oui",
-            Some(false) => "non",
-            None => "inconnu",
-        }
+    row(
+        tr!("available", "disponible"),
+        &match status["available"].as_bool() {
+            Some(true) => tr!("yes", "oui"),
+            Some(false) => tr!("no", "non"),
+            None => unknown,
+        },
     );
     Ok(())
 }
@@ -157,7 +239,9 @@ fn status(options: &Options) -> Result<(), String> {
 /// One raw call, for a script or to look at what the harness answers.
 fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), String> {
     let params = match params {
-        Some(text) => serde_json::from_str(text).map_err(|e| format!("paramètres : {e}"))?,
+        Some(text) => {
+            serde_json::from_str(text).map_err(|e| trf!("params: {e}", "paramètres : {e}"))?
+        }
         None => Value::Null,
     };
     let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
@@ -166,7 +250,8 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
 }
 
 fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
-    let folder = std::env::current_dir().map_err(|e| format!("dossier courant : {e}"))?;
+    let folder = std::env::current_dir()
+        .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
     tui::run(
         &harness(options)?.program,
         &data_dir(options)?,
@@ -186,8 +271,16 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The language first: everything codecli says follows it, the usage included.
+    let env = std::env::var("CODECLI_LANG").ok();
+    let option = lang_option(&args);
+    i18n::set(i18n::chosen(option.clone().ok().flatten(), env.as_deref()));
+    if let Err(error) = option {
+        eprintln!("{error}\n\n{}", usage());
+        return ExitCode::from(2);
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{USAGE}");
+        println!("{}", usage());
         return ExitCode::SUCCESS;
     }
     if args == ["--version"] {
@@ -197,7 +290,7 @@ fn main() -> ExitCode {
     let options = match parse(args) {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("{error}\n\n{USAGE}");
+            eprintln!("{error}\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
@@ -216,18 +309,18 @@ fn main() -> ExitCode {
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
         ["help"] => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(())
         }
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{}", usage());
             return ExitCode::from(2);
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("erreur : {error}");
+            eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
             ExitCode::FAILURE
         }
     }
@@ -280,5 +373,43 @@ mod tests {
         assert!(parse(["--data".to_owned()]).is_err());
         assert!(parse(["--mode", "yolo"].map(String::from)).is_err());
         assert!(parse(["--placement", "cloud"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn lang_names_english_or_french_and_nothing_else() {
+        use i18n::Lang;
+        let options = parse(["--lang", "en", "status"].map(String::from)).unwrap();
+        assert_eq!(options.lang, Some(Lang::En));
+        assert_eq!(options.positional, ["status"]);
+        assert_eq!(
+            lang_option(&["--help", "--lang", "fr"].map(String::from)),
+            Ok(Some(Lang::Fr))
+        );
+        assert_eq!(lang_option(&["--help".to_owned()]), Ok(None));
+        assert!(lang_option(&["--lang".to_owned()]).is_err());
+        let error = i18n::with(Lang::En, || {
+            parse(["--lang", "de"].map(String::from)).unwrap_err()
+        });
+        assert_eq!(error, "--lang: unknown de (en, fr)");
+        assert!(lang_option(&["--lang", "de"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn the_usage_is_whole_in_english_and_documents_the_language() {
+        let english = i18n::with(i18n::Lang::En, usage);
+        assert!(english.starts_with("codecli [options]            Open an interactive session"));
+        assert!(english.contains("  --lang <en|fr>         Language of the interface"));
+        assert!(english.contains("CODECLI_LANG"));
+        assert!(!english.contains("Moteur"));
+        let french = usage();
+        assert!(french.contains("  --lang <en|fr>         Langue de l’interface"));
+        // The two say the same lines, each description in the same column.
+        assert_eq!(english.lines().count(), french.lines().count());
+        for line in english.lines().chain(french.lines()) {
+            if line.starts_with("  ") {
+                let at = |n| line.chars().nth(n);
+                assert!(at(24) == Some(' ') && at(25) != Some(' '), "{line}");
+            }
+        }
     }
 }

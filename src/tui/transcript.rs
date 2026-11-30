@@ -182,7 +182,7 @@ impl Transcript {
                 let at = self.items.iter().rposition(call).unwrap_or_else(|| {
                     self.items.push(Item::Tool(Tool {
                         id: id.clone(),
-                        name: "outil".to_owned(),
+                        name: tr!("tool", "outil").to_owned(),
                         input: String::new(),
                         status: None,
                         output: String::new(),
@@ -203,7 +203,11 @@ impl Transcript {
                     .find(|part| !part.is_empty())
                     .unwrap_or_default();
                 let first = what.lines().next().unwrap_or_default();
-                self.push(Item::Agent(format!("agent {} : {first}", text("step"))));
+                let step = text("step");
+                self.push(Item::Agent(trf!(
+                    "agent {step}: {first}",
+                    "agent {step} : {first}"
+                )));
             }
             _ => {}
         }
@@ -264,7 +268,13 @@ fn excerpt(
         lines.push(Line::from(vec![
             Span::styled(prefix.to_owned(), theme::fg(FAINT)),
             Span::styled(
-                format!("… {} ligne(s) de plus (ctrl+o)", wrapped.len() - limit),
+                {
+                    let left = wrapped.len() - limit;
+                    trf!(
+                        "… {left} more line(s) (ctrl+o)",
+                        "… {left} ligne(s) de plus (ctrl+o)"
+                    )
+                },
                 theme::fg(FAINT),
             ),
         ]));
@@ -321,7 +331,7 @@ fn item_lines(item: &Item, width: usize, expanded: bool, lines: &mut Vec<Line<'s
         }
         Item::Tool(tool) => {
             let (mark, color, state) = match tool.status.as_deref() {
-                None => ("◇", ACCENT, "en cours"),
+                None => ("◇", ACCENT, tr!("running", "en cours")),
                 Some("ok") => ("◆", GREEN, "ok"),
                 Some(other) => ("◆", RED, other),
             };

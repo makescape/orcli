@@ -7,10 +7,12 @@
 //! - [`dialog`]: lists to pick from, the help, the answers of a permission card
 //! - [`paste`]: a paste told apart from typing, its images and file references
 //! - [`sessions`]: past sessions read from the journal, for `codecli resume`
+//! - [`icon`]: the bot of the opening screen, drawn from `assets/bot-pixel.svg`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 mod app;
 mod dialog;
 mod editor;
+mod icon;
 mod paste;
 mod sessions;
 mod theme;
@@ -38,10 +40,11 @@ const TICK: Duration = Duration::from_millis(250);
 /// Opens the session on `program` and `data` and runs it until the user leaves.
 pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err(
+        return Err(tr!(
+            "codecli opens in an interactive terminal; for a script, see `codecli help`",
             "codecli s’ouvre dans un terminal interactif ; pour un script, vois `codecli help`"
-                .to_owned(),
-        );
+        )
+        .to_owned());
     }
     let (tx, rx) = channel();
     let events = tx.clone();
@@ -121,7 +124,7 @@ fn pump(
         if redraw {
             terminal
                 .draw(|frame| view::draw(frame, app))
-                .map_err(|e| format!("terminal : {e}"))?;
+                .map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
         let Ok(message) = messages.recv() else {
             break;
@@ -203,6 +206,52 @@ mod tests {
         assert!(has(&screen, "Codex  modèle par défaut  ·  mode ask"));
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert!(has(&screen, "ctrl+p commandes"));
+    }
+
+    #[test]
+    fn the_opening_screen_speaks_english_when_asked() {
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let (tx, _rx) = channel();
+            let mut app = App::new(None, tx, settings());
+            app.update(engines());
+            let screen = screen(&mut app, 100, 30);
+            assert!(has(&screen, "Ask anything…"), "{screen:#?}");
+            assert!(has(&screen, "a coding agent in your terminal"));
+            assert!(has(&screen, "Codex  default model  ·  mode ask"));
+            assert!(has(&screen, "/projets/demo · isolated worktree"));
+            assert!(has(
+                &screen,
+                "enter send   shift+enter new line   / commands"
+            ));
+            assert!(has(&screen, "ctrl+p commands · ctrl+o tools · ctrl+c quit"));
+            assert!(!has(&screen, "Demande") && !has(&screen, "commandes"));
+        });
+    }
+
+    #[test]
+    fn a_card_and_the_help_speak_english_when_asked() {
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let (tx, _rx) = channel();
+            let mut app = App::new(None, tx, settings());
+            app.update(engines());
+            app.transcript.push(Item::User("hi".into()));
+            app.update(Msg::Daemon(Incoming::Event(
+                json!({ "type": "card", "card": {
+                "id": "c1", "name": "run_code", "summary": "Run 1 line", "groupable": true,
+            } }),
+            )));
+            let with_card = screen(&mut app, 100, 30);
+            assert!(has(&with_card, "Permission requested"), "{with_card:#?}");
+            assert!(has(
+                &with_card,
+                "Allow (y)   Whole turn (t)   Whole task (T)   Deny (n)"
+            ));
+            press(&mut app, KeyCode::Char('n'));
+            app.editor.set("/help".into());
+            press(&mut app, KeyCode::Enter);
+            let help = screen(&mut app, 100, 30);
+            assert!(has(&help, "send the message") && has(&help, "any key to close"));
+        });
     }
 
     #[test]

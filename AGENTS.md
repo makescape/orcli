@@ -6,10 +6,34 @@ package, and its own update. It is a consumer of `makescape/codeharness`, never 
 - The harness is not linked in. codecli starts the installed `codeharnessd` with `--stdio` and speaks the
   RPC of `codeharness-rpc`, pinned to an immutable Git revision in `Cargo.toml`.
 - Never change codeharness to make this repository compile or pass its tests; raise the pin instead.
+  A harness bug is fixed in `makescape/codeharness` itself, with its own tests, then reaches codecli
+  through a new package (and a new pin if the RPC changed).
 - codecli has its own installation and its own data folder. It never opens the data of another
-  consumer (Codescape): one harness per data folder.
+  consumer (Codescape, inser): one harness per data folder.
 - Permission, journal and sandbox guarantees belong to the daemon. Do not reimplement or bypass them here.
-- Keep code, comments and documentation in English; user-visible messages are French.
-- Do not commit or push unless requested. Keep unrelated changes intact.
+  `--yolo` only asks the daemon for its `full` mode; it never skips a check on the client side.
+- Keep code, comments and documentation in English.
+- Every user-visible text exists in English and French, side by side where it is used: `tr!("…", "…")`
+  for a fixed text, `trf!` for one with values (`src/i18n.rs`). English is the default; `--lang fr` or
+  `CODECLI_LANG=fr` switch to French, and `/lang` at runtime. Tests run in French by default and check
+  English with `i18n::with(Lang::En, …)`. What the daemon says (its errors, its notices) is shown as
+  received. A slash command answers to its names in both languages.
+- codecli runs on Windows, Linux and macOS. Platform-specific behaviour (AltGr as Ctrl+Alt, a paste
+  that arrives as keys on Windows) stays behind `cfg!(windows)` with its reason in a comment, and the
+  code builds and passes clippy for every target below.
+- The interface follows `DESIGN.md`: its colours, its layout and its icon. Change it there first.
+- Work on a branch, in a worktree when another session may use the checkout. Do not commit or push
+  unless requested. Keep unrelated changes intact.
 
-Validation: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, then `cargo test`.
+Validation:
+
+```
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
+```
+
+The ignored tests of `src/tui/mod.rs` run real turns through a real daemon (see their comments);
+run them after a change to how codecli talks to the harness.

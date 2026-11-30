@@ -2,6 +2,7 @@
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::app::{App, BYPASS};
 use super::dialog::{self, Dialog, Picker, PickerKind};
+use super::icon;
 use super::sessions;
 use super::theme::{self, ACCENT, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
 use super::wrap::{pad, truncate, width, wrap};
@@ -85,7 +86,7 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
     let first = (row + 1).saturating_sub(shown);
     let lines: Vec<Line> = match app.editor.is_empty() {
         true => vec![Line::styled(
-            "Demande quelque chose…",
+            tr!("Ask anything…", "Demande quelque chose…"),
             theme::on_surface(FAINT),
         )],
         false => rows
@@ -130,10 +131,13 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
     let text = |key: &str| card[key].as_str().unwrap_or_default();
     let more = match waiting {
         0 | 1 => String::new(),
-        count => format!("  ({count} en attente)"),
+        count => trf!("  ({count} waiting)", "  ({count} en attente)"),
     };
     let mut lines = vec![Line::from(vec![
-        Span::styled("Autorisation demandée", theme::bold(ACCENT).bg(SURFACE)),
+        Span::styled(
+            tr!("Permission requested", "Autorisation demandée"),
+            theme::bold(ACCENT).bg(SURFACE),
+        ),
         Span::styled(more, theme::on_surface(MUTED)),
     ])];
     for line in wrap(&format!("{} — {}", text("name"), text("summary")), room) {
@@ -151,7 +155,7 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
     if code.len() > 8 {
         let left = code.len() - 8;
         lines.push(Line::styled(
-            format!("│ … {left} ligne(s) de plus"),
+            trf!("│ … {left} more line(s)", "│ … {left} ligne(s) de plus"),
             theme::on_surface(FAINT),
         ));
     }
@@ -187,7 +191,10 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
 
 fn status_line(app: &App) -> Line<'static> {
     if !app.cards.is_empty() {
-        return Line::styled("  en attente de ta réponse", theme::fg(ACCENT));
+        return Line::styled(
+            tr!("  waiting for your answer", "  en attente de ta réponse"),
+            theme::fg(ACCENT),
+        );
     }
     if app.busy {
         let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
@@ -197,19 +204,23 @@ fn status_line(app: &App) -> Line<'static> {
                 theme::fg(ACCENT),
             ),
             Span::styled(
-                format!(
-                    "{} travaille · {seconds} s · échap pour interrompre",
-                    app.engine_name()
-                ),
+                {
+                    let engine = app.engine_name();
+                    trf!(
+                        "{engine} is working · {seconds} s · esc to interrupt",
+                        "{engine} travaille · {seconds} s · échap pour interrompre"
+                    )
+                },
                 theme::fg(MUTED),
             ),
         ]);
     }
     if app.scroll > 0 {
+        let below = app.scroll;
         return Line::styled(
-            format!(
-                "  ↑ {} ligne(s) plus bas · pg suiv pour y revenir",
-                app.scroll
+            trf!(
+                "  ↑ {below} line(s) below · pgdn to go back",
+                "  ↑ {below} ligne(s) plus bas · pg suiv pour y revenir"
             ),
             theme::fg(FAINT),
         );
@@ -256,9 +267,19 @@ fn centered(text: impl Into<Line<'static>>) -> Line<'static> {
 fn home(frame: &mut Frame, area: Rect, app: &App) {
     let box_width = area.width.saturating_sub(4).min(78);
     let height = input_height(app, box_width);
-    let total = 3 + height + 4;
-    let top = area.y + area.height.saturating_sub(total) / 3;
+    // The bot, the name, the input and the hints, centered as one block; the bot goes
+    // first when the terminal is too low for all of it.
+    let below = 3 + height + 4;
+    let with_icon = area.height >= below + icon::ROWS + 3 && area.width >= icon::SIZE as u16 + 4;
+    let total = below + if with_icon { icon::ROWS + 1 } else { 0 };
+    let mut top = area.y + area.height.saturating_sub(total) / 2;
     let left = area.x + (area.width.saturating_sub(box_width)) / 2;
+    if with_icon {
+        let icon_left = area.x + area.width.saturating_sub(icon::SIZE as u16) / 2;
+        let place = Rect::new(icon_left, top, icon::SIZE as u16, icon::ROWS).intersection(area);
+        frame.render_widget(Paragraph::new(icon::lines()), place);
+        top += icon::ROWS + 1;
+    }
     let head = Rect::new(area.x, top, area.width, 2);
     frame.render_widget(
         Paragraph::new(vec![
@@ -267,7 +288,10 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled("codecli", theme::bold(TEXT)),
             ])),
             centered(Line::styled(
-                "un agent de code dans ton terminal",
+                tr!(
+                    "a coding agent in your terminal",
+                    "un agent de code dans ton terminal"
+                ),
                 theme::fg(MUTED),
             )),
         ]),
@@ -276,8 +300,8 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
     let field = Rect::new(left, top + 3, box_width, height).intersection(area);
     input(frame, field, app);
     let place = match app.settings.placement.as_deref() {
-        Some("worktree") => "worktree isolé",
-        Some(_) => "dans le dossier lui-même",
+        Some("worktree") => tr!("isolated worktree", "worktree isolé"),
+        Some(_) => tr!("in the folder itself", "dans le dossier lui-même"),
         None => "…",
     };
     // What the harness refuses of the folder is said before the first message.
@@ -295,7 +319,10 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(vec![
             centered(Line::styled(
-                "entrée envoyer   maj+entrée nouvelle ligne   / commandes",
+                tr!(
+                    "enter send   shift+enter new line   / commands",
+                    "entrée envoyer   maj+entrée nouvelle ligne   / commandes"
+                ),
                 theme::fg(MUTED),
             )),
             Line::default(),
@@ -326,53 +353,68 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let room = usize::from(inner.width);
     let heading = |text: &str| Line::styled(text.to_owned(), theme::bold(MUTED));
-    let mut lines: Vec<Line> = wrap(app.title.as_deref().unwrap_or("Nouvelle session"), room)
-        .into_iter()
-        .take(3)
-        .map(|line| Line::styled(line, theme::bold(TEXT)))
-        .collect();
+    let mut lines: Vec<Line> = wrap(
+        app.title
+            .as_deref()
+            .unwrap_or(tr!("New session", "Nouvelle session")),
+        room,
+    )
+    .into_iter()
+    .take(3)
+    .map(|line| Line::styled(line, theme::bold(TEXT)))
+    .collect();
     let folder = app.settings.folder.file_name().map_or_else(
         || app.settings.folder.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
     let state = match (app.lost, !app.cards.is_empty(), app.busy) {
-        (true, _, _) => "arrêté",
-        (_, true, _) => "attend ta réponse",
-        (_, _, true) => "en cours",
-        _ => "prêt",
+        (true, _, _) => tr!("stopped", "arrêté"),
+        (_, true, _) => tr!("waiting for you", "attend ta réponse"),
+        (_, _, true) => tr!("running", "en cours"),
+        _ => tr!("ready", "prêt"),
     };
     let place = match app.settings.placement.as_deref() {
-        Some("worktree") => "worktree isolé",
-        Some(_) => "dossier",
+        Some("worktree") => tr!("isolated worktree", "worktree isolé"),
+        Some(_) => tr!("folder", "dossier"),
         None => "…",
     };
     lines.extend([
         Line::default(),
         heading("Session"),
-        pair("Dossier", &folder, room),
-        pair("Moteur", &app.engine_name(), room),
-        pair("Modèle", &app.model_name(), room),
+        pair(tr!("Folder", "Dossier"), &folder, room),
+        pair(tr!("Engine", "Moteur"), &app.engine_name(), room),
+        pair(tr!("Model", "Modèle"), &app.model_name(), room),
         match app.settings.mode == BYPASS {
             true => Line::from(vec![
                 Span::styled(pad("Mode", 9), theme::fg(MUTED)),
                 Span::styled(
-                    truncate("bypass (sans sandbox)", room.saturating_sub(9)),
+                    truncate(
+                        tr!("bypass (no sandbox)", "bypass (sans sandbox)"),
+                        room.saturating_sub(9),
+                    ),
                     theme::bold(RED),
                 ),
             ]),
             false => pair("Mode", &app.settings.mode, room),
         },
-        pair("Lieu", place, room),
-        pair("État", state, room),
+        pair(tr!("Place", "Lieu"), place, room),
+        pair(tr!("State", "État"), state, room),
         Line::default(),
-        heading("Activité"),
-        pair("Tours", &app.turns.to_string(), room),
-        pair("Outils", &app.transcript.tools().to_string(), room),
+        heading(tr!("Activity", "Activité")),
+        pair(tr!("Turns", "Tours"), &app.turns.to_string(), room),
+        pair(
+            tr!("Tools", "Outils"),
+            &app.transcript.tools().to_string(),
+            room,
+        ),
         Line::default(),
-        heading("Changements"),
+        heading(tr!("Changes", "Changements")),
     ]);
     if app.changes.is_empty() {
-        lines.push(Line::styled("aucun pour l’instant", theme::fg(FAINT)));
+        lines.push(Line::styled(
+            tr!("none yet", "aucun pour l’instant"),
+            theme::fg(FAINT),
+        ));
     }
     let left = usize::from(inner.height).saturating_sub(lines.len() + 4);
     for change in app.changes.iter().take(left) {
@@ -393,11 +435,14 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     }
     if app.changes.len() > left {
         let more = app.changes.len() - left;
-        lines.push(Line::styled(format!("… {more} de plus"), theme::fg(FAINT)));
+        lines.push(Line::styled(
+            trf!("… {more} more", "… {more} de plus"),
+            theme::fg(FAINT),
+        ));
     }
     if !app.changes.is_empty() && app.settings.placement.as_deref() == Some("worktree") {
         lines.push(Line::styled(
-            "/appliquer pour les reporter",
+            tr!("/apply to bring them over", "/appliquer pour les reporter"),
             theme::fg(FAINT),
         ));
     }
@@ -424,7 +469,10 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn footer(frame: &mut Frame, area: Rect, app: &App) {
-    let keys = "ctrl+p commandes · ctrl+o outils · ctrl+c quitter ";
+    let keys = tr!(
+        "ctrl+p commands · ctrl+o tools · ctrl+c quit ",
+        "ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
+    );
     let room = usize::from(area.width).saturating_sub(width(keys) + 2);
     let left = match app.flash_text() {
         Some(text) => Span::styled(format!(" {}", truncate(text, room)), theme::fg(ACCENT)),
@@ -481,14 +529,17 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
         Line::from(vec![
             Span::styled("› ", theme::on_surface(ACCENT)),
             match picker.filter.is_empty() {
-                true => Span::styled("filtrer…", theme::on_surface(FAINT)),
+                true => Span::styled(tr!("filter…", "filtrer…"), theme::on_surface(FAINT)),
                 false => Span::styled(picker.filter.clone(), theme::on_surface(TEXT)),
             },
         ]),
         Line::default(),
     ];
     if visible.is_empty() {
-        lines.push(Line::styled("aucun résultat", theme::on_surface(FAINT)));
+        lines.push(Line::styled(
+            tr!("no result", "aucun résultat"),
+            theme::on_surface(FAINT),
+        ));
     }
     let first = (picker.selected + 1).saturating_sub(rows);
     for (at, choice) in visible.iter().enumerate().skip(first).take(rows) {
@@ -534,24 +585,33 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     ])
     .areas(area);
     let mut filters = options(
-        "Dossier :",
-        &["ce dossier", "tous"],
+        tr!("Folder:", "Dossier :"),
+        &[tr!("this folder", "ce dossier"), tr!("all", "tous")],
         usize::from(app.sessions_all),
     );
     filters.extend(options(
-        "Tri :",
-        &["dernier message", "création"],
+        tr!("Sort:", "Tri :"),
+        &[
+            tr!("last message", "dernier message"),
+            tr!("creation", "création"),
+        ],
         usize::from(app.sessions_by_created),
     ));
     let typed = match picker.filter.is_empty() {
-        true => Span::styled("tape pour chercher…", theme::fg(FAINT)),
+        true => Span::styled(
+            tr!("type to search…", "tape pour chercher…"),
+            theme::fg(FAINT),
+        ),
         false => Span::styled(picker.filter.clone(), theme::fg(TEXT)),
     };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
                 Span::styled("▌", theme::fg(ACCENT)),
-                Span::styled("Reprendre une session", theme::bold(TEXT)),
+                Span::styled(
+                    tr!("Resume a session", "Reprendre une session"),
+                    theme::bold(TEXT),
+                ),
             ]),
             Line::default(),
             Line::from(filters),
@@ -578,9 +638,12 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     if visible.is_empty() {
         lines.push(Line::styled(
             match (app.sessions.is_empty(), app.sessions_all) {
-                (true, false) => " aucune session dans ce dossier · tab pour tous les dossiers",
-                (true, true) => " aucune session à reprendre",
-                (false, _) => " aucune session ne correspond",
+                (true, false) => tr!(
+                    " no session in this folder · tab for every folder",
+                    " aucune session dans ce dossier · tab pour tous les dossiers"
+                ),
+                (true, true) => tr!(" no session to resume", " aucune session à reprendre"),
+                (false, _) => tr!(" no session matches", " aucune session ne correspond"),
             },
             theme::fg(FAINT),
         ));
@@ -622,8 +685,10 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         0 => "0 / 0".to_owned(),
         total => format!("{} / {total}", picker.selected + 1),
     };
-    let keys =
-        "entrée reprendre · échap nouvelle session · tab dossiers · ctrl+s tri · ctrl+c quitter";
+    let keys = tr!(
+        "enter resume · esc new session · tab folders · ctrl+s sort · ctrl+c quit",
+        "entrée reprendre · échap nouvelle session · tab dossiers · ctrl+s tri · ctrl+c quitter"
+    );
     let keys_room = usize::from(foot.width).saturating_sub(width(&count) + 4);
     frame.render_widget(
         Paragraph::new(vec![
@@ -646,8 +711,9 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 }
 
 fn help_box(frame: &mut Frame, area: Rect) {
-    let inner = overlay(frame, area, 70, dialog::HELP.len() as u16 + 4, "Aide");
-    let mut lines: Vec<Line> = dialog::HELP
+    let help = dialog::help();
+    let inner = overlay(frame, area, 70, help.len() as u16 + 4, tr!("Help", "Aide"));
+    let mut lines: Vec<Line> = help
         .iter()
         .map(|(keys, what)| {
             Line::from(vec![
@@ -658,7 +724,7 @@ fn help_box(frame: &mut Frame, area: Rect) {
         .collect();
     lines.push(Line::default());
     lines.push(Line::styled(
-        "une touche pour fermer",
+        tr!("any key to close", "une touche pour fermer"),
         theme::on_surface(FAINT),
     ));
     frame.render_widget(Paragraph::new(lines), inner);

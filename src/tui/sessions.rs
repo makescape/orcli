@@ -118,10 +118,16 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
 pub fn ago(at_ms: i64, now_ms: i64) -> String {
     let minutes = (now_ms - at_ms).max(0) / 60_000;
     match minutes {
-        0 => "à l’instant".to_owned(),
-        1..=59 => format!("il y a {minutes} min"),
-        60..=1439 => format!("il y a {} h", minutes / 60),
-        _ => format!("il y a {} j", minutes / 1440),
+        0 => tr!("just now", "à l’instant").to_owned(),
+        1..=59 => trf!("{minutes} min ago", "il y a {minutes} min"),
+        60..=1439 => {
+            let hours = minutes / 60;
+            trf!("{hours} h ago", "il y a {hours} h")
+        }
+        _ => {
+            let days = minutes / 1440;
+            trf!("{days} d ago", "il y a {days} j")
+        }
     }
 }
 
@@ -182,6 +188,12 @@ mod tests {
         assert_eq!(ago(0, 5 * 60_000), "il y a 5 min");
         assert_eq!(ago(0, 3 * 3_600_000), "il y a 3 h");
         assert_eq!(ago(0, 49 * 3_600_000), "il y a 2 j");
+        let english =
+            |minutes: i64| crate::i18n::with(crate::i18n::Lang::En, || ago(0, minutes * 60_000));
+        assert_eq!(english(0), "just now");
+        assert_eq!(english(5), "5 min ago");
+        assert_eq!(english(3 * 60), "3 h ago");
+        assert_eq!(english(49 * 60), "2 d ago");
     }
 
     #[test]

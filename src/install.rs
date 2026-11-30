@@ -41,8 +41,13 @@ pub fn home() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     };
-    base.map(|base| base.join("codecli"))
-        .ok_or_else(|| "dossier de codecli introuvable : définis CODECLI_HOME".to_owned())
+    base.map(|base| base.join("codecli")).ok_or_else(|| {
+        tr!(
+            "codecli folder not found: set CODECLI_HOME",
+            "dossier de codecli introuvable : définis CODECLI_HOME"
+        )
+        .to_owned()
+    })
 }
 
 /// A single plain name or a relative path that stays inside its folder.
@@ -57,35 +62,43 @@ fn stays_inside(path: &Path) -> bool {
 pub fn installed(home: &Path) -> Result<Harness, String> {
     let root = home.join("harness");
     let current = std::fs::read_to_string(root.join("current")).map_err(|_| {
-        format!(
-            "aucun harness installé dans {} : donne --harness <codeharnessd>",
-            root.display()
+        let root = root.display();
+        trf!(
+            "no harness installed in {root}: give --harness <codeharnessd>",
+            "aucun harness installé dans {root} : donne --harness <codeharnessd>"
         )
     })?;
     let name = Path::new(current.trim());
     if !stays_inside(name) || name.components().count() != 1 {
-        return Err(format!(
-            "{} : nom de paquet invalide",
-            root.join("current").display()
+        let pointer = root.join("current");
+        let pointer = pointer.display();
+        return Err(trf!(
+            "{pointer}: invalid package name",
+            "{pointer} : nom de paquet invalide"
         ));
     }
     let package = root.join(name);
     let manifest = package.join("harness.json");
-    let text = std::fs::read(&manifest).map_err(|e| format!("{} : {e}", manifest.display()))?;
+    let shown = manifest.display();
+    let text = std::fs::read(&manifest).map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
     let Manifest {
         version,
         rpc_protocol,
         launch,
-    } = serde_json::from_slice(&text).map_err(|e| format!("{} : {e}", manifest.display()))?;
-    if rpc_protocol != codeharness_rpc::PROTOCOL_VERSION {
-        return Err(format!(
-            "le harness {version} parle le protocole {rpc_protocol}, codecli le {} : mets l’un des deux à jour",
-            codeharness_rpc::PROTOCOL_VERSION
+    } = serde_json::from_slice(&text).map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
+    let ours = codeharness_rpc::PROTOCOL_VERSION;
+    if rpc_protocol != ours {
+        return Err(trf!(
+            "harness {version} speaks protocol {rpc_protocol}, codecli {ours}: update one of them",
+            "le harness {version} parle le protocole {rpc_protocol}, codecli le {ours} : mets l’un des deux à jour"
         ));
     }
     let program = Path::new(&launch.program);
     if !stays_inside(program) {
-        return Err(format!("{} : programme hors du paquet", manifest.display()));
+        return Err(trf!(
+            "{shown}: program outside the package",
+            "{shown} : programme hors du paquet"
+        ));
     }
     Ok(Harness {
         program: package.join(program),

@@ -7,6 +7,7 @@ use super::paste;
 use super::sessions::{self, Past, Resume};
 use super::transcript::{Item, Transcript};
 use crate::daemon::{Daemon, Incoming};
+use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -134,6 +135,14 @@ pub struct App {
     states: HashMap<String, String>,
 }
 
+/// What a command that waits for the turn to end says meanwhile.
+fn busy() -> &'static str {
+    tr!(
+        "a turn is running: esc to interrupt it",
+        "un tour est en cours : échap pour l’interrompre"
+    )
+}
+
 /// `desk-…`, as the harness names the tasks of a client.
 fn new_task_id() -> String {
     let millis = std::time::SystemTime::now()
@@ -213,9 +222,10 @@ impl App {
             Some(Resume::Id(id)) => {
                 return match self.all_sessions.iter().find(|past| past.id == id) {
                     Some(past) => self.open_past(past.clone()),
-                    None => self
-                        .transcript
-                        .push(Item::Error(format!("aucune session {id} dans le journal"))),
+                    None => self.transcript.push(Item::Error(trf!(
+                        "no session {id} in the journal",
+                        "aucune session {id} dans le journal"
+                    ))),
                 };
             }
             Some(Resume::Last { all }) => {
@@ -234,8 +244,11 @@ impl App {
             return match self.sessions.first() {
                 Some(past) => self.open_past(past.clone()),
                 None => self.flash(match self.sessions_all {
-                    true => "aucune session à reprendre",
-                    false => "aucune session à reprendre dans ce dossier (codecli resume --all pour toutes)",
+                    true => tr!("no session to resume", "aucune session à reprendre"),
+                    false => tr!(
+                        "no session to resume in this folder (codecli resume --all for every folder)",
+                        "aucune session à reprendre dans ce dossier (codecli resume --all pour toutes)"
+                    ),
                 }),
             };
         }
@@ -265,13 +278,17 @@ impl App {
             .iter()
             .map(|past| {
                 let title = match past.title.is_empty() {
-                    true => "(sans message)",
+                    true => tr!("(no message)", "(sans message)"),
                     false => past.title.as_str(),
                 };
                 Choice::new(&past.id, title, &sessions::folder_name(&past.repo))
             })
             .collect();
-        let mut picker = Picker::new(PickerKind::Session, "Reprendre une session", choices);
+        let mut picker = Picker::new(
+            PickerKind::Session,
+            tr!("Resume a session", "Reprendre une session"),
+            choices,
+        );
         picker.filter = filter;
         self.dialog = Some(Dialog::Picker(picker));
     }
@@ -380,7 +397,7 @@ impl App {
 
     pub fn model_name(&self) -> String {
         match &self.settings.model {
-            None => "modèle par défaut".to_owned(),
+            None => tr!("default model", "modèle par défaut").to_owned(),
             Some(id) => self
                 .models
                 .iter()
@@ -418,7 +435,11 @@ impl App {
                 self.busy = false;
                 self.transcript.settle();
                 self.transcript.push(Item::Error(
-                    "le daemon codeharnessd s’est arrêté ; relance codecli".to_owned(),
+                    tr!(
+                        "the codeharnessd daemon stopped; restart codecli",
+                        "le daemon codeharnessd s’est arrêté ; relance codecli"
+                    )
+                    .to_owned(),
                 ));
             }
             Msg::Reply(call, result) => self.reply(call, result),
@@ -458,8 +479,13 @@ impl App {
             if !text.contains(&format!("[Image #{number}]")) {
                 continue;
             }
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("image #{number} illisible ({}) : {e}", path.display()))?;
+            let bytes = std::fs::read(path).map_err(|e| {
+                let path = path.display();
+                trf!(
+                    "image #{number} unreadable ({path}): {e}",
+                    "image #{number} illisible ({path}) : {e}"
+                )
+            })?;
             let media = paste::image_type(path).unwrap_or("image/png");
             let extension = path
                 .extension()
@@ -508,8 +534,11 @@ impl App {
                         self.busy = false;
                         self.closed = true;
                         self.transcript.push(Item::Info(
-                            "session fermée par le harness : le prochain message la reprend"
-                                .to_owned(),
+                            tr!(
+                                "session closed by the harness: the next message resumes it",
+                                "session fermée par le harness : le prochain message la reprend"
+                            )
+                            .to_owned(),
                         ));
                     }
                     _ => {}
@@ -613,8 +642,13 @@ impl App {
                     .collect();
             }
             (Call::Apply, Ok(_)) => {
-                self.transcript
-                    .push(Item::Info("changements appliqués au dossier".to_owned()));
+                self.transcript.push(Item::Info(
+                    tr!(
+                        "changes applied to the folder",
+                        "changements appliqués au dossier"
+                    )
+                    .to_owned(),
+                ));
                 if let Some(task) = &self.task {
                     self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
                 }
@@ -628,18 +662,20 @@ impl App {
                 let created = self.created.take().unwrap_or_default();
                 self.sessions_listed(created, &turns);
             }
-            (Call::Created | Call::Turns, Err(error)) => {
-                self.flash(format!("sessions illisibles : {error}"))
-            }
+            (Call::Created | Call::Turns, Err(error)) => self.flash(trf!(
+                "unreadable sessions: {error}",
+                "sessions illisibles : {error}"
+            )),
             (Call::Transcript, Ok(entries)) => {
                 // What was sent meanwhile stays after the past conversation.
                 let typed = std::mem::take(&mut self.transcript);
                 self.transcript.history(&entries);
                 self.transcript.items.extend(typed.items);
             }
-            (Call::Transcript, Err(error)) => self
-                .transcript
-                .push(Item::Error(format!("conversation illisible : {error}"))),
+            (Call::Transcript, Err(error)) => self.transcript.push(Item::Error(trf!(
+                "unreadable conversation: {error}",
+                "conversation illisible : {error}"
+            ))),
             (Call::Resume, Err(error)) => {
                 self.busy = false;
                 self.closed = true;
@@ -781,7 +817,7 @@ impl App {
         if let Some(task) = &self.task {
             self.call(Call::Stop, "harness_stop", json!({ "taskId": task }));
         }
-        self.flash("arrêt du tour demandé…");
+        self.flash(tr!("stopping the turn…", "arrêt du tour demandé…"));
     }
 
     fn submit(&mut self) {
@@ -796,13 +832,19 @@ impl App {
             }
         }
         if self.lost {
-            return self.flash("le daemon s’est arrêté : relance codecli");
+            return self.flash(tr!(
+                "the daemon stopped: restart codecli",
+                "le daemon s’est arrêté : relance codecli"
+            ));
         }
         if self.busy {
-            return self.flash("un tour est en cours : échap pour l’interrompre");
+            return self.flash(busy());
         }
         let Some(engine) = self.settings.engine.clone() else {
-            return self.flash("le harness démarre encore, réessaie dans un instant");
+            return self.flash(tr!(
+                "the harness is still starting, try again in a moment",
+                "le harness démarre encore, réessaie dans un instant"
+            ));
         };
         // A task starts where the harness said: its refusal of the folder is shown, and
         // asked again in case the folder changed since.
@@ -813,9 +855,10 @@ impl App {
                     self.check_folder();
                     self.flash(error)
                 }
-                None => {
-                    self.flash("le harness regarde encore le dossier, réessaie dans un instant")
-                }
+                None => self.flash(tr!(
+                    "the harness is still looking at the folder, try again in a moment",
+                    "le harness regarde encore le dossier, réessaie dans un instant"
+                )),
             };
         }
         let attachments = match self.attachments(&text) {
@@ -872,11 +915,11 @@ impl App {
     }
 
     fn open_commands(&mut self, filter: String) {
-        let choices = dialog::COMMANDS
-            .iter()
+        let choices = dialog::commands()
+            .into_iter()
             .map(|(id, label, hint)| Choice::new(id, label, hint))
             .collect();
-        let mut picker = Picker::new(PickerKind::Command, "Commandes", choices);
+        let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
         picker.filter = filter;
         self.dialog = Some(Dialog::Picker(picker));
     }
@@ -884,7 +927,7 @@ impl App {
     fn command(&mut self, id: &str) {
         self.dialog = None;
         match id {
-            "new" if self.busy => self.flash("un tour est en cours : échap pour l’interrompre"),
+            "new" if self.busy => self.flash(busy()),
             "new" => {
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
@@ -897,9 +940,10 @@ impl App {
                 (self.past, self.closed) = (None, false);
                 (self.turns, self.scroll) = (0, 0);
             }
-            "engine" if self.task.is_some() => {
-                self.flash("le moteur vaut pour toute la session : /nouveau d’abord")
-            }
+            "engine" if self.task.is_some() => self.flash(tr!(
+                "the engine holds for the whole session: /new first",
+                "le moteur vaut pour toute la session : /nouveau d’abord"
+            )),
             "engine" => {
                 let choices = self
                     .engines
@@ -915,12 +959,16 @@ impl App {
                     .collect();
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Engine,
-                    "Moteur",
+                    tr!("Engine", "Moteur"),
                     choices,
                 )));
             }
             "model" => {
-                let mut choices = vec![Choice::new("", "Modèle par défaut du moteur", "")];
+                let mut choices = vec![Choice::new(
+                    "",
+                    tr!("Engine’s default model", "Modèle par défaut du moteur"),
+                    "",
+                )];
                 choices.extend(self.models.iter().map(|model| {
                     Choice::new(
                         model["id"].as_str().unwrap_or_default(),
@@ -930,18 +978,18 @@ impl App {
                 }));
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Model,
-                    "Modèle",
+                    tr!("Model", "Modèle"),
                     choices,
                 )));
             }
             "mode" => {
-                let choices = dialog::MODES
-                    .iter()
+                let choices = dialog::modes()
+                    .into_iter()
                     .map(|(id, hint)| Choice::new(id, id, hint))
                     .collect();
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Mode,
-                    "Mode de permissions",
+                    tr!("Permission mode", "Mode de permissions"),
                     choices,
                 )));
             }
@@ -951,15 +999,29 @@ impl App {
                     "harness_apply_changes",
                     json!({ "taskId": task }),
                 ),
-                Some(_) => self.flash("un tour est en cours : attends sa fin pour appliquer"),
-                None => self.flash("aucune tâche dans cette session"),
+                Some(_) => self.flash(tr!(
+                    "a turn is running: wait for its end to apply",
+                    "un tour est en cours : attends sa fin pour appliquer"
+                )),
+                None => self.flash(tr!(
+                    "no task in this session",
+                    "aucune tâche dans cette session"
+                )),
             },
-            "resume" if self.busy => self.flash("un tour est en cours : échap pour l’interrompre"),
+            "resume" if self.busy => self.flash(busy()),
             "resume" => {
                 self.settings.resume = Some(Resume::Pick { all: false });
                 self.list_sessions();
             }
             "details" => self.expanded = !self.expanded,
+            "lang" => {
+                let lang = match i18n::lang() {
+                    Lang::En => Lang::Fr,
+                    Lang::Fr => Lang::En,
+                };
+                i18n::set(lang);
+                self.flash(tr!("Language: English", "Langue : français"));
+            }
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -1511,6 +1573,51 @@ mod tests {
         assert!(app.editor.is_empty() && !app.quit);
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn english_slash_names_run_their_command_and_french_ones_still_do() {
+        crate::i18n::with(Lang::En, || {
+            for line in ["/quit", "/quitter"] {
+                let mut app = app();
+                app.editor.set(line.into());
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(app.quit, "{line}");
+            }
+            // In the palette too: the English hint, and the French name typed after `/`.
+            for typed in ["new", "nouveau"] {
+                let mut app = app();
+                app.task = Some("desk-t".into());
+                press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+                let Some(Dialog::Picker(picker)) = &app.dialog else {
+                    panic!("no palette");
+                };
+                assert_eq!(picker.title, "Commands");
+                assert!(picker.choices.iter().any(|c| c.hint == "/new"));
+                type_text(&mut app, typed);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(app.task.is_none(), "/{typed} closed nothing");
+            }
+            let mut app = app();
+            app.editor.set("/help".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(app.dialog, Some(Dialog::Help)));
+        });
+    }
+
+    #[test]
+    fn the_language_command_switches_english_and_french() {
+        crate::i18n::with(Lang::Fr, || {
+            let mut app = app();
+            app.editor.set("/langue".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(i18n::lang(), Lang::En);
+            assert_eq!(app.flash_text(), Some("Language: English"));
+            app.editor.set("/lang".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(i18n::lang(), Lang::Fr);
+            assert_eq!(app.flash_text(), Some("Langue : français"));
+        });
     }
 
     #[test]

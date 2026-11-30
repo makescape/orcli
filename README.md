@@ -43,6 +43,12 @@ permission card and no sandbox, with the user's own rights, said in red under th
 `--harness <path>` (or `CODECLI_HARNESS`) runs a given `codeharnessd` instead of the installed
 package; `--data <dir>` uses another data folder.
 
+The interface speaks English by default; `--lang fr` (or `CODECLI_LANG=fr`) switches it to French, and
+`/lang` does at runtime. Slash commands answer to their names in both languages (`/new` and
+`/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
+
+The interface follows [DESIGN.md](DESIGN.md); the bot of the opening screen is `assets/bot-pixel.svg`.
+
 ## Not there yet
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).

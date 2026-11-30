@@ -50,21 +50,28 @@ impl Picker {
 
     /// The choices the filter keeps: those whose label, id or hint contains it, whatever
     /// the case. A command's hint is its slash name: `/nouveau` typed whole finds it, and
-    /// a name typed exactly comes first (`mode` before `modele`).
+    /// a name typed exactly comes first (`mode` before `modele`). A command is also found
+    /// by its slash name of the other language (`nouveau` in English).
     pub fn visible(&self) -> Vec<&Choice> {
         let wanted = self.filter.to_lowercase();
+        let named = match self.kind {
+            PickerKind::Command if !wanted.is_empty() => command_of(&wanted),
+            _ => None,
+        };
         let mut kept: Vec<&Choice> = self
             .choices
             .iter()
             .filter(|choice| {
-                [&choice.label, &choice.id, &choice.hint]
-                    .iter()
-                    .any(|text| text.to_lowercase().contains(&wanted))
+                named == Some(choice.id.as_str())
+                    || [&choice.label, &choice.id, &choice.hint]
+                        .iter()
+                        .any(|text| text.to_lowercase().contains(&wanted))
             })
             .collect();
         if !wanted.is_empty() {
             let exact = |choice: &&Choice| {
-                choice.id.to_lowercase() == wanted
+                named == Some(choice.id.as_str())
+                    || choice.id.to_lowercase() == wanted
                     || choice.hint.trim_start_matches('/').to_lowercase() == wanted
             };
             kept.sort_by_key(|choice| !exact(choice));
@@ -113,62 +120,177 @@ pub enum Dialog {
     Help,
 }
 
-pub const COMMANDS: &[(&str, &str, &str)] = &[
-    ("new", "Nouvelle session", "/nouveau"),
-    ("engine", "Changer de moteur", "/moteur"),
-    ("model", "Changer de modèle", "/modele"),
-    ("mode", "Mode de permissions", "/mode"),
-    ("resume", "Reprendre une session", "/reprendre"),
-    (
-        "apply",
-        "Appliquer les changements au dossier",
-        "/appliquer",
-    ),
-    ("details", "Déplier ou replier les outils", "ctrl+o"),
-    ("help", "Aide et raccourcis", "/aide"),
-    ("quit", "Quitter", "/quitter"),
+/// The commands of the palette, as `(id, label, hint)`: the hint is the slash name in the
+/// language of the interface (or the key of a command that has one).
+pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "new",
+            tr!("New session", "Nouvelle session"),
+            tr!("/new", "/nouveau"),
+        ),
+        (
+            "engine",
+            tr!("Change engine", "Changer de moteur"),
+            tr!("/engine", "/moteur"),
+        ),
+        (
+            "model",
+            tr!("Change model", "Changer de modèle"),
+            tr!("/model", "/modele"),
+        ),
+        (
+            "mode",
+            tr!("Permission mode", "Mode de permissions"),
+            "/mode",
+        ),
+        (
+            "resume",
+            tr!("Resume a session", "Reprendre une session"),
+            tr!("/resume", "/reprendre"),
+        ),
+        (
+            "apply",
+            tr!(
+                "Apply the changes to the folder",
+                "Appliquer les changements au dossier"
+            ),
+            tr!("/apply", "/appliquer"),
+        ),
+        (
+            "details",
+            tr!("Expand or collapse tools", "Déplier ou replier les outils"),
+            "ctrl+o",
+        ),
+        ("lang", "Language / Langue", tr!("/lang", "/langue")),
+        (
+            "help",
+            tr!("Help and shortcuts", "Aide et raccourcis"),
+            tr!("/help", "/aide"),
+        ),
+        ("quit", tr!("Quit", "Quitter"), tr!("/quit", "/quitter")),
+    ]
+}
+
+/// Every name a slash line may give a command, whatever the language of the interface:
+/// its id (the English name) and its French name.
+const SLASH_NAMES: &[(&str, &[&str])] = &[
+    ("new", &["new", "nouveau"]),
+    ("engine", &["engine", "moteur"]),
+    ("model", &["model", "modele", "modèle"]),
+    ("mode", &["mode"]),
+    ("resume", &["resume", "reprendre"]),
+    ("apply", &["apply", "appliquer"]),
+    ("details", &["details", "détails"]),
+    ("lang", &["lang", "langue", "language"]),
+    ("help", &["help", "aide"]),
+    ("quit", &["quit", "quitter"]),
 ];
 
-pub const MODES: &[(&str, &str)] = &[
-    ("ask", "Demande avant d’exécuter du code"),
-    ("auto", "Exécute sans demander, toujours en sandbox"),
-    ("plan", "Lit et planifie, ne modifie rien"),
-    ("full", "Sans carte ni sandbox, avec tes droits (--yolo)"),
-];
+/// The permission modes, as `(id, what it does)`.
+pub fn modes() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "ask",
+            tr!(
+                "Ask before running code",
+                "Demande avant d’exécuter du code"
+            ),
+        ),
+        (
+            "auto",
+            tr!(
+                "Run without asking, always in the sandbox",
+                "Exécute sans demander, toujours en sandbox"
+            ),
+        ),
+        (
+            "plan",
+            tr!(
+                "Read and plan, change nothing",
+                "Lit et planifie, ne modifie rien"
+            ),
+        ),
+        (
+            "full",
+            tr!(
+                "No card and no sandbox, with your rights (--yolo)",
+                "Sans carte ni sandbox, avec tes droits (--yolo)"
+            ),
+        ),
+    ]
+}
 
-pub const HELP: &[(&str, &str)] = &[
-    ("entrée", "envoyer le message"),
-    (
-        "coller un chemin d’image",
-        "l’ajoute au message en [Image #N]",
-    ),
-    ("maj+entrée, alt+entrée, ctrl+j", "nouvelle ligne"),
-    ("échap", "interrompre le tour en cours"),
-    ("ctrl+p ou /", "commandes"),
-    ("ctrl+o", "déplier ou replier les outils"),
-    ("pg préc, pg suiv", "défiler la conversation"),
-    ("haut, bas", "messages précédents"),
-    ("ctrl+c", "interrompre, effacer la saisie, puis quitter"),
-];
+/// The keys the help lists, as `(keys, what they do)`.
+pub fn help() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            tr!("enter", "entrée"),
+            tr!("send the message", "envoyer le message"),
+        ),
+        (
+            tr!("paste an image path", "coller un chemin d’image"),
+            tr!(
+                "adds it to the message as [Image #N]",
+                "l’ajoute au message en [Image #N]"
+            ),
+        ),
+        (
+            tr!(
+                "shift+enter, alt+enter, ctrl+j",
+                "maj+entrée, alt+entrée, ctrl+j"
+            ),
+            tr!("new line", "nouvelle ligne"),
+        ),
+        (
+            tr!("esc", "échap"),
+            tr!("interrupt the current turn", "interrompre le tour en cours"),
+        ),
+        (
+            tr!("ctrl+p or /", "ctrl+p ou /"),
+            tr!("commands", "commandes"),
+        ),
+        (
+            "ctrl+o",
+            tr!("expand or collapse tools", "déplier ou replier les outils"),
+        ),
+        (
+            tr!("pgup, pgdn", "pg préc, pg suiv"),
+            tr!("scroll the conversation", "défiler la conversation"),
+        ),
+        (
+            tr!("up, down", "haut, bas"),
+            tr!("previous messages", "messages précédents"),
+        ),
+        (
+            "ctrl+c",
+            tr!(
+                "interrupt, clear the input, then quit",
+                "interrompre, effacer la saisie, puis quitter"
+            ),
+        ),
+    ]
+}
 
-/// The command a line typed with a slash names, by its hint or its id.
+/// The command a line typed with a slash names, by its id or one of its slash names, in
+/// either language.
 pub fn command_of(line: &str) -> Option<&'static str> {
-    let name = line.trim().trim_start_matches('/');
-    COMMANDS
+    let name = line.trim().trim_start_matches('/').to_lowercase();
+    SLASH_NAMES
         .iter()
-        .find(|(id, _, hint)| *id == name || hint.trim_start_matches('/') == name)
-        .map(|(id, _, _)| *id)
+        .find(|(_, names)| names.contains(&name.as_str()))
+        .map(|(id, _)| *id)
 }
 
 /// The answers a card offers, as `(label, key, decision, scope)`: the turn and the task
 /// only for a card that may be grouped.
 pub fn card_answers(card: &Value) -> Vec<(&'static str, char, &'static str, &'static str)> {
-    let mut answers = vec![("Autoriser", 'o', "allow", "once")];
+    let mut answers = vec![(tr!("Allow", "Autoriser"), tr!('y', 'o'), "allow", "once")];
     if card["groupable"].as_bool().unwrap_or(false) {
-        answers.push(("Tout le tour", 't', "allow", "turn"));
-        answers.push(("Toute la tâche", 'T', "allow", "task"));
+        answers.push((tr!("Whole turn", "Tout le tour"), 't', "allow", "turn"));
+        answers.push((tr!("Whole task", "Toute la tâche"), 'T', "allow", "task"));
     }
-    answers.push(("Refuser", 'n', "deny", "once"));
+    answers.push((tr!("Deny", "Refuser"), 'n', "deny", "once"));
     answers
 }
 
@@ -224,5 +346,45 @@ mod tests {
         assert_eq!(command_of("/new"), Some("new"));
         assert_eq!(command_of("/details"), Some("details"));
         assert_eq!(command_of("/tmp/fichier"), None);
+        assert_eq!(command_of("/langue"), Some("lang"));
+    }
+
+    #[test]
+    fn every_command_answers_to_its_names_in_both_languages() {
+        use crate::i18n::{with, Lang};
+        for lang in [Lang::En, Lang::Fr] {
+            with(lang, || {
+                for (id, _, hint) in commands() {
+                    if hint.starts_with('/') {
+                        assert_eq!(command_of(hint), Some(id), "{hint}");
+                    }
+                    assert_eq!(command_of(id), Some(id));
+                }
+                for (alias, id) in [
+                    ("/new", "new"),
+                    ("/nouveau", "new"),
+                    ("/resume", "resume"),
+                    ("/reprendre", "resume"),
+                    ("/apply", "apply"),
+                    ("/appliquer", "apply"),
+                    ("/model", "model"),
+                    ("/modele", "model"),
+                    ("/engine", "engine"),
+                    ("/moteur", "engine"),
+                    ("/help", "help"),
+                    ("/aide", "help"),
+                    ("/quit", "quit"),
+                    ("/quitter", "quit"),
+                    ("/mode", "mode"),
+                    ("/details", "details"),
+                    ("/lang", "lang"),
+                ] {
+                    assert_eq!(command_of(alias), Some(id), "{alias}");
+                }
+            });
+        }
+        let hints = |lang| with(lang, || commands().iter().map(|c| c.2).collect::<Vec<_>>());
+        assert!(hints(Lang::En).contains(&"/new") && !hints(Lang::En).contains(&"/nouveau"));
+        assert!(hints(Lang::Fr).contains(&"/nouveau"));
     }
 }

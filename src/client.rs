@@ -28,6 +28,17 @@ pub struct Client {
     pending: Mutex<HashMap<u64, Answer>>,
 }
 
+/// What a call says when the connection to the daemon is gone.
+fn lost() -> &'static str {
+    tr!("connection lost", "connexion perdue")
+}
+
+/// Whether `error` says the connection is gone, in either language: the interface may
+/// have changed language since the call failed.
+pub fn is_lost(error: &str) -> bool {
+    error.starts_with("connection lost") || error.starts_with("connexion perdue")
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -58,11 +69,20 @@ impl Client {
         };
         if let Err(error) = written {
             lock(&self.pending).remove(&id);
-            return Err(format!("connexion perdue : {error}"));
+            return Err(trf!(
+                "connection lost: {error}",
+                "connexion perdue : {error}"
+            ));
         }
         let result = answer.recv_timeout(limit);
         lock(&self.pending).remove(&id);
-        result.map_err(|_| "le daemon codeharnessd n’a pas répondu".to_owned())?
+        result.map_err(|_| {
+            tr!(
+                "the codeharnessd daemon did not answer",
+                "le daemon codeharnessd n’a pas répondu"
+            )
+            .to_owned()
+        })?
     }
 
     /// Closes the daemon's stdin: it exits by itself, as when its client goes away.
@@ -88,7 +108,7 @@ impl Client {
             }
         }
         for (_, sender) in lock(&self.pending).drain() {
-            let _ = sender.send(Err("connexion perdue".into()));
+            let _ = sender.send(Err(lost().into()));
         }
     }
 }

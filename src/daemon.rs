@@ -30,13 +30,17 @@ impl Daemon {
         data: &Path,
         mut on_incoming: impl FnMut(Incoming) + Send + 'static,
     ) -> Result<Self, String> {
-        std::fs::create_dir_all(data).map_err(|e| format!("{} : {e}", data.display()))?;
+        let failed = |path: &Path, e: std::io::Error| {
+            let path = path.display();
+            trf!("{path}: {e}", "{path} : {e}")
+        };
+        std::fs::create_dir_all(data).map_err(|e| failed(data, e))?;
         let log = data.join("codeharnessd.log");
         let stderr = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
-            .map_err(|e| format!("{} : {e}", log.display()))?;
+            .map_err(|e| failed(&log, e))?;
         let mut child = Command::new(program)
             .arg("--stdio")
             .arg("--data")
@@ -45,7 +49,7 @@ impl Daemon {
             .stdout(Stdio::piped())
             .stderr(stderr)
             .spawn()
-            .map_err(|e| format!("{} : {e}", program.display()))?;
+            .map_err(|e| failed(program, e))?;
         let input = child.stdin.take().expect("stdin is piped");
         let output = child.stdout.take().expect("stdout is piped");
         let client = Arc::new(Client::new(input));
@@ -62,8 +66,11 @@ impl Daemon {
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.client
             .call(method, params, CALL_LIMIT)
-            .map_err(|error| match error.starts_with("connexion perdue") {
-                true => format!("{error} (journal : {})", self.log.display()),
+            .map_err(|error| match crate::client::is_lost(&error) {
+                true => {
+                    let log = self.log.display();
+                    trf!("{error} (log: {log})", "{error} (journal : {log})")
+                }
                 false => error,
             })
     }
