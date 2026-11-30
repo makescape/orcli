@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 codecli [options]            Ouvre une session interactive dans le dossier courant
+codecli resume [id]          Reprend une session passée : la liste de ce dossier, ou celle-ci
 codecli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
@@ -25,6 +26,9 @@ Session
   --engine <id>          Moteur (défaut : le premier que le harness annonce)
   --model <id>           Modèle (défaut : celui du moteur)
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
+  --yolo                 Ni carte ni sandbox (mode full), avec tes droits : à tes risques
+  --last                 resume : la plus récente, sans liste
+  --all                  resume : les sessions de tous les dossiers
   --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)
 
 Options
@@ -41,6 +45,9 @@ struct Options {
     model: Option<String>,
     mode: Option<String>,
     placement: Option<String>,
+    yolo: bool,
+    last: bool,
+    all: bool,
     json: bool,
     positional: Vec<String>,
 }
@@ -67,10 +74,17 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--model" => options.model = Some(value()?),
             "--mode" => options.mode = one_of(&arg, value()?, &["ask", "auto", "plan", "full"])?,
             "--placement" => options.placement = one_of(&arg, value()?, &["worktree", "folder"])?,
+            // As Codex names it, too.
+            "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => options.yolo = true,
+            "--last" => options.last = true,
+            "--all" => options.all = true,
             "--json" => options.json = true,
             flag if flag.starts_with("--") => return Err(format!("option inconnue : {flag}")),
             _ => options.positional.push(arg),
         }
+    }
+    if options.yolo && options.mode.as_deref().is_some_and(|mode| mode != "full") {
+        return Err("--yolo est le mode full : il ne va pas avec un autre --mode".to_owned());
     }
     Ok(options)
 }
@@ -151,7 +165,7 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-fn interactive(options: &Options) -> Result<(), String> {
+fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
     let folder = std::env::current_dir().map_err(|e| format!("dossier courant : {e}"))?;
     tui::run(
         &harness(options)?.program,
@@ -161,7 +175,11 @@ fn interactive(options: &Options) -> Result<(), String> {
             folder,
             engine: options.engine.clone(),
             model: options.model.clone(),
-            mode: options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
+            mode: match options.yolo {
+                true => "full".to_owned(),
+                false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
+            },
+            resume,
         },
     )
 }
@@ -181,7 +199,15 @@ fn main() -> ExitCode {
     };
     let positional: Vec<&str> = options.positional.iter().map(String::as_str).collect();
     let result = match positional.as_slice() {
-        [] => interactive(&options),
+        [] => interactive(&options, None),
+        ["resume"] => interactive(
+            &options,
+            Some(match options.last {
+                true => tui::Resume::Last { all: options.all },
+                false => tui::Resume::Pick { all: options.all },
+            }),
+        ),
+        ["resume", id] => interactive(&options, Some(tui::Resume::Id((*id).to_owned()))),
         ["status"] => status(&options),
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
@@ -231,6 +257,17 @@ mod tests {
                 ..Options::default()
             })
         );
+    }
+
+    #[test]
+    fn yolo_is_the_full_mode_and_resume_takes_its_flags() {
+        let options = parse(["resume", "--yolo", "--last", "--all"].map(String::from)).unwrap();
+        assert!(options.yolo && options.last && options.all);
+        assert_eq!(options.positional, ["resume"]);
+        assert!(parse(["--yolo", "--mode", "full"].map(String::from)).is_ok());
+        assert!(parse(["--yolo", "--mode", "ask"].map(String::from)).is_err());
+        let codex = parse(["--dangerously-bypass-approvals-and-sandbox".to_owned()]).unwrap();
+        assert!(codex.yolo);
     }
 
     #[test]

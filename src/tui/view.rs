@@ -1,6 +1,6 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
-use super::app::App;
+use super::app::{App, BYPASS};
 use super::dialog::{self, Dialog, Picker};
 use super::theme::{self, ACCENT, FAINT, GREEN, MUTED, RED, SURFACE, TEXT};
 use super::wrap::{pad, truncate, width, wrap};
@@ -89,13 +89,22 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
             .collect(),
     };
     frame.render_widget(Paragraph::new(lines), text);
-    let meta = Line::from(vec![
+    let mut spans = vec![
         Span::styled(app.engine_name(), theme::on_surface(ACCENT)),
         Span::styled(
-            format!("  {}  ·  mode {}", app.model_name(), app.settings.mode),
+            format!("  {}  ·  ", app.model_name()),
             theme::on_surface(MUTED),
         ),
-    ]);
+    ];
+    spans.push(match app.settings.mode == BYPASS {
+        // No card and no sandbox: said where the eye goes before each message.
+        true => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
+        false => Span::styled(
+            format!("mode {}", app.settings.mode),
+            theme::on_surface(MUTED),
+        ),
+    });
+    let meta = Line::from(spans);
     let last = Rect {
         y: inner.y + inner.height.saturating_sub(1),
         height: 1,
@@ -336,7 +345,16 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         pair("Dossier", &folder, room),
         pair("Moteur", &app.engine_name(), room),
         pair("Modèle", &app.model_name(), room),
-        pair("Mode", &app.settings.mode, room),
+        match app.settings.mode == BYPASS {
+            true => Line::from(vec![
+                Span::styled(pad("Mode", 9), theme::fg(MUTED)),
+                Span::styled(
+                    truncate("bypass (sans sandbox)", room.saturating_sub(9)),
+                    theme::bold(RED),
+                ),
+            ]),
+            false => pair("Mode", &app.settings.mode, room),
+        },
         pair("Lieu", place, room),
         pair("État", state, room),
         Line::default(),

@@ -6,17 +6,20 @@
 //! - [`editor`]: the message being typed
 //! - [`dialog`]: lists to pick from, the help, the answers of a permission card
 //! - [`paste`]: a paste told apart from typing, its images and file references
+//! - [`sessions`]: past sessions read from the journal, for `codecli resume`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 mod app;
 mod dialog;
 mod editor;
 mod paste;
+mod sessions;
 mod theme;
 mod transcript;
 mod view;
 mod wrap;
 
 pub use app::Settings;
+pub use sessions::Resume;
 
 use crate::daemon::Daemon;
 use app::{App, Msg};
@@ -150,6 +153,7 @@ mod tests {
             model: None,
             mode: "ask".into(),
             placement: Some("worktree".into()),
+            resume: None,
         }
     }
 
@@ -264,6 +268,34 @@ mod tests {
         assert!(!redraw_after(&mut app, ticks()));
         app.busy = true;
         assert!(redraw_after(&mut app, ticks()));
+    }
+
+    #[test]
+    fn yolo_says_in_red_that_permissions_are_bypassed() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(
+            None,
+            tx,
+            Settings {
+                mode: app::BYPASS.into(),
+                ..settings()
+            },
+        );
+        app.update(engines());
+        let home = screen(&mut app, 100, 30);
+        assert!(has(&home, "⏵⏵ bypass permissions on"), "{home:#?}");
+        let buffer = {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let red = (0..30u16)
+            .flat_map(|y| (0..100u16).map(move |x| (x, y)))
+            .any(|(x, y)| buffer[(x, y)].symbol() == "b" && buffer[(x, y)].fg == theme::RED);
+        assert!(red, "the bypass line is not red");
+        app.transcript.push(Item::User("salut".into()));
+        let wide = screen(&mut app, 130, 30);
+        assert!(has(&wide, "Mode     bypass"), "{wide:#?}");
     }
 
     #[test]
@@ -468,5 +500,92 @@ mod tests {
             })
             .collect::<String>();
         assert!(answer.contains("rouge"), "{answer}");
+    }
+
+    /// A session closed, then resumed by `codecli resume <id>`: its conversation is back on
+    /// screen and its engine remembers it. Run by hand as [`a_real_turn_reaches_the_screen`];
+    /// it spends two small turns.
+    #[test]
+    #[ignore]
+    fn a_closed_session_is_resumed_with_its_memory() {
+        let program = PathBuf::from(std::env::var_os("CODECLI_HARNESS").expect("CODECLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("CODECLI_E2E_DATA").expect("CODECLI_E2E_DATA"));
+        let folder = tempfile::tempdir().unwrap();
+        let (tx, rx) = channel();
+        let events = tx.clone();
+        let daemon = Arc::new(
+            Daemon::start(&program, &data, move |incoming| {
+                let _ = events.send(Msg::Daemon(incoming));
+            })
+            .unwrap(),
+        );
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(180);
+            while !done(app) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                app.update(rx.recv_timeout(left).expect("the harness answers in time"));
+            }
+        };
+        let session = |resume| Settings {
+            folder: folder.path().to_owned(),
+            placement: Some("folder".into()),
+            mode: "auto".into(),
+            resume,
+            ..settings()
+        };
+        let mut first = App::new(Some(Arc::clone(&daemon)), tx.clone(), session(None));
+        first.boot();
+        wait(&mut first, &|app| app.settings.engine.is_some());
+        type_text(
+            &mut first,
+            "Retiens le mot ananas. Réponds seulement ok, sans outil.",
+        );
+        press(&mut first, KeyCode::Enter);
+        wait(&mut first, &|app| !app.busy);
+        let task = first.task.clone().expect("a task");
+        // `/nouveau` closes the task, as leaving codecli does; resumed once it is closed.
+        type_text(&mut first, "/nouveau");
+        press(&mut first, KeyCode::Enter);
+        drop(first);
+        let closed = |message: &Msg| {
+            matches!(message, Msg::Daemon(Incoming::Event(event))
+                if event["taskId"] == task.as_str() && event["state"] == "closed")
+        };
+        while !closed(
+            &rx.recv_timeout(Duration::from_secs(60))
+                .expect("the task closes"),
+        ) {}
+
+        let mut second = App::new(Some(daemon), tx, session(Some(Resume::Id(task.clone()))));
+        second.boot();
+        wait(&mut second, &|app| {
+            app.task.as_deref() == Some(task.as_str()) && !app.transcript.is_empty()
+        });
+        assert!(
+            second
+                .transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::User(text) if text.contains("ananas"))),
+            "{:?}",
+            second.transcript.items
+        );
+        type_text(
+            &mut second,
+            "Quel mot devais-tu retenir ? Un seul mot, sans outil.",
+        );
+        press(&mut second, KeyCode::Enter);
+        wait(&mut second, &|app| !app.busy);
+        println!("{}", screen(&mut second, 130, 24).join("\n"));
+        let last = second
+            .transcript
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::Assistant { text, .. } => Some(text.to_lowercase()),
+                _ => None,
+            });
+        assert!(last.is_some_and(|text| text.contains("ananas")));
     }
 }

@@ -113,6 +113,25 @@ impl Transcript {
         }
     }
 
+    /// The conversation of a past session as `harness_transcript` gives it: the user's
+    /// messages too, which a live session shows from the moment they are sent.
+    pub fn history(&mut self, entries: &Value) {
+        for entry in entries.as_array().into_iter().flatten() {
+            let role = entry["role"].as_str().unwrap_or_default();
+            for block in entry["content"].as_array().into_iter().flatten() {
+                match (role, block["type"].as_str(), block["text"].as_str()) {
+                    ("user", Some("text"), Some(text)) => {
+                        // The list of attached files is the harness's, not the user's words.
+                        let said = text.split("\n\nFiles attached by the user").next();
+                        self.push(Item::User(said.unwrap_or_default().trim_end().to_owned()));
+                    }
+                    _ => self.block(role, block),
+                }
+            }
+        }
+        self.settle();
+    }
+
     fn block(&mut self, role: &str, block: &Value) {
         let text = |key: &str| block[key].as_str().unwrap_or_default().to_owned();
         match (block["type"].as_str().unwrap_or_default(), role) {
@@ -427,6 +446,31 @@ mod tests {
         );
         assert!(
             matches!(&transcript.items[1], Item::Tool(tool) if tool.status.as_deref() == Some("no_result"))
+        );
+    }
+
+    #[test]
+    fn a_past_conversation_shows_the_user_s_messages_too() {
+        let mut transcript = Transcript::default();
+        transcript.history(&json!([
+            { "role": "user", "content": [{ "type": "text",
+              "text": "[Image #1] vois\n\nFiles attached by the user, in the task folder:\n- a.png" }] },
+            { "role": "assistant", "content": [
+                { "type": "text", "text": "Je regarde." },
+                { "type": "tool_use", "id": "t1", "name": "run_code", "input": { "code": "1" } },
+            ] },
+        ]));
+        assert_eq!(transcript.items[0], Item::User("[Image #1] vois".into()));
+        assert_eq!(
+            transcript.items[1],
+            Item::Assistant {
+                text: "Je regarde.".into(),
+                live: false
+            }
+        );
+        // A tool left without a result when the session closed did not return.
+        assert!(
+            matches!(&transcript.items[2], Item::Tool(tool) if tool.status.as_deref() == Some("no_result"))
         );
     }
 

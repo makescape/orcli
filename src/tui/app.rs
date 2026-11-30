@@ -4,11 +4,12 @@
 use super::dialog::{self, Choice, Dialog, Picker, PickerKind};
 use super::editor::Editor;
 use super::paste;
+use super::sessions::{self, Past, Resume};
 use super::transcript::{Item, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -22,7 +23,12 @@ pub struct Settings {
     /// `worktree` or `folder`. `None` until the harness says what the folder gets, unless
     /// the user chose.
     pub placement: Option<String>,
+    /// A past session to open instead of a new one (`codecli resume`).
+    pub resume: Option<Resume>,
 }
+
+/// The permission mode without cards nor sandbox (`--yolo`).
+pub const BYPASS: &str = "full";
 
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +46,11 @@ pub enum Call {
     Changes,
     Apply,
     Close,
+    /// The `task.created` events of the journal, then its `turn.started` ones.
+    Created,
+    Turns,
+    Transcript,
+    Resume,
 }
 
 pub enum Msg {
@@ -103,6 +114,17 @@ pub struct App {
     flash: Option<(String, usize)>,
     pub lost: bool,
     pub quit: bool,
+    /// The past session this one continues; its task is in the journal.
+    pub past: Option<Past>,
+    /// The task is closed: the next message resumes it rather than sends to it.
+    closed: bool,
+    /// The `task.created` events read, waiting for the turns that title them.
+    created: Option<Value>,
+    /// The sessions the journal lists, the most recent first.
+    pub sessions: Vec<Past>,
+    /// The state of each task this daemon has open, as it last said it: a past task that
+    /// is still open takes messages, a closed one is resumed.
+    states: HashMap<String, String>,
 }
 
 /// `desk-…`, as the harness names the tasks of a client.
@@ -148,6 +170,11 @@ impl App {
             flash: None,
             lost: false,
             quit: false,
+            past: None,
+            closed: false,
+            created: None,
+            sessions: Vec::new(),
+            states: HashMap::new(),
         }
     }
 
@@ -158,6 +185,109 @@ impl App {
         self.call(Call::Status, "harness_status", Value::Null);
         self.call(Call::Engines, "harness_engines", Value::Null);
         self.check_folder();
+        if self.settings.resume.is_some() {
+            self.list_sessions();
+        }
+    }
+
+    /// Reads the past sessions from the journal; what to do with them follows `resume`.
+    fn list_sessions(&self) {
+        let params = json!({ "limit": sessions::JOURNAL_LIMIT, "kind": "task.created" });
+        self.call(Call::Created, "harness_journal", params);
+    }
+
+    /// The journal answered: the session asked for opens, or the list to pick from.
+    fn sessions_listed(&mut self, created: Value, turns: &Value) {
+        let here = |past: &Past| sessions::same_folder(&past.repo, &self.settings.folder);
+        let all = sessions::read(&created, turns);
+        let (pick_all, resume) = match self.settings.resume.take() {
+            Some(Resume::Id(id)) => {
+                return match all.into_iter().find(|past| past.id == id) {
+                    Some(past) => self.open_past(past),
+                    None => self
+                        .transcript
+                        .push(Item::Error(format!("aucune session {id} dans le journal"))),
+                };
+            }
+            Some(Resume::Last { all: true }) => (true, true),
+            Some(Resume::Last { all: false }) => (false, true),
+            Some(Resume::Pick { all }) => (all, false),
+            None => (false, false),
+        };
+        self.sessions = all
+            .into_iter()
+            .filter(|past| pick_all || here(past))
+            .collect();
+        if self.sessions.is_empty() {
+            return self.flash(match pick_all {
+                true => "aucune session à reprendre",
+                false => {
+                    "aucune session à reprendre dans ce dossier (codecli resume --all pour toutes)"
+                }
+            });
+        }
+        if resume {
+            let last = self.sessions[0].clone();
+            return self.open_past(last);
+        }
+        let now = sessions::now_ms();
+        let choices = self
+            .sessions
+            .iter()
+            .map(|past| {
+                let folder = past.repo.file_name().map_or_else(
+                    || past.repo.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let title = match past.title.is_empty() {
+                    true => "(sans message)",
+                    false => past.title.as_str(),
+                };
+                let hint = format!("{} · {folder}", sessions::ago(past.at_ms, now));
+                Choice::new(&past.id, title, &hint)
+            })
+            .collect();
+        self.dialog = Some(Dialog::Picker(Picker::new(
+            PickerKind::Session,
+            "Reprendre une session",
+            choices,
+        )));
+    }
+
+    /// Continues a past session: its conversation on screen, its folder, its engine; the
+    /// next message resumes its task.
+    fn open_past(&mut self, past: Past) {
+        if let Some(task) = self.task.take() {
+            self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+        }
+        self.transcript = Transcript::default();
+        self.changes.clear();
+        self.cards.clear();
+        self.images.clear();
+        self.scroll = 0;
+        self.task = Some(past.id.clone());
+        self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
+        self.turns = past.turns as u32;
+        self.settings.folder = past.repo.clone();
+        self.settings.engine = Some(past.engine.clone());
+        self.settings.model = None;
+        self.settings.placement = Some(past.placement.clone());
+        self.placement_given = true;
+        self.folder_error = None;
+        let state = self.states.get(&past.id).map(String::as_str);
+        self.closed = !matches!(state, Some("starting" | "running" | "idle"));
+        self.load_models();
+        self.call(
+            Call::Transcript,
+            "harness_transcript",
+            json!({ "taskId": past.id }),
+        );
+        self.call(
+            Call::Changes,
+            "harness_changes",
+            json!({ "taskId": past.id }),
+        );
+        self.past = Some(past);
     }
 
     /// Asks the harness what a task would get in the folder, and whether it would start.
@@ -306,6 +436,13 @@ impl App {
     }
 
     fn event(&mut self, event: &Value) {
+        if let (Some("status"), Some(task), Some(state)) = (
+            event["type"].as_str(),
+            event["taskId"].as_str(),
+            event["state"].as_str(),
+        ) {
+            self.states.insert(task.to_owned(), state.to_owned());
+        }
         match event["type"].as_str().unwrap_or_default() {
             "delta" if self.mine(event) => self.transcript.delta(
                 event["kind"].as_str().unwrap_or("text"),
@@ -320,13 +457,15 @@ impl App {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran => self.turn_ended(),
-                    // The task could not start: nothing of it is left to send to.
-                    Some("failed") => self.start_failed(),
-                    Some("closed") => {
+                    // A new task could not start: nothing of it is left to send to.
+                    Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
+                    // A task of the journal stays: the next message resumes it.
+                    Some("failed" | "closed") => {
                         self.turn_ended();
-                        self.task = None;
+                        self.busy = false;
+                        self.closed = true;
                         self.transcript.push(Item::Info(
-                            "le harness a fermé la session : le prochain message en ouvre une nouvelle"
+                            "session fermée par le harness : le prochain message la reprend"
                                 .to_owned(),
                         ));
                     }
@@ -378,6 +517,17 @@ impl App {
             (Call::Version, Ok(version)) => {
                 self.harness_version = version.as_str().map(str::to_owned)
             }
+            (Call::Subscribe, Ok(snapshot)) => {
+                for task in snapshot["tasks"].as_array().into_iter().flatten() {
+                    if let (Some(id), Some(state)) =
+                        (task["taskId"].as_str(), task["state"].as_str())
+                    {
+                        self.states
+                            .entry(id.to_owned())
+                            .or_insert_with(|| state.to_owned());
+                    }
+                }
+            }
             (Call::Status, Ok(status)) => {
                 self.sandbox = status["sandbox"].as_str().map(str::to_owned)
             }
@@ -425,6 +575,32 @@ impl App {
                 if let Some(task) = &self.task {
                     self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
                 }
+            }
+            (Call::Created, Ok(created)) => {
+                self.created = Some(created);
+                let params = json!({ "limit": sessions::JOURNAL_LIMIT, "kind": "turn.started" });
+                self.call(Call::Turns, "harness_journal", params);
+            }
+            (Call::Turns, Ok(turns)) => {
+                let created = self.created.take().unwrap_or_default();
+                self.sessions_listed(created, &turns);
+            }
+            (Call::Created | Call::Turns, Err(error)) => {
+                self.flash(format!("sessions illisibles : {error}"))
+            }
+            (Call::Transcript, Ok(entries)) => {
+                // What was sent meanwhile stays after the past conversation.
+                let typed = std::mem::take(&mut self.transcript);
+                self.transcript.history(&entries);
+                self.transcript.items.extend(typed.items);
+            }
+            (Call::Transcript, Err(error)) => self
+                .transcript
+                .push(Item::Error(format!("conversation illisible : {error}"))),
+            (Call::Resume, Err(error)) => {
+                self.busy = false;
+                self.closed = true;
+                self.transcript.push(Item::Error(error));
             }
             (Call::Start, Err(error)) => {
                 self.start_failed();
@@ -612,6 +788,21 @@ impl App {
             params["model"] = json!(model);
         }
         match &self.task {
+            // A past task: the harness opens it again with this message.
+            Some(task) if self.closed => {
+                params["taskId"] = json!(task);
+                params["engine"] = json!(engine);
+                if let Some(past) = &self.past {
+                    if let Some(account) = &past.account {
+                        params["account"] = json!(account);
+                    }
+                    if let Some(instance) = &past.instance {
+                        params["instance"] = json!(instance);
+                    }
+                }
+                self.closed = false;
+                self.call(Call::Resume, "harness_resume", params);
+            }
             Some(task) => {
                 params["taskId"] = json!(task);
                 self.call(Call::Send, "harness_send", params);
@@ -653,6 +844,7 @@ impl App {
                 self.changes.clear();
                 self.cards.clear();
                 self.images.clear();
+                (self.past, self.closed) = (None, false);
                 (self.turns, self.scroll) = (0, 0);
             }
             "engine" if self.task.is_some() => {
@@ -712,6 +904,11 @@ impl App {
                 Some(_) => self.flash("un tour est en cours : attends sa fin pour appliquer"),
                 None => self.flash("aucune tâche dans cette session"),
             },
+            "resume" if self.busy => self.flash("un tour est en cours : échap pour l’interrompre"),
+            "resume" => {
+                self.settings.resume = Some(Resume::Pick { all: false });
+                self.list_sessions();
+            }
             "details" => self.expanded = !self.expanded,
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
@@ -759,6 +956,12 @@ impl App {
                 self.settings.model = Some(choice.id).filter(|id| !id.is_empty());
             }
             PickerKind::Mode => self.settings.mode = choice.id,
+            PickerKind::Session => {
+                if let Some(past) = self.sessions.iter().find(|past| past.id == choice.id) {
+                    let past = past.clone();
+                    self.open_past(past);
+                }
+            }
         }
     }
 
@@ -809,6 +1012,7 @@ mod tests {
                 model: None,
                 mode: "ask".into(),
                 placement: Some("worktree".into()),
+                resume: None,
             },
         );
         app.update(Msg::Reply(
@@ -983,6 +1187,137 @@ mod tests {
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
     }
 
+    fn journal() -> (Value, Value) {
+        let here = std::env::current_dir().unwrap().display().to_string();
+        let created = json!([
+            { "kind": "task.created", "taskId": "desk-new", "tsMs": 20,
+              "payload": { "repo": here, "instance": "claude", "account": "pro", "inPlace": false } },
+            { "kind": "task.created", "taskId": "desk-old", "tsMs": 10,
+              "payload": { "repo": here, "instance": "codex", "inPlace": true } },
+            { "kind": "task.created", "taskId": "desk-away", "tsMs": 30,
+              "payload": { "repo": "/ailleurs", "instance": "codex" } },
+        ]);
+        let turns = json!([
+            { "kind": "turn.started", "taskId": "desk-new", "tsMs": 25, "payload": { "consigne": "nouveau" } },
+            { "kind": "turn.started", "taskId": "desk-old", "tsMs": 15, "payload": { "consigne": "ancien" } },
+        ]);
+        (created, turns)
+    }
+
+    fn resumed(resume: Resume) -> App {
+        let mut app = app();
+        app.settings.folder = std::env::current_dir().unwrap();
+        app.settings.resume = Some(resume);
+        let (created, turns) = journal();
+        app.update(Msg::Reply(Call::Created, Ok(created)));
+        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        app
+    }
+
+    #[test]
+    fn resume_lists_this_folder_s_sessions_and_a_pick_opens_one() {
+        let mut app = resumed(Resume::Pick { all: false });
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no list to pick from");
+        };
+        let ids: Vec<&str> = picker
+            .choices
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect();
+        assert_eq!(ids, ["desk-new", "desk-old"]);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.task.as_deref(), Some("desk-old"));
+        assert_eq!(app.title.as_deref(), Some("ancien"));
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert_eq!(app.settings.placement.as_deref(), Some("folder"));
+        app.update(Msg::Reply(
+            Call::Transcript,
+            Ok(json!([{ "role": "user", "content": [{ "type": "text", "text": "ancien" }] }])),
+        ));
+        assert_eq!(app.transcript.items, [Item::User("ancien".into())]);
+        assert!(!app.home());
+    }
+
+    #[test]
+    fn resume_last_and_by_id_open_without_a_list() {
+        let app = resumed(Resume::Last { all: false });
+        assert!(app.dialog.is_none());
+        assert_eq!(app.task.as_deref(), Some("desk-new"));
+        let app = resumed(Resume::Last { all: true });
+        assert_eq!(app.task.as_deref(), Some("desk-away"));
+        let app = resumed(Resume::Id("desk-old".into()));
+        assert_eq!(app.task.as_deref(), Some("desk-old"));
+        let app = resumed(Resume::Id("desk-none".into()));
+        assert!(app.task.is_none());
+        assert_eq!(
+            app.transcript.items,
+            [Item::Error(
+                "aucune session desk-none dans le journal".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_message_to_a_past_session_resumes_it_then_sends() {
+        let mut app = resumed(Resume::Last { all: false });
+        type_text(&mut app, "suite");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.busy && !app.closed);
+        let task = app.task.clone().unwrap();
+        // The harness closes it again: still the same task, resumed by the next message.
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "closed" }),
+        );
+        assert!(!app.busy && app.closed && app.task.as_deref() == Some(task.as_str()));
+        // A refused resume leaves it closed, with the reason.
+        type_text(&mut app, "encore");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::Resume, Err("compte déconnecté".into())));
+        assert!(!app.busy && app.closed);
+        assert_eq!(
+            app.transcript.items.last(),
+            Some(&Item::Error("compte déconnecté".into()))
+        );
+    }
+
+    /// Open in this daemon (`/reprendre` to a session left idle): it takes messages as it is.
+    #[test]
+    fn a_past_session_still_open_is_sent_to_not_resumed() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Subscribe,
+            Ok(json!({ "tasks": [{ "taskId": "desk-new", "state": "idle" }], "cards": [] })),
+        ));
+        app.settings.folder = std::env::current_dir().unwrap();
+        app.settings.resume = Some(Resume::Last { all: false });
+        let (created, turns) = journal();
+        app.update(Msg::Reply(Call::Created, Ok(created)));
+        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        assert_eq!(app.task.as_deref(), Some("desk-new"));
+        assert!(!app.closed);
+        // Closed since: resumed again.
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": "desk-new", "state": "closed" }),
+        );
+        assert!(app.closed);
+    }
+
+    #[test]
+    fn no_session_to_resume_says_so() {
+        let mut app = app();
+        app.settings.folder = PathBuf::from("/nulle/part");
+        app.settings.resume = Some(Resume::Pick { all: false });
+        let (created, turns) = journal();
+        app.update(Msg::Reply(Call::Created, Ok(created)));
+        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        assert!(app.dialog.is_none() && app.task.is_none());
+        assert!(app.flash_text().unwrap().contains("--all"));
+    }
+
     #[test]
     fn a_card_is_answered_from_the_keyboard_and_closed_cards_go_away() {
         let mut app = app();
@@ -1022,6 +1357,30 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(app.settings.mode, "auto");
         assert!(app.editor.is_empty());
+    }
+
+    /// `/` opens the palette and what follows filters it: the slash names are found too.
+    #[test]
+    fn a_slash_name_typed_after_the_palette_opens_runs_its_command() {
+        for (typed, opened) in [
+            ("nouveau", None),
+            ("reprendre", None),
+            ("mode", Some(PickerKind::Mode)),
+        ] {
+            let mut app = app();
+            app.task = Some("desk-t".into());
+            press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+            type_text(&mut app, typed);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let kind = match &app.dialog {
+                Some(Dialog::Picker(picker)) => Some(picker.kind),
+                _ => None,
+            };
+            assert_eq!(kind, opened, "{typed}");
+            if typed == "nouveau" {
+                assert!(app.task.is_none(), "/nouveau closed nothing");
+            }
+        }
     }
 
     #[test]

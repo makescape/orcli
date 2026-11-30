@@ -8,6 +8,8 @@ pub enum PickerKind {
     Engine,
     Model,
     Mode,
+    /// A past session to resume (`codecli resume`).
+    Session,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,16 +48,28 @@ impl Picker {
         }
     }
 
-    /// The choices the filter keeps: those whose label or id contains it, whatever the case.
+    /// The choices the filter keeps: those whose label, id or hint contains it, whatever
+    /// the case. A command's hint is its slash name: `/nouveau` typed whole finds it, and
+    /// a name typed exactly comes first (`mode` before `modele`).
     pub fn visible(&self) -> Vec<&Choice> {
         let wanted = self.filter.to_lowercase();
-        self.choices
+        let mut kept: Vec<&Choice> = self
+            .choices
             .iter()
             .filter(|choice| {
-                choice.label.to_lowercase().contains(&wanted)
-                    || choice.id.to_lowercase().contains(&wanted)
+                [&choice.label, &choice.id, &choice.hint]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&wanted))
             })
-            .collect()
+            .collect();
+        if !wanted.is_empty() {
+            let exact = |choice: &&Choice| {
+                choice.id.to_lowercase() == wanted
+                    || choice.hint.trim_start_matches('/').to_lowercase() == wanted
+            };
+            kept.sort_by_key(|choice| !exact(choice));
+        }
+        kept
     }
 
     pub fn type_char(&mut self, ch: char) {
@@ -95,6 +109,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("engine", "Changer de moteur", "/moteur"),
     ("model", "Changer de modèle", "/modele"),
     ("mode", "Mode de permissions", "/mode"),
+    ("resume", "Reprendre une session", "/reprendre"),
     (
         "apply",
         "Appliquer les changements au dossier",
@@ -109,7 +124,7 @@ pub const MODES: &[(&str, &str)] = &[
     ("ask", "Demande avant d’exécuter du code"),
     ("auto", "Exécute sans demander, toujours en sandbox"),
     ("plan", "Lit et planifie, ne modifie rien"),
-    ("full", "Sans carte ni sandbox, avec tes droits"),
+    ("full", "Sans carte ni sandbox, avec tes droits (--yolo)"),
 ];
 
 pub const HELP: &[(&str, &str)] = &[

@@ -23,6 +23,8 @@ updated separately.
 
 ```
 codecli                      Opens an interactive session in the current folder
+codecli resume [id]          Resumes a past session: a list of this folder's, the last one
+                             (--last), all folders' (--all), or the one of this id
 codecli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 codecli call <method> [JSON] One raw RPC call, its answer on stdout
 ```
@@ -36,6 +38,8 @@ tools. In a git repository the task works in an isolated worktree and `/applique
 back; elsewhere it works in the folder itself. codecli refuses to open outside a terminal.
 
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
+`--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: no
+permission card and no sandbox, with the user's own rights, said in red under the input;
 `--harness <path>` (or `CODECLI_HARNESS`) runs a given `codeharnessd` instead of the installed
 package; `--data <dir>` uses another data folder.
 
@@ -43,8 +47,8 @@ package; `--data <dir>` uses another data folder.
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
 - Updating codecli itself.
-- Signing in to an engine from codecli, resuming a past session, attachments other than pasted
-  images, mouse scrolling, Markdown beyond headings and code fences.
+- Signing in to an engine from codecli, attachments other than pasted images, mouse scrolling,
+  Markdown beyond headings and code fences.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when codecli is killed.
 
