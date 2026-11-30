@@ -45,6 +45,8 @@ pub struct Picker {
     pub selected: usize,
     /// What the list says when it has no choice at all; `None`: "no result".
     pub empty: Option<&'static str>,
+    /// Opened from the palette: leaving it goes back there instead of closing.
+    pub back: bool,
 }
 
 impl Picker {
@@ -56,6 +58,7 @@ impl Picker {
             choices,
             selected: 0,
             empty: None,
+            back: false,
         }
     }
 
@@ -385,8 +388,8 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
         (
             "ctrl+c",
             tr!(
-                "interrupt, clear the input, then quit",
-                "interrompre, effacer la saisie, puis quitter"
+                "interrupt, clear the input, then twice to quit",
+                "interrompre, effacer la saisie, puis deux fois pour quitter"
             ),
         ),
     ]

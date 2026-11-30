@@ -259,6 +259,8 @@ pub struct App {
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
+    /// A first Ctrl+C asked to quit: until this tick, a second one does.
+    quit_armed: Option<usize>,
     pub lost: bool,
     pub quit: bool,
     /// The past session this one continues; its task is in the journal.
@@ -376,6 +378,7 @@ impl App {
             expanded: false,
             tick: 0,
             flash: None,
+            quit_armed: None,
             lost: false,
             quit: false,
             past: None,
@@ -847,7 +850,13 @@ impl App {
         match (call, result) {
             (Call::LoginUrl, Ok(url)) => {
                 if let (Some(sign_in), Some(url)) = (sign_in, url.as_str()) {
-                    sign_in.url = Some(url.to_owned());
+                    // An address that comes wrapped in a terminal link (OSC 8) holds it
+                    // twice around control characters: the first whole address is the page.
+                    let page = url
+                        .split(|ch: char| ch.is_control())
+                        .find(|part| part.starts_with("http"))
+                        .unwrap_or(url);
+                    sign_in.url = Some(page.to_owned());
                 }
             }
             // Left with Esc: nothing more to say.
@@ -1661,6 +1670,7 @@ impl App {
         if ctrl && key.code == KeyCode::Char('c') {
             return self.interrupt_or_quit();
         }
+        self.quit_armed = None;
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -1834,11 +1844,48 @@ impl App {
         if self.busy {
             return self.stop();
         }
-        match self.editor.is_empty() {
-            true => self.quit = true,
-            false => {
-                self.editor.take();
-            }
+        if !self.editor.is_empty() {
+            self.editor.take();
+            return;
+        }
+        // As Codex does: a first Ctrl+C says how to quit, a second one, while the footer
+        // still says it and no other key came, quits.
+        if self.quit_armed.is_some_and(|until| self.tick < until) {
+            self.quit = true;
+            return;
+        }
+        self.quit_armed = Some(self.tick + FLASH_TICKS);
+        self.flash(tr!(
+            "ctrl+c again to quit",
+            "ctrl+c encore une fois pour quitter"
+        ));
+    }
+
+    /// Leaves a list: one opened from the palette goes back to it, on the row it came
+    /// from; any other closes.
+    fn leave_picker(&mut self) {
+        let back = match &self.dialog {
+            Some(Dialog::Picker(picker)) if picker.back => Some(picker.kind),
+            _ => None,
+        };
+        self.dialog = None;
+        let Some(kind) = back else {
+            return;
+        };
+        self.open_commands(String::new());
+        let id = match kind {
+            PickerKind::Engine => "engine",
+            PickerKind::Model => "model",
+            PickerKind::Effort => "effort",
+            PickerKind::Mode => "mode",
+            PickerKind::Lang => "lang",
+            PickerKind::Skill => "skills",
+            PickerKind::Login => "login",
+            PickerKind::Command | PickerKind::Session => return,
+        };
+        if let Some(Dialog::Picker(palette)) = &mut self.dialog {
+            let at = palette.choices.iter().position(|choice| choice.id == id);
+            palette.selected = at.unwrap_or(0);
         }
     }
 
@@ -2254,12 +2301,13 @@ impl App {
             return;
         };
         match key.code {
-            KeyCode::Esc => self.dialog = None,
+            KeyCode::Esc => self.leave_picker(),
+            KeyCode::Left if picker.back => self.leave_picker(),
             KeyCode::Up => picker.step(false),
             KeyCode::Down | KeyCode::Tab => picker.step(true),
             KeyCode::PageUp => (0..10).for_each(|_| picker.step_within(false)),
             KeyCode::PageDown => (0..10).for_each(|_| picker.step_within(true)),
-            KeyCode::Backspace if picker.filter.is_empty() => self.dialog = None,
+            KeyCode::Backspace if picker.filter.is_empty() => self.leave_picker(),
             KeyCode::Backspace => picker.erase(),
             KeyCode::Char(ch)
                 if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) =>
@@ -2267,10 +2315,16 @@ impl App {
                 picker.type_char(ch)
             }
             KeyCode::Enter => {
-                let (kind, chosen) = (picker.kind, picker.chosen());
+                let (kind, chosen, back) = (picker.kind, picker.chosen(), picker.back);
                 self.dialog = None;
                 if let Some(choice) = chosen {
                     self.pick(kind, choice);
+                    // A list the palette opened, or the one that follows it (a model's
+                    // effort), leads back to the palette.
+                    if let Some(Dialog::Picker(next)) = &mut self.dialog {
+                        next.back = (back || kind == PickerKind::Command)
+                            && next.kind != PickerKind::Session;
+                    }
                 }
             }
             _ => {}
@@ -3414,8 +3468,71 @@ mod tests {
         type_text(&mut app, "brouillon");
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.editor.is_empty() && !app.quit);
+        // Quitting takes two in a row: the first says so, and any other key forgets it.
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.quit);
+        assert_eq!(
+            app.flash_text(),
+            Some("ctrl+c encore une fois pour quitter")
+        );
+        type_text(&mut app, "x");
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.quit);
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn a_list_opened_from_the_palette_goes_back_to_it() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        type_text(&mut app, "mode");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let kind = |app: &App| match &app.dialog {
+            Some(Dialog::Picker(picker)) => Some(picker.kind),
+            _ => None,
+        };
+        assert_eq!(kind(&app), Some(PickerKind::Mode));
+        // `échap` there is the palette again, on the row left; `échap` again closes it.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        let Some(Dialog::Picker(palette)) = &app.dialog else {
+            panic!("the palette did not come back");
+        };
+        assert_eq!(palette.kind, PickerKind::Command);
+        assert_eq!(
+            palette.chosen().map(|choice| choice.id),
+            Some("mode".into())
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(kind(&app), Some(PickerKind::Command));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        // Opened by its own command, a list just closes.
+        app.editor.set("/mode".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(kind(&app), Some(PickerKind::Mode));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn a_sign_in_link_wrapped_as_a_terminal_link_is_read_once() {
+        let mut app = app();
+        app.dialog = Some(Dialog::SignIn(SignIn::new(
+            "claude",
+            "Claude Code",
+            SignInKind::Browser {
+                provider: "claude".into(),
+            },
+        )));
+        let wrapped = "https://claude.ai/oauth?z=1\u{7}https://claude.ai/oauth?z=1\u{1b}]8;;\u{7}";
+        app.update(Msg::Reply(Call::LoginUrl, Ok(json!(wrapped))));
+        assert_eq!(
+            sign_in(&app).url.as_deref(),
+            Some("https://claude.ai/oauth?z=1")
+        );
     }
 
     #[test]

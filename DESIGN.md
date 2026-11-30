@@ -70,11 +70,18 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
 - **Footer**: one row. The folder (or a message that goes after 5 s) on the left, the main keys on
   the right, `shift+tab plan` first when the row leaves 40 columns for the folder.
+- **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
+  input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
+  message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
+  at once.
 - **Resume** (`codecli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
   when all are shown), a separator, the keys and `n / N`.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
-  as 66 columns, with a filter line and at most 12 rows.
+  as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
+  `↑↓ move · enter choose · esc close`. A list opened from the palette says `esc back`: `esc`, `←`
+  or Backspace on an empty filter return to the palette, on the row it was opened from, and a
+  model's effort list returns there too. Opened by its own command or a click, a list closes.
   The engine list holds every engine the harness announces, its hint the provider then its state
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
   the footer says why. A model list the harness refused opens nothing: the footer gives its reason.

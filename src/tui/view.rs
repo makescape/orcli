@@ -877,7 +877,7 @@ fn overlay(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) -
 fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
     let visible = picker.visible();
     let rows = visible.len().clamp(1, 12);
-    let inner = overlay(frame, area, 66, rows as u16 + 4, picker.title);
+    let inner = overlay(frame, area, 66, rows as u16 + 6, picker.title);
     let room = usize::from(inner.width);
     let mut lines = vec![
         Line::from(vec![
@@ -913,6 +913,19 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
             Span::styled(format!("{hint} "), aside),
         ]));
     }
+    // What leaves the list: back to the palette for a list it opened.
+    let keys = match picker.back {
+        true => tr!(
+            "↑↓ move · enter choose · esc back",
+            "↑↓ déplacer · entrée choisir · échap retour"
+        ),
+        false => tr!(
+            "↑↓ move · enter choose · esc close",
+            "↑↓ déplacer · entrée choisir · échap fermer"
+        ),
+    };
+    lines.push(Line::default());
+    lines.push(Line::styled(truncate(keys, room), theme::on_surface(FAINT)));
     frame.render_widget(Paragraph::new(lines), inner);
     frame.set_cursor_position(Position::new(
         inner.x + 2 + width(&picker.filter) as u16,
