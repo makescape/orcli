@@ -70,6 +70,8 @@ package; `--data <dir>` uses another data folder.
 The interface speaks English by default; `--lang fr` (or `TERMORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Slash commands answer to their names in both languages (`/new` and
 `/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
+`/login` (`/connexion`) signs an engine in: in the browser for an account, with a key for an API
+provider, and in a terminal the harness opens for an agent that signs in there (OpenCode).
 
 ### When an engine cannot be used
 
@@ -93,8 +95,7 @@ The interface follows [DESIGN.md](DESIGN.md); the bot of the opening screen is `
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
 - Updating termorcli itself.
-- Signing in to an engine from termorcli, attachments other than pasted images, Markdown beyond
-  headings and code fences.
+- Attachments other than pasted images, Markdown beyond headings and code fences.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when termorcli is killed.
 
