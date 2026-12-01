@@ -375,7 +375,7 @@ mod tests {
             params["instance"].as_str(),
         ) {
             ("server_version", ..) => Ok(json!("0.2.4+3d0eb48")),
-            ("harness_status", ..) => Ok(json!({ "sandbox": "appcontainer", "rpcProtocol": 1 })),
+            ("harness_status", ..) => Ok(json!({ "sandbox": "appcontainer", "rpcProtocol": 2 })),
             ("harness_engines", ..) => Ok(json!([
                 { "id": "codex", "name": "Codex", "accounts": true, "provider": "chatgpt" },
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
@@ -475,7 +475,7 @@ mod tests {
         let french = render(&report, &head).join("\n");
         assert!(french.starts_with(&format!(
             "termorcli      {}\nharness        0.2.4+3d0eb48\ndonnées        /d\n\
-             sandbox        appcontainer\nprotocole      1 (termorcli : ",
+             sandbox        appcontainer\nprotocole      2 (termorcli : ",
             env!("CARGO_PKG_VERSION")
         )));
         assert!(french.contains(

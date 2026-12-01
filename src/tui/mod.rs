@@ -289,7 +289,7 @@ mod tests {
         assert!(has(&asking, "interrogation du harness…"), "{asking:#?}");
         let answers = json!({
             "version": { "ok": "0.2.4" },
-            "status": { "ok": { "sandbox": "appcontainer", "rpcProtocol": 1 } },
+            "status": { "ok": { "sandbox": "appcontainer", "rpcProtocol": 2 } },
             "engines": { "ok": [
                 { "id": "codex", "name": "Codex", "accounts": true, "provider": "chatgpt" },
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },

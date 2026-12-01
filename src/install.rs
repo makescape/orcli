@@ -58,6 +58,28 @@ fn stays_inside(path: &Path) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
+/// Why termorcli refuses `harness`, which speaks RPC protocol `theirs`: both versions, and
+/// which side to update. The package manifest and the running daemon say it the same way.
+pub fn protocol_refused(harness: &str, theirs: u64) -> String {
+    let ours = termorcharness_rpc::PROTOCOL_VERSION;
+    let cli = env!("CARGO_PKG_VERSION");
+    if theirs < u64::from(ours) {
+        trf!(
+            "{harness} speaks RPC protocol {theirs}, this termorcli ({cli}) speaks {ours}: \
+             install a harness package of protocol {ours}",
+            "{harness} parle le protocole RPC {theirs}, ce termorcli ({cli}) le {ours} : \
+             installe un paquet harness du protocole {ours}"
+        )
+    } else {
+        trf!(
+            "{harness} speaks RPC protocol {theirs}, this termorcli ({cli}) speaks {ours}: \
+             update termorcli to a version of protocol {theirs}",
+            "{harness} parle le protocole RPC {theirs}, ce termorcli ({cli}) le {ours} : \
+             mets termorcli à jour vers une version du protocole {theirs}"
+        )
+    }
+}
+
 /// The active package of `home`: `harness/current` names its folder.
 pub fn installed(home: &Path) -> Result<Harness, String> {
     let root = home.join("harness");
@@ -86,12 +108,12 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
         rpc_protocol,
         launch,
     } = serde_json::from_slice(&text).map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
-    let ours = termorcharness_rpc::PROTOCOL_VERSION;
-    if rpc_protocol != ours {
-        return Err(trf!(
-            "harness {version} speaks protocol {rpc_protocol}, termorcli {ours}: update one of them",
-            "le harness {version} parle le protocole {rpc_protocol}, termorcli le {ours} : mets l’un des deux à jour"
-        ));
+    if rpc_protocol != termorcharness_rpc::PROTOCOL_VERSION {
+        let harness = trf!(
+            "the harness package {version}",
+            "le paquet harness {version}"
+        );
+        return Err(protocol_refused(&harness, rpc_protocol.into()));
     }
     let program = Path::new(&launch.program);
     if !stays_inside(program) {
@@ -109,6 +131,7 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{self, Lang};
 
     fn package(home: &Path, protocol: u32, program: &str) {
         let folder = home.join("harness/0.2.3+abc1234-test");
@@ -144,14 +167,38 @@ mod tests {
     }
 
     #[test]
-    fn a_package_of_another_protocol_is_refused() {
+    fn a_package_of_protocol_2_is_accepted_and_one_of_protocol_1_refused() {
+        assert_eq!(termorcharness_rpc::PROTOCOL_VERSION, 2);
         let home = tempfile::tempdir().unwrap();
-        package(
-            home.path(),
-            termorcharness_rpc::PROTOCOL_VERSION + 1,
-            "bin/termorcharnessd",
+        package(home.path(), 2, "bin/termorcharnessd");
+        assert!(installed(home.path()).is_ok());
+        package(home.path(), 1, "bin/termorcharnessd");
+        let cli = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            installed(home.path()),
+            Err(format!(
+                "le paquet harness 0.2.3+abc1234 parle le protocole RPC 1, ce termorcli ({cli}) \
+                 le 2 : installe un paquet harness du protocole 2"
+            ))
         );
-        assert!(installed(home.path()).unwrap_err().contains("protocole"));
+        assert_eq!(
+            i18n::with(Lang::En, || installed(home.path())),
+            Err(format!(
+                "the harness package 0.2.3+abc1234 speaks RPC protocol 1, this termorcli ({cli}) \
+                 speaks 2: install a harness package of protocol 2"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_package_of_a_newer_protocol_asks_to_update_termorcli() {
+        let home = tempfile::tempdir().unwrap();
+        package(home.path(), 3, "bin/termorcharnessd");
+        let error = i18n::with(Lang::En, || installed(home.path())).unwrap_err();
+        assert!(
+            error.ends_with("speaks 2: update termorcli to a version of protocol 3"),
+            "{error}"
+        );
     }
 
     #[test]

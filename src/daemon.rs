@@ -58,7 +58,15 @@ impl Daemon {
             reader.read(output, |event| on_incoming(Incoming::Event(event)));
             on_incoming(Incoming::Closed);
         });
-        Ok(Self { child, client, log })
+        let daemon = Self { child, client, log };
+        // A daemon of another protocol is refused before any other call. One that does not
+        // answer is left to the caller: the doctor explains a daemon that stopped at start.
+        if let Ok(status) = daemon.call("harness_status", Value::Null) {
+            if let Some(refused) = refused(&status, program) {
+                return Err(refused);
+            }
+        }
+        Ok(daemon)
     }
 
     /// One call; a lost connection names the log, where the daemon says why it stopped
@@ -74,6 +82,18 @@ impl Daemon {
                 false => error,
             })
     }
+}
+
+/// Why the daemon at `program` is refused, when its `harness_status` announces another
+/// RPC protocol than termorcli's.
+fn refused(status: &Value, program: &Path) -> Option<String> {
+    let theirs = status["rpcProtocol"].as_u64()?;
+    if theirs == u64::from(termorcharness_rpc::PROTOCOL_VERSION) {
+        return None;
+    }
+    let program = program.display();
+    let harness = trf!("the harness {program}", "le harness {program}");
+    Some(crate::install::protocol_refused(&harness, theirs))
 }
 
 /// The last lines of the daemon's log in `data`: where it says why it stopped.
@@ -102,5 +122,34 @@ impl Drop for Daemon {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Lang};
+    use serde_json::json;
+
+    #[test]
+    fn a_daemon_of_another_protocol_is_refused_with_both_versions() {
+        let program = Path::new("termorcharnessd");
+        let cli = env!("CARGO_PKG_VERSION");
+        assert_eq!(refused(&json!({ "rpcProtocol": 2 }), program), None);
+        assert_eq!(refused(&json!({ "sandbox": "landlock" }), program), None);
+        assert_eq!(
+            refused(&json!({ "rpcProtocol": 1 }), program),
+            Some(format!(
+                "le harness termorcharnessd parle le protocole RPC 1, ce termorcli ({cli}) le 2 : \
+                 installe un paquet harness du protocole 2"
+            ))
+        );
+        assert_eq!(
+            with(Lang::En, || refused(&json!({ "rpcProtocol": 3 }), program)),
+            Some(format!(
+                "the harness termorcharnessd speaks RPC protocol 3, this termorcli ({cli}) speaks \
+                 2: update termorcli to a version of protocol 3"
+            ))
+        );
     }
 }
