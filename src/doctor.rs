@@ -304,6 +304,13 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
             }
             .to_owned(),
         ));
+        // Why the harness lists it off here (OpenCode on Windows), as it said it.
+        if let Some(reason) = engine["unavailable"].as_str() {
+            lines.push(indented(
+                tr!("unavailable", "indisponible"),
+                reason.to_owned(),
+            ));
+        }
         let account = &report["accounts"][id];
         if account.is_object() {
             lines.push(indented(
@@ -358,7 +365,7 @@ mod tests {
     use crate::i18n::{with, Lang};
 
     /// A harness as the real one answered on Windows: Codex on the sign-in of its CLI,
-    /// Claude with no account of its own, OpenRouter with no key, OpenCode off.
+    /// Claude with no account of its own, OpenRouter with no key, OpenCode unavailable here.
     fn harness(method: &str, params: Value) -> Result<Value, String> {
         let runtime = json!({ "state": "ready", "expected": "2.1.319", "found": "2.1.332",
             "installCommand": null });
@@ -374,7 +381,8 @@ mod tests {
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
                 { "id": "openrouter", "name": "OpenRouter", "accounts": false, "api": true,
                   "enabled": true },
-                { "id": "opencode", "name": "OpenCode", "accounts": false, "enabled": false },
+                { "id": "opencode", "name": "OpenCode", "accounts": false, "enabled": false,
+                  "unavailable": "OpenCode indisponible sur cette machine : boucle locale refusée" },
             ])),
             ("harness_provider_instances", ..) => Ok(json!([
                 { "id": "codex-cli", "driver": "codex", "auth": "subscription", "borrowed": true,
@@ -479,9 +487,13 @@ mod tests {
         ));
         assert!(french.contains("  compte         connecté · pro · a@b.c\n"));
         assert!(french.contains("  modèles        erreur : clé d’API absente\n"));
-        assert!(french.contains("OpenCode (opencode)\n  activé         non\n  → inutilisable"));
+        assert!(french.contains(
+            "OpenCode (opencode)\n  activé         non\n  indisponible   OpenCode indisponible \
+             sur cette machine : boucle locale refusée\n  → inutilisable"
+        ));
         assert!(french.contains("  → utilisable\n"));
         let english = with(Lang::En, || render(&report, &[])).join("\n");
+        assert!(english.contains("  unavailable    OpenCode indisponible sur cette machine"));
         assert!(english.contains("  account        not signed in\n"));
         assert!(english.contains("  CLI account    claude-cli: signed in · max\n"));
         assert!(
