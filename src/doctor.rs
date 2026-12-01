@@ -1,4 +1,4 @@
-//! `codecli doctor` and `/doctor`: what the harness answers about itself and about each
+//! `termorcli doctor` and `/doctor`: what the harness answers about itself and about each
 //! engine, read in one go, and for each engine whether a session can run on it or the
 //! first thing that stops it. Read-only calls; what the harness says is shown as received.
 use serde_json::{json, Map, Value};
@@ -17,7 +17,7 @@ fn list(entry: &Value) -> &[Value] {
 }
 
 /// The instances that borrow the sign-in of the engine's own CLI (`claude-cli`,
-/// `codex-cli`): seen by the harness, though a session of codecli does not run on them.
+/// `codex-cli`): seen by the harness, though a session of termorcli does not run on them.
 fn cli_instances<'a>(instances: &'a [Value], engine: &str) -> Vec<&'a str> {
     instances
         .iter()
@@ -172,11 +172,11 @@ impl Verdict {
             )
             .to_owned(),
             Self::SignedOut { cli: Some(cli) } => trf!(
-                "not usable: no account of codecli's own is signed in: /login. Its CLI is \
-                 signed in ({cli}), but a session of codecli does not run on that sign-in, and \
+                "not usable: no account of termorcli's own is signed in: /login. Its CLI is \
+                 signed in ({cli}), but a session of termorcli does not run on that sign-in, and \
                  the harness lists an account once: sign in to another account than its CLI’s",
-                "inutilisable : aucun compte propre à codecli n’est connecté : /connexion. Son \
-                 CLI est connecté ({cli}), mais une session de codecli ne tourne pas sur cette \
+                "inutilisable : aucun compte propre à termorcli n’est connecté : /connexion. Son \
+                 CLI est connecté ({cli}), mais une session de termorcli ne tourne pas sur cette \
                  connexion, et le harness ne liste un compte qu’une fois : connecte un autre \
                  compte que celui de son CLI"
             ),
@@ -254,7 +254,7 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
         format!("{label}{}{value}", " ".repeat(pad))
     };
     let indented = |label: &str, value: String| format!("  {}", row(label, value));
-    let mut lines = vec![row("codecli", env!("CARGO_PKG_VERSION").to_owned())];
+    let mut lines = vec![row("termorcli", env!("CARGO_PKG_VERSION").to_owned())];
     lines.push(row("harness", said(&report["version"], text)));
     lines.extend(head.iter().map(|(label, value)| row(label, value.clone())));
     let status = &report["status"];
@@ -262,12 +262,15 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
         "sandbox",
         said(status, |status| text(&status["sandbox"])),
     ));
-    let ours = codeharness_rpc::PROTOCOL_VERSION;
+    let ours = termorcharness_rpc::PROTOCOL_VERSION;
     lines.push(row(
         tr!("protocol", "protocole"),
         said(status, |status| {
             let theirs = text(&status["rpcProtocol"]);
-            trf!("{theirs} (codecli: {ours})", "{theirs} (codecli : {ours})")
+            trf!(
+                "{theirs} (termorcli: {ours})",
+                "{theirs} (termorcli : {ours})"
+            )
         }),
     ));
     if let Some(error) = report["engines"]["error"].as_str() {
@@ -463,8 +466,8 @@ mod tests {
         let head = [("données".to_owned(), "/d".to_owned())];
         let french = render(&report, &head).join("\n");
         assert!(french.starts_with(&format!(
-            "codecli        {}\nharness        0.2.4+3d0eb48\ndonnées        /d\n\
-             sandbox        appcontainer\nprotocole      1 (codecli : ",
+            "termorcli      {}\nharness        0.2.4+3d0eb48\ndonnées        /d\n\
+             sandbox        appcontainer\nprotocole      1 (termorcli : ",
             env!("CARGO_PKG_VERSION")
         )));
         assert!(french.contains(
@@ -472,7 +475,7 @@ mod tests {
              compte du CLI  claude-cli: connecté · max\n  programme      ready (attendu \
              2.1.319, trouvé 2.1.332)\n  instances      claude-cli subscription ready, claude \
              subscription ready\n  modèles        2\n  → inutilisable : aucun compte propre à \
-             codecli n’est connecté : /connexion. Son CLI est connecté (claude-cli)"
+             termorcli n’est connecté : /connexion. Son CLI est connecté (claude-cli)"
         ));
         assert!(french.contains("  compte         connecté · pro · a@b.c\n"));
         assert!(french.contains("  modèles        erreur : clé d’API absente\n"));
@@ -482,7 +485,7 @@ mod tests {
         assert!(english.contains("  account        not signed in\n"));
         assert!(english.contains("  CLI account    claude-cli: signed in · max\n"));
         assert!(
-            english.contains("  → not usable: no account of codecli's own is signed in: /login")
+            english.contains("  → not usable: no account of termorcli's own is signed in: /login")
         );
         assert!(english.contains("  models         error: clé d’API absente\n"));
         assert!(!english.contains("compte") && !english.contains("inutilisable"));

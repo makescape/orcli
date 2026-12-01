@@ -11,7 +11,7 @@
 //! - [`paste`]: a paste told apart from typing, its images and file references
 //! - [`code`]: code blocks of answers on a neutral panel, highlighted; inline code
 //! - [`history`]: the messages sent, kept across sessions for the arrows
-//! - [`sessions`]: past sessions read from the journal, for `codecli resume`
+//! - [`sessions`]: past sessions read from the journal, for `termorcli resume`
 //! - [`icon`]: the bot of the opening screen, drawn from `assets/bot-pixel.svg`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 pub(crate) mod activity;
@@ -60,8 +60,8 @@ const TICK: Duration = Duration::from_millis(250);
 pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
-            "codecli opens in an interactive terminal; for a script, see `codecli help`",
-            "codecli s’ouvre dans un terminal interactif ; pour un script, vois `codecli help`"
+            "termorcli opens in an interactive terminal; for a script, see `termorcli help`",
+            "termorcli s’ouvre dans un terminal interactif ; pour un script, vois `termorcli help`"
         )
         .to_owned());
     }
@@ -100,13 +100,13 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         }
     });
 
-    // `init` also restores the terminal if codecli panics.
+    // `init` also restores the terminal if termorcli panics.
     let mut terminal = ratatui::init();
     // A steady bar: a blinking cursor restarts its blink at each frame and flickers.
     let _ = execute!(
         std::io::stdout(),
         EnableBracketedPaste,
-        // The clicks and the wheel come to codecli; the terminal still selects text with
+        // The clicks and the wheel come to termorcli; the terminal still selects text with
         // shift held, as in Codex and OpenCode.
         EnableMouseCapture,
         SetCursorStyle::SteadyBar
@@ -322,7 +322,7 @@ mod tests {
             "{report:#?}"
         );
         assert!(
-            has(&report, "→ inutilisable : aucun compte propre à codecli"),
+            has(&report, "→ inutilisable : aucun compte propre à termorcli"),
             "{report:#?}"
         );
         assert!(has(&report, "↑↓ défiler · esc fermer"), "{report:#?}");
@@ -381,7 +381,7 @@ mod tests {
         let mut app = App::new(None, tx, settings());
         app.update(engines());
         let screen = screen(&mut app, 100, 30);
-        assert!(has(&screen, "▌codecli"), "{screen:#?}");
+        assert!(has(&screen, "▌termorcli"), "{screen:#?}");
         assert!(has(&screen, "Demande quelque chose…"));
         assert!(has(&screen, "Codex ▾  modèle par défaut ▾  mode ask"));
         assert!(has(&screen, "⏎ envoyer · ⇧⇥ mode"));
@@ -660,7 +660,7 @@ mod tests {
         assert!(has(&screen_here, "il y a 14 min") && has(&screen_here, "Recenser les features"));
         assert!(has(&screen_here, "1 / 1"));
         // Nothing of the opening screen behind it.
-        assert!(!has(&screen_here, "Demande quelque chose") && !has(&screen_here, "codecli"));
+        assert!(!has(&screen_here, "Demande quelque chose") && !has(&screen_here, "termorcli"));
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::Tab,
             KeyModifiers::NONE,
@@ -1380,13 +1380,15 @@ mod tests {
     }
 
     /// A real turn through the real daemon, on the screen of a test: run by hand with
-    /// `CODECLI_HARNESS=<codeharnessd> CODECLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
+    /// `TERMORCLI_HARNESS=<termorcharnessd> TERMORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
     /// It spends one small turn of the default engine's account.
     #[test]
     #[ignore]
     fn a_real_turn_reaches_the_screen() {
-        let program = PathBuf::from(std::env::var_os("CODECLI_HARNESS").expect("CODECLI_HARNESS"));
-        let data = PathBuf::from(std::env::var_os("CODECLI_E2E_DATA").expect("CODECLI_E2E_DATA"));
+        let program =
+            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let data =
+            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
@@ -1463,8 +1465,10 @@ mod tests {
             64, 32, 16, 8, 4, 130, 47, 193, 2, 50, 195, 252, 46, 112, 253, 35, 61, 0, 0, 0, 0, 73,
             69, 78, 68, 174, 66, 96, 130,
         ];
-        let program = PathBuf::from(std::env::var_os("CODECLI_HARNESS").expect("CODECLI_HARNESS"));
-        let data = PathBuf::from(std::env::var_os("CODECLI_E2E_DATA").expect("CODECLI_E2E_DATA"));
+        let program =
+            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let data =
+            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let pictures = tempfile::tempdir().unwrap();
         let image = pictures.path().join("carré rouge.png");
@@ -1518,14 +1522,16 @@ mod tests {
         assert!(answer.contains("rouge"), "{answer}");
     }
 
-    /// A session closed, then resumed by `codecli resume <id>`: its conversation is back on
+    /// A session closed, then resumed by `termorcli resume <id>`: its conversation is back on
     /// screen and its engine remembers it. Run by hand as [`a_real_turn_reaches_the_screen`];
     /// it spends two small turns.
     #[test]
     #[ignore]
     fn a_closed_session_is_resumed_with_its_memory() {
-        let program = PathBuf::from(std::env::var_os("CODECLI_HARNESS").expect("CODECLI_HARNESS"));
-        let data = PathBuf::from(std::env::var_os("CODECLI_E2E_DATA").expect("CODECLI_E2E_DATA"));
+        let program =
+            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let data =
+            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
@@ -1559,7 +1565,7 @@ mod tests {
         press(&mut first, KeyCode::Enter);
         wait(&mut first, &|app| !app.busy);
         let task = first.task.clone().expect("a task");
-        // `/nouveau` closes the task, as leaving codecli does; resumed once it is closed.
+        // `/nouveau` closes the task, as leaving termorcli does; resumed once it is closed.
         type_text(&mut first, "/nouveau");
         press(&mut first, KeyCode::Enter);
         drop(first);

@@ -1,5 +1,5 @@
-//! `codeharnessd --stdio` started by codecli: one daemon per command for now, on codecli's
-//! own data folder, ended when codecli closes its stdin.
+//! `termorcharnessd --stdio` started by termorcli: one daemon per command for now, on termorcli's
+//! own data folder, ended when termorcli closes its stdin.
 use crate::client::{Client, CALL_LIMIT};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Starts `program` on `data`; its log (stderr) goes to `codeharnessd.log` there.
+    /// Starts `program` on `data`; its log (stderr) goes to `termorcharnessd.log` there.
     pub fn start(
         program: &Path,
         data: &Path,
@@ -35,7 +35,7 @@ impl Daemon {
             trf!("{path}: {e}", "{path} : {e}")
         };
         std::fs::create_dir_all(data).map_err(|e| failed(data, e))?;
-        let log = data.join("codeharnessd.log");
+        let log = data.join("termorcharnessd.log");
         let stderr = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -78,7 +78,7 @@ impl Daemon {
 
 /// The last lines of the daemon's log in `data`: where it says why it stopped.
 pub fn log_tail(data: &Path, lines: usize) -> Vec<String> {
-    let text = std::fs::read(data.join("codeharnessd.log")).unwrap_or_default();
+    let text = std::fs::read(data.join("termorcharnessd.log")).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
     let kept: Vec<&str> = text
         .lines()

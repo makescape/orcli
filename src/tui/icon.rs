@@ -1,4 +1,4 @@
-//! codecli's bot, drawn in the terminal from `assets/bot-pixel.svg`: a 16 × 16 pixel grid
+//! termorcli's bot, drawn in the terminal from `assets/bot-pixel.svg`: a 16 × 16 pixel grid
 //! of `<rect>`s, two pixels a cell with `▀` (its top in the foreground, its bottom in the
 //! background). The SVG is the one source: change the drawing there.
 use ratatui::style::{Color, Style};

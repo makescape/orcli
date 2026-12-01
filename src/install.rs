@@ -1,4 +1,4 @@
-//! Where codecli lives on the machine and which `codeharnessd` it starts: a program given
+//! Where termorcli lives on the machine and which `termorcharnessd` it starts: a program given
 //! on the command line, or the active package of `<home>/harness`.
 //!
 //! A package is checked against its manifest when it is installed (not written yet); here
@@ -26,10 +26,10 @@ struct Launch {
     program: String,
 }
 
-/// codecli's own folder: `CODECLI_HOME`, else the user's application data.
+/// termorcli's own folder: `TERMORCLI_HOME`, else the user's application data.
 pub fn home() -> Result<PathBuf, String> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    if let Some(home) = var("CODECLI_HOME") {
+    if let Some(home) = var("TERMORCLI_HOME") {
         return Ok(home.into());
     }
     let base = if cfg!(windows) {
@@ -41,10 +41,10 @@ pub fn home() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     };
-    base.map(|base| base.join("codecli")).ok_or_else(|| {
+    base.map(|base| base.join("termorcli")).ok_or_else(|| {
         tr!(
-            "codecli folder not found: set CODECLI_HOME",
-            "dossier de codecli introuvable : définis CODECLI_HOME"
+            "termorcli folder not found: set TERMORCLI_HOME",
+            "dossier de termorcli introuvable : définis TERMORCLI_HOME"
         )
         .to_owned()
     })
@@ -64,8 +64,8 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
     let current = std::fs::read_to_string(root.join("current")).map_err(|_| {
         let root = root.display();
         trf!(
-            "no harness installed in {root}: give --harness <codeharnessd>",
-            "aucun harness installé dans {root} : donne --harness <codeharnessd>"
+            "no harness installed in {root}: give --harness <termorcharnessd>",
+            "aucun harness installé dans {root} : donne --harness <termorcharnessd>"
         )
     })?;
     let name = Path::new(current.trim());
@@ -86,11 +86,11 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
         rpc_protocol,
         launch,
     } = serde_json::from_slice(&text).map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
-    let ours = codeharness_rpc::PROTOCOL_VERSION;
+    let ours = termorcharness_rpc::PROTOCOL_VERSION;
     if rpc_protocol != ours {
         return Err(trf!(
-            "harness {version} speaks protocol {rpc_protocol}, codecli {ours}: update one of them",
-            "le harness {version} parle le protocole {rpc_protocol}, codecli le {ours} : mets l’un des deux à jour"
+            "harness {version} speaks protocol {rpc_protocol}, termorcli {ours}: update one of them",
+            "le harness {version} parle le protocole {rpc_protocol}, termorcli le {ours} : mets l’un des deux à jour"
         ));
     }
     let program = Path::new(&launch.program);
@@ -128,8 +128,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            codeharness_rpc::PROTOCOL_VERSION,
-            "bin/codeharnessd",
+            termorcharness_rpc::PROTOCOL_VERSION,
+            "bin/termorcharnessd",
         );
         assert_eq!(
             installed(home.path()),
@@ -137,7 +137,7 @@ mod tests {
                 program: home
                     .path()
                     .join("harness/0.2.3+abc1234-test")
-                    .join("bin/codeharnessd"),
+                    .join("bin/termorcharnessd"),
                 version: Some("0.2.3+abc1234".into()),
             })
         );
@@ -148,8 +148,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            codeharness_rpc::PROTOCOL_VERSION + 1,
-            "bin/codeharnessd",
+            termorcharness_rpc::PROTOCOL_VERSION + 1,
+            "bin/termorcharnessd",
         );
         assert!(installed(home.path()).unwrap_err().contains("protocole"));
     }
@@ -159,7 +159,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            codeharness_rpc::PROTOCOL_VERSION,
+            termorcharness_rpc::PROTOCOL_VERSION,
             "../../elsewhere",
         );
         assert!(installed(home.path())
@@ -172,8 +172,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            codeharness_rpc::PROTOCOL_VERSION,
-            "bin/codeharnessd",
+            termorcharness_rpc::PROTOCOL_VERSION,
+            "bin/termorcharnessd",
         );
         std::fs::write(home.path().join("harness/current"), "../data").unwrap();
         assert!(installed(home.path()).unwrap_err().contains("invalide"));

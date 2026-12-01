@@ -32,11 +32,11 @@ pub struct Settings {
     /// `worktree` or `folder`. `None` until the harness says what the folder gets, unless
     /// the user chose.
     pub placement: Option<String>,
-    /// A past session to open instead of a new one (`codecli resume`).
+    /// A past session to open instead of a new one (`termorcli resume`).
     pub resume: Option<Resume>,
     /// Where the messages sent are kept across sessions; `None`: this session only.
     pub history: Option<PathBuf>,
-    /// Where the engine last used is kept: the next codecli opens on it, and prepares its
+    /// Where the engine last used is kept: the next termorcli opens on it, and prepares its
     /// session at once. `None`: every session opens on the first engine announced.
     pub last: Option<PathBuf>,
 }
@@ -614,8 +614,8 @@ impl App {
                 None => self.flash(match self.sessions_all {
                     true => tr!("no session to resume", "aucune session à reprendre"),
                     false => tr!(
-                        "no session to resume in this folder (codecli resume --all for every folder)",
-                        "aucune session à reprendre dans ce dossier (codecli resume --all pour toutes)"
+                        "no session to resume in this folder (termorcli resume --all for every folder)",
+                        "aucune session à reprendre dans ce dossier (termorcli resume --all pour toutes)"
                     ),
                 }),
             };
@@ -842,7 +842,7 @@ impl App {
         self.call(Call::Instances, "harness_provider_instances", Value::Null);
     }
 
-    /// Opens the diagnosis and asks the session's own daemon for it: another codecli
+    /// Opens the diagnosis and asks the session's own daemon for it: another termorcli
     /// could not, one harness holding the data folder.
     fn open_doctor(&mut self) {
         self.dialog = Some(Dialog::Report(Report::default()));
@@ -950,8 +950,8 @@ impl App {
             ));
         } else {
             self.flash(trf!(
-                "{name} does not sign in from codecli",
-                "{name} ne se connecte pas depuis codecli"
+                "{name} does not sign in from termorcli",
+                "{name} ne se connecte pas depuis termorcli"
             ));
         }
     }
@@ -1260,8 +1260,8 @@ impl App {
                 }
                 self.transcript.push(Item::Error(
                     tr!(
-                        "the codeharnessd daemon stopped; restart codecli",
-                        "le daemon codeharnessd s’est arrêté ; relance codecli"
+                        "the termorcharnessd daemon stopped; restart termorcli",
+                        "le daemon termorcharnessd s’est arrêté ; relance termorcli"
                     )
                     .to_owned(),
                 ));
@@ -1464,14 +1464,14 @@ impl App {
         });
     }
 
-    /// The engine the last session ran on or chose, if codecli kept it.
+    /// The engine the last session ran on or chose, if termorcli kept it.
     fn last_engine(&self) -> Option<String> {
         let text = std::fs::read_to_string(self.settings.last.as_ref()?).ok()?;
         let kept: Value = serde_json::from_str(&text).ok()?;
         kept["engine"].as_str().map(str::to_owned)
     }
 
-    /// Keeps `engine` as the one the next codecli opens on. A file that cannot be
+    /// Keeps `engine` as the one the next termorcli opens on. A file that cannot be
     /// written only costs that: the next session opens on the first engine announced.
     fn remember_engine(&self, engine: &str) {
         if let Some(path) = &self.settings.last {
@@ -1479,7 +1479,7 @@ impl App {
         }
     }
 
-    /// codecli leaves: the task prepared and never used is removed before the daemon
+    /// termorcli leaves: the task prepared and never used is removed before the daemon
     /// goes, rather than at the next harness that opens the data folder.
     pub fn leave(&mut self) {
         if let (Some(prepared), Some(daemon)) = (self.prepared.take(), &self.daemon) {
@@ -2196,7 +2196,7 @@ impl App {
 
     /// Ctrl-C: stops the turn, else clears what is typed, else leaves.
     fn interrupt_or_quit(&mut self) {
-        // The session screen is a screen of its own: leaving it leaves codecli.
+        // The session screen is a screen of its own: leaving it leaves termorcli.
         if let Some(Dialog::Picker(picker)) = &self.dialog {
             if picker.kind == PickerKind::Session && self.task.is_none() {
                 self.quit = true;
@@ -2337,8 +2337,8 @@ impl App {
         }
         if self.lost {
             return self.flash(tr!(
-                "the daemon stopped: restart codecli",
-                "le daemon s’est arrêté : relance codecli"
+                "the daemon stopped: restart termorcli",
+                "le daemon s’est arrêté : relance termorcli"
             ));
         }
         // It waits in line, its images keeping their numbers until it goes.
@@ -3469,7 +3469,7 @@ mod tests {
         assert!(app.dialog.is_some());
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none() && app.task.is_none() && !app.quit);
-        // Ctrl+C on the screen leaves codecli.
+        // Ctrl+C on the screen leaves termorcli.
         let mut app = resumed(Resume::Pick { all: false });
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.quit);

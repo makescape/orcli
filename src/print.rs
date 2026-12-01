@@ -1,4 +1,4 @@
-//! `codecli -p`: one turn without the interface, as `claude -p` does. The answer is
+//! `termorcli -p`: one turn without the interface, as `claude -p` does. The answer is
 //! written to standard output as the engine writes it; what the turn spent goes to
 //! standard error, so a pipe receives the answer alone. With `--json`, one JSON object
 //! on standard output instead.
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-/// The longest a turn may run before codecli stops it.
+/// The longest a turn may run before termorcli stops it.
 const TURN_LIMIT: Duration = Duration::from_secs(3600);
 
 pub struct Request {
@@ -95,8 +95,8 @@ pub fn run(
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 outcome.error = Some(
                     tr!(
-                        "the codeharnessd daemon stopped",
-                        "le daemon codeharnessd s’est arrêté"
+                        "the termorcharnessd daemon stopped",
+                        "le daemon termorcharnessd s’est arrêté"
                     )
                     .to_owned(),
                 );

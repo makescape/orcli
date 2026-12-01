@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 /// Events read from the journal for each list (the harness caps one read at 500).
 pub const JOURNAL_LIMIT: u32 = 500;
 
-/// Which past session `codecli resume` opens.
+/// Which past session `termorcli resume` opens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resume {
     /// A list to pick from: this folder's sessions, or all of them.

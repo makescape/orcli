@@ -163,28 +163,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
-name = "codecli"
-version = "0.1.0"
-dependencies = [
- "codeharness-rpc",
- "ratatui",
- "serde",
- "serde_json",
- "syntect",
- "tempfile",
- "unicode-width",
-]
-
-[[package]]
-name = "codeharness-rpc"
-version = "0.2.4"
-source = "git+https://github.com/makescape/codeharness.git?rev=55d95d70c46f6e456e68789bcfe2b8b9e64cd9c5#55d95d70c46f6e456e68789bcfe2b8b9e64cd9c5"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "compact_str"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1527,6 +1505,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "411c5bf740737c7918b8b1fe232dca4dc9f8e754b8ad5e20966814001ed0ac6b"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "termorcharness-rpc"
+version = "0.2.4"
+source = "git+https://github.com/makescape/termorcharness.git?rev=1c6bc479de5f5e969618061661ffeee1dda2f4b7#1c6bc479de5f5e969618061661ffeee1dda2f4b7"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "termorcli"
+version = "0.1.0"
+dependencies = [
+ "ratatui",
+ "serde",
+ "serde_json",
+ "syntect",
+ "tempfile",
+ "termorcharness-rpc",
+ "unicode-width",
 ]
 
 [[package]]
