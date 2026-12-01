@@ -327,13 +327,7 @@ pub fn modes() -> Vec<(&'static str, &'static str)> {
                 "Lit et planifie, ne modifie rien"
             ),
         ),
-        (
-            "full",
-            tr!(
-                "No card, kernel unsandboxed",
-                "Sans carte, noyau hors sandbox"
-            ),
-        ),
+        ("full", tr!("Kernel out of sandbox", "Noyau hors sandbox")),
     ]
 }
 
