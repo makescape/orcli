@@ -63,7 +63,8 @@ starts with the first message as before.
 
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
 `--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: no
-permission card and no sandbox, with the user's own rights, said in red in the composer;
+permission card and no sandbox for the kernel (the code the model runs), with the user's own rights,
+said in red in the composer; Codex and Claude Code keep their engine sandbox;
 `--harness <path>` (or `TERMORCLI_HARNESS`) runs a given `termorcharnessd` instead of the installed
 package; `--data <dir>` uses another data folder.
 

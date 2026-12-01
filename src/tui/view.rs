@@ -798,7 +798,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled(pad("Mode", 9), theme::fg(MUTED)),
                 Span::styled(
                     truncate(
-                        tr!("bypass (no sandbox)", "bypass (sans sandbox)"),
+                        tr!("bypass (kernel unsandboxed)", "bypass (noyau hors sandbox)"),
                         room.saturating_sub(9),
                     ),
                     theme::bold(RED),

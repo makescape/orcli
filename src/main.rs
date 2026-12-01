@@ -67,7 +67,7 @@ Session
   --model <id>           Modèle (défaut : celui du moteur)
   --effort <niveau>      Effort de raisonnement : low, medium, high, xhigh, max (défaut : celui du modèle)
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
-  --yolo                 Ni carte ni sandbox (mode full), avec tes droits : à tes risques
+  --yolo                 Ni carte ni sandbox du noyau (mode full), avec tes droits : à tes risques
   --last                 resume : la plus récente, sans liste
   --all                  resume : les sessions de tous les dossiers
   --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)

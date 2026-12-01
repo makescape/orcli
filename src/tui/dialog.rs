@@ -330,8 +330,8 @@ pub fn modes() -> Vec<(&'static str, &'static str)> {
         (
             "full",
             tr!(
-                "No card and no sandbox, with your rights (--yolo)",
-                "Sans carte ni sandbox, avec tes droits (--yolo)"
+                "No card, kernel outside the sandbox, with your rights (--yolo)",
+                "Sans carte, noyau hors sandbox, avec tes droits (--yolo)"
             ),
         ),
     ]
