@@ -58,7 +58,7 @@ on the engine last used (`last.json`; `--engine` wins), so that this starts with
 the engine is picked again: an engine's own start takes seconds (about seven for Claude Code under
 the sandbox on Windows), and a message sent before it is over waits for the rest. Another engine
 prepares another task; one never used is removed (on `/new`, on leaving, or by the harness itself
-after 15 minutes). A harness without `harness_prepare`, or an engine it does not prepare (OpenCode),
+after 15 minutes). A harness without `harness_prepare`, or an engine it does not prepare,
 starts with the first message as before.
 
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
