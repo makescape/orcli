@@ -937,7 +937,11 @@ impl App {
                 "harness_login",
                 json!({ "provider": provider }),
             );
-        } else if engine["native"] == true && engine["enabled"] != false {
+        } else if (engine["native"] == true || engine["terminalLogin"] == true)
+            && engine["enabled"] != false
+        {
+            // A native agent, or an agent whose providers the harness signs in from its own
+            // terminal (OpenCode): the harness opens that terminal.
             self.call(
                 Call::LoginTerminal,
                 "harness_engine_login_terminal",
@@ -3212,6 +3216,24 @@ mod tests {
             Choice::new("openrouter", "OpenRouter", ""),
         );
         assert_eq!(app.instance().as_deref(), Some("openrouter-perso"));
+    }
+
+    /// OpenCode, a kernel engine the harness signs in from its own terminal
+    /// (`terminalLogin`), goes to that terminal, as a native agent does; never to the
+    /// browser sign-in of an account, nor refused.
+    #[test]
+    fn an_engine_that_signs_in_from_its_terminal_goes_there() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(json!([
+                { "id": "codex", "name": "Codex", "providerName": "ChatGPT" },
+                { "id": "opencode", "name": "OpenCode", "terminalLogin": true },
+            ])),
+        ));
+        app.pick(PickerKind::Login, Choice::new("opencode", "OpenCode", ""));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.flash_text(), None);
     }
 
     #[test]
