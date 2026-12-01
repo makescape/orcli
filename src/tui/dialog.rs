@@ -11,7 +11,7 @@ pub enum PickerKind {
     /// The reasoning effort of the model, after it or with `/effort`.
     Effort,
     Mode,
-    /// A past session to resume (`codecli resume`).
+    /// A past session to resume (`termorcli resume`).
     Session,
     /// The language of the interface.
     Lang,

@@ -1,7 +1,7 @@
-//! codecli: a terminal client of the codeharness daemon.
+//! termorcli: a terminal client of the termorcharness daemon.
 //!
-//! - [`install`]: codecli's folder and the harness package it starts
-//! - [`daemon`]: `codeharnessd --stdio` as a child, its life and its log
+//! - [`install`]: termorcli's folder and the harness package it starts
+//! - [`daemon`]: `termorcharnessd --stdio` as a child, its life and its log
 //! - [`client`]: the JSON lines of the RPC
 //! - [`tui`]: the interactive session, full screen in the terminal
 //! - [`print`]: one turn without the interface (`-p`)
@@ -23,10 +23,10 @@ use std::process::ExitCode;
 fn usage() -> &'static str {
     tr!(
         "\
-codecli [options]            Open an interactive session in the current folder
-codecli resume [id]          Resume a past session: this folder's list, or this one
-codecli -p <prompt>          One turn without the interface, its answer on standard output
-codecli <command> [options]
+termorcli [options]            Open an interactive session in the current folder
+termorcli resume [id]          Resume a past session: this folder's list, or this one
+termorcli -p <prompt>          One turn without the interface, its answer on standard output
+termorcli <command> [options]
 
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
@@ -44,18 +44,18 @@ Session
   --placement <place>    worktree or folder (default: what the harness says of the folder)
 
 Options
-  --harness <path>       codeharnessd to run instead of the installed package (also CODECLI_HARNESS)
-  --data <folder>        Data folder (default: <codecli folder>/data)
-  --lang <en|fr>         Language of the interface (default: en; also CODECLI_LANG)
+  --harness <path>       termorcharnessd to run instead of the installed package (also TERMORCLI_HARNESS)
+  --data <folder>        Data folder (default: <termorcli folder>/data)
+  --lang <en|fr>         Language of the interface (default: en; also TERMORCLI_LANG)
   -p, --print            One turn, no interface; the prompt as argument or on stdin
   --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
-  --debug                Keep every RPC line in <codecli folder>/debug.log (also CODECLI_DEBUG=1)
-  --version              Version of codecli",
+  --debug                Keep every RPC line in <termorcli folder>/debug.log (also TERMORCLI_DEBUG=1)
+  --version              Version of termorcli",
         "\
-codecli [options]            Ouvre une session interactive dans le dossier courant
-codecli resume [id]          Reprend une session passée : la liste de ce dossier, ou celle-ci
-codecli -p <consigne>        Un tour sans l’interface, sa réponse sur la sortie standard
-codecli <commande> [options]
+termorcli [options]            Ouvre une session interactive dans le dossier courant
+termorcli resume [id]          Reprend une session passée : la liste de ce dossier, ou celle-ci
+termorcli -p <consigne>        Un tour sans l’interface, sa réponse sur la sortie standard
+termorcli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
@@ -73,13 +73,13 @@ Session
   --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)
 
 Options
-  --harness <chemin>     codeharnessd à lancer au lieu du paquet installé (aussi CODECLI_HARNESS)
-  --data <dossier>       Dossier de données (défaut : <dossier de codecli>/data)
-  --lang <en|fr>         Langue de l’interface (défaut : en ; aussi CODECLI_LANG)
+  --harness <chemin>     termorcharnessd à lancer au lieu du paquet installé (aussi TERMORCLI_HARNESS)
+  --data <dossier>       Dossier de données (défaut : <dossier de termorcli>/data)
+  --lang <en|fr>         Langue de l’interface (défaut : en ; aussi TERMORCLI_LANG)
   -p, --print            Un tour, sans interface ; la consigne en argument ou sur stdin
   --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
-  --debug                Garde chaque ligne RPC dans <dossier de codecli>/debug.log (aussi CODECLI_DEBUG=1)
-  --version              Version de codecli"
+  --debug                Garde chaque ligne RPC dans <dossier de termorcli>/debug.log (aussi TERMORCLI_DEBUG=1)
+  --version              Version de termorcli"
     )
 }
 
@@ -181,10 +181,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
-/// The harness of this command: `--harness`, `CODECLI_HARNESS`, else the installed package.
+/// The harness of this command: `--harness`, `TERMORCLI_HARNESS`, else the installed package.
 fn harness(options: &Options) -> Result<install::Harness, String> {
     let given = options.harness.clone().or_else(|| {
-        std::env::var_os("CODECLI_HARNESS")
+        std::env::var_os("TERMORCLI_HARNESS")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
     });
@@ -222,7 +222,7 @@ fn status(options: &Options) -> Result<(), String> {
     };
     // Each label padded to the same column, in either language.
     let row = |label: &str, value: &dyn std::fmt::Display| println!("{label:<13}{value}");
-    row("codecli", &env!("CARGO_PKG_VERSION"));
+    row("termorcli", &env!("CARGO_PKG_VERSION"));
     row("harness", &text(&version));
     if let Some(announced) = harness
         .version
@@ -240,12 +240,12 @@ fn status(options: &Options) -> Result<(), String> {
     row(tr!("data", "données"), &data.display());
     row("sandbox", &text(&status["sandbox"]));
     let protocol = text(&status["rpcProtocol"]);
-    let ours = codeharness_rpc::PROTOCOL_VERSION;
+    let ours = termorcharness_rpc::PROTOCOL_VERSION;
     row(
         tr!("protocol", "protocole"),
         &trf!(
-            "{protocol} (codecli: {ours})",
-            "{protocol} (codecli : {ours})"
+            "{protocol} (termorcli: {ours})",
+            "{protocol} (termorcli : {ours})"
         ),
     );
     row(
@@ -259,7 +259,7 @@ fn status(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this run keeps a trace: `--debug`, or `CODECLI_DEBUG` set to anything but `0`.
+/// Whether this run keeps a trace: `--debug`, or `TERMORCLI_DEBUG` set to anything but `0`.
 fn debug_asked(options: &Options, env: Option<&str>) -> bool {
     options.debug || env.is_some_and(|value| !value.is_empty() && value != "0")
 }
@@ -273,7 +273,7 @@ fn start_trace(options: &Options) {
         false => options.positional.clone(),
     };
     let header = serde_json::json!({
-        "codecli": env!("CARGO_PKG_VERSION"),
+        "termorcli": env!("CARGO_PKG_VERSION"),
         "command": positional,
         "print": options.print,
         "engine": options.engine,
@@ -287,7 +287,7 @@ fn start_trace(options: &Options) {
     }
 }
 
-/// `codecli doctor`: the diagnosis on a daemon of its own. While a session holds the data
+/// `termorcli doctor`: the diagnosis on a daemon of its own. While a session holds the data
 /// folder that daemon stops at once: its log says why, and `/doctor` there gives the report.
 fn doctor(options: &Options) -> Result<(), String> {
     let harness = harness(options)?;
@@ -301,10 +301,10 @@ fn doctor(options: &Options) -> Result<(), String> {
         let last = daemon::log_tail(&data, 1).pop().unwrap_or_default();
         return Err(trf!(
             "{error}\nthe daemon stopped as it started; its log ends with:\n  {last}\nIf a \
-             codecli session is open on this data folder, type /doctor in it: one harness \
+             termorcli session is open on this data folder, type /doctor in it: one harness \
              per data folder.",
             "{error}\nle daemon s’est arrêté en démarrant ; son journal finit par :\n  {last}\nSi \
-             une session codecli est ouverte sur ce dossier de données, tape /diagnostic \
+             une session termorcli est ouverte sur ce dossier de données, tape /diagnostic \
              dedans : un seul harness par dossier de données."
         ));
     }
@@ -361,7 +361,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
                 false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
             },
             resume,
-            // Kept in codecli's own folder, as Codex keeps `~/.codex/history.jsonl`.
+            // Kept in termorcli's own folder, as Codex keeps `~/.codex/history.jsonl`.
             history: install::home().ok().map(|home| home.join("history.jsonl")),
             last: install::home().ok().map(|home| home.join("last.json")),
         },
@@ -406,8 +406,8 @@ fn print_turn(options: &Options) -> Result<bool, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // The language first: everything codecli says follows it, the usage included.
-    let env = std::env::var("CODECLI_LANG").ok();
+    // The language first: everything termorcli says follows it, the usage included.
+    let env = std::env::var("TERMORCLI_LANG").ok();
     let option = lang_option(&args);
     i18n::set(i18n::chosen(option.clone().ok().flatten(), env.as_deref()));
     if let Err(error) = option {
@@ -419,7 +419,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args == ["--version"] {
-        println!("codecli {}", env!("CARGO_PKG_VERSION"));
+        println!("termorcli {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let options = match parse(args) {
@@ -429,7 +429,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if debug_asked(&options, std::env::var("CODECLI_DEBUG").ok().as_deref()) {
+    if debug_asked(&options, std::env::var("TERMORCLI_DEBUG").ok().as_deref()) {
         start_trace(&options);
     }
     if options.print {
@@ -567,9 +567,9 @@ mod tests {
     #[test]
     fn the_usage_is_whole_in_english_and_documents_the_language() {
         let english = i18n::with(i18n::Lang::En, usage);
-        assert!(english.starts_with("codecli [options]            Open an interactive session"));
+        assert!(english.starts_with("termorcli [options]            Open an interactive session"));
         assert!(english.contains("  --lang <en|fr>         Language of the interface"));
-        assert!(english.contains("CODECLI_LANG"));
+        assert!(english.contains("TERMORCLI_LANG"));
         assert!(!english.contains("Moteur"));
         let french = usage();
         assert!(french.contains("  --lang <en|fr>         Langue de l’interface"));

@@ -1,14 +1,14 @@
 [package]
-name = "codecli"
-description = "Terminal client of the codeharness daemon: installs a harness package, starts it and drives it over its RPC."
+name = "termorcli"
+description = "Terminal client of the termorcharness daemon: installs a harness package, starts it and drives it over its RPC."
 version = "0.1.0"
 edition = "2021"
 publish = false
 
 [dependencies]
 # The wire contract only (serde and serde_json): the harness itself is never linked in, it is
-# the installed package this program starts. Pinned to an immutable revision of codeharness.
-codeharness-rpc = { git = "https://github.com/makescape/codeharness.git", rev = "55d95d70c46f6e456e68789bcfe2b8b9e64cd9c5" }
+# the installed package this program starts. Pinned to an immutable revision of termorcharness.
+termorcharness-rpc = { git = "https://github.com/makescape/termorcharness.git", rev = "1c6bc479de5f5e969618061661ffeee1dda2f4b7" }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

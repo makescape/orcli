@@ -1,6 +1,6 @@
-# codecli design
+# termorcli design
 
-codecli is a full-screen terminal interface (ratatui). It reads like a calm instrument panel: a dark
+termorcli is a full-screen terminal interface (ratatui). It reads like a calm instrument panel: a dark
 terminal, one warm accent, text that says where things stand. This file is the reference for the
 interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 
@@ -50,7 +50,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 ## Layout
 
 - **Opening screen**: one block centred vertically and horizontally: the bot (16 × 8 cells), the name
-  `▌codecli` and its tagline, the input (at most 78 columns), the key hints, then the folder and where
+  `▌termorcli` and its tagline, the input (at most 78 columns), the key hints, then the folder and where
   the task will work. A folder the harness refuses replaces that last line, in red. The bot is left
   out when the terminal is too low for the whole block.
 - **Session**: the conversation on the left, read as a chat, a status line, then the composer or a
@@ -75,7 +75,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
   message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
   at once.
-- **Resume** (`codecli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
+- **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
   when all are shown), a separator, the keys and `n / N`.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
@@ -97,7 +97,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   the footer says where to go.
 - **Diagnosis** (`/doctor`, `/diagnostic`): a box as wide as 100 columns, from a fifth of the way down
   to two rows above the footer at most, titled `Diagnosis`. `asking the harness…` until its answers
-  are in, then the report of `codecli doctor` in `TEXT`: the installation, then one block per engine,
+  are in, then the report of `termorcli doctor` in `TEXT`: the installation, then one block per engine,
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
   usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
   the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
@@ -126,7 +126,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   own program, seconds on a first turn), then `<engine> is waiting for the model`.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
-  running turn adds `· n queued`. On Linux and macOS codecli asks the terminal to report
+  running turn adds `· n queued`. On Linux and macOS termorcli asks the terminal to report
   Ctrl+Enter apart from Enter; a terminal that cannot sends it as Ctrl+J, a new line.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
   The live item keeps all the text received and shows a part that grows each frame (about 60 a second,
@@ -148,7 +148,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts
   the cursor there. No underline and no link: Windows Terminal underlines every OSC 8 link. Thumbnails
   were tried (Kitty, Sixel) and left out: they did not render reliably in Windows Terminal.
-- **Mouse**, as in OpenCode: codecli captures it and selects text itself. A drag highlights text on
+- **Mouse**, as in OpenCode: termorcli captures it and selects text itself. A drag highlights text on
   `SELECTION` (`#3A4A66`), in the input or in the conversation, from the cell pressed to the cell
   released, and the release copies it to the clipboard (OSC 52), with `copied` in the footer. In the
   input, the selection then goes with Backspace or Delete, or is replaced by typed text; a placeholder
@@ -176,7 +176,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   on the client's clock). Two steps in a row are joined by a `│` row in `FAINT`. A failed step says
   why on a `╰` row in `RED`. A click on a step, or `ctrl+o` for all, opens it: its input on a code
   panel (Python for `run_code`, highlighted), its output, its error in `RED`. A Grok web step is
-  `BLUE`. Code that searches the web or fetches pages (`codeharness.web_search("…")`, `.fetch(…)`)
+  `BLUE`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
   is a web step, named `web_search` with what it looks for or `fetch` with the hosts of its pages,
   and says what it brought back before its duration: `6 results · 20s`, `2 pages · 2.8s`. Opened, a
   search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`), at most 12; a
@@ -203,7 +203,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide
   enough (the terminal then opens it on its own click), cut with `…` otherwise. The same address has
   one number; an address that is its own label is just `BLUE`.
-- **Opening a link**: codecli captures the mouse, so it does what the terminal would. The mouse over
+- **Opening a link**: termorcli captures the mouse, so it does what the terminal would. The mouse over
   a link (a label and its number, an address under the answer, a result of an opened web search from
   its title to its host) underlines it and the footer says `ctrl+click opens <address>` in `BLUE`;
   a click with ctrl held opens the page in the system's browser and the footer says `opened
@@ -229,7 +229,7 @@ The bot was designed with Codex's image generation (a friendly robot head: round
 an antenna with a dot, the terminal prompt `>_` as its mouth), then drawn as vectors:
 
 - `assets/bot.svg`: the icon, 64 × 64, flat shapes in the palette above, transparent background.
-- `assets/bot-pixel.svg`: the same bot on a 16 × 16 grid of 1 × 1 `<rect>`s. codecli embeds this file
+- `assets/bot-pixel.svg`: the same bot on a 16 × 16 grid of 1 × 1 `<rect>`s. termorcli embeds this file
   and draws it on the opening screen with `▀`/`▄`, two pixels a cell (`src/tui/icon.rs`). It is the one
   source of that drawing: change the SVG, not the code. Keep it to the palette, integer coordinates and
   no background rects.

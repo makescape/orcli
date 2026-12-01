@@ -92,8 +92,8 @@ impl Client {
         lock(&self.pending).remove(&id);
         result.map_err(|_| {
             tr!(
-                "the codeharnessd daemon did not answer",
-                "le daemon codeharnessd n’a pas répondu"
+                "the termorcharnessd daemon did not answer",
+                "le daemon termorcharnessd n’a pas répondu"
             )
             .to_owned()
         })?

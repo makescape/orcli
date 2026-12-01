@@ -621,7 +621,7 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(vec![
             centered(Line::from(vec![
                 Span::styled("▌", theme::fg(ACCENT)),
-                Span::styled("codecli", theme::bold(TEXT)),
+                Span::styled("termorcli", theme::bold(TEXT)),
             ])),
             centered(Line::styled(
                 tr!(
@@ -1022,7 +1022,7 @@ fn options(label: &str, choices: &[&str], chosen: usize) -> Vec<Span<'static>> {
     spans
 }
 
-/// The whole terminal for `codecli resume`: the filters, what is typed, the sessions with
+/// The whole terminal for `termorcli resume`: the filters, what is typed, the sessions with
 /// how long ago they ran, and the keys.
 fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let [head, list, foot] = Layout::vertical([

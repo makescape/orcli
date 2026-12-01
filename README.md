@@ -1,7 +1,7 @@
-# codecli
+# termorcli
 
-Terminal client of the codeharness daemon. codecli is a product of its own: it installs a codeharness
-package, starts its `codeharnessd` and drives it over the JSON-lines RPC. The CLI and the harness are
+Terminal client of the termorcharness daemon. termorcli is a product of its own: it installs a termorcharness
+package, starts its `termorcharnessd` and drives it over the JSON-lines RPC. The CLI and the harness are
 updated separately.
 
 ## Layout on a machine
@@ -10,26 +10,26 @@ updated separately.
 <home>/
   harness/
     current                  text file: the name of the active package folder
-    <build id>-<target>/     a codeharness package as published
+    <build id>-<target>/     a termorcharness package as published
       harness.json           version, rpcProtocol, launch program, SHA-256 of each file
-      bin/codeharnessd
-  data/                      journal, tasks, accounts: codecli's own, never shared
+      bin/termorcharnessd
+  data/                      journal, tasks, accounts: termorcli's own, never shared
   history.jsonl              the messages sent, for the arrows of the composer
   last.json                  the engine last used: the next session opens on it
 ```
 
-`<home>` is `%LOCALAPPDATA%\codecli` on Windows, `~/Library/Application Support/codecli` on macOS,
-`$XDG_DATA_HOME/codecli` or `~/.local/share/codecli` on Linux; `CODECLI_HOME` replaces it.
+`<home>` is `%LOCALAPPDATA%\termorcli` on Windows, `~/Library/Application Support/termorcli` on macOS,
+`$XDG_DATA_HOME/termorcli` or `~/.local/share/termorcli` on Linux; `TERMORCLI_HOME` replaces it.
 
 ## Commands
 
 ```
-codecli                      Opens an interactive session in the current folder
-codecli resume [id]          Resumes a past session: a list of this folder's, the last one
-                             (--last), all folders' (--all), or the one of this id
-codecli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
-codecli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
-codecli call <method> [JSON] One raw RPC call, its answer on stdout
+termorcli                      Opens an interactive session in the current folder
+termorcli resume [id]          Resumes a past session: a list of this folder's, the last one
+                               (--last), all folders' (--all), or the one of this id
+termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
+termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
+termorcli call <method> [JSON] One raw RPC call, its answer on stdout
 ```
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
@@ -49,12 +49,12 @@ agents, apply changes, language), `esc` stops the running turn.
 `shift+tab` (or `/plan`) switches between plan mode and the mode used before it. `$` at the start of
 a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
 harness) and inserts the one chosen as `$name`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
-back; elsewhere it works in the folder itself. codecli refuses to open outside a terminal.
+back; elsewhere it works in the folder itself. termorcli refuses to open outside a terminal.
 
-As soon as the engine and the folder are known, codecli asks the harness to prepare the session
+As soon as the engine and the folder are known, termorcli asks the harness to prepare the session
 (`harness_prepare`): the task, its worktree, its sandbox and the engine's own program are then ready
 when the first message is sent, as Claude Code's CLI is by the time one has typed. A session opens
-on the engine last used (`last.json`; `--engine` wins), so that this starts with codecli and not when
+on the engine last used (`last.json`; `--engine` wins), so that this starts with termorcli and not when
 the engine is picked again: an engine's own start takes seconds (about seven for Claude Code under
 the sandbox on Windows), and a message sent before it is over waits for the rest. Another engine
 prepares another task; one never used is removed (on `/new`, on leaving, or by the harness itself
@@ -64,24 +64,24 @@ starts with the first message as before.
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
 `--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: no
 permission card and no sandbox, with the user's own rights, said in red in the composer;
-`--harness <path>` (or `CODECLI_HARNESS`) runs a given `codeharnessd` instead of the installed
+`--harness <path>` (or `TERMORCLI_HARNESS`) runs a given `termorcharnessd` instead of the installed
 package; `--data <dir>` uses another data folder.
 
-The interface speaks English by default; `--lang fr` (or `CODECLI_LANG=fr`) switches it to French, and
+The interface speaks English by default; `--lang fr` (or `TERMORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Slash commands answer to their names in both languages (`/new` and
 `/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
 
 ### When an engine cannot be used
 
-`codecli doctor` reads, in one go, the harness (version, sandbox, RPC protocol) and each engine it
+`termorcli doctor` reads, in one go, the harness (version, sandbox, RPC protocol) and each engine it
 announces: whether it is enabled, its account, the sign-in of its own CLI when the harness sees one,
 its program, its provider instances and its models. Each engine ends with a verdict: usable, or the
 first check that fails and what to do. What the harness says is shown as received; `--json` gives
-every raw answer. One harness holds a data folder: while a session is open, `codecli doctor` cannot
+every raw answer. One harness holds a data folder: while a session is open, `termorcli doctor` cannot
 start its own and says so, and `/doctor` (`/diagnostic`) gives the same report from inside the session.
 
-`--debug` (or `CODECLI_DEBUG=1`), on any command, appends every line exchanged with the daemon to
-`<codecli folder>/debug.log`, one JSON object per line: its time (`t`, milliseconds), its direction
+`--debug` (or `TERMORCLI_DEBUG=1`), on any command, appends every line exchanged with the daemon to
+`<termorcli folder>/debug.log`, one JSON object per line: its time (`t`, milliseconds), its direction
 (`dir`: `out` or `in`), the line itself (`line`) and, for an answer, how long its call took (`ms`).
 API keys, sign-in codes and tokens are replaced by `***`; prompts, answers, file contents and account
 emails are not, so read the file before sharing it. Past 5 MB it starts again and the previous one is
@@ -92,11 +92,11 @@ The interface follows [DESIGN.md](DESIGN.md); the bot of the opening screen is `
 ## Not there yet
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
-- Updating codecli itself.
-- Signing in to an engine from codecli, attachments other than pasted images, Markdown beyond
+- Updating termorcli itself.
+- Signing in to an engine from termorcli, attachments other than pasted images, Markdown beyond
   headings and code fences.
 - A data compatibility floor that refuses a harness older than the data.
-- On Windows, a job object that ends the daemon when codecli is killed.
+- On Windows, a job object that ends the daemon when termorcli is killed.
 
 ## Install from local checkouts
 
@@ -106,10 +106,10 @@ Windows:
 .\scripts\install.cmd
 ```
 
-Builds codecli and `codeharnessd` (from `..\codeharness`, or `-Harness <dir>`) in release, installs
-them under `%LOCALAPPDATA%\codecli` as the layout above describes, and adds `bin\` to the user's
-PATH: `codecli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
-only replaces codecli, `-NoPath` leaves PATH alone.
+Builds termorcli and `termorcharnessd` (from `..\termorcharness`, or `-Harness <dir>`) in release, installs
+them under `%LOCALAPPDATA%\termorcli` as the layout above describes, and adds `bin\` to the user's
+PATH: `termorcli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
+only replaces termorcli, `-NoPath` leaves PATH alone.
 
 Linux and macOS:
 
@@ -117,10 +117,10 @@ Linux and macOS:
 scripts/install.sh
 ```
 
-The same, under the `<home>` of the layout above, and `~/.local/bin/codecli` linked to the app (the
+The same, under the `<home>` of the layout above, and `~/.local/bin/termorcli` linked to the app (the
 script says what to add to the shell's profile when that folder is not in PATH). `--harness <dir>`,
 `--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options. The Claude
-engine's bridge (`claude-sdk/dist` of codeharness, built with Bun) is installed when it was built
+engine's bridge (`claude-sdk/dist` of termorcharness, built with Bun) is installed when it was built
 for this system.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
@@ -142,5 +142,5 @@ cargo test
 `editor`, `dialog`. The screen is tested on ratatui's `TestBackend`; one ignored test runs a real turn
 through a real daemon (see its comment in `src/tui/mod.rs`).
 
-The dependency on `codeharness-rpc` is fetched from a private repository with the machine's git
+The dependency on `termorcharness-rpc` is fetched from a private repository with the machine's git
 (`.cargo/config.toml`).

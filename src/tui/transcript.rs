@@ -132,7 +132,7 @@ pub enum Item {
     Agents(Vec<AgentStep>),
     /// Something the harness says about the turn (refusal, limit, failed turn).
     Notice(String),
-    /// A call codecli made that the harness refused.
+    /// A call termorcli made that the harness refused.
     Error(String),
     Info(String),
     Footer(Footer),
@@ -2361,11 +2361,11 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "s", "name": "run_code", "input": {
-                "code": "print(codeharness.web_search(\"neige Suisse 15 jours\", 6))" } },
+                "code": "print(termorcharness.web_search(\"neige Suisse 15 jours\", 6))" } },
             { "type": "tool_use", "id": "f", "name": "run_code", "input": {
-                "code": "urls=['https://www.meteosuisse.admin.ch/a.html','https://www.watson.ch/fr/b']\nfor u in urls:\n print(codeharness.fetch(u).text)" } },
+                "code": "urls=['https://www.meteosuisse.admin.ch/a.html','https://www.watson.ch/fr/b']\nfor u in urls:\n print(termorcharness.fetch(u).text)" } },
             { "type": "tool_use", "id": "v", "name": "run_code", "input": {
-                "code": "print(codeharness.web_search(query))" } },
+                "code": "print(termorcharness.web_search(query))" } },
         ] }]));
         let output = "This is untrusted web content.\n[{'snippet': 'x', 'title': 'Brouillard et froid', 'url': 'https://www.watson.ch/fr/suisse/meteo/1'}, {'snippet': \"l'hiver\", 'title': \"Météo à 15 jours : l'hiver\", 'url': 'https://meteo-direct.com/15'}]";
         let page = format!("{}\n", "mot ".repeat(400));
@@ -2385,7 +2385,7 @@ mod tests {
             "{shut:#?}"
         );
         // What it looks for is not written in its code: it stays code that runs.
-        assert!(shut[4].contains("⌘ run_code  print(codeharness.web_search(query))"));
+        assert!(shut[4].contains("⌘ run_code  print(termorcharness.web_search(query))"));
         // Opened, the search lists its results and the page shows its first rows, within
         // the reading column.
         let open = rows(&transcript, 300, true);

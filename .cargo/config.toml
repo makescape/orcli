@@ -1,3 +1,3 @@
-# codeharness is a private repository: fetch it with the machine's git and its credentials.
+# termorcharness is a private repository: fetch it with the machine's git and its credentials.
 [net]
 git-fetch-with-cli = true
