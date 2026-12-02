@@ -72,6 +72,8 @@ if (-not $TermorcliHome) {
     if ($env:TERMORCLI_HOME) { $TermorcliHome = $env:TERMORCLI_HOME } else { $TermorcliHome = Join-Path $env:LOCALAPPDATA 'termorcli' }
 }
 $binDir = Join-Path $TermorcliHome 'bin'
+# termorcli check-package keeps its folders under this home.
+$env:TERMORCLI_HOME = $TermorcliHome
 $flavor = 'release'
 $buildArgs = @('build', '--locked', '--release')
 if ($DebugBuild) {

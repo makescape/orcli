@@ -88,6 +88,62 @@ pub fn protocol_refused(harness: &str, theirs: Result<u64, String>) -> String {
     }
 }
 
+/// How old a folder of `check-package` must be for a later check to remove it: one an
+/// interrupted check left (a check takes seconds).
+const STALE_CHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A new folder for `check-package` to start a daemon in: `<home>/checks/<pid>-<random>`,
+/// created by this call alone (never an existing one, `0700` on Unix), so that nothing
+/// planted there (a link to real data) is used. `<home>/checks` itself must be a folder,
+/// not a link; folders older than [`STALE_CHECK`] in it are removed first.
+pub fn check_folder(home: &Path) -> Result<PathBuf, String> {
+    use std::hash::{BuildHasher, Hasher};
+    let failed = |path: &Path, e: std::io::Error| {
+        let path = path.display();
+        trf!("{path}: {e}", "{path} : {e}")
+    };
+    let checks = home.join("checks");
+    std::fs::create_dir_all(&checks).map_err(|e| failed(&checks, e))?;
+    let kind = std::fs::symlink_metadata(&checks).map_err(|e| failed(&checks, e))?;
+    if !kind.is_dir() {
+        let checks = checks.display();
+        return Err(trf!(
+            "{checks} is not a folder (a link?): remove it",
+            "{checks} n’est pas un dossier (un lien ?) : supprime-le"
+        ));
+    }
+    for entry in std::fs::read_dir(&checks).map_err(|e| failed(&checks, e))? {
+        let Ok(entry) = entry else { continue };
+        let Ok(kind) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let stale = kind
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > STALE_CHECK);
+        if stale {
+            // A link goes as a link: what it points to is never touched.
+            let _ = match kind.is_dir() {
+                true => std::fs::remove_dir_all(entry.path()),
+                false => std::fs::remove_file(entry.path()),
+            };
+        }
+    }
+    let mut random = std::collections::hash_map::RandomState::new().build_hasher();
+    random.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos()),
+    );
+    let folder = checks.join(format!("{}-{:016x}", std::process::id(), random.finish()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&folder).map_err(|e| failed(&folder, e))?;
+    Ok(folder)
+}
+
 /// The RPC protocol `whose` (`harness.json`, `harness_status`) announces in `value`, or
 /// why there is none to compare.
 pub fn announced(value: &serde_json::Value, whose: &str) -> Result<u64, String> {
@@ -221,6 +277,46 @@ mod tests {
                  speaks 2: install a harness package of protocol 2"
             ))
         );
+    }
+
+    #[test]
+    fn a_check_folder_is_new_and_private_and_stale_ones_go() {
+        let home = tempfile::tempdir().unwrap();
+        let first = check_folder(home.path()).unwrap();
+        let second = check_folder(home.path()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(home.path().join("checks").as_path()));
+        assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // One left by an interrupted check, an hour ago: removed by the next one.
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            std::fs::File::open(&first)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            check_folder(home.path()).unwrap();
+            assert!(!first.exists() && second.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checks_link_is_refused_and_what_it_points_to_left_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("journal"), "réel").unwrap();
+        std::os::unix::fs::symlink(&data, home.path().join("checks")).unwrap();
+        let error = check_folder(home.path()).unwrap_err();
+        assert!(
+            error.contains("n’est pas un dossier (un lien ?)"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
     }
 
     #[test]

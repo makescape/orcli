@@ -191,4 +191,11 @@ esac
     let accepted = install(&root, &home, &checkout, &["--skip-harness"]);
     assert!(accepted.status.success(), "{accepted:?}");
     assert_ne!(read(&home.join("bin/termorcli")), "previous termorcli");
+    // Every check ran in a folder of its own under the install's home, and left none.
+    assert_eq!(
+        std::fs::read_dir(home.join("checks")).unwrap().count(),
+        0,
+        "{:?}",
+        entries(&home.join("checks"))
+    );
 }

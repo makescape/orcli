@@ -345,11 +345,22 @@ fn doctor(options: &Options) -> Result<(), String> {
 /// beside a fresh manifest is refused, as one that does not answer.
 fn check_package(folder: &Path) -> Result<(), String> {
     let harness = install::package(folder)?;
-    // In a folder of its own: the daemon also keeps lock files beside its data folder.
-    let folder = std::env::temp_dir().join(format!("termorcli-check-{}", std::process::id()));
+    // A fresh private folder under termorcli's own: the daemon also keeps lock files beside
+    // its data folder. One a Ctrl+C left is removed by a later check.
+    let folder = install::check_folder(&install::home()?)?;
     let started = daemon::Daemon::start(&harness.program, &folder.join("data"), |_| {}).map(drop);
-    let _ = std::fs::remove_dir_all(&folder);
-    started
+    let removed = std::fs::remove_dir_all(&folder).map_err(|e| {
+        let folder = folder.display();
+        trf!(
+            "{folder} could not be removed: {e}",
+            "{folder} n’a pas pu être supprimé : {e}"
+        )
+    });
+    match (started, removed) {
+        (Ok(()), removed) => removed,
+        (Err(refused), Ok(())) => Err(refused),
+        (Err(refused), Err(left)) => Err(format!("{refused}\n{left}")),
+    }
 }
 
 /// One raw call, for a script or to look at what the harness answers.
