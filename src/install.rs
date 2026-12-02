@@ -114,20 +114,32 @@ pub fn check_folder(home: &Path) -> Result<PathBuf, String> {
     }
     for entry in std::fs::read_dir(&checks).map_err(|e| failed(&checks, e))? {
         let Ok(entry) = entry else { continue };
-        let Ok(kind) = std::fs::symlink_metadata(entry.path()) else {
+        let path = entry.path();
+        if !is_check_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        // A folder, not a link, holding the mark this function writes: never anything else.
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|kind| kind.is_dir());
+        let Ok(mark) = std::fs::symlink_metadata(path.join(CHECK_MARK)) else {
             continue;
         };
-        let stale = kind
+        let stale = mark
             .modified()
             .ok()
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age > STALE_CHECK);
-        if stale {
-            // A link goes as a link: what it points to is never touched.
-            let _ = match kind.is_dir() {
-                true => std::fs::remove_dir_all(entry.path()),
-                false => std::fs::remove_file(entry.path()),
-            };
+        if is_dir && mark.is_file() && stale {
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                let path = path.display();
+                eprintln!(
+                    "{}",
+                    trf!(
+                        "warning: {path}, left by an interrupted check, could not be removed: {e}",
+                        "attention : {path}, laissé par un contrôle interrompu, n’a pas pu être \
+                         supprimé : {e}"
+                    )
+                );
+            }
         }
     }
     let mut random = std::collections::hash_map::RandomState::new().build_hasher();
@@ -141,7 +153,29 @@ pub fn check_folder(home: &Path) -> Result<PathBuf, String> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&folder).map_err(|e| failed(&folder, e))?;
+    let mark = folder.join(CHECK_MARK);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&mark)
+        .map_err(|e| failed(&mark, e))?;
     Ok(folder)
+}
+
+/// The file `check_folder` writes in each folder it creates: the sweep removes no folder
+/// without it.
+const CHECK_MARK: &str = ".termorcli-check";
+
+/// `<pid>-<16 hex digits>`, the name `check_folder` gives, and the only one the sweep takes.
+fn is_check_name(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(pid, random)| {
+        !pid.is_empty()
+            && pid.bytes().all(|b| b.is_ascii_digit())
+            && random.len() == 16
+            && random
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// The RPC protocol `whose` (`harness.json`, `harness_status`) announces in `value`, or
@@ -286,20 +320,41 @@ mod tests {
         let second = check_folder(home.path()).unwrap();
         assert_ne!(first, second);
         assert_eq!(first.parent(), Some(home.path().join("checks").as_path()));
-        assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0);
+        let inside: Vec<_> = std::fs::read_dir(&first)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(inside, [CHECK_MARK]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&first).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
-            // One left by an interrupted check, an hour ago: removed by the next one.
+            // One left by an interrupted check, an hour ago: removed by the next one. Beside
+            // it, as old, what check_folder did not make stays: a folder of another name (a
+            // --data put there), one of its name without its mark, a file of its name.
             let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            std::fs::File::open(&first)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
+            let age = |path: &Path| {
+                std::fs::File::open(path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap()
+            };
+            age(&first.join(CHECK_MARK));
+            let checks = home.path().join("checks");
+            let data = checks.join("demo");
+            std::fs::create_dir(&data).unwrap();
+            std::fs::write(data.join(CHECK_MARK), "").unwrap();
+            age(&data.join(CHECK_MARK));
+            let unmarked = checks.join("12-0123456789abcdef");
+            std::fs::create_dir(&unmarked).unwrap();
+            age(&unmarked);
+            let file = checks.join("13-0123456789abcdef");
+            std::fs::write(&file, "").unwrap();
+            age(&file);
             check_folder(home.path()).unwrap();
             assert!(!first.exists() && second.exists());
+            assert!(data.exists() && unmarked.exists() && file.exists());
         }
     }
 
