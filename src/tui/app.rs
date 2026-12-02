@@ -1138,6 +1138,8 @@ impl App {
             return match (&self.engines_error, self.engines_listed, &self.listing) {
                 (Some(error), ..) => Destination::Failed(error.clone()),
                 (None, false, _) | (None, true, None) => Destination::Reading,
+                // A listing asked since a key was saved: the one before no longer counts.
+                _ if self.keys_reading => Destination::Reading,
                 (None, true, Some(Err(error))) => Destination::Failed(error.clone()),
                 (None, true, Some(Ok(()))) => Destination::Failed(trf!(
                     "the harness announces no engine and lists no instance named {engine}",
@@ -1371,6 +1373,8 @@ impl App {
                 return self.destination(engine);
             }
             return match &self.listing {
+                // A listing asked since a key was saved: the one before no longer counts.
+                _ if self.keys_reading => Destination::Reading,
                 None => Destination::Reading,
                 Some(Err(error)) => Destination::Failed(error.clone()),
                 Some(Ok(())) if self.driver_of(instance) == Some(engine) => Destination::Own,
@@ -4372,6 +4376,25 @@ mod tests {
         refused.open_past(cli_past());
         send_text(&mut refused, "suite");
         assert!(refused.flash_text().unwrap().contains("pas de réponse"));
+    }
+
+    #[test]
+    fn a_journal_naming_only_an_instance_waits_for_the_listing_a_key_asked() {
+        let mut app = claude_app();
+        listing(&mut app, Ok(cli_listing()));
+        app.open_past(cli_past());
+        app.update(Msg::Reply(
+            Call::KeyAdd(1),
+            Ok(json!({ "id": "openrouter-1" })),
+        ));
+        send_text(&mut app, "suite");
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        assert_eq!(app.destination("claude-cli"), Destination::Reading);
+        // The new listing no longer has the instance: said, never resumed.
+        listing(&mut app, Ok(json!([])));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        assert!(app.flash_text().unwrap().contains("claude-cli"));
     }
 
     #[test]
