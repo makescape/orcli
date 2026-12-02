@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -97,6 +97,50 @@ pub fn phase_of(events: &Value, since_ms: u64) -> Phase {
     }
 }
 
+/// Where the next first message of an engine goes, derived from the reads of its sign-in
+/// (`App::destination`): resolved only once every read it depends on answered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Destination {
+    /// A read it depends on has not answered: nothing starts, prepares or signs in yet.
+    Reading,
+    /// Its own account, signed in or not (the harness then says why it refuses).
+    Own,
+    /// The instance of its CLI's login (`claude-cli`), its own account being signed out.
+    Cli(String),
+    /// A read it depends on failed, as said.
+    Failed(String),
+}
+
+/// The own account of an engine as one read found it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Own {
+    pub connected: bool,
+    /// It runs on its CLI's login itself (Codex's default account).
+    pub borrowed: bool,
+}
+
+/// The reads of an engine's sign-in for one generation: a refresh (`/login`, a sign-in,
+/// `/new`) starts the next, and an answer to an earlier one is dropped.
+#[derive(Debug, Default, Clone)]
+pub struct Login {
+    pub generation: u32,
+    /// Its own account; `None` while it is read.
+    pub own: Option<Result<Own, String>>,
+    /// Its CLI's accounts asked in this generation and listing, by instance id; `None`
+    /// inside while one is read.
+    pub cli: HashMap<String, Option<Result<bool, String>>>,
+}
+
+/// A message shown as sent that waits for where it goes: a first message for the sign-in
+/// of its engine, a message to a past session for the engine of its instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    /// The engine when it was sent: it starts there whatever is picked since.
+    pub engine: String,
+    pub resume: bool,
+    pub params: Value,
+}
+
 /// A task the harness set up before the first message (`harness_prepare`): its worktree,
 /// its sandbox and its engine's own program are ready when the message comes, as Claude
 /// Code's CLI is by the time one has typed. `harness_start` under the same id uses it.
@@ -125,19 +169,22 @@ pub enum Call {
     Status,
     Folder,
     Engines,
-    /// Whether the account of the engine at this index of `engines` is signed in.
-    Account(usize),
+    /// Whether the account of the engine at this index of `engines` is signed in, for the
+    /// generation of its `Login`.
+    Account(usize, u32),
     /// Whether the account of the instance at this index of `instances`, which borrows
-    /// its CLI's login, is signed in, as the `instances_seen`-th listing numbered it.
-    CliAccount(usize, u32),
+    /// its CLI's login, is signed in: the listing that numbered it, then the generation
+    /// of its engine's `Login`.
+    CliAccount(usize, u32, u32),
     /// A task set up ahead of its first message (`harness_prepare`), or one removed.
     Prepare,
     /// The last events of the task's journal, while a turn has shown nothing yet.
     Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
-    /// The provider instances (`harness_provider_instances`): the API keys kept.
-    Instances,
+    /// The provider instances (`harness_provider_instances`): the API keys kept, the
+    /// CLI logins; the `listing_generation` it was asked as.
+    Instances(u32),
     /// A sign-in in the browser (`harness_login`): answers once it is over.
     Login,
     /// The page of the sign-in in progress, once the harness has it.
@@ -333,26 +380,22 @@ pub struct App {
     pub folder_error: Option<String>,
     /// The engines the harness announced, as it described them.
     pub engines: Vec<Value>,
-    /// Whether each engine with accounts is signed in, by its id, as `harness_account` said.
-    pub signed_in: HashMap<String, bool>,
-    /// The engines whose own account runs on their CLI's login (`borrowed`), by id.
-    pub borrows_cli: HashSet<String>,
-    /// Whether the account of each instance borrowing a CLI's login (`claude-cli`) is
-    /// signed in, by instance id: what a session runs on when its engine's own is not.
-    pub cli_signed_in: HashMap<String, bool>,
-    /// The engines whose own account could not be read, with the error: no CLI's login
-    /// replaces it.
-    unreadable: HashMap<String, String>,
-    /// Why each instance borrowing a CLI's login could not be read, by instance id.
-    cli_unreadable: HashMap<String, String>,
-    /// The parameters of the first message, shown as sent, while the sign-in it will run
-    /// on is read (`login_pending`): it starts once that is known.
-    held: Option<Value>,
-    /// Listings of the instances received so far (`Call::CliAccount`); none yet: zero.
-    pub instances_seen: u32,
-    /// The engine `/login` was asked for while its sign-in was being read: it goes on
-    /// once that is known.
+    /// What each engine that signs in read of its sign-in, by id (`destination`).
+    pub logins: HashMap<String, Login>,
+    /// The instance listing of `listing_generation`: `None` while it is read.
+    listing: Option<Result<(), String>>,
+    /// Listings asked so far: an answer to an older one, and a CLI read it numbered,
+    /// are dropped.
+    pub listing_generation: u32,
+    /// The engine list answered (`harness_engines`), or why it did not.
+    engines_listed: bool,
+    engines_error: Option<String>,
+    /// A message shown as sent that waits for where it goes (`release_held`).
+    pub held: Option<Held>,
+    /// The engine `/login` was asked for: it goes on once its sign-in is read again.
     login_after_check: Option<String>,
+    /// The engine and instance of the model list asked last (`sync_models`).
+    models_key: Option<(String, Option<String>)>,
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
     pub models: Vec<Value>,
@@ -475,6 +518,22 @@ pub struct App {
     dollar_typed: bool,
 }
 
+/// Why the engine cannot change once the session started.
+fn engine_locked() -> &'static str {
+    tr!(
+        "the engine holds for the whole session: /new first",
+        "le moteur vaut pour toute la session : /nouveau d’abord"
+    )
+}
+
+/// Why the engine cannot change while a message waits for where it goes.
+fn engine_held() -> &'static str {
+    tr!(
+        "a message is waiting for its engine's sign-in: esc drops it, then pick the engine",
+        "un message attend la connexion de son moteur : échap l’annule, puis choisis le moteur"
+    )
+}
+
 /// What a command that waits for the turn to end says meanwhile.
 fn busy() -> &'static str {
     tr!(
@@ -546,14 +605,14 @@ impl App {
             folder_error: None,
             settings,
             engines: Vec::new(),
-            signed_in: HashMap::new(),
-            borrows_cli: HashSet::new(),
-            cli_signed_in: HashMap::new(),
-            unreadable: HashMap::new(),
-            cli_unreadable: HashMap::new(),
+            logins: HashMap::new(),
+            listing: None,
+            listing_generation: 0,
+            engines_listed: false,
+            engines_error: None,
             held: None,
-            instances_seen: 0,
             login_after_check: None,
+            models_key: None,
             models_error: None,
             instances: Vec::new(),
             models: Vec::new(),
@@ -774,6 +833,17 @@ impl App {
     /// Continues a past session: its conversation on screen, its folder, its engine; the
     /// next message resumes its task.
     fn open_past(&mut self, past: Past) {
+        // A first message held meanwhile never starts a task beside this one: it goes back
+        // to the input, and Enter sends it to the session opened.
+        if self.held.is_some() {
+            let message = self.in_flight.take();
+            self.stop();
+            self.put_back(message.into_iter().collect());
+            self.flash(tr!(
+                "the waiting message is back in the input: enter sends it to this session",
+                "le message en attente est revenu dans la saisie : entrée l’envoie à cette session"
+            ));
+        }
         if let Some(task) = self.task.take() {
             self.call(Call::Close, "harness_close", json!({ "taskId": task }));
         }
@@ -797,7 +867,7 @@ impl App {
         self.folder_error = None;
         let state = self.states.get(&past.id).map(String::as_str);
         self.closed = !matches!(state, Some("starting" | "running" | "idle"));
-        self.load_models();
+        self.sync_models();
         self.call(
             Call::Transcript,
             "harness_transcript",
@@ -876,7 +946,7 @@ impl App {
     fn engine_hint(&self, engine: &Value) -> String {
         let id = engine["id"].as_str().unwrap_or_default();
         let key = (engine["api"] == true).then(|| self.key_instance(id).is_some());
-        let state = match (engine["enabled"] == false, self.signed_in.get(id)) {
+        let state = match (engine["enabled"] == false, self.signed_in(id)) {
             (true, _) => Some(tr!("off", "désactivé")),
             (false, _) if key == Some(true) => Some(tr!("key saved", "clé enregistrée")),
             (false, _) if key == Some(false) => Some(tr!("no API key", "pas de clé d’API")),
@@ -908,21 +978,26 @@ impl App {
             .and_then(|instance| instance["id"].as_str())
     }
 
-    /// The instance the engine in use runs on: the task's own once there is one, else its
-    /// key when it is billed to the API, its CLI's login when its own account is signed
-    /// out (`cli_login`), else none.
+    /// The instance the engine in use runs on: the task's own once there is one, else
+    /// what `instance_for` says of the engine picked.
     fn instance(&self) -> Option<String> {
-        // A task keeps the instance it started or was journaled on.
         if let (Some(_), Some(fixed)) = (&self.task, &self.task_instance) {
             return fixed.clone();
         }
-        let id = self.settings.engine.as_deref()?;
-        let engine = self.engines.iter().find(|engine| engine["id"] == id)?;
-        match engine["api"] == true {
-            true => self.key_instance(id),
-            false => self.cli_login(id),
+        self.instance_for(self.settings.engine.as_deref()?)
+    }
+
+    /// The instance a new task of `engine` runs on: its key when it is billed to the API,
+    /// its CLI's when its destination is that login, else none.
+    fn instance_for(&self, engine: &str) -> Option<String> {
+        let described = self.engines.iter().find(|one| one["id"] == engine)?;
+        if described["api"] == true {
+            return self.key_instance(engine).map(str::to_owned);
         }
-        .map(str::to_owned)
+        match self.destination(engine) {
+            Destination::Cli(instance) => Some(instance),
+            _ => None,
+        }
     }
 
     /// The engine a past session ran on: the one its journal names, else the driver of its
@@ -959,20 +1034,35 @@ impl App {
         false
     }
 
-    /// The instance of the engine's own CLI its sessions run on, its own account being
-    /// signed out (`doctor::cli_login`): the harness never takes it in place of the
-    /// account termorcli would name, so termorcli names it.
-    fn cli_login(&self, engine: &str) -> Option<&str> {
-        let signed_out = self.signed_in.get(engine) == Some(&false);
-        crate::doctor::cli_login(signed_out, engine, &self.instances, |instance| {
-            self.cli_signed_in.get(instance) == Some(&true)
-        })
+    /// The past session's engine is one the harness announced: until then nothing is
+    /// sent to it, since its journal may name only an instance (`claude-cli`).
+    fn past_engine_known(&self) -> bool {
+        self.settings
+            .engine
+            .as_deref()
+            .is_some_and(|id| self.engines.iter().any(|engine| engine["id"] == id))
     }
 
-    /// The engine's sessions run on its CLI's login: its own account borrows it, or
-    /// termorcli names its CLI's instance.
+    /// Whether the own account of `engine` read signed in, once a read said it.
+    fn signed_in(&self, engine: &str) -> Option<bool> {
+        match self.logins.get(engine)?.own {
+            Some(Ok(own)) => Some(own.connected),
+            _ => None,
+        }
+    }
+
+    /// The engine's sessions run on its CLI's login: its own account borrows it, or its
+    /// destination is its CLI's instance.
     fn via_cli(&self, engine: &str) -> bool {
-        self.borrows_cli.contains(engine) || self.cli_login(engine).is_some()
+        let own = self.logins.get(engine).and_then(|login| login.own.as_ref());
+        let borrowed = matches!(
+            own,
+            Some(Ok(Own {
+                connected: true,
+                borrowed: true
+            }))
+        );
+        borrowed || matches!(self.destination(engine), Destination::Cli(_))
     }
 
     /// The instances borrowing the CLI's login of `engine` that the harness lists ready,
@@ -991,90 +1081,138 @@ impl App {
             .collect()
     }
 
-    /// Whether the account of each ready instance borrowing `engine`'s CLI login is signed
-    /// in: read only once its own account reads signed out, the only case it serves.
+    /// Where a first message of `engine` goes, from the reads of this generation alone:
+    /// the engine list; for an engine that signs in, its own account; signed out, the
+    /// instance listing, then its ready CLI instances in the listing's order. A listing,
+    /// empty or refused, never decides before the own account read.
+    pub fn destination(&self, engine: &str) -> Destination {
+        let Some(described) = self.engines.iter().find(|one| one["id"] == engine) else {
+            return match (&self.engines_error, self.engines_listed) {
+                (Some(error), _) => Destination::Failed(error.clone()),
+                // An engine the harness does not announce: it says why at the start.
+                (None, true) => Destination::Own,
+                (None, false) => Destination::Reading,
+            };
+        };
+        if described["api"] == true || described["accounts"] != true {
+            return Destination::Own;
+        }
+        let Some(login) = self.logins.get(engine) else {
+            return Destination::Reading;
+        };
+        match &login.own {
+            None => return Destination::Reading,
+            Some(Err(error)) => return Destination::Failed(error.clone()),
+            Some(Ok(own)) if own.connected => return Destination::Own,
+            Some(Ok(_)) => {}
+        }
+        match &self.listing {
+            None => return Destination::Reading,
+            Some(Err(error)) => return Destination::Failed(error.clone()),
+            Some(Ok(())) => {}
+        }
+        let mut failed = None;
+        for (_, id) in self.ready_cli(engine) {
+            match login.cli.get(&id) {
+                None | Some(None) => return Destination::Reading,
+                Some(Some(Ok(true))) => return Destination::Cli(id),
+                Some(Some(Ok(false))) => {}
+                Some(Some(Err(error))) => {
+                    failed.get_or_insert_with(|| error.clone());
+                }
+            }
+        }
+        failed.map_or(Destination::Own, Destination::Failed)
+    }
+
+    /// Reads the own account of `engine` again, in a new generation: what was read
+    /// before, and every answer still to come for it, no longer counts.
+    fn refresh_login(&mut self, engine: &str) {
+        let Some(at) = self.engines.iter().position(|one| one["id"] == engine) else {
+            return;
+        };
+        let described = &self.engines[at];
+        let Some(provider) = described["provider"].as_str().map(str::to_owned) else {
+            return;
+        };
+        if described["accounts"] != true || described["api"] == true {
+            return;
+        }
+        let login = self.logins.entry(engine.to_owned()).or_default();
+        login.generation += 1;
+        login.own = None;
+        login.cli.clear();
+        let call = Call::Account(at, login.generation);
+        self.call(call, "harness_account", json!({ "provider": provider }));
+    }
+
+    /// Lists the instances again: the CLI reads numbered by the previous listing go.
+    fn refresh_listing(&mut self) {
+        self.listing = None;
+        self.listing_generation += 1;
+        for login in self.logins.values_mut() {
+            login.cli.clear();
+        }
+        let call = Call::Instances(self.listing_generation);
+        self.call(call, "harness_provider_instances", Value::Null);
+    }
+
+    /// Reads the accounts of `engine`'s ready CLI instances not asked yet in this
+    /// generation, once its own account read signed out and the instances are listed:
+    /// the only case they serve, each read once.
     fn read_cli_accounts(&mut self, engine: &str) {
+        let signed_out = matches!(
+            self.logins.get(engine).and_then(|login| login.own.as_ref()),
+            Some(Ok(Own {
+                connected: false,
+                ..
+            }))
+        );
+        if !signed_out || self.listing != Some(Ok(())) {
+            return;
+        }
         let provider = self
             .engines
             .iter()
-            .find(|described| described["id"] == engine && described["accounts"] == true)
-            .and_then(|described| described["provider"].as_str())
+            .find(|one| one["id"] == engine)
+            .and_then(|one| one["provider"].as_str())
             .map(str::to_owned);
         let Some(provider) = provider else { return };
         for (at, id) in self.ready_cli(engine) {
-            self.cli_signed_in.remove(&id);
-            self.cli_unreadable.remove(&id);
+            let Some(login) = self.logins.get_mut(engine) else {
+                return;
+            };
+            if login.cli.contains_key(&id) {
+                continue;
+            }
+            login.cli.insert(id.clone(), None);
+            let call = Call::CliAccount(at, self.listing_generation, login.generation);
             let params = json!({ "provider": provider, "instance": id });
-            let call = Call::CliAccount(at, self.instances_seen);
             self.call(call, "harness_account", params);
         }
     }
 
-    /// Whether the sign-in a session of `engine` runs on is still being read: its own
-    /// account, then, signed out, the CLI's login that may replace it. Nothing is pending
-    /// for an engine without a ready CLI instance, once its own account reads signed in,
-    /// or once it could not be read.
-    fn login_pending(&self, engine: &str) -> bool {
-        let signs_in = self.engines.iter().any(|described| {
-            described["id"] == engine && described["accounts"] == true && described["api"] != true
-        });
-        if !signs_in
-            || self.signed_in.get(engine) == Some(&true)
-            || self.unreadable.contains_key(engine)
-        {
-            return false;
+    /// Reads what `engine`'s destination depends on again: its own account, and the
+    /// lists that failed.
+    fn reread(&mut self, engine: &str) {
+        self.refresh_login(engine);
+        if matches!(self.listing, Some(Err(_))) {
+            self.refresh_listing();
         }
-        if self.instances_seen == 0 {
-            return true;
-        }
-        let ready = self.ready_cli(engine);
-        match self.signed_in.get(engine) {
-            _ if ready.is_empty() => false,
-            None => true,
-            Some(_) => {
-                self.cli_login(engine).is_none()
-                    && ready
-                        .iter()
-                        .any(|(_, id)| !self.cli_signed_in.contains_key(id))
-            }
+        if self.engines_error.take().is_some() {
+            self.call(Call::Engines, "harness_engines", Value::Null);
         }
     }
 
-    /// Reads the sign-in of `engine` again, its own account first: `/login` must not
-    /// rely on what was read before the user signed in or out elsewhere.
-    fn recheck(&mut self, engine: &str) {
-        let Some(at) = self
-            .engines
-            .iter()
-            .position(|described| described["id"] == engine)
-        else {
-            return;
-        };
-        let Some(provider) = self.engines[at]["provider"].as_str().map(str::to_owned) else {
-            return;
-        };
-        self.signed_in.remove(engine);
-        self.borrows_cli.remove(engine);
-        self.unreadable.remove(engine);
-        for (_, id) in self.ready_cli(engine) {
-            self.cli_signed_in.remove(&id);
-        }
-        let params = json!({ "provider": provider });
-        self.call(Call::Account(at), "harness_account", params);
-    }
-
-    /// `/login` on `id`: an engine whose sign-in may come from its CLI is read again
-    /// first, and one still being read waits; the sign-in goes on once it is known.
+    /// `/login` on `id`: an engine that signs in reads its sign-in again first, since it
+    /// may have changed elsewhere (Claude Code signed out); the sign-in goes on once read.
     fn choose_login(&mut self, id: &str) {
         let Some(engine) = self.engines.iter().find(|engine| engine["id"] == id) else {
             return;
         };
         let name = engine["name"].as_str().unwrap_or(id).to_owned();
-        let via_cli = engine["accounts"] == true && self.via_cli(id);
-        if via_cli || self.login_pending(id) {
-            if via_cli {
-                self.recheck(id);
-            }
+        if engine["accounts"] == true && engine["api"] != true && engine["provider"].is_string() {
+            self.reread(id);
             self.login_after_check = Some(id.to_owned());
             self.flash(trf!(
                 "{name}: checking its sign-in…",
@@ -1085,75 +1223,94 @@ impl App {
         self.sign_in(id);
     }
 
-    /// A read of a sign-in answered: the `/login` that waited for it goes on, and so does
-    /// the first message held for it.
+    /// A read of a sign-in or of a list answered: what waited for it goes on (`/login`,
+    /// a held message) and the model list follows where the next message goes.
     fn login_checked(&mut self) {
         if let Some(id) = self.login_after_check.clone() {
-            if !self.login_pending(&id) {
+            // A read that failed leaves the sign-in to the harness, which checks first.
+            if self.destination(&id) != Destination::Reading {
                 self.login_after_check = None;
                 self.sign_in(&id);
             }
         }
         self.release_held();
+        self.sync_models();
     }
 
-    /// Why the sign-in a session of `engine` would run on could not be read: its own
-    /// account's read, or, that one signed out and no CLI's login found, its CLI's.
-    fn login_error(&self, engine: &str) -> Option<String> {
-        if let Some(error) = self.unreadable.get(engine) {
-            return Some(error.clone());
-        }
-        if self.signed_in.get(engine) != Some(&false) || self.cli_login(engine).is_some() {
-            return None;
-        }
-        self.ready_cli(engine)
-            .into_iter()
-            .find_map(|(_, id)| self.cli_unreadable.get(&id).cloned())
+    /// Keeps `params` of a message shown as sent until it knows where it goes.
+    fn hold(&mut self, params: Value, engine: String, resume: bool) {
+        self.held = Some(Held {
+            engine,
+            resume,
+            params,
+        });
+        self.phase = Some(Phase::SignIn);
     }
 
-    /// The first message held for its sign-in read starts once the read is over, on the
-    /// instance it chose. A read that failed keeps the message: its error is shown and the
+    /// The held message goes once where it goes is known: a first message starts on its
+    /// engine's destination, a message to a past session resumes it once its engine is
+    /// announced. A read that failed keeps the message: its error is shown and the
     /// message goes back to the input, to be sent again.
     fn release_held(&mut self) {
-        let Some(engine) = self.settings.engine.clone() else {
+        let Some(held) = &self.held else {
             return;
         };
-        if self.held.is_none() || self.login_pending(&engine) {
-            return;
-        }
-        let Some(params) = self.held.take() else {
+        let ready = match held.resume {
+            true if self.past_engine_known() => Ok(()),
+            true if self.engines_listed && self.listing.is_some() => {
+                let instance = self.past.as_ref().and_then(|past| past.instance.clone());
+                let instance = instance.unwrap_or_default();
+                Err(trf!(
+                    "the harness announces no engine for instance {instance}",
+                    "le harness n’annonce aucun moteur pour l’instance {instance}"
+                ))
+            }
+            true => return,
+            false => match self.destination(&held.engine) {
+                Destination::Reading => return,
+                Destination::Failed(error) => Err(trf!(
+                    "its sign-in could not be read: {error}",
+                    "sa connexion n’a pas pu être lue : {error}"
+                )),
+                Destination::Own | Destination::Cli(_) => Ok(()),
+            },
+        };
+        let Some(held) = self.held.take() else {
             return;
         };
         self.phase = None;
-        match self.login_error(&engine) {
-            Some(error) => {
-                let error = trf!(
-                    "its sign-in could not be read: {error}",
-                    "sa connexion n’a pas pu être lue : {error}"
-                );
+        match (ready, held.resume) {
+            (Ok(()), true) => self.send_turn(held.params),
+            (Ok(()), false) => self.start_task(held.params, &held.engine),
+            (Err(error), resume) => {
                 self.transcript.push(Item::Error(error));
-                self.start_failed();
-                self.restore_sent();
+                if resume {
+                    self.restore_queue();
+                    self.restore_sent();
+                    if std::mem::take(&mut self.busy) {
+                        self.close_turn(Outcome::Failed);
+                    }
+                } else {
+                    self.start_failed();
+                    self.restore_sent();
+                }
             }
-            None => self.start_task(params),
         }
     }
 
-    /// Whether each engine that signs in is, and the keys kept: the engine and sign-in
-    /// lists say it.
+    /// Whether each engine that signs in is, and the keys kept, read again from the
+    /// start: at startup and after a sign-in. The model list is asked again once known.
     fn load_accounts(&mut self) {
-        for (at, engine) in self.engines.iter().enumerate() {
-            if let (true, Some(provider)) =
-                (engine["accounts"] == true, engine["provider"].as_str())
-            {
-                self.call(
-                    Call::Account(at),
-                    "harness_account",
-                    json!({ "provider": provider }),
-                );
-            }
+        self.models_key = None;
+        let ids: Vec<String> = self
+            .engines
+            .iter()
+            .filter_map(|engine| engine["id"].as_str().map(str::to_owned))
+            .collect();
+        for id in ids {
+            self.refresh_login(&id);
         }
-        self.call(Call::Instances, "harness_provider_instances", Value::Null);
+        self.refresh_listing();
     }
 
     /// Opens the diagnosis and asks the session's own daemon for it: another termorcli
@@ -1252,6 +1409,8 @@ impl App {
             let kind = SignInKind::Browser {
                 provider: provider.to_owned(),
             };
+            // The sign-in box takes the place of « checking its sign-in ».
+            self.flash = None;
             self.dialog = Some(Dialog::SignIn(SignIn::new(id, &name, kind)));
             self.call(
                 Call::Login,
@@ -1368,7 +1527,6 @@ impl App {
                     _ => tr!("signed in", "connecté").to_owned(),
                 });
                 self.load_accounts();
-                self.load_models();
             }
             (Call::Login | Call::LoginCode | Call::KeyAdd, Err(error)) => match sign_in {
                 Some(sign_in) => {
@@ -1748,9 +1906,12 @@ impl App {
     /// What the harness refuses (an engine it does not prepare, one not signed in) is
     /// left to the first message, which then starts as it always did.
     pub fn prepare_ahead(&mut self) {
-        // Which account it would run on is still being read: what is prepared stays.
+        // Where it would run is not known: what is prepared stays.
         if let (None, Some(engine)) = (&self.task, &self.settings.engine) {
-            if self.login_pending(engine) {
+            if !matches!(
+                self.destination(engine),
+                Destination::Own | Destination::Cli(_)
+            ) {
                 return;
             }
         }
@@ -2015,9 +2176,7 @@ impl App {
             (Call::Folder, Err(error)) => self.folder_error = Some(error),
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
-                self.signed_in.clear();
-                self.borrows_cli.clear();
-                self.unreadable.clear();
+                (self.engines_listed, self.engines_error) = (true, None);
                 self.load_accounts();
                 if self.settings.engine.is_none() {
                     let usable = |engine: &&Value| engine["enabled"] != false;
@@ -2036,12 +2195,11 @@ impl App {
                         .map(str::to_owned);
                 }
                 self.settle_past_engine();
-                self.load_models();
+                self.login_checked();
                 // The engine is known: the skills and agents a task on it would get.
                 self.load_catalog();
             }
-            (Call::Account(at), result) => {
-                let before = self.instance();
+            (Call::Account(at, generation), result) => {
                 let Some(id) = self
                     .engines
                     .get(at)
@@ -2050,57 +2208,52 @@ impl App {
                 else {
                     return;
                 };
+                let login = self.logins.entry(id.clone()).or_default();
+                // An answer to an earlier read: a refresh asked again since.
+                if login.generation != generation {
+                    return;
+                }
                 let account = result.unwrap_or_else(|error| json!({ "error": error }));
                 let connected = account["connected"] == true;
                 // A read that failed says nothing of the sign-in (`doctor::signed_out`).
-                match connected || crate::doctor::signed_out(&account) {
-                    true => {
-                        self.signed_in.insert(id.clone(), connected);
-                        self.unreadable.remove(&id);
-                    }
-                    false => {
-                        self.signed_in.remove(&id);
-                        let error = account["error"].as_str().unwrap_or_default().to_owned();
-                        self.unreadable.insert(id.clone(), error);
-                    }
-                }
-                match connected && account["borrowed"] == true {
-                    true => self.borrows_cli.insert(id.clone()),
-                    false => self.borrows_cli.remove(&id),
-                };
-                // Signed out: the CLI's login may replace it, once listed.
-                if self.signed_in.get(&id) == Some(&false) && self.instances_seen > 0 {
-                    self.read_cli_accounts(&id);
-                }
-                if self.instance() != before {
-                    self.load_models();
-                }
+                login.own = Some(match connected || crate::doctor::signed_out(&account) {
+                    true => Ok(Own {
+                        connected,
+                        borrowed: connected && account["borrowed"] == true,
+                    }),
+                    false => Err(account["error"].as_str().unwrap_or_default().to_owned()),
+                });
+                self.read_cli_accounts(&id);
                 self.login_checked();
             }
-            (Call::CliAccount(at, seen), result) => {
+            (Call::CliAccount(at, listed, generation), result) => {
                 // Numbered by an older listing: its index may name another instance.
-                if seen != self.instances_seen {
+                if listed != self.listing_generation {
                     return;
                 }
-                let before = self.instance();
-                if let Some(id) = self
-                    .instances
-                    .get(at)
-                    .and_then(|instance| instance["id"].as_str())
-                {
-                    // Unread is not signed in: the session stays on its own account.
-                    let account = result.unwrap_or_else(|error| json!({ "error": error }));
-                    let error = account["error"].as_str().filter(|error| !error.is_empty());
-                    match error {
-                        Some(error) => self.cli_unreadable.insert(id.to_owned(), error.to_owned()),
-                        None => self.cli_unreadable.remove(id),
-                    };
-                    self.cli_signed_in
-                        .insert(id.to_owned(), account["connected"] == true);
+                let instance = self.instances.get(at);
+                let (Some(id), Some(engine)) = (
+                    instance
+                        .and_then(|one| one["id"].as_str())
+                        .map(str::to_owned),
+                    instance
+                        .and_then(|one| one["driver"].as_str())
+                        .map(str::to_owned),
+                ) else {
+                    return;
+                };
+                let Some(login) = self.logins.get_mut(&engine) else {
+                    return;
+                };
+                if login.generation != generation {
+                    return;
                 }
-                if self.instance() != before {
-                    self.load_models();
-                }
+                let account = result.unwrap_or_else(|error| json!({ "error": error }));
+                let read = match account["error"].as_str().filter(|error| !error.is_empty()) {
+                    Some(error) => Err(error.to_owned()),
+                    None => Ok(account["connected"] == true),
+                };
+                login.cli.insert(id, Some(read));
                 self.login_checked();
             }
             (Call::Phase, result) => {
@@ -2115,30 +2268,27 @@ impl App {
                     report.answers = Some(answers);
                 }
             }
-            // A listing refused holds no instance: no key, no CLI's login to wait for.
-            (Call::Instances, result) => {
-                let before = self.instance();
-                self.instances = result
-                    .ok()
-                    .and_then(|instances| instances.as_array().cloned())
-                    .unwrap_or_default();
-                self.instances_seen += 1;
-                self.cli_signed_in.clear();
-                self.cli_unreadable.clear();
-                let signed_out: Vec<String> = self
-                    .signed_in
-                    .iter()
-                    .filter(|(_, connected)| !**connected)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in signed_out {
+            // A listing refused holds no instance: no key kept, and a destination that
+            // needs the CLI's login fails with its error.
+            (Call::Instances(listed), result) => {
+                if listed != self.listing_generation {
+                    return;
+                }
+                match result {
+                    Ok(instances) => {
+                        self.instances = instances.as_array().cloned().unwrap_or_default();
+                        self.listing = Some(Ok(()));
+                    }
+                    Err(error) => {
+                        self.instances.clear();
+                        self.listing = Some(Err(error));
+                    }
+                }
+                let ids: Vec<String> = self.logins.keys().cloned().collect();
+                for id in ids {
                     self.read_cli_accounts(&id);
                 }
-                let settled = self.settle_past_engine();
-                // The models of an engine billed to the API come through its key.
-                if settled || self.instance() != before {
-                    self.load_models();
-                }
+                self.settle_past_engine();
                 self.login_checked();
             }
             (
@@ -2265,24 +2415,51 @@ impl App {
                     self.call(Call::Stop, "harness_interrupt", json!({ "taskId": task }));
                 }
             }
-            (Call::Stop | Call::Answer | Call::Engines | Call::Status, Err(error)) => {
-                self.flash(error)
+            // No engine list: a message held for its destination says so.
+            (Call::Engines, Err(error)) => {
+                self.engines_error = Some(error.clone());
+                self.flash(error);
+                self.login_checked();
             }
+            (Call::Stop | Call::Answer | Call::Status, Err(error)) => self.flash(error),
             _ => {}
         }
     }
 
+    /// Asks the model list of the engine in use, through the instance it runs on.
     fn load_models(&mut self) {
         self.models.clear();
         self.models_error = None;
         // Whatever an earlier request answers now is for another engine or instance.
         self.models_asked += 1;
-        if let Some(engine) = &self.settings.engine {
+        self.models_key = None;
+        if let Some(engine) = self.settings.engine.clone() {
+            let instance = self.instance();
             let mut params = json!({ "engine": engine });
-            if let Some(instance) = self.instance() {
+            if let Some(instance) = &instance {
                 params["instance"] = json!(instance);
             }
+            self.models_key = Some((engine, instance));
             self.call(Call::Models(self.models_asked), "harness_models", params);
+        }
+    }
+
+    /// Asks the model list again when where the next message goes changed: another
+    /// engine, another instance. Not before the harness announced the engine (a past
+    /// session's may still be an instance), nor while its destination is read.
+    fn sync_models(&mut self) {
+        let Some(engine) = self.settings.engine.clone() else {
+            return;
+        };
+        if !self.engines.iter().any(|one| one["id"] == engine.as_str()) {
+            return;
+        }
+        if self.task.is_none() && self.destination(&engine) == Destination::Reading {
+            return;
+        }
+        let key = (engine, self.instance());
+        if self.models_key.as_ref() != Some(&key) {
+            self.load_models();
         }
     }
 
@@ -2943,36 +3120,37 @@ impl App {
         self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
         self.footer_open = false;
         match &self.task {
+            // A past session whose journal names only its instance: it resumes once the
+            // harness announces that instance's engine.
+            Some(_) if self.closed && !self.past_engine_known() => self.hold(params, engine, true),
             Some(_) => self.send_turn(params),
-            // A first message would start on the own account before the CLI's login that
-            // may replace it is known: shown as sent, it starts once that is read.
-            None if self.login_pending(&engine) => {
-                self.held = Some(params);
-                self.phase = Some(Phase::SignIn);
-            }
-            None => self.start_task(params),
+            // Shown as sent, a first message waits for where it goes; one whose read failed
+            // asks it again.
+            None => match self.destination(&engine) {
+                Destination::Own | Destination::Cli(_) => self.start_task(params, &engine),
+                Destination::Reading => self.hold(params, engine, false),
+                Destination::Failed(_) => {
+                    self.reread(&engine);
+                    self.hold(params, engine, false);
+                }
+            },
         }
         Ok(())
     }
 
     /// Starts the task of this session with its first message (`params` of `message`):
     /// on the task prepared for exactly this start, else a new one.
-    fn start_task(&mut self, mut params: Value) {
-        let (Some(engine), placement) = (
-            self.settings.engine.clone(),
-            self.settings.placement.clone(),
-        ) else {
-            return;
-        };
+    fn start_task(&mut self, mut params: Value, engine: &str) {
+        let engine = engine.to_owned();
+        let placement = self.settings.placement.clone();
+        let instance = self.instance_for(&engine);
         let text = params["consigne"].as_str().unwrap_or_default().to_owned();
         // The task prepared ahead for exactly this start, else a new one. Named
         // before the call answers: the first events of the task come first.
         // One prepared for something else is removed, and none is asked for now:
         // a preparation sent beside its own first message would race it.
         let task = match self.prepared.take() {
-            Some(prepared) if prepared.is_for(&engine, &self.instance(), &placement) => {
-                prepared.task
-            }
+            Some(prepared) if prepared.is_for(&engine, &instance, &placement) => prepared.task,
             other => {
                 self.prepared = other;
                 self.drop_prepared();
@@ -2983,12 +3161,12 @@ impl App {
         params["repo"] = json!(self.settings.folder);
         params["engine"] = json!(engine);
         params["placement"] = json!(placement);
-        if let Some(instance) = self.instance() {
+        if let Some(instance) = &instance {
             params["instance"] = json!(instance);
         }
         self.remember_engine(&engine);
         self.title = text.lines().next().map(str::to_owned);
-        self.task_instance = Some(self.instance());
+        self.task_instance = Some(instance);
         self.task = Some(task);
         self.call(Call::Start, "harness_start", params);
     }
@@ -3080,11 +3258,14 @@ impl App {
                 self.images.clear();
                 (self.past, self.closed) = (None, false);
                 (self.turns, self.scroll) = (0, 0);
+                // A new session: where it goes is read again, its model list follows.
+                if let Some(engine) = self.settings.engine.clone() {
+                    self.refresh_login(&engine);
+                }
+                self.sync_models();
             }
-            "engine" if self.task.is_some() => self.flash(tr!(
-                "the engine holds for the whole session: /new first",
-                "le moteur vaut pour toute la session : /nouveau d’abord"
-            )),
+            "engine" if self.task.is_some() => self.flash(engine_locked()),
+            "engine" if self.held.is_some() => self.flash(engine_held()),
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
                 // says so, rather than missing from the list.
@@ -3243,6 +3424,9 @@ impl App {
         match kind {
             PickerKind::Command => self.command(&choice.id),
             PickerKind::Login => self.choose_login(&choice.id),
+            // The session may have started, or a message be held, since the list opened.
+            PickerKind::Engine if self.task.is_some() => self.flash(engine_locked()),
+            PickerKind::Engine if self.held.is_some() => self.flash(engine_held()),
             PickerKind::Engine => {
                 let engine = self.engines.iter().find(|engine| engine["id"] == choice.id);
                 if engine.is_some_and(|engine| engine["enabled"] == false) {
@@ -3255,8 +3439,8 @@ impl App {
                 }
                 let no_key = engine.is_some_and(|engine| engine["api"] == true)
                     && self.key_instance(&choice.id).is_none();
-                let signed_out = self.signed_in.get(&choice.id) == Some(&false)
-                    && self.cli_login(&choice.id).is_none();
+                let signed_out =
+                    self.signed_in(&choice.id) == Some(false) && !self.via_cli(&choice.id);
                 if signed_out || no_key {
                     self.flash(trf!(
                         "{}: not signed in, its turns will be refused: /login",
@@ -3268,7 +3452,7 @@ impl App {
                 self.settings.engine = Some(choice.id);
                 self.settings.model = None;
                 self.settings.effort = None;
-                self.load_models();
+                self.sync_models();
                 self.load_catalog();
             }
             // The effort of the model follows, as Codex asks it.
@@ -3362,6 +3546,27 @@ mod tests {
         }
     }
 
+    /// The own account of the engine at `at` answers the read in progress.
+    fn account(app: &mut App, at: usize, answer: Result<Value, String>) {
+        let id = app.engines[at]["id"].as_str().unwrap().to_owned();
+        let generation = app.logins.get(&id).map_or(0, |login| login.generation);
+        app.update(Msg::Reply(Call::Account(at, generation), answer));
+    }
+
+    /// The instance listing in progress answers.
+    fn listing(app: &mut App, answer: Result<Value, String>) {
+        let listed = app.listing_generation;
+        app.update(Msg::Reply(Call::Instances(listed), answer));
+    }
+
+    /// The account of the instance at `at` of the listing answers the read in progress.
+    fn cli_account(app: &mut App, at: usize, answer: Result<Value, String>) {
+        let engine = app.instances[at]["driver"].as_str().unwrap().to_owned();
+        let generation = app.logins.get(&engine).map_or(0, |login| login.generation);
+        let call = Call::CliAccount(at, app.listing_generation, generation);
+        app.update(Msg::Reply(call, answer));
+    }
+
     pub fn app() -> App {
         let (tx, _) = channel();
         let mut app = App::new(
@@ -3408,14 +3613,8 @@ mod tests {
     fn the_engine_list_shows_every_engine_with_why_it_cannot_run() {
         let mut app = app();
         // Claude Code (index 2) is not signed in, Codex (index 1) is.
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
-        app.update(Msg::Reply(
-            Call::Account(1),
-            Ok(json!({ "connected": true })),
-        ));
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        account(&mut app, 1, Ok(json!({ "connected": true })));
         app.command("engine");
         let Some(Dialog::Picker(picker)) = &app.dialog else {
             panic!("no engine list");
@@ -3635,165 +3834,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_engine_signed_out_runs_on_its_cli_s_login_and_login_says_so() {
+    /// Codex and Claude sign in; Claude is the engine in use, and its reads start again
+    /// from a first generation, nothing answered yet.
+    fn claude_app() -> App {
         let mut app = app();
         for (at, provider) in [(1, "chatgpt"), (2, "claude")] {
             app.engines[at]["accounts"] = json!(true);
             app.engines[at]["provider"] = json!(provider);
         }
-        // Codex's own account borrows its CLI's login; Claude's own is signed out.
-        app.update(Msg::Reply(
-            Call::Account(1),
-            Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false, "borrowed": false })),
-        ));
-        app.update(Msg::Reply(
-            Call::Instances,
-            Ok(json!([
-                { "id": "claude", "driver": "claude", "auth": "subscription", "borrowed": false,
-                  "availability": { "state": "ready" } },
-                { "id": "claude-cli", "driver": "claude", "auth": "subscription",
-                  "borrowed": true, "availability": { "state": "ready" } },
-            ])),
-        ));
-        app.settings.engine = Some("claude".into());
-        // Until its CLI's account reads signed in, nothing is named.
-        assert_eq!(app.instance(), None);
-        app.update(Msg::Reply(
-            Call::CliAccount(1, app.instances_seen),
-            Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        assert_eq!(app.instance().as_deref(), Some("claude-cli"));
-        assert_eq!(
-            app.engine_hint(&app.engines[2]),
-            "Claude · connecté via Claude Code"
-        );
-        assert_eq!(
-            app.engine_hint(&app.engines[1]),
-            "ChatGPT · connecté via le CLI Codex"
-        );
-        // Codex's own account runs on its CLI's login: nothing to name.
-        app.settings.engine = Some("codex".into());
-        assert_eq!(app.instance(), None);
-        // /login reads the sign-in again, starts no sign-in for either, and says where
-        // the login comes from.
-        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
-        assert!(app.dialog.is_none());
-        assert_eq!(
-            app.flash_text(),
-            Some("Claude Code : vérification de la connexion…")
-        );
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
-        app.update(Msg::Reply(
-            Call::CliAccount(1, app.instances_seen),
-            Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        assert!(app.dialog.is_none());
-        assert_eq!(
-            app.flash_text(),
-            Some("Claude Code : connecté via Claude Code, rien à connecter")
-        );
-        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
-        app.update(Msg::Reply(
-            Call::Account(1),
-            Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        assert!(app.dialog.is_none());
-        assert_eq!(
-            app.flash_text(),
-            Some("Codex : connecté via le CLI Codex, rien à connecter")
-        );
-        // A CLI login the harness lists as one it cannot run is no way in: sign in here.
-        app.instances[1]["availability"] = json!({ "state": "unavailable" });
-        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
-        assert!(matches!(app.dialog, Some(Dialog::SignIn(_))));
-    }
-
-    #[test]
-    fn a_past_session_on_a_cli_instance_resumes_on_its_driver_s_engine() {
-        // As the harness journals a task started on `claude-cli`: no `engine`.
-        let created = json!([{ "kind": "task.created", "taskId": "desk-cli", "tsMs": 10,
-            "payload": { "repo": "/projets/demo", "instance": "claude-cli", "inPlace": true } }]);
-        let past = sessions::read(&created, &json!([])).remove(0);
-        let instances = json!([{ "id": "claude-cli", "driver": "claude",
-            "auth": "subscription", "borrowed": true, "availability": { "state": "ready" } }]);
-        // Opened before the instances are listed: settled once they are.
-        let mut late = app();
-        late.open_past(past.clone());
-        late.update(Msg::Reply(Call::Instances, Ok(instances.clone())));
-        assert_eq!(late.settings.engine.as_deref(), Some("claude"));
-        assert_eq!(late.past.unwrap().instance.as_deref(), Some("claude-cli"));
-        // Opened once they are: its engine at once.
-        let mut known = app();
-        known.update(Msg::Reply(Call::Instances, Ok(instances)));
-        known.open_past(past);
-        assert_eq!(known.settings.engine.as_deref(), Some("claude"));
-    }
-
-    #[test]
-    fn the_models_follow_the_session_s_own_instance_and_its_last_request() {
-        let mut app = app();
-        app.engines[2]["accounts"] = json!(true);
-        app.engines[2]["provider"] = json!("claude");
-        app.settings.engine = Some("claude".into());
-        app.update(Msg::Reply(
-            Call::Instances,
-            Ok(
-                json!([{ "id": "claude-cli", "driver": "claude", "auth": "subscription",
-                "borrowed": true, "availability": { "state": "ready" } }]),
-            ),
-        ));
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
-        let first = app.models_asked;
-        app.update(Msg::Reply(
-            Call::CliAccount(0, app.instances_seen),
-            Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        // Asked again through the CLI's login: the first answer, late, is dropped.
-        assert_eq!(app.instance().as_deref(), Some("claude-cli"));
-        assert!(app.models_asked > first);
-        app.update(Msg::Reply(Call::Models(first), Err("non connecté".into())));
-        assert_eq!(app.models_error, None);
-        // A session journaled on Claude's own instance keeps it, though its account is
-        // signed out now: its models are that instance's, as its resume is.
-        let created = json!([{ "kind": "task.created", "taskId": "desk-own", "tsMs": 10,
-            "payload": { "repo": "/projets/demo", "instance": "claude", "inPlace": true } }]);
-        app.open_past(sessions::read(&created, &json!([])).remove(0));
-        assert_eq!(app.instance().as_deref(), Some("claude"));
-    }
-
-    /// Claude with its own account signed out and its CLI's instance listed ready.
-    fn claude_signed_out() -> App {
-        let mut app = app();
-        app.engines[2]["accounts"] = json!(true);
-        app.engines[2]["provider"] = json!("claude");
         app.settings.engine = Some("claude".into());
         app.update(Msg::Reply(
             Call::Status,
             Ok(json!({ "sandbox": "x", "prepareProtocol": 1 })),
         ));
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
-        app.update(Msg::Reply(
-            Call::Instances,
-            Ok(
-                json!([{ "id": "claude-cli", "driver": "claude", "auth": "subscription",
-                "borrowed": true, "availability": { "state": "ready" } }]),
-            ),
-        ));
+        app.load_accounts();
         app
+    }
+
+    /// A listing with Claude's CLI instance ready.
+    fn cli_listing() -> Value {
+        json!([
+            { "id": "claude", "driver": "claude", "auth": "subscription", "borrowed": false,
+              "availability": { "state": "ready" } },
+            { "id": "claude-cli", "driver": "claude", "auth": "subscription",
+              "borrowed": true, "availability": { "state": "ready" } },
+        ])
     }
 
     /// The calls of `method` the App made, their parameters in order.
@@ -3806,161 +3871,292 @@ mod tests {
             .collect()
     }
 
+    /// Reads of Claude's CLI account asked so far.
+    fn cli_reads(app: &App) -> usize {
+        calls_of(app, "harness_account")
+            .iter()
+            .filter(|params| params["instance"] == "claude-cli")
+            .count()
+    }
+
+    /// Claude's own account signed out, its CLI's signed in: the sessions run there.
+    fn on_claude_cli() -> App {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        cli_account(
+            &mut app,
+            1,
+            Ok(json!({ "connected": true, "borrowed": true })),
+        );
+        app
+    }
+
+    fn send_text(app: &mut App, text: &str) {
+        type_text(app, text);
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
     #[test]
-    fn a_first_message_waits_for_the_sign_in_read_then_starts_on_its_instance() {
-        let mut app = claude_signed_out();
-        // Its CLI's account is being read: no preparation, no browser.
-        app.prepare_ahead();
-        assert_eq!(app.prepared, None);
+    fn an_engine_signed_out_runs_on_its_cli_s_login_and_login_says_so() {
+        let mut app = on_claude_cli();
+        account(
+            &mut app,
+            1,
+            Ok(json!({ "connected": true, "borrowed": true })),
+        );
+        assert_eq!(
+            app.destination("claude"),
+            Destination::Cli("claude-cli".into())
+        );
+        assert_eq!(app.instance().as_deref(), Some("claude-cli"));
+        assert_eq!(
+            app.engine_hint(&app.engines[2]),
+            "Claude · connecté via Claude Code"
+        );
+        assert_eq!(
+            app.engine_hint(&app.engines[1]),
+            "ChatGPT · connecté via le CLI Codex"
+        );
+        // /login reads the sign-in again first, then says where it comes from.
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
         assert!(app.dialog.is_none());
-        // The message is kept, shown as sent, the status says why it waits; nothing starts.
-        type_text(&mut app, "salut");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.editor.is_empty() && app.busy && app.task.is_none());
-        assert_eq!(app.transcript.items[0], Item::User("salut".into()));
-        assert_eq!(app.phase, Some(Phase::SignIn));
-        assert!(calls_of(&app, "harness_start").is_empty());
-        // A second one waits behind it.
-        type_text(&mut app, "et ensuite");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.queued.len(), 1);
-        // The read is over: it starts on the instance chosen; /login goes on too.
-        app.update(Msg::Reply(
-            Call::CliAccount(0, app.instances_seen),
-            Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        assert!(app
-            .flash_text()
-            .unwrap()
-            .contains("connecté via Claude Code"));
-        let started = calls_of(&app, "harness_start");
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0]["instance"], "claude-cli");
-        assert_eq!(started[0]["consigne"], "salut");
-        assert_eq!(app.task.as_deref(), started[0]["taskId"].as_str());
-        assert_eq!(app.phase, None);
-        assert_eq!(app.queued.len(), 1);
         assert_eq!(
-            calls_of(&app, "harness_models").last().unwrap()["instance"],
-            "claude-cli"
+            app.flash_text(),
+            Some("Claude Code : vérification de la connexion…")
         );
-        assert!(calls_of(&app, "harness_prepare").is_empty());
-    }
-
-    #[test]
-    fn a_held_first_message_comes_back_on_a_failed_read_and_esc_drops_it() {
-        let mut app = claude_signed_out();
-        type_text(&mut app, "salut");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        app.update(Msg::Reply(
-            Call::CliAccount(0, app.instances_seen),
-            Err("délai dépassé".into()),
-        ));
-        // Not started: the error said, the message back in the input to send again.
-        assert!(calls_of(&app, "harness_start").is_empty());
-        assert!(!app.busy && app.task.is_none());
-        assert_eq!(app.editor.text(), "salut");
-        assert!(app.transcript.items.iter().any(|item| matches!(item,
-            Item::Error(error) if error.contains("délai dépassé"))));
-        // Held again, then Esc: dropped, nothing waits for a task that does not exist.
-        app.update(Msg::Reply(
-            Call::Instances,
-            Ok(json!(app.instances.clone())),
-        ));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.busy && app.editor.is_empty());
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(!app.busy && !app.halting && app.editor.is_empty());
-        app.update(Msg::Reply(
-            Call::CliAccount(0, app.instances_seen),
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        cli_account(
+            &mut app,
+            1,
             Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        assert!(calls_of(&app, "harness_start").is_empty() && app.task.is_none());
-    }
-
-    #[test]
-    fn the_cli_s_account_is_read_only_once_the_own_one_reads_signed_out() {
-        let mut app = app();
-        app.engines[2]["accounts"] = json!(true);
-        app.engines[2]["provider"] = json!("claude");
-        let listing = json!([{ "id": "claude-cli", "driver": "claude", "auth": "subscription",
-            "borrowed": true, "availability": { "state": "ready" } }]);
-        app.update(Msg::Reply(Call::Instances, Ok(listing.clone())));
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": true })),
-        ));
-        let cli_reads = |app: &App| {
-            app.sent
-                .borrow()
-                .iter()
-                .filter(|(method, params)| {
-                    *method == "harness_account" && params["instance"] == "claude-cli"
-                })
-                .count()
-        };
-        assert_eq!(cli_reads(&app), 0);
-        // Signed out: read once, whichever of the two answers comes last.
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
-        assert_eq!(cli_reads(&app), 1);
-        app.signed_in.clear();
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
-        app.update(Msg::Reply(Call::Instances, Ok(listing)));
-        assert_eq!(cli_reads(&app), 3);
-    }
-
-    #[test]
-    fn login_reads_a_cli_sign_in_again_before_relying_on_it() {
-        let mut app = claude_signed_out();
-        app.update(Msg::Reply(
-            Call::CliAccount(0, app.instances_seen),
+        );
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.flash_text(),
+            Some("Claude Code : connecté via Claude Code, rien à connecter")
+        );
+        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        account(
+            &mut app,
+            1,
             Ok(json!({ "connected": true, "borrowed": true })),
-        ));
+        );
+        assert_eq!(
+            app.flash_text(),
+            Some("Codex : connecté via le CLI Codex, rien à connecter")
+        );
         // Signed out of Claude Code since: /login finds it out and signs in here.
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        account(&mut app, 2, Ok(json!({ "connected": false })));
         assert!(app.dialog.is_none());
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
-        assert!(app.dialog.is_none());
-        app.update(Msg::Reply(
-            Call::CliAccount(0, app.instances_seen),
-            Ok(json!({ "connected": false })),
-        ));
+        cli_account(&mut app, 1, Ok(json!({ "connected": false })));
         assert_eq!(sign_in(&app).provider(), Some("claude"));
     }
 
     #[test]
     fn a_failed_read_of_the_own_account_keeps_the_cli_login_out() {
-        let mut app = app();
-        app.engines[2]["accounts"] = json!(true);
-        app.engines[2]["provider"] = json!("claude");
-        app.settings.engine = Some("claude".into());
-        app.update(Msg::Reply(
-            Call::Instances,
-            Ok(
-                json!([{ "id": "claude-cli", "driver": "claude", "auth": "subscription",
-                "borrowed": true, "availability": { "state": "ready" } }]),
-            ),
-        ));
-        app.update(Msg::Reply(
-            Call::CliAccount(0, app.instances_seen),
-            Ok(json!({ "connected": true, "borrowed": true })),
-        ));
-        app.update(Msg::Reply(
-            Call::Account(2),
+        let mut app = claude_app();
+        listing(&mut app, Ok(cli_listing()));
+        account(
+            &mut app,
+            2,
             Ok(json!({ "connected": false, "error": "claude auth status : délai dépassé" })),
+        );
+        assert_eq!(
+            app.destination("claude"),
+            Destination::Failed("claude auth status : délai dépassé".into())
+        );
+        assert_eq!((app.instance(), cli_reads(&app)), (None, 0));
+    }
+
+    #[test]
+    fn a_listing_never_decides_before_the_own_account_is_read() {
+        // Listed first, with no CLI ready: the own account is still read, nothing goes.
+        let mut app = claude_app();
+        listing(&mut app, Ok(json!([])));
+        assert_eq!(app.destination("claude"), Destination::Reading);
+        app.prepare_ahead();
+        assert_eq!(app.prepared, None);
+        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        assert!(app.dialog.is_none());
+        send_text(&mut app, "salut");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        assert_eq!(app.destination("claude"), Destination::Own);
+        assert_eq!(calls_of(&app, "harness_start")[0]["instance"], Value::Null);
+        // A listing refused decides nothing either; signed out, it is the error said.
+        let mut app = claude_app();
+        listing(&mut app, Err("liste refusée".into()));
+        assert_eq!(app.destination("claude"), Destination::Reading);
+        send_text(&mut app, "salut");
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.editor.text(), "salut");
+        // Engines not listed yet (--engine given): nothing is known of it.
+        let (tx, _) = channel();
+        let settings = Settings {
+            folder: PathBuf::from("/projets/demo"),
+            engine: Some("claude".into()),
+            model: None,
+            mode: "ask".into(),
+            placement: Some("worktree".into()),
+            resume: None,
+            effort: None,
+            history: None,
+            last: None,
+        };
+        let mut early = App::new(None, tx, settings);
+        assert_eq!(early.destination("claude"), Destination::Reading);
+        early.update(Msg::Reply(Call::Engines, Err("pas de réponse".into())));
+        assert_eq!(
+            early.destination("claude"),
+            Destination::Failed("pas de réponse".into())
+        );
+    }
+
+    #[test]
+    fn a_refresh_reads_the_cli_once_and_only_after_its_own_new_answer() {
+        let mut app = on_claude_cli();
+        assert_eq!(cli_reads(&app), 1);
+        // Signed in since: the listing answers first, the old sign-out no longer counts.
+        app.load_accounts();
+        listing(&mut app, Ok(cli_listing()));
+        assert_eq!(cli_reads(&app), 1);
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(
+            (cli_reads(&app), app.destination("claude")),
+            (1, Destination::Own)
+        );
+        // Signed out again, own answer first: exactly one more read.
+        app.load_accounts();
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        assert_eq!(cli_reads(&app), 2);
+        // A late answer of an earlier generation changes nothing.
+        let stale = app.logins["claude"].generation - 1;
+        app.update(Msg::Reply(
+            Call::Account(2, stale),
+            Ok(json!({ "connected": true })),
         ));
-        assert_eq!(app.instance(), None);
-        assert_eq!(app.signed_in.get("claude"), None);
+        assert_eq!(app.destination("claude"), Destination::Reading);
+    }
+
+    #[test]
+    fn a_held_message_keeps_its_engine_and_the_engine_cannot_change_meanwhile() {
+        let mut app = claude_app();
+        account(&mut app, 1, Ok(json!({ "connected": true })));
+        send_text(&mut app, "salut");
+        assert_eq!(
+            app.held.as_ref().map(|held| held.engine.as_str()),
+            Some("claude")
+        );
+        app.command("engine");
+        assert!(app.dialog.is_none());
+        assert!(app.flash_text().unwrap().contains("échap l’annule"));
+        // A list opened before is refused at its choice too.
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        listing(&mut app, Ok(json!([])));
+        assert_eq!(calls_of(&app, "harness_start")[0]["engine"], "claude");
+        // Started: the choice of a list opened before is refused too.
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        assert!(app.flash_text().unwrap().contains("/nouveau"));
+    }
+
+    #[test]
+    fn a_past_session_on_a_cli_instance_waits_for_its_engine_and_starts_no_task() {
+        // As the harness journals a task started on `claude-cli`: no `engine`.
+        let created = json!([{ "kind": "task.created", "taskId": "desk-cli", "tsMs": 10,
+            "payload": { "repo": "/projets/demo", "instance": "claude-cli", "inPlace": true } }]);
+        let past = sessions::read(&created, &json!([])).remove(0);
+        // Opened before the listing: a message waits, then resumes on `claude`.
+        let mut app = claude_app();
+        app.open_past(past.clone());
+        send_text(&mut app, "suite");
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        assert!(calls_of(&app, "harness_models")
+            .iter()
+            .all(|p| p["engine"] != "claude-cli"));
+        listing(&mut app, Ok(cli_listing()));
+        let resumed = calls_of(&app, "harness_resume");
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(
+            (&resumed[0]["engine"], &resumed[0]["instance"]),
+            (&json!("claude"), &json!("claude-cli"))
+        );
+        // A first message held when the session opens goes back to the input: no task.
+        let mut app = claude_app();
+        send_text(&mut app, "salut");
+        app.open_past(past);
+        assert!(app.held.is_none() && !app.busy);
+        assert_eq!(app.editor.text(), "salut");
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        cli_account(&mut app, 1, Ok(json!({ "connected": true })));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_resume").len(), 1);
+    }
+
+    #[test]
+    fn a_failed_cli_read_gives_the_message_back_and_resending_reads_it_again() {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        send_text(&mut app, "salut");
+        assert_eq!(app.phase, Some(Phase::SignIn));
+        cli_account(&mut app, 1, Err("délai dépassé".into()));
+        // Not started: the error said, the message back in the input.
+        assert!(calls_of(&app, "harness_start").is_empty() && !app.busy);
+        assert_eq!(app.editor.text(), "salut");
+        assert!(app.transcript.items.iter().any(|item| matches!(item,
+            Item::Error(error) if error.contains("délai dépassé"))));
+        // Sent again: read again, then started on the CLI's login.
+        let own_reads = calls_of(&app, "harness_account").len();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_account").len(), own_reads + 1);
+        assert!(app.held.is_some());
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        cli_account(&mut app, 1, Ok(json!({ "connected": true })));
+        assert_eq!(calls_of(&app, "harness_start")[0]["instance"], "claude-cli");
+        // Held again on a new session, Esc drops it: nothing waits for a task.
+        let mut app = claude_app();
+        send_text(&mut app, "salut");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.busy && !app.halting && app.held.is_none());
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert!(calls_of(&app, "harness_start").is_empty() && app.task.is_none());
+    }
+
+    #[test]
+    fn the_model_list_follows_the_destination_on_new_and_after_login() {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        let first = app.models_asked;
+        cli_account(&mut app, 1, Ok(json!({ "connected": true })));
+        let last_models = |app: &App| calls_of(app, "harness_models").last().cloned().unwrap();
+        assert_eq!(last_models(&app)["instance"], "claude-cli");
+        // A late answer to an earlier request is dropped.
+        app.update(Msg::Reply(Call::Models(first), Err("non connecté".into())));
+        assert_eq!(app.models_error, None);
+        // A session journaled on Claude's own instance keeps it for its models.
+        let created = json!([{ "kind": "task.created", "taskId": "desk-own", "tsMs": 10,
+            "payload": { "repo": "/projets/demo", "instance": "claude", "inPlace": true } }]);
+        app.open_past(sessions::read(&created, &json!([])).remove(0));
+        assert_eq!(last_models(&app)["instance"], "claude");
+        // /new: read again, then the list of where a new session goes.
+        app.command("new");
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        cli_account(&mut app, 1, Ok(json!({ "connected": true })));
+        assert_eq!(last_models(&app)["instance"], "claude-cli");
+        // /login finds the own account signed in now: its own list.
+        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(last_models(&app)["instance"], Value::Null);
     }
 
     #[test]
@@ -3968,11 +4164,8 @@ mod tests {
         let mut app = app();
         app.engines[2]["accounts"] = json!(true);
         app.engines[2]["provider"] = json!("claude");
-        app.update(Msg::Reply(Call::Instances, Ok(json!([]))));
-        app.update(Msg::Reply(
-            Call::Account(2),
-            Ok(json!({ "connected": false })),
-        ));
+        listing(&mut app, Ok(json!([])));
+        account(&mut app, 2, Ok(json!({ "connected": false })));
         app.editor.set("/connexion".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let Some(Dialog::Picker(picker)) = &app.dialog else {
@@ -3984,6 +4177,7 @@ mod tests {
         // Claude: its page in the browser, its link once the harness has it.
         app.dialog = None;
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        account(&mut app, 2, Ok(json!({ "connected": false })));
         assert_eq!(sign_in(&app).provider(), Some("claude"));
         assert_eq!(sign_in(&app).url, None);
         let url = "https://claude.ai/oauth/authorize?code=true";
@@ -4016,8 +4210,9 @@ mod tests {
         app.engines[1]["accounts"] = json!(true);
         app.engines[1]["provider"] = json!("chatgpt");
         // The harness listed no instance: no CLI's login to wait for.
-        app.update(Msg::Reply(Call::Instances, Ok(json!([]))));
+        listing(&mut app, Ok(json!([])));
         app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        account(&mut app, 1, Ok(json!({ "connected": false })));
         assert_eq!(sign_in(&app).provider(), Some("chatgpt"));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
@@ -4058,13 +4253,13 @@ mod tests {
         assert!(app.dialog.is_none());
         assert!(app.flash_text().unwrap().contains("clé enregistrée"));
         // Once listed, the key is what the engine's models and sessions go through.
-        app.update(Msg::Reply(
-            Call::Instances,
+        listing(
+            &mut app,
             Ok(json!([
                 { "id": "codex", "driver": "codex", "auth": "subscription", "availability": { "state": "ready" } },
                 { "id": "openrouter-perso", "driver": "openrouter", "auth": "api-key", "availability": { "state": "ready" } },
             ])),
-        ));
+        );
         assert_eq!(
             app.engine_hint(&app.engines[3]),
             "OpenRouter · clé enregistrée"
