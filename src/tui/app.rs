@@ -179,8 +179,9 @@ pub enum Call {
     Login,
     /// The page of the sign-in in progress, once the harness has it.
     LoginUrl,
-    /// The page and code of a sign-in by device code, while it waits for them.
-    LoginDeviceCode,
+    /// The page and code of a sign-in by device code, for the sign-in box of that
+    /// attempt (`SignIn::attempt`).
+    LoginDeviceCode(u32),
     /// The sign-in in progress stopped (Esc).
     LoginCancel,
     /// The code pasted for the sign-in in progress.
@@ -434,6 +435,8 @@ pub struct App {
     /// The harness does not know `harness_login_device_code` (an older one): not asked
     /// again, its answer read as no code.
     device_code_unknown: bool,
+    /// Sign-in boxes opened so far: each one's number (`SignIn::attempt`).
+    sign_ins: u32,
     /// The next frame reads the selected text of the conversation, to copy it.
     pub copy_screen: std::cell::Cell<bool>,
     /// Text to copy to the clipboard after the next frame.
@@ -627,6 +630,7 @@ impl App {
             hover: None,
             opened: None,
             device_code_unknown: false,
+            sign_ins: 0,
             copy_screen: std::cell::Cell::new(false),
             copy: RefCell::new(None),
             drag: None,
@@ -1466,7 +1470,14 @@ impl App {
             };
             // The sign-in box takes the place of « checking its sign-in ».
             self.flash = None;
-            self.dialog = Some(Dialog::SignIn(SignIn::new(id, &name, kind)));
+            let mut sign_in = SignIn::new(id, &name, kind);
+            self.sign_ins += 1;
+            sign_in.attempt = self.sign_ins;
+            // On Linux the harness signs ChatGPT in by device code, unless it is one that
+            // does not know the method.
+            sign_in.device_expected =
+                provider == "chatgpt" && cfg!(target_os = "linux") && !self.device_code_unknown;
+            self.dialog = Some(Dialog::SignIn(sign_in));
             self.call(
                 Call::Login,
                 "harness_login",
@@ -1575,23 +1586,41 @@ impl App {
             // A sign-in by device code: its page and code while the harness has them, none
             // once ChatGPT accepted it. An older harness that does not know the method
             // gives none, and is not asked again; no error is said for it.
-            (Call::LoginDeviceCode, result) => {
-                let device =
-                    match &result {
-                        Ok(device) => device["url"].as_str().zip(device["code"].as_str()).map(
-                            |(url, code)| DeviceCode {
-                                url: url.to_owned(),
-                                code: code.to_owned(),
-                            },
-                        ),
-                        Err(error) => {
-                            self.device_code_unknown |= error.contains("méthode inconnue");
-                            None
+            // A sign-in by device code: its page and code while the harness has them, none
+            // once ChatGPT accepted it (`null` after a code). An answer for another box (one
+            // closed, or reopened since) is dropped. A failed read, or an answer that is no
+            // page and code (control characters included), keeps what is shown. An older
+            // harness that does not know the method gives none, and is not asked again; no
+            // error is said for it.
+            (Call::LoginDeviceCode(attempt), result) => {
+                let Some(sign_in) = sign_in.filter(|sign_in| sign_in.attempt == attempt) else {
+                    return;
+                };
+                sign_in.device_asked = false;
+                let answer = match result {
+                    Ok(Value::Null) => Some(None),
+                    Ok(device) => {
+                        let clean = |key: &str| {
+                            device[key]
+                                .as_str()
+                                .filter(|text| {
+                                    !text.is_empty() && !text.chars().any(char::is_control)
+                                })
+                                .map(str::to_owned)
+                        };
+                        clean("url")
+                            .zip(clean("code"))
+                            .map(|(url, code)| Some(DeviceCode { url, code }))
+                    }
+                    Err(error) => {
+                        if error.contains("méthode inconnue") {
+                            self.device_code_unknown = true;
+                            sign_in.device_expected = false;
                         }
-                    };
-                if let Some(sign_in) =
-                    sign_in.filter(|sign_in| sign_in.provider() == Some("chatgpt"))
-                {
+                        None
+                    }
+                };
+                if let Some(device) = answer {
                     sign_in.device_done |= sign_in.device.is_some() && device.is_none();
                     sign_in.device = device;
                 }
@@ -1616,6 +1645,8 @@ impl App {
             (Call::Login | Call::LoginCode | Call::KeyAdd, Err(error)) => match sign_in {
                 Some(sign_in) => {
                     sign_in.saving = false;
+                    // The sign-in itself failed: nothing more is asked for it.
+                    sign_in.ended |= call == Call::Login;
                     sign_in.error = Some(error);
                 }
                 None => self.flash(error),
@@ -1787,9 +1818,19 @@ impl App {
                         let params = json!({ "provider": provider });
                         self.call(Call::LoginUrl, "harness_login_url", params);
                     }
-                    if sign_in.provider() == Some("chatgpt") && due && !self.device_code_unknown {
+                    // One request at a time, and none once the sign-in ended.
+                    let ask = sign_in.provider() == Some("chatgpt")
+                        && due
+                        && !self.device_code_unknown
+                        && !sign_in.device_asked
+                        && !sign_in.ended;
+                    if ask {
+                        let call = Call::LoginDeviceCode(sign_in.attempt);
                         let params = json!({ "provider": "chatgpt" });
-                        self.call(Call::LoginDeviceCode, "harness_login_device_code", params);
+                        if let Some(Dialog::SignIn(sign_in)) = &mut self.dialog {
+                            sign_in.device_asked = true;
+                        }
+                        self.call(call, "harness_login_device_code", params);
                     }
                 }
                 if self
@@ -2386,7 +2427,7 @@ impl App {
             (
                 call @ (Call::Login
                 | Call::LoginUrl
-                | Call::LoginDeviceCode
+                | Call::LoginDeviceCode(_)
                 | Call::LoginCode
                 | Call::LoginTerminal
                 | Call::KeyAdd),
@@ -4649,6 +4690,12 @@ mod tests {
         }
     }
 
+    /// The open box's device code request answers.
+    fn device_reply(app: &mut App, answer: Result<Value, String>) {
+        let attempt = sign_in(app).attempt;
+        app.update(Msg::Reply(Call::LoginDeviceCode(attempt), answer));
+    }
+
     fn device() -> Value {
         json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" })
     }
@@ -4661,7 +4708,7 @@ mod tests {
             calls_of(&app, "harness_login_device_code")[0]["provider"],
             "chatgpt"
         );
-        app.update(Msg::Reply(Call::LoginDeviceCode, Ok(device())));
+        device_reply(&mut app, Ok(device()));
         let shown = sign_in(&app).device.clone().expect("the device code");
         assert_eq!(
             (shown.url.as_str(), shown.code.as_str()),
@@ -4678,8 +4725,8 @@ mod tests {
     #[test]
     fn a_device_code_that_goes_is_no_longer_shown() {
         let mut app = chatgpt_sign_in();
-        app.update(Msg::Reply(Call::LoginDeviceCode, Ok(device())));
-        app.update(Msg::Reply(Call::LoginDeviceCode, Ok(Value::Null)));
+        device_reply(&mut app, Ok(device()));
+        device_reply(&mut app, Ok(Value::Null));
         assert_eq!(sign_in(&app).device, None);
         assert!(sign_in(&app).device_done);
     }
@@ -4687,14 +4734,52 @@ mod tests {
     #[test]
     fn an_older_harness_without_device_codes_is_asked_once_and_says_nothing() {
         let mut app = chatgpt_sign_in();
-        tick(&mut app, 4);
+        // A slow answer: one request out, none more while it is.
+        tick(&mut app, 16);
+        assert_eq!(calls_of(&app, "harness_login_device_code").len(), 1);
         let unknown = "méthode inconnue : harness_login_device_code";
-        app.update(Msg::Reply(Call::LoginDeviceCode, Err(unknown.into())));
+        device_reply(&mut app, Err(unknown.into()));
         assert_eq!(sign_in(&app).device, None);
         assert_eq!(sign_in(&app).error, None);
         assert_eq!(app.flash_text(), None);
         tick(&mut app, 12);
         assert_eq!(calls_of(&app, "harness_login_device_code").len(), 1);
+    }
+
+    #[test]
+    fn a_device_code_for_a_closed_box_never_reaches_the_one_reopened() {
+        let mut app = chatgpt_sign_in();
+        tick(&mut app, 4);
+        let first = sign_in(&app).attempt;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        account(&mut app, 1, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(json!([])));
+        assert_ne!(sign_in(&app).attempt, first);
+        app.update(Msg::Reply(Call::LoginDeviceCode(first), Ok(device())));
+        assert_eq!(sign_in(&app).device, None);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(*app.copy.borrow(), None);
+    }
+
+    #[test]
+    fn a_failed_sign_in_stops_asking_for_its_device_code() {
+        let mut app = chatgpt_sign_in();
+        tick(&mut app, 4);
+        device_reply(&mut app, Ok(device()));
+        app.update(Msg::Reply(Call::Login, Err("code expiré".into())));
+        tick(&mut app, 12);
+        assert_eq!(calls_of(&app, "harness_login_device_code").len(), 1);
+    }
+
+    #[test]
+    fn a_device_code_with_control_characters_is_no_code() {
+        let mut app = chatgpt_sign_in();
+        let noisy = json!({ "url": "https://auth.openai.com/codex/device", "code": "AB\rCD-1234" });
+        device_reply(&mut app, Ok(noisy));
+        assert_eq!(sign_in(&app).device, None);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(*app.copy.borrow(), None);
     }
 
     #[test]

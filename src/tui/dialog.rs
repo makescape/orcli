@@ -180,6 +180,16 @@ pub struct SignIn {
     pub device: Option<DeviceCode>,
     /// A device code was shown, then went: ChatGPT accepted it, the sign-in ends.
     pub device_done: bool,
+    /// Which sign-in this box is (`App::sign_ins`): a device code asked for another one
+    /// is not this one's.
+    pub attempt: u32,
+    /// A device code request is out: no other goes before it answers.
+    pub device_asked: bool,
+    /// The sign-in ended (`harness_login` answered): nothing more is asked for it.
+    pub ended: bool,
+    /// ChatGPT signs in by device code here (Linux) as far as is known: until its code
+    /// comes, the box says it waits, not that a page opens in the browser.
+    pub device_expected: bool,
 }
 
 /// The page and the code of a sign-in by device code.
@@ -201,6 +211,10 @@ impl SignIn {
             saving: false,
             device: None,
             device_done: false,
+            attempt: 0,
+            device_asked: false,
+            ended: false,
+            device_expected: false,
         }
     }
 

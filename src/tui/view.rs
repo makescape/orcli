@@ -1265,7 +1265,8 @@ fn sign_in_box(
             }
             None
         }
-        SignInKind::Browser { .. } if sign_in.device_done => {
+        // Accepted, unless the sign-in failed since: its error, below, has the last word.
+        SignInKind::Browser { .. } if sign_in.device_done && sign_in.error.is_none() => {
             lines.extend(say(
                 tr!(
                     "Code accepted: signing in…",
@@ -1273,6 +1274,20 @@ fn sign_in_box(
                 ),
                 TEXT,
             ));
+            None
+        }
+        // A device code is expected (Linux) and not there yet: no browser to speak of, and
+        // no page offered to click.
+        SignInKind::Browser { .. } if sign_in.device_expected || sign_in.device_done => {
+            if sign_in.error.is_none() {
+                lines.extend(say(
+                    tr!(
+                        "waiting for the sign-in code…",
+                        "en attente du code de connexion…"
+                    ),
+                    FAINT,
+                ));
+            }
             None
         }
         SignInKind::Browser { provider } => {

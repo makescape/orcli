@@ -93,8 +93,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`ACCENT`)
   for the code its page may give. A ChatGPT sign-in by device code (Linux) shows instead one `TEXT`
   sentence `Ouvre <page> et saisis le code <code>`, the code alone on its row in bold `ACCENT`, and
-  `ctrl+y` copies the code; no browser opens. Once ChatGPT accepts it the code goes and the box
-  says `Code accepté : connexion en cours…`. An engine billed to the API (OpenRouter): its key in the same
+  `ctrl+y` copies the code; no browser opens. Until the code comes, `en attente du code de
+  connexion…` in `FAINT`, and no page to click. Once ChatGPT accepts it the code goes and the box
+  says `Code accepté : connexion en cours…`, unless the sign-in failed: its error then. An engine billed to the API (OpenRouter): its key in the same
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in
   `FAINT` closes it. Engines that sign in through their own terminal (OpenCode) open nothing here:
   the footer says where to go.

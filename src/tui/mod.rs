@@ -1205,6 +1205,84 @@ mod tests {
         assert!(heading < listed && listed < harness, "{rows:#?}");
     }
 
+    /// The ChatGPT sign-in box open, Codex read signed out; its attempt.
+    fn chatgpt_box(app: &mut App) -> u32 {
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(json!([{ "id": "codex", "name": "Codex", "accounts": true,
+                "provider": "chatgpt" }])),
+        ));
+        app.editor.set("/connexion".into());
+        press(app, KeyCode::Enter);
+        press(app, KeyCode::Enter);
+        let generation = app.logins["codex"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": false })),
+        ));
+        let listed = app.listing_generation;
+        app.update(Msg::Reply(Call::Instances(listed), Ok(json!([]))));
+        match &app.dialog {
+            Some(dialog::Dialog::SignIn(sign_in)) => sign_in.attempt,
+            _ => panic!("no sign-in box"),
+        }
+    }
+
+    /// On Linux, from its opening, the box waits for the code: no browser said, and the
+    /// page the harness gives first is no link to click.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_chatgpt_box_waits_for_its_code_without_a_browser() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        chatgpt_box(&mut app);
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(rows.contains("en attente du code de connexion…"), "{rows}");
+        assert!(!rows.contains("navigateur"), "{rows}");
+        let page = "https://auth.openai.com/codex/device";
+        app.update(Msg::Reply(Call::LoginUrl, Ok(json!(page))));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            !rows.contains("navigateur") && !rows.contains("ctrl+clic"),
+            "{rows}"
+        );
+        assert!(app.drawn.borrow().links.is_empty());
+    }
+
+    #[test]
+    fn a_device_code_read_that_fails_keeps_the_code_and_a_sign_in_error_wins() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        let attempt = chatgpt_box(&mut app);
+        let code = json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" });
+        app.update(Msg::Reply(Call::LoginDeviceCode(attempt), Ok(code)));
+        // A failed read, then an answer that is no page and code: the code stays.
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Err("délai dépassé".into()),
+        ));
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Ok(json!({ "url": 3 })),
+        ));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            rows.contains("  ABCD-1234") && !rows.contains("Code accepté"),
+            "{rows}"
+        );
+        // The code goes, then the sign-in fails: its error, not « Code accepté ».
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Ok(serde_json::Value::Null),
+        ));
+        app.update(Msg::Reply(Call::Login, Err("code expiré".into())));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            rows.contains("code expiré") && !rows.contains("Code accepté"),
+            "{rows}"
+        );
+    }
+
     #[test]
     fn a_device_code_sign_in_says_where_to_go_and_the_code_no_browser() {
         let (tx, _rx) = channel();
@@ -1224,8 +1302,12 @@ mod tests {
         ));
         let listed = app.listing_generation;
         app.update(Msg::Reply(Call::Instances(listed), Ok(json!([]))));
+        let attempt = match &app.dialog {
+            Some(dialog::Dialog::SignIn(sign_in)) => sign_in.attempt,
+            _ => panic!("no sign-in box"),
+        };
         app.update(Msg::Reply(
-            Call::LoginDeviceCode,
+            Call::LoginDeviceCode(attempt),
             Ok(json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" })),
         ));
         let rows = screen(&mut app, 100, 30).join("\n");
@@ -1238,7 +1320,7 @@ mod tests {
         assert!(!rows.contains("navigateur"), "{rows}");
         // Accepted: the code goes, the box says the sign-in goes on.
         app.update(Msg::Reply(
-            Call::LoginDeviceCode,
+            Call::LoginDeviceCode(attempt),
             Ok(serde_json::Value::Null),
         ));
         let rows = screen(&mut app, 100, 30).join("\n");
