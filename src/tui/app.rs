@@ -1776,7 +1776,9 @@ impl App {
                 }
             }
             (Call::Status, Ok(status)) => {
-                self.sandbox = status["sandbox"].as_str().map(str::to_owned);
+                self.sandbox = status["sandbox"]
+                    .is_string()
+                    .then(|| crate::doctor::sandbox_line(&status));
                 self.can_prepare = status["prepareProtocol"].as_u64().is_some();
             }
             (Call::Folder, Ok(info)) => {

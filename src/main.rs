@@ -240,7 +240,11 @@ fn status(options: &Options) -> Result<(), String> {
     }
     row(tr!("program", "programme"), &harness.program.display());
     row(tr!("data", "données"), &data.display());
-    row("sandbox", &text(&status["sandbox"]));
+    row("sandbox", &doctor::sandbox_line(&status));
+    // Why it confines partially, or not at all, as the harness said it.
+    if let Some(reason) = status["sandboxReason"].as_str() {
+        row("", &reason);
+    }
     let protocol = text(&status["rpcProtocol"]);
     let ours = termorcharness_rpc::PROTOCOL_VERSION;
     row(

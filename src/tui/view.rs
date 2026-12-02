@@ -866,7 +866,10 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             theme::fg(FAINT),
         ),
         Line::styled(
-            format!("sandbox {}", app.sandbox.as_deref().unwrap_or("…")),
+            truncate(
+                &format!("sandbox {}", app.sandbox.as_deref().unwrap_or("…")),
+                room,
+            ),
             theme::fg(FAINT),
         ),
     ];

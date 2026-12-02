@@ -65,6 +65,22 @@ pub fn via_cli(engine: &str) -> &'static str {
     }
 }
 
+/// The sandbox in one line: its name, said partial when the harness gives a reason under
+/// Landlock (no user namespaces: Landlock and seccomp alone).
+pub fn sandbox_line(status: &Value) -> String {
+    let name = text(&status["sandbox"]);
+    match (
+        status["sandbox"].as_str(),
+        status["sandboxReason"].is_string(),
+    ) {
+        (Some("landlock"), true) => trf!(
+            "{name} (partial confinement)",
+            "{name} (confinement partiel)"
+        ),
+        _ => name,
+    }
+}
+
 /// The instance holding a ready API key for `engine`: what an engine billed to the API
 /// runs on, as the session picks it.
 fn key_instance<'a>(instances: &'a [Value], engine: &str) -> Option<&'a str> {
@@ -301,10 +317,11 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     lines.push(row("harness", said(&report["version"], text)));
     lines.extend(head.iter().map(|(label, value)| row(label, value.clone())));
     let status = &report["status"];
-    lines.push(row(
-        "sandbox",
-        said(status, |status| text(&status["sandbox"])),
-    ));
+    lines.push(row("sandbox", said(status, sandbox_line)));
+    // Why it confines partially, or not at all, as the harness said it.
+    if let Some(reason) = status["ok"]["sandboxReason"].as_str() {
+        lines.push(row("", reason.to_owned()));
+    }
     let ours = termorcharness_rpc::PROTOCOL_VERSION;
     lines.push(row(
         tr!("protocol", "protocole"),
@@ -547,6 +564,21 @@ mod tests {
         assert!(english.contains("  account        signed in via the Codex CLI · pro · a@b.c\n"));
         assert!(english.contains("  models         error: clé d’API absente\n"));
         assert!(!english.contains("compte") && !english.contains("inutilisable"));
+    }
+
+    #[test]
+    fn landlock_without_namespaces_is_said_partial_with_the_harness_s_reason() {
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : kernel.apparmor_restrict_unprivileged_userns=1";
+        let status = json!({ "sandbox": "landlock", "sandboxReason": reason, "rpcProtocol": 2 });
+        let report = json!({ "status": { "ok": status } });
+        let french = render(&report, &[]);
+        assert_eq!(french[2], "sandbox        landlock (confinement partiel)");
+        assert_eq!(french[3], format!("               {reason}"));
+        let english = with(Lang::En, || sandbox_line(&status));
+        assert_eq!(english, "landlock (partial confinement)");
+        // With namespaces, no reason: Landlock alone in its name.
+        assert_eq!(sandbox_line(&json!({ "sandbox": "landlock" })), "landlock");
     }
 
     #[test]
