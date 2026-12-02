@@ -968,6 +968,42 @@ mod tests {
         assert_eq!(sign_in.input, "");
     }
 
+    /// A Claude sign-in box open on its own, with the page the harness gave, if any.
+    fn claude_box(url: Option<&str>) -> App {
+        use super::dialog::{Dialog, SignIn, SignInKind};
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let mut sign_in = SignIn::new(
+            "claude",
+            "Claude Code",
+            SignInKind::Browser {
+                provider: "claude".into(),
+            },
+        );
+        sign_in.url = url.map(str::to_owned);
+        app.dialog = Some(Dialog::SignIn(sign_in));
+        app
+    }
+
+    #[test]
+    fn an_ended_sign_in_waits_for_no_link_and_offers_none() {
+        let mut waiting = claude_box(None);
+        waiting.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
+        let rows = screen(&mut waiting, 100, 30).join("\n");
+        assert!(rows.contains("refusée"), "{rows}");
+        assert!(!rows.contains("en attente"), "{rows}");
+        let url = "https://claude.ai/oauth/authorize?code=true";
+        let mut linked = claude_box(Some(url));
+        linked.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
+        let rows = screen(&mut linked, 100, 30).join("\n");
+        assert!(
+            !rows.contains("claude.ai") && !rows.contains("navigateur"),
+            "{rows}"
+        );
+        assert!(linked.drawn.borrow().links.is_empty());
+    }
+
     #[test]
     fn a_sign_in_link_over_two_rows_is_one_link_under_the_mouse() {
         use super::dialog::{Dialog, SignIn, SignInKind};

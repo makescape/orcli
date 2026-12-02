@@ -1237,6 +1237,9 @@ fn sign_in_box(
     };
     let mut lines = Vec::new();
     let prompt = match &sign_in.kind {
+        // A sign-in that ended: nothing to wait for, open or type any more; its error and
+        // how to leave or try again.
+        SignInKind::Browser { .. } if sign_in.ended => None,
         // A sign-in by device code (ChatGPT on Linux): no browser opens, the page is opened
         // by hand on any device and the code typed there, the code alone on its row.
         SignInKind::Browser { .. } if sign_in.device.is_some() => {
@@ -1339,8 +1342,6 @@ fn sign_in_box(
             Some(tr!("Key:", "Clé :"))
         }
     };
-    // A sign-in that ended takes no input: its error, and how to leave or try again.
-    let prompt = prompt.filter(|_| !sign_in.ended);
     let mut cursor = None;
     if let Some(prompt) = prompt {
         lines.push(Line::default());
