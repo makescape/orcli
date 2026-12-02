@@ -218,21 +218,33 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
             &mut out,
         )
         .is_ok();
-        let _ = sender.send((ended && out.len() <= PROTOCOL_OUTPUT).then_some(out));
+        // When its output ended (or was cut), to compare with the deadline.
+        let _ = sender.send((
+            (ended && out.len() <= PROTOCOL_OUTPUT).then_some(out),
+            Instant::now(),
+        ));
     });
     let deadline = Instant::now() + limit;
+    // Its end, seen before the deadline: the deadline is looked at first, never overshot.
     let status = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => break None,
+            Ok(None) => std::thread::sleep(left.min(Duration::from_millis(20))),
+            Err(_) => break None,
         }
     };
-    // Both its end and the end of its output, within the same limit.
-    let out = status.and_then(|_| {
-        read.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok()
-    });
+    // And the end of its output, which came before the deadline too.
+    let out = status
+        .and_then(|_| {
+            read.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        })
+        .filter(|(_, at)| *at <= deadline)
+        .map(|(out, _)| out);
     let theirs = match (status, out) {
         (Some(status), Some(out)) => {
             let out = String::from_utf8_lossy(out.as_deref().unwrap_or_default()).into_owned();
@@ -247,7 +259,6 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
             }
         }
         _ => {
-            kill_group(&mut child);
             let seconds = limit.as_secs_f32();
             Err(trf!(
                 "it did not answer {RPC_PROTOCOL_ARG} within {seconds} s",
@@ -258,6 +269,9 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
     if theirs == Ok(u64::from(termorcharness_rpc::PROTOCOL_VERSION)) {
         return Ok(());
     }
+    // Any refusal (another number, an output cut or wrong, no answer in time): nothing it
+    // started is left running.
+    kill_group(&mut child);
     let harness = trf!("the harness {shown}", "le harness {shown}");
     Err(crate::install::protocol_refused(&harness, theirs))
 }
@@ -270,12 +284,19 @@ const PROTOCOL_OUTPUT: usize = 64;
 fn kill_group(child: &mut Child) {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(format!("-{}", child.id()))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // `kill(2)` with a negative pid signals the whole group, from the C library std
+        // already links (no crate, no `kill` command whose syntax differs between systems).
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        if let Ok(group) = i32::try_from(child.id()) {
+            // SAFETY: a plain system call on a group this process created; its result
+            // (ESRCH once the group is gone) needs no handling.
+            unsafe {
+                kill(-group, SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -469,6 +490,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// Whether `pid` is gone, or a zombie (state `Z` in `/proc/<pid>/stat`; `ps` where
+    /// there is no `/proc`, as on macOS).
+    #[cfg(unix)]
+    fn dead_or_zombie(pid: &str) -> bool {
+        if Path::new("/proc/self/stat").exists() {
+            return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                // The state follows the command name, which ends at the last `)`.
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+                Err(_) => true,
+            };
+        }
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout);
+        state.trim().is_empty() || state.trim_start().starts_with('Z')
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_candidate_must_end_its_output_in_time_and_keep_it_short() {
@@ -491,27 +533,42 @@ pub(crate) mod tests {
             "{error}"
         );
         let pid = std::fs::read_to_string(&helper).unwrap();
-        // Killed, it may stay a moment as a process its new parent has not reaped yet.
-        let alive = || {
-            Command::new("kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        };
+        // Killed, it may stay a moment as a zombie its new parent has not reaped yet: dead
+        // or a zombie, within a bounded wait.
         let waited = Instant::now();
-        while alive() && waited.elapsed() < Duration::from_secs(2) {
+        while !dead_or_zombie(pid.trim()) && waited.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!alive(), "the helper {} still runs", pid.trim());
-        // An output longer than a number: refused, whatever it starts with.
+        assert!(
+            dead_or_zombie(pid.trim()),
+            "the helper {} still runs",
+            pid.trim()
+        );
+        // An output longer than a number, then an exit, while a helper still holds the
+        // output: refused on the cap, and the helper killed with its group too.
         let dir = tempfile::tempdir().unwrap();
-        let long = script(dir.path(), "echo 2\nhead -c 1000 /dev/zero\n");
+        let helper = dir.path().join("helper.pid");
+        let long = script(
+            dir.path(),
+            &format!(
+                "sleep 60 &\necho $! > '{}'\necho 2\nhead -c 1000 /dev/zero\nexit 0\n",
+                helper.display()
+            ),
+        );
         let error = check_fake(&long, PROTOCOL_WAIT).unwrap_err();
         assert!(
             error.contains("il ne répond pas à --rpc-protocol"),
             "{error}"
+        );
+        let pid = std::fs::read_to_string(&helper).unwrap();
+        let waited = Instant::now();
+        while !dead_or_zombie(pid.trim()) && waited.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dead_or_zombie(pid.trim()),
+            "the helper {} still runs",
+            pid.trim()
         );
     }
 
