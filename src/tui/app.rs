@@ -2135,6 +2135,8 @@ impl App {
     fn start_failed(&mut self) {
         self.task = None;
         self.task_instance = None;
+        // No task: no stopped turn of it to wait for, the queue moves on.
+        self.halting = false;
         self.title = None;
         self.restore_queue();
         match std::mem::take(&mut self.busy) {
@@ -4099,6 +4101,22 @@ mod tests {
         assert!(calls_of(&app, "harness_start").is_empty());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(calls_of(&app, "harness_resume").len(), 1);
+    }
+
+    #[test]
+    fn esc_between_the_release_and_the_start_answer_leaves_the_queue_free() {
+        let mut app = claude_app();
+        send_text(&mut app, "salut");
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.halting);
+        app.update(Msg::Reply(Call::Start, Err("refusée".into())));
+        assert!(!app.halting && !app.busy);
+        app.editor.take();
+        send_text(&mut app, "encore");
+        assert!(app.queued.is_empty());
+        assert_eq!(calls_of(&app, "harness_start").len(), 2);
     }
 
     #[test]
