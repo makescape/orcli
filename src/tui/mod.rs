@@ -1005,6 +1005,14 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_ended_sign_in_says_login_whole() {
+        let mut app = claude_box(None);
+        app.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
+        let rows = screen(&mut app, 32, 30).join("\n");
+        assert!(rows.contains("/login pour réessayer"), "{rows}");
+    }
+
+    #[test]
     fn a_sign_in_link_over_two_rows_is_one_link_under_the_mouse() {
         use super::dialog::{Dialog, SignIn, SignInKind};
         use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};

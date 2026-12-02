@@ -1364,20 +1364,19 @@ fn sign_in_box(
         lines.extend(say(error, RED));
     }
     lines.push(Line::default());
-    lines.push(Line::styled(
-        match prompt {
-            _ if sign_in.ended => tr!(
-                "esc to close · /login to try again",
-                "échap pour fermer · /login pour réessayer"
-            ),
-            Some(_) => tr!(
-                "enter to send · esc to cancel",
-                "entrée pour envoyer · échap pour annuler"
-            ),
-            None => tr!("esc to cancel", "échap pour annuler"),
-        },
-        theme::on_surface(FAINT),
-    ));
+    // Wrapped at its spaces: `/login` is never cut on a narrow terminal.
+    let hint = match prompt {
+        _ if sign_in.ended => tr!(
+            "esc to close · /login to try again",
+            "échap pour fermer · /login pour réessayer"
+        ),
+        Some(_) => tr!(
+            "enter to send · esc to cancel",
+            "entrée pour envoyer · échap pour annuler"
+        ),
+        None => tr!("esc to cancel", "échap pour annuler"),
+    };
+    lines.extend(say(hint, FAINT));
     let title = trf!("Sign in to {}", "Connexion à {}", sign_in.name);
     let inner = overlay(frame, area, 70, lines.len() as u16 + 2, &title);
     frame.render_widget(Paragraph::new(lines), inner);
