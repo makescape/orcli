@@ -1550,7 +1550,10 @@ impl App {
             KeyCode::Backspace if !sign_in.saving => {
                 sign_in.input.pop();
             }
-            KeyCode::Enter if !sign_in.saving && !sign_in.input.trim().is_empty() => {
+            // A sign-in that ended takes no code: a new attempt is a new box.
+            KeyCode::Enter
+                if !sign_in.saving && !sign_in.ended && !sign_in.input.trim().is_empty() =>
+            {
                 let typed = std::mem::take(&mut sign_in.input).trim().to_owned();
                 sign_in.error = None;
                 let code = Call::LoginCode(sign_in.attempt);
@@ -4994,6 +4997,19 @@ mod tests {
             Call::LoginCode(attempt),
             Err("code refusé".into()),
         ));
+        assert_eq!(sign_in(&app).error.as_deref(), Some("code expiré"));
+    }
+
+    #[test]
+    fn enter_in_a_failed_sign_in_sends_no_code_and_keeps_its_error() {
+        let mut app = chatgpt_sign_in();
+        device_reply(&mut app, Ok(device()));
+        device_reply(&mut app, Ok(Value::Null));
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(Call::Login(attempt), Err("code expiré".into())));
+        type_text(&mut app, "x");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_login_code").is_empty());
         assert_eq!(sign_in(&app).error.as_deref(), Some("code expiré"));
     }
 
