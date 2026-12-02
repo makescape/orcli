@@ -43,6 +43,12 @@ pub fn is_lost(error: &str) -> bool {
     error.starts_with("connection lost") || error.starts_with("connexion perdue")
 }
 
+/// Whether `text` says, anywhere, that the connection to the daemon is gone: a refusal
+/// that quotes the error of its call.
+pub fn says_lost(text: &str) -> bool {
+    text.contains("connection lost") || text.contains("connexion perdue")
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()

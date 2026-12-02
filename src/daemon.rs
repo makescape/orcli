@@ -47,7 +47,7 @@ impl Daemon {
         limit: Duration,
         on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
-        let daemon = Self::spawn(program, data, on_incoming)?;
+        let mut daemon = Self::spawn(program, data, on_incoming)?;
         daemon.check(program, limit, on_wait)?;
         Ok(daemon)
     }
@@ -95,7 +95,7 @@ impl Daemon {
     /// within `limit`: another protocol, none, or no answer stops termorcli before any
     /// other call. `on_wait` is called once the answer is late.
     pub fn check(
-        &self,
+        &mut self,
         program: &Path,
         limit: Duration,
         on_wait: impl FnOnce(),
@@ -113,9 +113,28 @@ impl Daemon {
             .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))
             .map_err(|error| self.with_log(error));
         match refused(answer, program) {
-            Some(refusal) => Err(refusal),
+            Some(refusal) => {
+                // Refused, or silent: killed now, never waited for as a daemon that may
+                // still answer (`Drop` gives that one ten seconds).
+                self.client.close();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                Err(refusal)
+            }
             None => Ok(()),
         }
+    }
+
+    /// The call `doctor` makes, answered within `limit` or given up.
+    pub fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value, String> {
+        self.client
+            .call(method, params, limit)
+            .map_err(|error| self.with_log(error))
     }
 
     /// One call; a lost connection names the log, where the daemon says why it stopped
@@ -141,20 +160,8 @@ impl Daemon {
 /// Why the daemon at `program` is refused, from its answer to `harness_status`: it
 /// announces another RPC protocol than termorcli's, none, or did not answer.
 fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
-    let theirs = status.and_then(|status| match &status["rpcProtocol"] {
-        Value::Null => Err(tr!(
-            "harness_status has no rpcProtocol",
-            "harness_status n’a pas de rpcProtocol"
-        )
-        .to_owned()),
-        value => value.as_u64().ok_or_else(|| {
-            tr!(
-                "its rpcProtocol is not a number",
-                "son rpcProtocol n’est pas un nombre"
-            )
-            .to_owned()
-        }),
-    });
+    let theirs = status
+        .and_then(|status| crate::install::announced(&status["rpcProtocol"], "harness_status"));
     if theirs == Ok(u64::from(termorcharness_rpc::PROTOCOL_VERSION)) {
         return None;
     }
@@ -193,7 +200,7 @@ impl Drop for Daemon {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::i18n::{with, Lang};
     use serde_json::json;
@@ -262,10 +269,43 @@ mod tests {
         program
     }
 
+    /// A fake `termorcharnessd` of `script` (a shell script body), in `dir`.
+    #[cfg(unix)]
+    pub(crate) fn script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("termorcharnessd");
+        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_ignores_the_end_of_its_input_is_killed_at_once_on_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        // Never reads its input, so its end does not stop it: only a kill does.
+        let program = script(dir.path(), "exec sleep 60\n");
+        let started = Instant::now();
+        let error = start_fake(
+            &program,
+            &dir.path().join("data"),
+            Duration::from_millis(500),
+            || {},
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("n’a pas répondu"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     /// `start_waiting` on a fake daemon, again while another test's fork may still hold the
     /// script open for writing (`Text file busy`).
     #[cfg(unix)]
-    fn start_fake(
+    pub(crate) fn start_fake(
         program: &Path,
         data: &Path,
         limit: Duration,

@@ -17,7 +17,9 @@ pub struct Harness {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     version: String,
-    rpc_protocol: u32,
+    /// Read as it is: an older package has none, and is refused saying so.
+    #[serde(default)]
+    rpc_protocol: serde_json::Value,
     launch: Launch,
 }
 
@@ -86,6 +88,24 @@ pub fn protocol_refused(harness: &str, theirs: Result<u64, String>) -> String {
     }
 }
 
+/// The RPC protocol `whose` (`harness.json`, `harness_status`) announces in `value`, or
+/// why there is none to compare.
+pub fn announced(value: &serde_json::Value, whose: &str) -> Result<u64, String> {
+    match value {
+        serde_json::Value::Null => Err(trf!(
+            "{whose} has no rpcProtocol",
+            "{whose} n’a pas de rpcProtocol"
+        )),
+        value => value.as_u64().ok_or_else(|| {
+            tr!(
+                "its rpcProtocol is not a number",
+                "son rpcProtocol n’est pas un nombre"
+            )
+            .to_owned()
+        }),
+    }
+}
+
 /// The active package of `home`: `harness/current` names its folder.
 pub fn installed(home: &Path) -> Result<Harness, String> {
     let root = home.join("harness");
@@ -120,12 +140,13 @@ pub fn package(package: &Path) -> Result<Harness, String> {
         rpc_protocol,
         launch,
     } = serde_json::from_slice(&text).map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
-    if rpc_protocol != termorcharness_rpc::PROTOCOL_VERSION {
+    let theirs = announced(&rpc_protocol, "harness.json");
+    if theirs != Ok(u64::from(termorcharness_rpc::PROTOCOL_VERSION)) {
         let harness = trf!(
             "the harness package {version}",
             "le paquet harness {version}"
         );
-        return Err(protocol_refused(&harness, Ok(rpc_protocol.into())));
+        return Err(protocol_refused(&harness, theirs));
     }
     let program = Path::new(&launch.program);
     if !stays_inside(program) {
@@ -199,6 +220,32 @@ mod tests {
                 "the harness package 0.2.3+abc1234 speaks RPC protocol 1, this termorcli ({cli}) \
                  speaks 2: install a harness package of protocol 2"
             ))
+        );
+    }
+
+    #[test]
+    fn a_package_without_rpc_protocol_is_refused_naming_the_expected_one() {
+        let home = tempfile::tempdir().unwrap();
+        package(home.path(), 2, "bin/termorcharnessd");
+        let manifest = home.path().join("harness/0.2.3+abc1234-test/harness.json");
+        let mut text: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        text.as_object_mut().unwrap().remove("rpcProtocol");
+        std::fs::write(&manifest, text.to_string()).unwrap();
+        let cli = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            installed(home.path()),
+            Err(format!(
+                "le paquet harness 0.2.3+abc1234 n’a pas dit quel protocole RPC il parle \
+                 (harness.json n’a pas de rpcProtocol), ce termorcli ({cli}) parle le 2 : \
+                 installe un paquet harness du protocole 2"
+            ))
+        );
+        let english = i18n::with(Lang::En, || installed(home.path())).unwrap_err();
+        assert!(
+            english.contains("(harness.json has no rpcProtocol)")
+                && english.ends_with("install a harness package of protocol 2"),
+            "{english}"
         );
     }
 

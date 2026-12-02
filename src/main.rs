@@ -289,28 +289,33 @@ fn start_trace(options: &Options) {
     }
 }
 
+/// How long each call of the diagnosis may take: a daemon that hangs is reported, not
+/// waited for 300 s a call.
+const DOCTOR_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// `termorcli doctor`: the diagnosis on a daemon of its own. While a session holds the data
 /// folder that daemon stops at once: its log says why, and `/doctor` there gives the report.
 fn doctor(options: &Options) -> Result<(), String> {
     let harness = harness(options)?;
     let data = data_dir(options)?;
-    let daemon = daemon::Daemon::spawn(&harness.program, &data, |_| {})?;
-    let report = doctor::collect(&|method, params| daemon.call(method, params));
-    if let Some(error) = report["version"]["error"]
-        .as_str()
-        .filter(|error| client::is_lost(error))
-    {
+    let mut daemon = daemon::Daemon::spawn(&harness.program, &data, |_| {})?;
+    // The protocol first, within its 5 s: nothing is asked of a daemon termorcli refuses.
+    if let Err(refusal) = daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {}) {
+        if !client::says_lost(&refusal) {
+            return Err(refusal);
+        }
         let last = daemon::log_tail(&data, 1).pop().unwrap_or_default();
         return Err(trf!(
-            "{error}\nthe daemon stopped as it started; its log ends with:\n  {last}\nIf a \
+            "{refusal}\nthe daemon stopped as it started; its log ends with:\n  {last}\nIf a \
              termorcli session is open on this data folder, type /doctor in it: one harness \
              per data folder.",
-            "{error}\nle daemon s’est arrêté en démarrant ; son journal finit par :\n  {last}\nSi \
+            "{refusal}\nle daemon s’est arrêté en démarrant ; son journal finit par :\n  {last}\nSi \
              une session termorcli est ouverte sur ce dossier de données, tape /diagnostic \
              dedans : un seul harness par dossier de données."
         ));
     }
-    daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {})?;
+    let report =
+        doctor::collect(&|method, params| daemon.call_within(method, params, DOCTOR_CALL_LIMIT));
     if options.json {
         println!("{report}");
         return Ok(());
@@ -332,6 +337,18 @@ fn doctor(options: &Options) -> Result<(), String> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// `termorcli check-package <folder>`, which the installers run before a package becomes
+/// the active one: its manifest, then its daemon started on a folder of its own, which
+/// must announce termorcli's RPC protocol within `daemon::PROTOCOL_WAIT`. A stale daemon
+/// beside a fresh manifest is refused, as one that does not answer.
+fn check_package(folder: &Path) -> Result<(), String> {
+    let harness = install::package(folder)?;
+    let data = std::env::temp_dir().join(format!("termorcli-check-{}", std::process::id()));
+    let started = daemon::Daemon::start(&harness.program, &data, |_| {}).map(drop);
+    let _ = std::fs::remove_dir_all(&data);
+    started
 }
 
 /// One raw call, for a script or to look at what the harness answers.
@@ -460,7 +477,7 @@ fn main() -> ExitCode {
         ["doctor"] => doctor(&options),
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
-        ["check-package", folder] => install::package(Path::new(folder)).map(|_| ()),
+        ["check-package", folder] => check_package(Path::new(folder)),
         ["help"] => {
             println!("{}", usage());
             Ok(())
@@ -482,6 +499,43 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `doctor` checks the protocol first: a daemon without one is refused before any
+    /// diagnostic call reaches it. Unix: a shell script stands for the daemon.
+    #[cfg(unix)]
+    #[test]
+    fn the_doctor_asks_nothing_of_a_daemon_it_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let program = crate::daemon::tests::script(
+            dir.path(),
+            &format!(
+                "while read line; do printf '%s\\n' \"$line\" >> '{}'; \
+                 printf '%s\\n' '{{\"id\":1,\"result\":{{\"sandbox\":\"x\"}}}}'; done\n",
+                calls.display()
+            ),
+        );
+        let options = Options {
+            harness: Some(program),
+            data: Some(dir.path().join("data")),
+            ..Options::default()
+        };
+        let mut error = doctor(&options).unwrap_err();
+        for _ in 0..50 {
+            if !error.contains("Text file busy") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            error = doctor(&options).unwrap_err();
+        }
+        assert!(
+            error.contains("harness_status n’a pas de rpcProtocol"),
+            "{error}"
+        );
+        let asked = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(asked.lines().count(), 1, "{asked}");
+        assert!(asked.contains("harness_status"), "{asked}");
+    }
 
     #[test]
     fn options_and_positionals_are_told_apart() {

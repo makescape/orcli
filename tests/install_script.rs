@@ -31,6 +31,16 @@ fn harness(dir: &Path, version: &str, protocol: u32) {
 }
 
 fn install(root: &Path, home: &Path, harness: &Path, extra: &[&str]) -> Output {
+    install_with(root, home, harness, extra, &[])
+}
+
+fn install_with(
+    root: &Path,
+    home: &Path,
+    harness: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
     let path = format!(
         "{}:{}",
         root.join("fake-bin").display(),
@@ -48,6 +58,7 @@ fn install(root: &Path, home: &Path, harness: &Path, extra: &[&str]) -> Output {
         .env("HOME", root)
         .env("TERMORCLI_LANG", "fr")
         .env("FAKE_TERMORCLI", env!("CARGO_BIN_EXE_termorcli"))
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -79,15 +90,29 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
         root.join("scripts/install.sh"),
     )
     .unwrap();
+    // `cargo build` puts this termorcli, or a daemon that answers its first call with the
+    // protocol of the checkout's lib.rs (FAKE_DAEMON_PROTOCOL instead, `mute`: never).
     executable(
         &root.join("fake-bin/cargo"),
-        "#!/bin/sh\n\
-         case \" $* \" in *\" --release \"*) flavor=release ;; *) flavor=debug ;; esac\n\
-         mkdir -p target/$flavor\n\
-         case \" $* \" in\n\
-           *\" termorcharnessd \"*) printf '#!/bin/sh\\n' > target/$flavor/termorcharnessd; chmod 755 target/$flavor/termorcharnessd ;;\n\
-           *) cp \"$FAKE_TERMORCLI\" target/$flavor/termorcli ;;\n\
-         esac\n",
+        r#"#!/bin/sh
+case " $* " in *" --release "*) flavor=release ;; *) flavor=debug ;; esac
+mkdir -p target/$flavor
+case " $* " in
+  *" termorcharnessd "*)
+    protocol=$(sed -n 's/.*PROTOCOL_VERSION: u32 = \([0-9]*\);.*/\1/p' host/termorcharness-rpc/src/lib.rs)
+    protocol=${FAKE_DAEMON_PROTOCOL:-$protocol}
+    if [ "$protocol" = mute ]; then
+      body='exec sleep 60'
+    else
+      body="read line
+echo '{\"id\":1,\"result\":{\"rpcProtocol\":$protocol}}'
+cat >/dev/null"
+    fi
+    printf '#!/bin/sh\n%s\n' "$body" > target/$flavor/termorcharnessd
+    chmod 755 target/$flavor/termorcharnessd ;;
+  *) cp "$FAKE_TERMORCLI" target/$flavor/termorcli ;;
+esac
+"#,
     );
 
     // A pair of the same protocol: installed.
@@ -119,6 +144,31 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
         entries(&home.join("harness")),
         ["0.2.5+inconnu-local", "current"]
     );
+
+    // A fresh manifest beside a stale daemon (protocol 1), then a daemon that never answers:
+    // check-package starts the daemon, so both are refused, the installed pair kept.
+    harness(&checkout, "0.2.7", 2);
+    for (daemon, said) in [
+        ("1", "parle le protocole RPC 1, ce termorcli"),
+        ("mute", "n’a pas répondu"),
+    ] {
+        let refused = install_with(
+            &root,
+            &home,
+            &checkout,
+            &[],
+            &[("FAKE_DAEMON_PROTOCOL", daemon)],
+        );
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{daemon}: {stderr}");
+        assert!(stderr.contains(said), "{daemon}: {stderr}");
+        assert_eq!(read(&home.join("harness/current")), "0.2.5+inconnu-local\n");
+        assert_eq!(read(&home.join("bin/termorcli")), "previous termorcli");
+        assert_eq!(
+            entries(&home.join("harness")),
+            ["0.2.5+inconnu-local", "current"]
+        );
+    }
 
     // termorcli alone, while the installed harness speaks protocol 1: refused as well.
     let active = home.join("harness/0.2.5+inconnu-local/harness.json");
