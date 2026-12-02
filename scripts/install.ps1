@@ -67,13 +67,24 @@ function Copy-Program([string]$from, [string]$to) {
     }
 }
 
+# `termorcli check-package <package>` with this install's home, so that its check folders
+# stay under it; the caller's TERMORCLI_HOME is set back whatever happens. Its exit code.
+function Invoke-CheckPackage([string]$cli, [string]$package) {
+    $previous = $env:TERMORCLI_HOME
+    $env:TERMORCLI_HOME = $TermorcliHome
+    try {
+        & $cli check-package $package | Out-Host
+        return $LASTEXITCODE
+    } finally {
+        $env:TERMORCLI_HOME = $previous
+    }
+}
+
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $TermorcliHome) {
     if ($env:TERMORCLI_HOME) { $TermorcliHome = $env:TERMORCLI_HOME } else { $TermorcliHome = Join-Path $env:LOCALAPPDATA 'termorcli' }
 }
 $binDir = Join-Path $TermorcliHome 'bin'
-# termorcli check-package keeps its folders under this home.
-$env:TERMORCLI_HOME = $TermorcliHome
 $flavor = 'release'
 $buildArgs = @('build', '--locked', '--release')
 if ($DebugBuild) {
@@ -143,8 +154,7 @@ if (-not $SkipHarness) {
     [System.IO.File]::WriteAllText((Join-Path $staging 'harness.json'), ($manifest | ConvertTo-Json -Depth 4) + "`n", $utf8)
 
     Write-Step "Vérification du protocole RPC du harness $build"
-    & $cli check-package $staging
-    if ($LASTEXITCODE -ne 0) {
+    if ((Invoke-CheckPackage $cli $staging) -ne 0) {
         Remove-Item -LiteralPath $staging -Recurse -Force
         throw "harness refusé par ce termorcli : l'installation précédente reste en place"
     }
@@ -163,8 +173,7 @@ if (-not $SkipHarness) {
         # The harness stays: the new termorcli must speak its protocol.
         Write-Step 'Vérification du protocole RPC du harness installé'
         $active = Join-Path $TermorcliHome "harness\$((Get-Content -LiteralPath $current -TotalCount 1).Trim())"
-        & $cli check-package $active
-        if ($LASTEXITCODE -ne 0) { throw "harness installé refusé par ce termorcli : l'installation précédente reste en place" }
+        if ((Invoke-CheckPackage $cli $active) -ne 0) { throw "harness installé refusé par ce termorcli : l'installation précédente reste en place" }
     }
 }
 
