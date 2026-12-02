@@ -178,15 +178,16 @@ pub enum Call {
     /// A sign-in in the browser (`harness_login`) of the box of that attempt
     /// (`SignIn::attempt`): answers once it is over.
     Login(u32),
-    /// The page of the sign-in in progress, once the harness has it.
-    LoginUrl,
+    /// The page of the sign-in in progress, once the harness has it, for the sign-in box
+    /// of that attempt (`SignIn::attempt`).
+    LoginUrl(u32),
     /// The page and code of a sign-in by device code, for the sign-in box of that
     /// attempt (`SignIn::attempt`).
     LoginDeviceCode(u32),
     /// The sign-in in progress stopped (Esc).
     LoginCancel,
-    /// The code pasted for the sign-in in progress.
-    LoginCode,
+    /// The code pasted for the sign-in in progress, from the box of that attempt.
+    LoginCode(u32),
     /// The sign-in of an agent's providers, in a terminal (OpenCode).
     LoginTerminal,
     /// An API key kept as a new provider instance, from the box of that attempt.
@@ -1552,9 +1553,10 @@ impl App {
             KeyCode::Enter if !sign_in.saving && !sign_in.input.trim().is_empty() => {
                 let typed = std::mem::take(&mut sign_in.input).trim().to_owned();
                 sign_in.error = None;
+                let code = Call::LoginCode(sign_in.attempt);
                 match sign_in.kind.clone() {
                     SignInKind::Browser { provider } => self.call(
-                        Call::LoginCode,
+                        code,
                         "harness_login_code",
                         json!({ "provider": provider, "code": typed }),
                     ),
@@ -1578,12 +1580,35 @@ impl App {
 
     /// What a step of a sign-in answered.
     fn signed(&mut self, call: Call, result: Result<Value, String>) {
+        if let Call::LoginDeviceCode(_) = call {
+            self.device_asked = false;
+            // An older harness that does not know the method: a fact about the harness,
+            // whichever box asked. The box open now shows its page instead of awaiting a code.
+            if matches!(&result, Err(error) if error.contains("méthode inconnue")) {
+                self.device_code_unknown = true;
+                if let Some(Dialog::SignIn(open)) = &mut self.dialog {
+                    open.device_expected = false;
+                }
+            }
+        }
+        // An answer reaches the box that asked it only while it is open and its attempt
+        // has not ended; otherwise the footer alone says it, or a poll is dropped.
+        let attempt = match call {
+            Call::Login(attempt)
+            | Call::KeyAdd(attempt)
+            | Call::LoginUrl(attempt)
+            | Call::LoginCode(attempt)
+            | Call::LoginDeviceCode(attempt) => Some(attempt),
+            _ => None,
+        };
         let sign_in = match &mut self.dialog {
-            Some(Dialog::SignIn(sign_in)) => Some(sign_in),
+            Some(Dialog::SignIn(sign_in)) if Some(sign_in.attempt) == attempt && !sign_in.ended => {
+                Some(sign_in)
+            }
             _ => None,
         };
         match (call, result) {
-            (Call::LoginUrl, Ok(url)) => {
+            (Call::LoginUrl(_), Ok(url)) => {
                 if let (Some(sign_in), Some(url)) = (sign_in, url.as_str()) {
                     // An address that comes wrapped in a terminal link (OSC 8) holds it
                     // twice around control characters: the first whole address is the page.
@@ -1600,15 +1625,8 @@ impl App {
             // page and code (control characters included), keeps what is shown. An older
             // harness that does not know the method gives none, and is not asked again; no
             // error is said for it.
-            (Call::LoginDeviceCode(attempt), result) => {
-                self.device_asked = false;
-                if matches!(&result, Err(error) if error.contains("méthode inconnue")) {
-                    self.device_code_unknown = true;
-                }
-                // Another box's, or a sign-in that ended: nothing to show any more.
-                let Some(sign_in) =
-                    sign_in.filter(|sign_in| sign_in.attempt == attempt && !sign_in.ended)
-                else {
+            (Call::LoginDeviceCode(_), result) => {
+                let Some(sign_in) = sign_in else {
                     return;
                 };
                 let answer = match result {
@@ -1627,10 +1645,7 @@ impl App {
                             .zip(clean("code"))
                             .map(|(url, code)| Some(DeviceCode { url, code }))
                     }
-                    Err(_) => {
-                        sign_in.device_expected &= !self.device_code_unknown;
-                        None
-                    }
+                    Err(_) => None,
                 };
                 if let Some(device) = answer {
                     sign_in.device_done |= sign_in.device.is_some() && device.is_none();
@@ -1641,9 +1656,8 @@ impl App {
             (Call::Login(_), Ok(end)) if end == "cancelled" => {}
             // The end of a sign-in, or a key saved: its own box closes; for a box closed
             // since, or another one open now, the footer alone says it.
-            (Call::Login(attempt) | Call::KeyAdd(attempt), Ok(_)) => {
-                let own = sign_in.filter(|sign_in| sign_in.attempt == attempt);
-                let name = own.map(|sign_in| sign_in.name.clone());
+            (Call::Login(_) | Call::KeyAdd(_), Ok(_)) => {
+                let name = sign_in.map(|sign_in| sign_in.name.clone());
                 if name.is_some() {
                     self.dialog = None;
                 }
@@ -1658,22 +1672,20 @@ impl App {
                 });
                 self.load_accounts();
             }
-            (Call::Login(attempt) | Call::KeyAdd(attempt), Err(error)) => {
-                match sign_in.filter(|sign_in| sign_in.attempt == attempt) {
-                    Some(sign_in) => {
-                        sign_in.saving = false;
-                        // The sign-in itself failed: nothing more is asked for it, and
-                        // its code goes.
-                        if matches!(call, Call::Login(_)) {
-                            sign_in.ended = true;
-                            sign_in.device = None;
-                        }
-                        sign_in.error = Some(error);
+            (Call::Login(_) | Call::KeyAdd(_), Err(error)) => match sign_in {
+                Some(sign_in) => {
+                    sign_in.saving = false;
+                    // The sign-in itself failed: nothing more is asked for it, and
+                    // its code goes.
+                    if matches!(call, Call::Login(_)) {
+                        sign_in.ended = true;
+                        sign_in.device = None;
                     }
-                    None => self.flash(error),
+                    sign_in.error = Some(error);
                 }
-            }
-            (Call::LoginCode, Err(error)) => match sign_in {
+                None => self.flash(error),
+            },
+            (Call::LoginCode(_), Err(error)) => match sign_in {
                 Some(sign_in) => sign_in.error = Some(error),
                 None => self.flash(error),
             },
@@ -1844,7 +1856,8 @@ impl App {
                     let live = due && !sign_in.ended;
                     if let (Some(provider), None, true) = (sign_in.provider(), &sign_in.url, live) {
                         let params = json!({ "provider": provider });
-                        self.call(Call::LoginUrl, "harness_login_url", params);
+                        let call = Call::LoginUrl(sign_in.attempt);
+                        self.call(call, "harness_login_url", params);
                     }
                     // One request at a time, whichever box asked the one still out.
                     let ask = sign_in.provider() == Some("chatgpt")
@@ -2453,9 +2466,9 @@ impl App {
             }
             (
                 call @ (Call::Login(_)
-                | Call::LoginUrl
+                | Call::LoginUrl(_)
                 | Call::LoginDeviceCode(_)
-                | Call::LoginCode
+                | Call::LoginCode(_)
                 | Call::LoginTerminal
                 | Call::KeyAdd(_)),
                 result,
@@ -4884,6 +4897,106 @@ mod tests {
         assert_eq!(sign_in(&app).error.as_deref(), Some("code expiré"));
     }
 
+    /// The Claude sign-in box open, as /login opens it once Claude reads signed out.
+    fn claude_sign_in(app: &mut App) {
+        app.engines[2]["accounts"] = json!(true);
+        app.engines[2]["provider"] = json!("claude");
+        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        account(app, 2, Ok(json!({ "connected": false })));
+        listing(app, Ok(json!([])));
+        assert_eq!(sign_in(app).provider(), Some("claude"));
+    }
+
+    #[test]
+    fn the_page_of_a_closed_sign_in_reaches_no_box_open_since() {
+        let mut app = self::app();
+        with_openrouter(&mut app);
+        claude_sign_in(&mut app);
+        tick(&mut app, 4);
+        let first = sign_in(&app).attempt;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.pick(
+            PickerKind::Login,
+            Choice::new("openrouter", "OpenRouter", ""),
+        );
+        let page = "https://claude.ai/oauth/authorize?code=true";
+        app.update(Msg::Reply(Call::LoginUrl(first), Ok(json!(page))));
+        assert_eq!(sign_in(&app).url, None);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(*app.copy.borrow(), None);
+        // Claude reopened: its own page is asked, and only its own answer lands.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        claude_sign_in(&mut app);
+        let asked = calls_of(&app, "harness_login_url").len();
+        app.update(Msg::Reply(Call::LoginUrl(first), Ok(json!(page))));
+        assert_eq!(sign_in(&app).url, None);
+        tick(&mut app, 4);
+        assert_eq!(calls_of(&app, "harness_login_url").len(), asked + 1);
+        let attempt = sign_in(&app).attempt;
+        let fresh = "https://claude.ai/oauth/authorize?code=fresh";
+        app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(fresh))));
+        assert_eq!(sign_in(&app).url.as_deref(), Some(fresh));
+    }
+
+    /// The harness does not know device codes, said for a box closed since: the box open
+    /// now awaits no code and shows its page.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unknown_device_code_method_said_late_frees_the_box_open_now() {
+        let mut app = chatgpt_sign_in();
+        tick(&mut app, 4);
+        let first = sign_in(&app).attempt;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        account(&mut app, 1, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(json!([])));
+        assert!(sign_in(&app).device_expected);
+        let unknown = "méthode inconnue : harness_login_device_code";
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(first),
+            Err(unknown.into()),
+        ));
+        assert!(!sign_in(&app).device_expected);
+        let attempt = sign_in(&app).attempt;
+        let page = "https://auth.openai.com/oauth/authorize";
+        app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(page))));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.copy.borrow().as_deref(), Some(page));
+    }
+
+    #[test]
+    fn a_refused_code_of_a_closed_or_ended_sign_in_only_says_itself() {
+        let mut app = self::app();
+        with_openrouter(&mut app);
+        claude_sign_in(&mut app);
+        let first = sign_in(&app).attempt;
+        app.update(Msg::Term(Event::Paste("abc#def".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.pick(
+            PickerKind::Login,
+            Choice::new("openrouter", "OpenRouter", ""),
+        );
+        app.update(Msg::Reply(
+            Call::LoginCode(first),
+            Err("code refusé".into()),
+        ));
+        assert_eq!(sign_in(&app).error, None);
+        assert_eq!(app.flash_text(), Some("code refusé"));
+        // A sign-in that ended keeps its last word.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        claude_sign_in(&mut app);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Term(Event::Paste("abc#def".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::Login(attempt), Err("code expiré".into())));
+        app.update(Msg::Reply(
+            Call::LoginCode(attempt),
+            Err("code refusé".into()),
+        ));
+        assert_eq!(sign_in(&app).error.as_deref(), Some("code expiré"));
+    }
+
     #[test]
     fn a_reopened_box_waits_for_the_device_code_request_still_out() {
         let mut app = chatgpt_sign_in();
@@ -4917,8 +5030,9 @@ mod tests {
     #[test]
     fn ctrl_y_copies_no_hidden_page() {
         let mut app = chatgpt_sign_in();
+        let attempt = sign_in(&app).attempt;
         let page = "https://auth.openai.com/codex/device";
-        app.update(Msg::Reply(Call::LoginUrl, Ok(json!(page))));
+        app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(page))));
         press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(*app.copy.borrow(), None);
     }
@@ -4964,8 +5078,9 @@ mod tests {
         listing(&mut app, Ok(json!([])));
         assert_eq!(sign_in(&app).provider(), Some("claude"));
         assert_eq!(sign_in(&app).url, None);
+        let attempt = sign_in(&app).attempt;
         let url = "https://claude.ai/oauth/authorize?code=true";
-        app.update(Msg::Reply(Call::LoginUrl, Ok(json!(url))));
+        app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(url))));
         assert_eq!(sign_in(&app).url.as_deref(), Some(url));
         press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(app.copy.borrow().as_deref(), Some(url));
@@ -4975,7 +5090,10 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(sign_in(&app).input, "");
         // A refusal stays in the dialog, as the harness said it.
-        app.update(Msg::Reply(Call::LoginCode, Err("code refusé".into())));
+        app.update(Msg::Reply(
+            Call::LoginCode(attempt),
+            Err("code refusé".into()),
+        ));
         assert_eq!(sign_in(&app).error.as_deref(), Some("code refusé"));
         let attempt = sign_in(&app).attempt;
         app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
@@ -6189,7 +6307,7 @@ mod tests {
             },
         )));
         let wrapped = "https://claude.ai/oauth?z=1\u{7}https://claude.ai/oauth?z=1\u{1b}]8;;\u{7}";
-        app.update(Msg::Reply(Call::LoginUrl, Ok(json!(wrapped))));
+        app.update(Msg::Reply(Call::LoginUrl(0), Ok(json!(wrapped))));
         assert_eq!(
             sign_in(&app).url.as_deref(),
             Some("https://claude.ai/oauth?z=1")

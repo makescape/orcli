@@ -1235,12 +1235,12 @@ mod tests {
     fn a_linux_chatgpt_box_waits_for_its_code_without_a_browser() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
-        chatgpt_box(&mut app);
+        let attempt = chatgpt_box(&mut app);
         let rows = screen(&mut app, 100, 30).join("\n");
         assert!(rows.contains("en attente du code de connexion…"), "{rows}");
         assert!(!rows.contains("navigateur"), "{rows}");
         let page = "https://auth.openai.com/codex/device";
-        app.update(Msg::Reply(Call::LoginUrl, Ok(json!(page))));
+        app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(page))));
         let rows = screen(&mut app, 100, 30).join("\n");
         assert!(
             !rows.contains("navigateur") && !rows.contains("ctrl+clic"),
