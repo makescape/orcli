@@ -343,9 +343,9 @@ pub struct App {
     pub editor: Editor,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
     pub images: Vec<PathBuf>,
-    /// The message sent last, with the images its `[Image #N]` name, until the harness
-    /// shows it took the turn: a refusal (of an image, for one) puts both back in the input.
-    in_flight: Option<(String, Vec<PathBuf>)>,
+    /// The message sent last, with its images, until the model shows output or the turn
+    /// ends well: a refusal (of an image, a budget) puts it back in the input.
+    in_flight: Option<Outgoing>,
     /// Where the last frame drew the input.
     pub drawn: RefCell<Drawn>,
     /// Text of the conversation selected with the mouse, highlighted until the next click or key.
@@ -425,8 +425,9 @@ pub struct App {
     /// A turn stopped on screen whose end the harness has not said yet: what it still
     /// sends is left out.
     halting: bool,
-    /// Messages sent while a turn runs or is still stopping, one per turn once it is over.
-    pub queued: VecDeque<String>,
+    /// Messages sent while a turn runs or is still stopping, one per turn once it is over,
+    /// each with its own images.
+    pub queued: VecDeque<Outgoing>,
     /// Ctrl+Enter is stopping the turn: the messages in line stay to go first.
     forcing: bool,
     /// The skills and agents `$` offers.
@@ -445,6 +446,39 @@ fn busy() -> &'static str {
         "a turn is running: esc to interrupt it",
         "un tour est en cours : échap pour l’interrompre"
     )
+}
+
+/// A message on its way, with the images its `[Image #N]` name: the N-th of `images`.
+/// Its images stay bound to it in line, through a refusal and back into the input.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Outgoing {
+    pub text: String,
+    pub images: Vec<PathBuf>,
+}
+
+impl PartialEq<&str> for Outgoing {
+    fn eq(&self, text: &&str) -> bool {
+        self.text == *text
+    }
+}
+
+/// `text` with each `[Image #N]` that names one of its `count` images numbered `N + offset`;
+/// one that names none becomes `[Image #0]`, which never names an image: put beside other
+/// messages, it must not take one of theirs.
+fn shift_images(text: &str, count: usize, offset: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, number) in paste::placeholders(text) {
+        out.push_str(&text[at..range.start]);
+        let number = match (1..=count).contains(&number) {
+            true => number + offset,
+            false => 0,
+        };
+        out.push_str(&format!("[Image #{number}]"));
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 /// Whether `text` ends with an `[Image #N]`.
@@ -1367,9 +1401,10 @@ impl App {
     /// The images the message still names, as the harness takes them in `images`: `data:`
     /// URLs, at most `MAX_IMAGES` of at most `MAX_IMAGE_BYTES` each. The harness checks the
     /// rest (format, pixels) and says what it refuses.
-    fn images(&self, text: &str) -> Result<Vec<Value>, String> {
+    fn images(message: &Outgoing) -> Result<Vec<Value>, String> {
+        let text = &message.text;
         let mut images = Vec::new();
-        for (at, path) in self.images.iter().enumerate() {
+        for (at, path) in message.images.iter().enumerate() {
             let number = at + 1;
             if !text.contains(&format!("[Image #{number}]")) {
                 continue;
@@ -1546,7 +1581,17 @@ impl App {
         // The turn shows something: it no longer waits.
         if tail && self.mine(event) {
             (self.waiting, self.phase) = (false, None);
-            self.in_flight = None;
+            // The model answered: the message reached it. The user's own text, journaled as
+            // the turn starts (before a budget may refuse it), is not an answer.
+            let answered = event["type"] == "delta"
+                || event["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["role"] != "user");
+            if answered {
+                self.in_flight = None;
+            }
         }
         match event["type"].as_str().unwrap_or_default() {
             // What the task uses and the tools it calls, live (harness 0.2.4+).
@@ -1571,11 +1616,9 @@ impl App {
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
                     self.transcript.push(Item::Error(error.to_owned()));
-                    // Refused before showing anything (an engine that takes no image): the
-                    // message comes back to be changed and sent again.
-                    if self.waiting {
-                        self.restore_sent();
-                    }
+                    // Refused before the model answered (an engine that takes no image, a
+                    // budget spent): the message comes back to be changed and sent again.
+                    self.restore_sent();
                 }
                 match event["state"].as_str() {
                     Some("running") => self.ran = true,
@@ -2139,8 +2182,9 @@ impl App {
             KeyCode::Down if ctrl => self.scroll = self.scroll.saturating_sub(1),
             // The last message in line comes back to be edited.
             KeyCode::Up if self.editor.is_empty() && !self.queued.is_empty() => {
-                if let Some(text) = self.queued.pop_back() {
-                    self.editor.set(text);
+                if let Some(message) = self.queued.pop_back() {
+                    self.editor.set(message.text);
+                    self.images = message.images;
                 }
             }
             KeyCode::Up => {
@@ -2382,24 +2426,31 @@ impl App {
                 "le daemon s’est arrêté : relance termorcli"
             ));
         }
-        // It waits in line, its images keeping their numbers until it goes.
+        let message = Outgoing {
+            text,
+            images: self.images.clone(),
+        };
+        // It waits in line with its images.
         if self.busy || self.halting {
-            self.editor.take();
+            self.take_input();
             self.history_at = None;
             self.draft = None;
-            self.queued.push_back(text);
+            self.queued.push_back(message);
             return self.flash(tr!(
                 "message queued: it goes when the turn ends",
                 "message en file : il part à la fin du tour"
             ));
         }
-        match self.send(text) {
-            Ok(()) => {
-                self.editor.take();
-                self.forget_images();
-            }
+        match self.send(message) {
+            Ok(()) => self.take_input(),
             Err(error) => self.flash(error),
         }
+    }
+
+    /// The input is empty again: what it held went, or waits in line, with its images.
+    fn take_input(&mut self) {
+        self.editor.take();
+        self.images.clear();
     }
 
     /// Ctrl+Enter: what is typed, or else the first message in line, goes now; the turn
@@ -2410,10 +2461,11 @@ impl App {
         }
         let text = self.editor.text().trim().to_owned();
         if !text.is_empty() {
-            self.editor.take();
+            let images = self.images.clone();
+            self.take_input();
             self.history_at = None;
             self.draft = None;
-            self.queued.push_front(text);
+            self.queued.push_front(Outgoing { text, images });
         } else if self.queued.is_empty() {
             return;
         }
@@ -2422,69 +2474,60 @@ impl App {
         self.forcing = false;
     }
 
-    /// The images are numbered across the messages in line: they go once nothing names them.
-    fn forget_images(&mut self) {
-        if self.queued.is_empty() && self.editor.is_empty() {
-            self.images.clear();
-        }
-    }
-
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
         if self.busy || self.halting {
             return;
         }
-        let Some(text) = self.queued.pop_front() else {
+        let Some(message) = self.queued.pop_front() else {
             return;
         };
-        match self.send(text.clone()) {
-            Ok(()) => self.forget_images(),
-            Err(error) => {
-                self.queued.push_front(text);
-                self.restore_queue();
-                self.flash(error);
-            }
+        if let Err(error) = self.send(message.clone()) {
+            self.queued.push_front(message);
+            self.restore_queue();
+            self.flash(error);
         }
     }
 
     /// The messages in line go back to the input, before what is typed, to be sent again.
     fn restore_queue(&mut self) {
-        if self.queued.is_empty() {
-            return;
-        }
-        let mut parts: Vec<String> = self.queued.drain(..).collect();
-        let typed = self.editor.take();
-        if !typed.trim().is_empty() {
-            parts.push(typed);
-        }
-        self.editor.set(parts.join("\n"));
+        let messages: Vec<Outgoing> = self.queued.drain(..).collect();
+        self.put_back(messages);
     }
 
     /// The message the harness refused goes back to the start of the input with its images,
-    /// numbered after any pasted since, so that it can be changed and sent again.
+    /// so that it can be changed and sent again.
     fn restore_sent(&mut self) {
-        let Some((text, images)) = self.in_flight.take() else {
-            return;
-        };
-        let offset = self.images.len();
-        let mut text = text;
-        for number in (1..=images.len()).rev() {
-            text = text.replace(
-                &format!("[Image #{number}]"),
-                &format!("[Image #{}]", number + offset),
-            );
+        if let Some(message) = self.in_flight.take() {
+            self.put_back(vec![message]);
         }
-        self.images.extend(images);
-        let typed = self.editor.take();
-        self.editor.set(match typed.trim().is_empty() {
-            true => text,
-            false => format!("{text}\n{typed}"),
-        });
+    }
+
+    /// `messages` go back to the input before what it holds, each with its own images:
+    /// numbered one after the other, a marker never names another message's image.
+    fn put_back(&mut self, messages: Vec<Outgoing>) {
+        if messages.is_empty() {
+            return;
+        }
+        let typed = Outgoing {
+            text: self.editor.take(),
+            images: std::mem::take(&mut self.images),
+        };
+        let mut parts = Vec::new();
+        for message in messages.into_iter().chain([typed]) {
+            if message.text.trim().is_empty() {
+                continue;
+            }
+            let offset = self.images.len();
+            parts.push(shift_images(&message.text, message.images.len(), offset));
+            self.images.extend(message.images);
+        }
+        self.editor.set(parts.join("\n"));
         self.number_images();
     }
 
     /// Sends a message, or says why it cannot go yet, having sent nothing.
-    fn send(&mut self, text: String) -> Result<(), String> {
+    fn send(&mut self, message: Outgoing) -> Result<(), String> {
         let Some(engine) = self.settings.engine.clone() else {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -2508,8 +2551,9 @@ impl App {
                 .to_owned(),
             });
         }
-        let mut params = self.message(&text)?;
-        self.in_flight = Some((text.clone(), self.images.clone()));
+        let mut params = self.message(&message)?;
+        let text = message.text.clone();
+        self.in_flight = Some(message);
         self.history.push(&text, &self.settings.folder);
         self.history_at = None;
         self.draft = None;
@@ -2559,17 +2603,17 @@ impl App {
 
     /// The parameters of a turn carrying `text`, its pasted images in `images` (never as
     /// files in `attachments`), before the task is named.
-    fn message(&self, text: &str) -> Result<Value, String> {
+    fn message(&self, message: &Outgoing) -> Result<Value, String> {
         let mut params = json!({
-            "consigne": text,
+            "consigne": message.text,
             "attachments": [],
             "permissionMode": self.settings.mode,
         });
-        let images = self.images(text)?;
+        let images = Self::images(message)?;
         // A marker with no image (a message recalled from the history) would go as bare text.
-        if let Some((_, number)) = paste::placeholders(text)
+        if let Some((_, number)) = paste::placeholders(&message.text)
             .into_iter()
-            .find(|(_, number)| self.images.get(number.wrapping_sub(1)).is_none())
+            .find(|(_, number)| message.images.get(number.wrapping_sub(1)).is_none())
         {
             return Err(trf!(
                 "[Image #{number}] has no image attached any more: paste it again, or remove it",
@@ -2914,6 +2958,14 @@ impl App {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    /// What the input holds as `text`, with the images pasted in it.
+    fn outgoing(app: &App, text: &str) -> Outgoing {
+        Outgoing {
+            text: text.to_owned(),
+            images: app.images.clone(),
+        }
+    }
 
     pub fn app() -> App {
         let (tx, _) = channel();
@@ -3479,13 +3531,18 @@ mod tests {
         assert_eq!(app.editor.text(), "[Image #1] et [Image #2] ");
         // The image goes in `images`, as the harness gives it to the model; nothing is
         // joined as a file.
-        let message = app.message("seulement [Image #2]").unwrap();
+        let message = app
+            .message(&outgoing(&app, "seulement [Image #2]"))
+            .unwrap();
         assert_eq!(
             message["images"],
             json!([{ "name": "image-2.jpg", "content": "data:image/jpeg;base64,anBn" }])
         );
         assert_eq!(message["attachments"], json!([]));
-        assert_eq!(app.message("rien").unwrap().get("images"), None);
+        assert_eq!(
+            app.message(&outgoing(&app, "rien")).unwrap().get("images"),
+            None
+        );
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.images.is_empty() && app.busy);
         // A file gone since the paste: the message stays, with what went wrong.
@@ -3507,14 +3564,14 @@ mod tests {
         std::fs::write(&big, vec![0u8; 3_760_000]).unwrap();
         let mut app = app();
         app.images = vec![screenshot, big];
-        assert!(app.message("voir [Image #1]").is_ok());
-        let error = app.message("voir [Image #2]").unwrap_err();
+        assert!(app.message(&outgoing(&app, "voir [Image #1]")).is_ok());
+        let error = app.message(&outgoing(&app, "voir [Image #2]")).unwrap_err();
         assert_eq!(
             error,
             "l’image #2 fait 3,76 Mo : le harness en prend 3,75 Mo au plus"
         );
         assert_eq!(
-            i18n::with(Lang::En, || app.message("voir [Image #2]")).unwrap_err(),
+            i18n::with(Lang::En, || app.message(&outgoing(&app, "voir [Image #2]"))).unwrap_err(),
             "image #2 is 3.76 MB: the harness takes 3.75 MB at most"
         );
         let small = dir.path().join("small.png");
@@ -3523,7 +3580,7 @@ mod tests {
         let text: String = (1..=MAX_IMAGES + 1)
             .map(|n| format!("[Image #{n}] "))
             .collect();
-        let error = i18n::with(Lang::En, || app.message(&text)).unwrap_err();
+        let error = i18n::with(Lang::En, || app.message(&outgoing(&app, &text))).unwrap_err();
         assert_eq!(
             error,
             "11 images in one message: the harness takes 10 at most"
@@ -3980,7 +4037,7 @@ mod tests {
         assert_eq!(app.editor.text(), "[Image #1] regarde");
         assert_eq!(app.images, std::slice::from_ref(&shot));
         // Sent again, it carries its image, not a bare marker.
-        let message = app.message(app.editor.text()).unwrap();
+        let message = app.message(&outgoing(&app, app.editor.text())).unwrap();
         assert!(message["images"][0]["content"]
             .as_str()
             .unwrap()
@@ -4003,10 +4060,85 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_message_keeps_its_own_image_when_the_one_before_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one.png"), dir.path().join("two.png"));
+        std::fs::write(&one, b"one").unwrap();
+        std::fs::write(&two, b"two").unwrap();
+        let mut app = app();
+        // A with the first image goes; B, with the second, waits in line.
+        app.update(Msg::Term(Event::Paste(one.display().to_string())));
+        type_text(&mut app, "a");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Term(Event::Paste(two.display().to_string())));
+        type_text(&mut app, "b");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(app.queued[0].images, std::slice::from_ref(&two));
+        // A is refused: both come back, each with its own image.
+        app.update(Msg::Reply(Call::Start, Err("refusée".into())));
+        assert!(app.queued.is_empty());
+        assert_eq!(app.editor.text(), "[Image #1] a\n[Image #2] b");
+        assert_eq!(app.images, [one.clone(), two.clone()]);
+        // B alone, as the user keeps it: its image is the second, never A's.
+        app.editor.set("[Image #2] b".into());
+        app.number_images();
+        assert_eq!(app.editor.text(), "[Image #1] b");
+        assert_eq!(app.images, std::slice::from_ref(&two));
+        let message = app.message(&outgoing(&app, "[Image #1] b")).unwrap();
+        assert_eq!(
+            message["images"],
+            json!([{ "name": "image-1.png", "content": "data:image/png;base64,dHdv" }])
+        );
+    }
+
+    #[test]
+    fn a_turn_refused_after_its_text_was_journaled_gives_the_message_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let mut app = app();
+        app.update(Msg::Term(Event::Paste(shot.display().to_string())));
+        type_text(&mut app, "regarde");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        // A spent budget: the turn starts, journals the user's text, then is refused before
+        // the model is asked.
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+                { "role": "user", "content": [{ "type": "text", "text": "[Image #1] regarde" }] },
+            ] }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle",
+                "error": "budget de la tâche épuisé" }),
+        );
+        assert_eq!(app.editor.text(), "[Image #1] regarde");
+        assert_eq!(app.images, [shot]);
+        // Once the model answered, an error later in the turn leaves the input alone.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pushed(
+            &mut app,
+            json!({ "type": "delta", "taskId": task, "kind": "text", "text": "Je vois" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle", "error": "coupé" }),
+        );
+        assert!(app.editor.is_empty() && app.images.is_empty());
+    }
+
+    #[test]
     fn a_recalled_message_naming_an_image_it_lost_is_not_sent_bare() {
         let mut app = app();
         app.editor.set("voir [Image #1]".into());
-        let error = app.message(app.editor.text()).unwrap_err();
+        let error = app.message(&outgoing(&app, app.editor.text())).unwrap_err();
         assert_eq!(
             error,
             "[Image #1] n’a plus d’image jointe : colle-la à nouveau, ou retire-la"
