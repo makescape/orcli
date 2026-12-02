@@ -245,7 +245,8 @@ fn cli_instance(daemon: &Daemon, engine: &Value) -> Result<Option<String>, Strin
             .call("harness_account", params)
             .is_ok_and(|account| account["connected"] == true)
     };
-    let picked = crate::doctor::cli_login(own["connected"] == false, id, instances, connected);
+    let picked =
+        crate::doctor::cli_login(crate::doctor::signed_out(&own), id, instances, connected);
     Ok(picked.map(str::to_owned))
 }
 

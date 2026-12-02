@@ -55,6 +55,13 @@ pub fn cli_login<'a>(
         .find(|id| connected(id))
 }
 
+/// The account reads signed out, as a read that worked says it: `connected` false and no
+/// error. A failed read (`claude auth status` refused) answers `connected` false with
+/// its error, and says nothing of the sign-in: the CLI's login never replaces it then.
+pub fn signed_out(account: &Value) -> bool {
+    account["connected"] == false && account["error"].as_str().is_none_or(str::is_empty)
+}
+
 /// Where the engine's sign-in comes from, said in place of « signed in » when it is the
 /// login of its own CLI: Claude Code's, or the Codex CLI's.
 pub fn via_cli(engine: &str) -> &'static str {
@@ -115,12 +122,9 @@ pub fn collect(call: &dyn Fn(&str, Value) -> Result<Value, String>) -> Value {
                 let params = json!({ "provider": provider, "instance": instance });
                 cli.insert(instance.to_owned(), entry(call("harness_account", params)));
             }
-            picked = cli_login(
-                own["ok"]["connected"] == false,
-                id,
-                list(&instances),
-                |at| cli[at]["ok"]["connected"] == true,
-            );
+            picked = cli_login(signed_out(&own["ok"]), id, list(&instances), |at| {
+                cli[at]["ok"]["connected"] == true
+            });
             accounts.insert(id.to_owned(), json!({ "own": own, "cli": cli }));
         }
         // An engine that is off has no models to ask for.
@@ -183,6 +187,11 @@ pub fn verdict(engine: &Value, report: &Value) -> Verdict {
             return Verdict::AccountUnknown(error.to_owned());
         }
         let own = &account["own"]["ok"];
+        if let Some(error) = own["error"].as_str().filter(|error| !error.is_empty()) {
+            if own["connected"] != true {
+                return Verdict::AccountUnknown(error.to_owned());
+            }
+        }
         // The account a session runs on: its own, else its CLI's login, which the
         // harness must list ready (Claude's may not run under a sandbox somewhere).
         let runs_on = match own["connected"] == true {
@@ -564,6 +573,24 @@ mod tests {
         assert!(english.contains("  account        signed in via the Codex CLI · pro · a@b.c\n"));
         assert!(english.contains("  models         error: clé d’API absente\n"));
         assert!(!english.contains("compte") && !english.contains("inutilisable"));
+    }
+
+    #[test]
+    fn a_failed_read_of_the_own_account_never_falls_back_on_the_cli_login() {
+        // `claude auth status` failed: the harness answers signed out with its error.
+        let failed = |method: &str, params: Value| match (method, params["instance"].as_str()) {
+            ("harness_account", None) if params["provider"] == "claude" => Ok(json!({
+                "connected": false, "error": "claude auth status : délai dépassé" })),
+            _ => harness(method, params),
+        };
+        let report = collect(&failed);
+        let claude = engine(&report, "claude");
+        assert_eq!(
+            verdict(claude, &report),
+            Verdict::AccountUnknown("claude auth status : délai dépassé".into())
+        );
+        // Its models are not asked through the CLI's login either.
+        assert_eq!(report["models"]["claude"]["error"], "non connecté");
     }
 
     #[test]

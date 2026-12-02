@@ -1821,7 +1821,11 @@ impl App {
                         .and_then(|engine| engine["id"].as_str()),
                     account["connected"].as_bool(),
                 ) {
-                    self.signed_in.insert(id.to_owned(), connected);
+                    // A read that failed says nothing of the sign-in (`doctor::signed_out`).
+                    match connected || crate::doctor::signed_out(&account) {
+                        true => self.signed_in.insert(id.to_owned(), connected),
+                        false => self.signed_in.remove(id),
+                    };
                     match connected && account["borrowed"] == true {
                         true => self.borrows_cli.insert(id.to_owned()),
                         false => self.borrows_cli.remove(id),
@@ -3391,6 +3395,31 @@ mod tests {
         app.instances[1]["availability"] = json!({ "state": "unavailable" });
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
         assert!(matches!(app.dialog, Some(Dialog::SignIn(_))));
+    }
+
+    #[test]
+    fn a_failed_read_of_the_own_account_keeps_the_cli_login_out() {
+        let mut app = app();
+        app.engines[2]["accounts"] = json!(true);
+        app.engines[2]["provider"] = json!("claude");
+        app.settings.engine = Some("claude".into());
+        app.update(Msg::Reply(
+            Call::Instances,
+            Ok(
+                json!([{ "id": "claude-cli", "driver": "claude", "auth": "subscription",
+                "borrowed": true, "availability": { "state": "ready" } }]),
+            ),
+        ));
+        app.update(Msg::Reply(
+            Call::CliAccount(0),
+            Ok(json!({ "connected": true, "borrowed": true })),
+        ));
+        app.update(Msg::Reply(
+            Call::Account(2),
+            Ok(json!({ "connected": false, "error": "claude auth status : délai dépassé" })),
+        ));
+        assert_eq!(app.instance(), None);
+        assert_eq!(app.signed_in.get("claude"), None);
     }
 
     #[test]
