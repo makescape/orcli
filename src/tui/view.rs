@@ -527,6 +527,9 @@ fn status_line(app: &App) -> Line<'static> {
                     let engine = app.engine_name();
                     // Before the turn shows anything, what it waits for instead.
                     let doing = match app.phase {
+                        Some(Phase::SignIn) => {
+                            tr!("checking the sign-in", "vérification de la connexion").to_owned()
+                        }
                         Some(Phase::Preparing) => {
                             tr!("preparing the session", "préparation de la session").to_owned()
                         }
