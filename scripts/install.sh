@@ -127,7 +127,7 @@ if [ "$skip_harness" = 0 ]; then
 EOF
 
     step "Vérification du protocole RPC du harness $build"
-    TERMORCLI_HOME="$home" "$cli" check-package "$staging" || fail "harness refusé par ce termorcli : l'installation précédente reste en place"
+    "$cli" check-package "$staging" || fail "harness refusé par ce termorcli : l'installation précédente reste en place"
 
     step "Installation du harness $build"
     for file in bin/termorcharnessd bin/termorcharness-claude-sdk; do
@@ -141,7 +141,7 @@ elif [ -f "$home/harness/current" ]; then
     # The harness stays: the new termorcli must speak its protocol.
     step "Vérification du protocole RPC du harness installé"
     active="$home/harness/$(head -n 1 "$home/harness/current")"
-    TERMORCLI_HOME="$home" "$cli" check-package "$active" || fail "harness installé refusé par ce termorcli : l'installation précédente reste en place"
+    "$cli" check-package "$active" || fail "harness installé refusé par ce termorcli : l'installation précédente reste en place"
 fi
 
 put "$cli" "$home/bin/termorcli" 755

@@ -170,6 +170,58 @@ fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
     Some(crate::install::protocol_refused(&harness, theirs))
 }
 
+/// The flag that makes `termorcharnessd` print its RPC protocol and exit, touching nothing.
+const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
+
+/// Refuses `program` unless `program --rpc-protocol` prints termorcli's RPC protocol and
+/// exits 0 within `limit`: another number, a failure (a daemon older than the flag), an
+/// output that is no number, or no end in time (killed then) are refused alike.
+pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
+    let shown = program.display();
+    let mut child = Command::new(program)
+        .arg(RPC_PROTOCOL_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let seconds = limit.as_secs_f32();
+                break Err(trf!(
+                    "it did not answer {RPC_PROTOCOL_ARG} within {seconds} s",
+                    "il n’a pas répondu à {RPC_PROTOCOL_ARG} en {seconds} s"
+                ));
+            }
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    let theirs = status.and_then(|status| {
+        let mut out = String::new();
+        if let Some(stdout) = child.stdout.as_mut() {
+            let _ = std::io::Read::read_to_string(stdout, &mut out);
+        }
+        match (status.success(), out.trim().parse::<u64>()) {
+            (true, Ok(theirs)) => Ok(theirs),
+            _ => Err(trf!(
+                "it does not know {RPC_PROTOCOL_ARG}: a harness older than protocol 2",
+                "il ne connaît pas {RPC_PROTOCOL_ARG} : un harness antérieur au protocole 2"
+            )),
+        }
+    });
+    if theirs == Ok(u64::from(termorcharness_rpc::PROTOCOL_VERSION)) {
+        return Ok(());
+    }
+    let harness = trf!("the harness {shown}", "le harness {shown}");
+    Err(crate::install::protocol_refused(&harness, theirs))
+}
+
 /// The last lines of the daemon's log in `data`: where it says why it stopped.
 pub fn log_tail(data: &Path, lines: usize) -> Vec<String> {
     let text = std::fs::read(data.join("termorcharnessd.log")).unwrap_or_default();
@@ -277,6 +329,75 @@ pub(crate) mod tests {
         std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         program
+    }
+
+    /// `check_program` again while another test's fork may still hold the script open
+    /// for writing (`Text file busy`).
+    #[cfg(unix)]
+    fn check_fake(program: &Path, limit: Duration) -> Result<(), String> {
+        for _ in 0..50 {
+            match check_program(program, limit) {
+                Err(error) if error.contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                other => return other,
+            }
+        }
+        panic!("{} stays busy", program.display())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_daemon_is_asked_its_protocol_by_flag() {
+        let cli = env!("CARGO_PKG_VERSION");
+        // Protocol 2: accepted.
+        let dir = tempfile::tempdir().unwrap();
+        let v2 = script(
+            dir.path(),
+            "[ \"$1\" = --rpc-protocol ] && { echo 2; exit 0; }\nexit 3\n",
+        );
+        assert_eq!(check_fake(&v2, PROTOCOL_WAIT), Ok(()));
+        // A daemon of protocol 1 does not know the flag: refused.
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = script(
+            dir.path(),
+            "echo \"termorcharnessd : option inconnue : $1\" >&2\nexit 1\n",
+        );
+        assert_eq!(
+            check_fake(&v1, PROTOCOL_WAIT),
+            Err(format!(
+                "le harness {} n’a pas dit quel protocole RPC il parle (il ne connaît pas \
+                 --rpc-protocol : un harness antérieur au protocole 2), ce termorcli ({cli}) \
+                 parle le 2 : installe un paquet harness du protocole 2",
+                v1.display()
+            ))
+        );
+        // Another number, and an output that is no number.
+        let dir = tempfile::tempdir().unwrap();
+        let v3 = script(dir.path(), "echo 3\n");
+        let error = check_fake(&v3, PROTOCOL_WAIT).unwrap_err();
+        assert!(error.contains("parle le protocole RPC 3"), "{error}");
+        let dir = tempfile::tempdir().unwrap();
+        let noise = script(dir.path(), "echo protocole\n");
+        let error = check_fake(&noise, PROTOCOL_WAIT).unwrap_err();
+        assert!(
+            error.contains("il ne connaît pas --rpc-protocol"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mute_candidate_is_killed_and_refused_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mute = script(dir.path(), "exec sleep 60\n");
+        let started = Instant::now();
+        let error = check_fake(&mute, Duration::from_millis(500)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            error.contains("il n’a pas répondu à --rpc-protocol en 0.5 s"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]

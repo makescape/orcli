@@ -340,21 +340,13 @@ fn doctor(options: &Options) -> Result<(), String> {
 }
 
 /// `termorcli check-package <folder>`, which the installers run before a package becomes
-/// the active one: its manifest, then its daemon started on a folder of its own, which
-/// must announce termorcli's RPC protocol within `daemon::PROTOCOL_WAIT`. A stale daemon
-/// beside a fresh manifest is refused, as one that does not answer.
+/// the active one: its manifest, then its daemon asked `--rpc-protocol`, which must print
+/// termorcli's RPC protocol within `daemon::PROTOCOL_WAIT`. A stale daemon beside a fresh
+/// manifest is refused, as one older than the flag or one that does not answer. Nothing is
+/// written: the daemon opens no data folder for this flag.
 fn check_package(folder: &Path) -> Result<(), String> {
     let harness = install::package(folder)?;
-    // A fresh private folder under termorcli's own: the daemon also keeps lock files beside
-    // its data folder. Only this folder is removed after; one a Ctrl+C left stays.
-    let folder = install::check_folder(&install::home()?)?;
-    let started = daemon::Daemon::start(&harness.program, &folder.join("data"), |_| {}).map(drop);
-    let removed = install::remove_check_folder(&folder);
-    match (started, removed) {
-        (Ok(()), removed) => removed,
-        (Err(refused), Ok(())) => Err(refused),
-        (Err(refused), Err(left)) => Err(format!("{refused}\n{left}")),
-    }
+    daemon::check_program(&harness.program, daemon::PROTOCOL_WAIT)
 }
 
 /// One raw call, for a script or to look at what the harness answers.

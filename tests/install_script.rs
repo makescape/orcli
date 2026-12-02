@@ -90,8 +90,9 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
         root.join("scripts/install.sh"),
     )
     .unwrap();
-    // `cargo build` puts this termorcli, or a daemon that answers its first call with the
-    // protocol of the checkout's lib.rs (FAKE_DAEMON_PROTOCOL instead, `mute`: never).
+    // `cargo build` puts this termorcli, or a daemon whose `--rpc-protocol` prints the
+    // protocol of the checkout's lib.rs (FAKE_DAEMON_PROTOCOL instead; `1`: a daemon older
+    // than the flag, which refuses it; `mute`: one that never answers).
     executable(
         &root.join("fake-bin/cargo"),
         r#"#!/bin/sh
@@ -103,10 +104,12 @@ case " $* " in
     protocol=${FAKE_DAEMON_PROTOCOL:-$protocol}
     if [ "$protocol" = mute ]; then
       body='exec sleep 60'
+    elif [ "$protocol" = 1 ]; then
+      body='echo "termorcharnessd : option inconnue : $1" >&2
+exit 1'
     else
-      body="read line
-echo '{\"id\":1,\"result\":{\"rpcProtocol\":$protocol}}'
-cat >/dev/null"
+      body="[ \"\$1\" = --rpc-protocol ] && { echo $protocol; exit 0; }
+exit 3"
     fi
     printf '#!/bin/sh\n%s\n' "$body" > target/$flavor/termorcharnessd
     chmod 755 target/$flavor/termorcharnessd ;;
@@ -149,8 +152,8 @@ esac
     // check-package starts the daemon, so both are refused, the installed pair kept.
     harness(&checkout, "0.2.7", 2);
     for (daemon, said) in [
-        ("1", "parle le protocole RPC 1, ce termorcli"),
-        ("mute", "n’a pas répondu"),
+        ("1", "il ne connaît pas --rpc-protocol"),
+        ("mute", "il n’a pas répondu à --rpc-protocol"),
     ] {
         let refused = install_with(
             &root,
@@ -191,11 +194,6 @@ esac
     let accepted = install(&root, &home, &checkout, &["--skip-harness"]);
     assert!(accepted.status.success(), "{accepted:?}");
     assert_ne!(read(&home.join("bin/termorcli")), "previous termorcli");
-    // Every check ran in a folder of its own under the install's home, and left none.
-    assert_eq!(
-        std::fs::read_dir(home.join("checks")).unwrap().count(),
-        0,
-        "{:?}",
-        entries(&home.join("checks"))
-    );
+    // The checks wrote nothing: the install's home holds its two folders, nothing else.
+    assert_eq!(entries(&home), ["bin", "harness"]);
 }
