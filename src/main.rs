@@ -242,7 +242,7 @@ fn status(options: &Options) -> Result<(), String> {
     row(tr!("data", "données"), &data.display());
     row("sandbox", &doctor::sandbox_line(&status));
     // Why it confines partially, or not at all, as the harness said it.
-    if let Some(reason) = status["sandboxReason"].as_str() {
+    if let Some(reason) = doctor::sandbox_reason(&status) {
         row("", &reason);
     }
     let protocol = text(&status["rpcProtocol"]);

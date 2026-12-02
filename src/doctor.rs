@@ -88,6 +88,19 @@ pub fn sandbox_line(status: &Value) -> String {
     }
 }
 
+/// Why the harness confines partially, or not at all (`sandboxReason`), for a reader: a
+/// control character it may carry from a launcher's output (a line break, an escape
+/// sequence) becomes a space. The raw JSON keeps it as received.
+pub fn sandbox_reason(status: &Value) -> Option<String> {
+    let reason = status["sandboxReason"].as_str()?;
+    Some(
+        reason
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect(),
+    )
+}
+
 /// The instance holding a ready API key for `engine`: what an engine billed to the API
 /// runs on, as the session picks it.
 fn key_instance<'a>(instances: &'a [Value], engine: &str) -> Option<&'a str> {
@@ -328,8 +341,8 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     let status = &report["status"];
     lines.push(row("sandbox", said(status, sandbox_line)));
     // Why it confines partially, or not at all, as the harness said it.
-    if let Some(reason) = status["ok"]["sandboxReason"].as_str() {
-        lines.push(row("", reason.to_owned()));
+    if let Some(reason) = sandbox_reason(&status["ok"]) {
+        lines.push(row("", reason));
     }
     let ours = termorcharness_rpc::PROTOCOL_VERSION;
     lines.push(row(
@@ -604,6 +617,10 @@ mod tests {
         assert_eq!(french[3], format!("               {reason}"));
         let english = with(Lang::En, || sandbox_line(&status));
         assert_eq!(english, "landlock (partial confinement)");
+        // A reason that carries a launcher's line break or escape stays on its row.
+        let noisy = json!({ "sandbox": "landlock", "sandboxReason": "a\nb\r\u{1b}[31mc" });
+        let lines = render(&json!({ "status": { "ok": noisy } }), &[]);
+        assert_eq!(lines[3], "               a b  [31mc");
         // With namespaces, no reason: Landlock alone in its name.
         assert_eq!(sandbox_line(&json!({ "sandbox": "landlock" })), "landlock");
     }
