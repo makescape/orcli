@@ -222,16 +222,20 @@ fn first_engine(engines: &Value) -> Option<String> {
 /// out (`doctor::cli_login`), as the interface picks it. Only the listing of instances is
 /// asked when none of them borrows a ready CLI's login of `engine`; then the engines (for
 /// its provider, unless `engines` has them) and its own account. Its CLI's account is
-/// read only once the own one reads signed out.
+/// read only once the own one reads signed out. A refused listing fails only an engine
+/// that signs in, whose choice needs it.
 fn cli_instance(
     call: &dyn Fn(&str, Value) -> Result<Value, String>,
     engine: &str,
     engines: Option<Value>,
 ) -> Result<Option<String>, String> {
-    let listed = call("harness_provider_instances", Value::Null)?;
-    let instances = listed.as_array().map(Vec::as_slice).unwrap_or_default();
+    let listed = call("harness_provider_instances", Value::Null);
+    let instances = match &listed {
+        Ok(listed) => listed.as_array().map(Vec::as_slice).unwrap_or_default(),
+        Err(_) => &[],
+    };
     // Every instance counts as signed in here: is there one to ask about at all?
-    if crate::doctor::cli_login(true, engine, instances, |_| true).is_none() {
+    if listed.is_ok() && crate::doctor::cli_login(true, engine, instances, |_| true).is_none() {
         return Ok(None);
     }
     let engines = match engines {
@@ -244,9 +248,14 @@ fn cli_instance(
         .flatten()
         .find(|described| described["id"] == engine && described["accounts"] == true)
         .and_then(|described| described["provider"].as_str());
+    // An engine without accounts never runs on a CLI's login: a refused listing is not
+    // its concern, and the harness says at the start what it lacks.
     let Some(provider) = provider else {
         return Ok(None);
     };
+    if let Err(error) = &listed {
+        return Err(error.clone());
+    }
     let own = call("harness_account", json!({ "provider": provider }))?;
     let connected = |instance: &str| {
         let params = json!({ "provider": provider, "instance": instance });
@@ -358,6 +367,22 @@ mod tests {
         let failed = json!({ "connected": false, "error": "délai dépassé" });
         let call = harness(failed, cli, &calls);
         assert_eq!(cli_instance(&call, "claude", None), Ok(None));
+    }
+
+    #[test]
+    fn a_refused_listing_stops_only_an_engine_that_signs_in() {
+        let calls = std::cell::RefCell::default();
+        let call = harness(json!({ "connected": true }), json!({}), &calls);
+        let refused = |method: &str, params: Value| match method {
+            "harness_provider_instances" => Err("liste refusée".to_owned()),
+            _ => call(method, params),
+        };
+        let engines = json!([{ "id": "opencode", "accounts": false }]);
+        assert_eq!(cli_instance(&refused, "opencode", Some(engines)), Ok(None));
+        assert_eq!(
+            cli_instance(&refused, "claude", None),
+            Err("liste refusée".to_owned())
+        );
     }
 
     #[test]
