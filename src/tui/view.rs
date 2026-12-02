@@ -738,6 +738,9 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
     ]
 }
 
+/// Rows of the side panel for why the sandbox confines partially.
+const REASON_ROWS: usize = 5;
+
 fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::new()
         .borders(Borders::LEFT)
@@ -857,27 +860,36 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    let about = vec![
-        Line::styled(
-            truncate(
-                &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),
-                room,
-            ),
-            theme::fg(FAINT),
-        ),
-        Line::styled(
-            truncate(
-                &format!("sandbox {}", app.sandbox.as_deref().unwrap_or("…")),
-                room,
-            ),
-            theme::fg(FAINT),
-        ),
-    ];
+    let mut about = vec![truncate(
+        &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),
+        room,
+    )];
+    let sandbox = match app.status["sandbox"].is_string() {
+        true => crate::doctor::sandbox_line(&app.status),
+        false => "…".to_owned(),
+    };
+    about.extend(wrap(&format!("sandbox {sandbox}"), room));
+    // Why it confines partially: its first rows here, all of it in /doctor.
+    if let Some(reason) = crate::doctor::sandbox_reason(&app.status) {
+        let rows = wrap(&reason, room);
+        if rows.len() > REASON_ROWS {
+            about.extend(rows[..REASON_ROWS - 1].iter().cloned());
+            about.push(truncate(&format!("{} …", rows[REASON_ROWS - 1]), room));
+            about.push(tr!("all of it: /doctor", "en entier : /doctor").to_owned());
+        } else {
+            about.extend(rows);
+        }
+    }
+    let height = (about.len() as u16).min(inner.height);
     let foot = Rect {
-        y: inner.y + inner.height.saturating_sub(2),
-        height: inner.height.min(2),
+        y: inner.y + inner.height.saturating_sub(height),
+        height,
         ..inner
     };
+    let about: Vec<Line> = about
+        .into_iter()
+        .map(|row| Line::styled(row, theme::fg(FAINT)))
+        .collect();
     frame.render_widget(Paragraph::new(about), foot);
 }
 

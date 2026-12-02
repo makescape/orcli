@@ -351,7 +351,9 @@ pub struct App {
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
-    pub sandbox: Option<String>,
+    /// `harness_status` as received (`sandbox`, `sandboxReason`): said in the language
+    /// of the moment, when drawn.
+    pub status: Value,
     /// The harness prepares sessions ahead (`prepareProtocol` in `harness_status`).
     can_prepare: bool,
     /// The instance the task of this session runs on, fixed when it starts or is opened
@@ -550,7 +552,7 @@ impl App {
             #[cfg(test)]
             sent: RefCell::default(),
             models_asked: 0,
-            sandbox: None,
+            status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
             images: Vec::new(),
@@ -1946,10 +1948,8 @@ impl App {
                 }
             }
             (Call::Status, Ok(status)) => {
-                self.sandbox = status["sandbox"]
-                    .is_string()
-                    .then(|| crate::doctor::sandbox_line(&status));
                 self.can_prepare = status["prepareProtocol"].as_u64().is_some();
+                self.status = status;
             }
             (Call::Folder, Ok(info)) => {
                 self.folder_error = None;

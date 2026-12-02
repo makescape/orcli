@@ -1036,6 +1036,33 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_says_a_partial_sandbox_and_its_reason_in_the_language_of_the_moment() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : kernel.apparmor_restrict_unprivileged_userns=1 refuse les espaces \
+                      de noms. Perdu : 1) la vue du système de fichiers ; 2) le réseau isolé ; \
+                      3) les processus isolés ; 4) le reste";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        // The side panel comes with a session.
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        let french = screen(&mut app, 140, 40);
+        assert!(has(&french, "sandbox landlock (confinement"), "{french:#?}");
+        assert!(has(&french, "partiel)"), "{french:#?}");
+        assert!(has(&french, "Linux : confinement partiel"), "{french:#?}");
+        assert!(has(&french, "en entier : /doctor"), "{french:#?}");
+        // Said again in the language picked since, from the status as received.
+        let english = crate::i18n::with(crate::i18n::Lang::En, || screen(&mut app, 140, 40));
+        assert!(has(&english, "(partial"), "{english:#?}");
+        assert!(has(&english, "all of it: /doctor"), "{english:#?}");
+    }
+
+    #[test]
     fn a_session_shows_the_conversation_the_status_and_the_sidebar() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
