@@ -345,9 +345,10 @@ fn doctor(options: &Options) -> Result<(), String> {
 /// beside a fresh manifest is refused, as one that does not answer.
 fn check_package(folder: &Path) -> Result<(), String> {
     let harness = install::package(folder)?;
-    let data = std::env::temp_dir().join(format!("termorcli-check-{}", std::process::id()));
-    let started = daemon::Daemon::start(&harness.program, &data, |_| {}).map(drop);
-    let _ = std::fs::remove_dir_all(&data);
+    // In a folder of its own: the daemon also keeps lock files beside its data folder.
+    let folder = std::env::temp_dir().join(format!("termorcli-check-{}", std::process::id()));
+    let started = daemon::Daemon::start(&harness.program, &folder.join("data"), |_| {}).map(drop);
+    let _ = std::fs::remove_dir_all(&folder);
     started
 }
 
