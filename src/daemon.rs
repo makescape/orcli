@@ -177,8 +177,13 @@ const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
 /// a device, not a folder). A daemon that knows `--rpc-protocol` never looks at it; one
 /// older than the flag, which would start instead, fails to create it and exits, instead
 /// of opening the user's real data.
+///
+/// On Windows, `\\.\NUL\termorcli-check`: absolute, in the Win32 device namespace (`\\.\`),
+/// under the NUL device, which is no folder (Microsoft, "Naming Files, Paths, and
+/// Namespaces": `\\.\` reaches devices directly, and NUL is a reserved device name).
+/// Untested on Windows.
 #[cfg(windows)]
-const NO_DATA: &str = "NUL\\termorcli-check";
+const NO_DATA: &str = r"\\.\NUL\termorcli-check";
 #[cfg(not(windows))]
 const NO_DATA: &str = "/dev/null/termorcli-check";
 
@@ -187,51 +192,93 @@ const NO_DATA: &str = "/dev/null/termorcli-check";
 /// output that is no number, or no end in time (killed then) are refused alike.
 pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
     let shown = program.display();
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg(RPC_PROTOCOL_ARG)
         .arg("--data")
         .arg(NO_DATA)
         .env("TERMORCHARNESS_DATA", NO_DATA)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // A group of its own on Unix: what it started (a helper still holding its output) is
+    // killed with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .spawn()
         .map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
+    // Its output read apart, at most PROTOCOL_OUTPUT bytes, to its end.
+    let (sender, read) = mpsc::channel();
+    let stdout = child.stdout.take().expect("stdout is piped");
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let ended = std::io::Read::read_to_end(
+            &mut std::io::Read::take(stdout, PROTOCOL_OUTPUT as u64 + 1),
+            &mut out,
+        )
+        .is_ok();
+        let _ = sender.send((ended && out.len() <= PROTOCOL_OUTPUT).then_some(out));
+    });
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
+            Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let seconds = limit.as_secs_f32();
-                break Err(trf!(
-                    "it did not answer {RPC_PROTOCOL_ARG} within {seconds} s",
-                    "il n’a pas répondu à {RPC_PROTOCOL_ARG} en {seconds} s"
-                ));
-            }
-            Err(e) => break Err(e.to_string()),
+            _ => break None,
         }
     };
-    let theirs = status.and_then(|status| {
-        let mut out = String::new();
-        if let Some(stdout) = child.stdout.as_mut() {
-            let _ = std::io::Read::read_to_string(stdout, &mut out);
-        }
-        match (status.success(), out.trim().parse::<u64>()) {
-            (true, Ok(theirs)) => Ok(theirs),
-            _ => Err(trf!(
-                "it does not know {RPC_PROTOCOL_ARG}: a harness older than protocol 2",
-                "il ne connaît pas {RPC_PROTOCOL_ARG} : un harness antérieur au protocole 2"
-            )),
-        }
+    // Both its end and the end of its output, within the same limit.
+    let out = status.and_then(|_| {
+        read.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
     });
+    let theirs = match (status, out) {
+        (Some(status), Some(out)) => {
+            let out = String::from_utf8_lossy(out.as_deref().unwrap_or_default()).into_owned();
+            match (status.success(), out.trim().parse::<u64>()) {
+                (true, Ok(theirs)) => Ok(theirs),
+                _ => Err(trf!(
+                    "it does not answer {RPC_PROTOCOL_ARG}: update the harness package to a \
+                     build that supports it",
+                    "il ne répond pas à {RPC_PROTOCOL_ARG} : mets le paquet harness à jour \
+                     vers une version qui le prend en charge"
+                )),
+            }
+        }
+        _ => {
+            kill_group(&mut child);
+            let seconds = limit.as_secs_f32();
+            Err(trf!(
+                "it did not answer {RPC_PROTOCOL_ARG} within {seconds} s",
+                "il n’a pas répondu à {RPC_PROTOCOL_ARG} en {seconds} s"
+            ))
+        }
+    };
     if theirs == Ok(u64::from(termorcharness_rpc::PROTOCOL_VERSION)) {
         return Ok(());
     }
     let harness = trf!("the harness {shown}", "le harness {shown}");
     Err(crate::install::protocol_refused(&harness, theirs))
+}
+
+/// The most a candidate may print for `--rpc-protocol`: a number and its line end.
+const PROTOCOL_OUTPUT: usize = 64;
+
+/// Kills `child` and, on Unix, the group it leads: a helper it left holding its output
+/// goes too. On Windows only the process itself (no job object here).
+fn kill_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{}", child.id()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The last lines of the daemon's log in `data`: where it says why it stopped.
@@ -378,9 +425,10 @@ pub(crate) mod tests {
         assert_eq!(
             check_fake(&v1, PROTOCOL_WAIT),
             Err(format!(
-                "le harness {} n’a pas dit quel protocole RPC il parle (il ne connaît pas \
-                 --rpc-protocol : un harness antérieur au protocole 2), ce termorcli ({cli}) \
-                 parle le 2 : installe un paquet harness du protocole 2",
+                "le harness {} n’a pas dit quel protocole RPC il parle (il ne répond pas à \
+                 --rpc-protocol : mets le paquet harness à jour vers une version qui le prend \
+                 en charge), ce termorcli ({cli}) parle le 2 : installe un paquet harness du \
+                 protocole 2",
                 v1.display()
             ))
         );
@@ -398,7 +446,7 @@ pub(crate) mod tests {
         );
         let error = check_fake(&starts, PROTOCOL_WAIT).unwrap_err();
         assert!(
-            error.contains("il ne connaît pas --rpc-protocol"),
+            error.contains("il ne répond pas à --rpc-protocol"),
             "{error}"
         );
         assert_eq!(
@@ -416,7 +464,53 @@ pub(crate) mod tests {
         let noise = script(dir.path(), "echo protocole\n");
         let error = check_fake(&noise, PROTOCOL_WAIT).unwrap_err();
         assert!(
-            error.contains("il ne connaît pas --rpc-protocol"),
+            error.contains("il ne répond pas à --rpc-protocol"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_must_end_its_output_in_time_and_keep_it_short() {
+        // It prints 2 and exits 0, but a helper it started keeps its output open: refused
+        // within the limit, and the helper killed with its group.
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper.pid");
+        let wrapper = script(
+            dir.path(),
+            &format!(
+                "echo 2\nsleep 60 &\necho $! > '{}'\nexit 0\n",
+                helper.display()
+            ),
+        );
+        let started = Instant::now();
+        let error = check_fake(&wrapper, Duration::from_millis(500)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(
+            error.contains("il n’a pas répondu à --rpc-protocol"),
+            "{error}"
+        );
+        let pid = std::fs::read_to_string(&helper).unwrap();
+        // Killed, it may stay a moment as a process its new parent has not reaped yet.
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let waited = Instant::now();
+        while alive() && waited.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "the helper {} still runs", pid.trim());
+        // An output longer than a number: refused, whatever it starts with.
+        let dir = tempfile::tempdir().unwrap();
+        let long = script(dir.path(), "echo 2\nhead -c 1000 /dev/zero\n");
+        let error = check_fake(&long, PROTOCOL_WAIT).unwrap_err();
+        assert!(
+            error.contains("il ne répond pas à --rpc-protocol"),
             "{error}"
         );
     }

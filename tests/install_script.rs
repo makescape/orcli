@@ -152,7 +152,7 @@ esac
     // check-package starts the daemon, so both are refused, the installed pair kept.
     harness(&checkout, "0.2.7", 2);
     for (daemon, said) in [
-        ("1", "il ne connaît pas --rpc-protocol"),
+        ("1", "il ne répond pas à --rpc-protocol"),
         ("mute", "il n’a pas répondu à --rpc-protocol"),
     ] {
         let refused = install_with(
