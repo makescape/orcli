@@ -173,6 +173,15 @@ fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
 /// The flag that makes `termorcharnessd` print its RPC protocol and exit, touching nothing.
 const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
 
+/// The data folder given to a candidate daemon: a path no folder can be created at (under
+/// a device, not a folder). A daemon that knows `--rpc-protocol` never looks at it; one
+/// older than the flag, which would start instead, fails to create it and exits, instead
+/// of opening the user's real data.
+#[cfg(windows)]
+const NO_DATA: &str = "NUL\\termorcli-check";
+#[cfg(not(windows))]
+const NO_DATA: &str = "/dev/null/termorcli-check";
+
 /// Refuses `program` unless `program --rpc-protocol` prints termorcli's RPC protocol and
 /// exits 0 within `limit`: another number, a failure (a daemon older than the flag), an
 /// output that is no number, or no end in time (killed then) are refused alike.
@@ -180,6 +189,9 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
     let shown = program.display();
     let mut child = Command::new(program)
         .arg(RPC_PROTOCOL_ARG)
+        .arg("--data")
+        .arg(NO_DATA)
+        .env("TERMORCHARNESS_DATA", NO_DATA)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -372,6 +384,29 @@ pub(crate) mod tests {
                 v1.display()
             ))
         );
+        // One older than the flag that ignores it and starts as a daemon would, on its
+        // default data (`real-data` beside it) unless told otherwise: it is given a data
+        // folder that cannot be made, fails on it, and writes nothing anywhere.
+        let dir = tempfile::tempdir().unwrap();
+        let starts = script(
+            dir.path(),
+            "data=\"$TERMORCHARNESS_DATA\"\n\
+             while [ $# -gt 0 ]; do [ \"$1\" = --data ] && data=\"$2\"; shift; done\n\
+             [ -n \"$data\" ] || data=\"$(dirname \"$0\")/real-data\"\n\
+             mkdir -p \"$data\" && echo marker > \"$data/marker\" && sleep 60\n\
+             exit 1\n",
+        );
+        let error = check_fake(&starts, PROTOCOL_WAIT).unwrap_err();
+        assert!(
+            error.contains("il ne connaît pas --rpc-protocol"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "only the script itself"
+        );
+        assert!(!Path::new(NO_DATA).exists());
         // Another number, and an output that is no number.
         let dir = tempfile::tempdir().unwrap();
         let v3 = script(dir.path(), "echo 3\n");
