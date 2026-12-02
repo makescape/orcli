@@ -934,6 +934,41 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_sign_in_shows_its_error_and_how_to_leave_and_takes_no_input() {
+        use super::dialog::{Dialog, SignIn, SignInKind};
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let sign_in = SignIn::new(
+            "claude",
+            "Claude Code",
+            SignInKind::Browser {
+                provider: "claude".into(),
+            },
+        );
+        let attempt = sign_in.attempt;
+        app.dialog = Some(Dialog::SignIn(sign_in));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(rows.contains("entrée pour envoyer"), "{rows}");
+        app.update(Msg::Reply(Call::Login(attempt), Err("code expiré".into())));
+        type_text(&mut app, "abc");
+        app.update(Msg::Term(Event::Paste("def".into())));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(rows.contains("code expiré"), "{rows}");
+        assert!(
+            rows.contains("échap pour fermer · /login pour réessayer"),
+            "{rows}"
+        );
+        assert!(!rows.contains("entrée pour envoyer"), "{rows}");
+        assert!(!rows.contains("colle-le ici"), "{rows}");
+        assert!(!rows.contains("abc") && !rows.contains("def"), "{rows}");
+        let Some(Dialog::SignIn(sign_in)) = &app.dialog else {
+            panic!("no sign-in box");
+        };
+        assert_eq!(sign_in.input, "");
+    }
+
+    #[test]
     fn a_sign_in_link_over_two_rows_is_one_link_under_the_mouse() {
         use super::dialog::{Dialog, SignIn, SignInKind};
         use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};

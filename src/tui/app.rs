@@ -1540,12 +1540,10 @@ impl App {
                     self.copied(copy);
                 }
             }
-            KeyCode::Char(ch) if !ctrl && !sign_in.saving => {
+            // A sign-in that ended takes nothing more: its error is its last word.
+            KeyCode::Char(ch) if !ctrl && !sign_in.saving && !sign_in.ended => {
                 sign_in.input.push(ch);
-                // The error of a sign-in that ended stays: it is its last word.
-                if !sign_in.ended {
-                    sign_in.error = None;
-                }
+                sign_in.error = None;
             }
             KeyCode::Backspace if !sign_in.saving => {
                 sign_in.input.pop();
@@ -1891,11 +1889,9 @@ impl App {
             // A code or a key pasted in a sign-in: one line, its spaces around dropped.
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::SignIn(_))) => {
                 if let Some(Dialog::SignIn(sign_in)) = &mut self.dialog {
-                    if !sign_in.saving {
+                    if !sign_in.saving && !sign_in.ended {
                         sign_in.input.push_str(text.trim());
-                        if !sign_in.ended {
-                            sign_in.error = None;
-                        }
+                        sign_in.error = None;
                     }
                 }
             }

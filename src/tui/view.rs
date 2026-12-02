@@ -1339,6 +1339,8 @@ fn sign_in_box(
             Some(tr!("Key:", "Clé :"))
         }
     };
+    // A sign-in that ended takes no input: its error, and how to leave or try again.
+    let prompt = prompt.filter(|_| !sign_in.ended);
     let mut cursor = None;
     if let Some(prompt) = prompt {
         lines.push(Line::default());
@@ -1363,6 +1365,10 @@ fn sign_in_box(
     lines.push(Line::default());
     lines.push(Line::styled(
         match prompt {
+            _ if sign_in.ended => tr!(
+                "esc to close · /login to try again",
+                "échap pour fermer · /login pour réessayer"
+            ),
             Some(_) => tr!(
                 "enter to send · esc to cancel",
                 "entrée pour envoyer · échap pour annuler"
