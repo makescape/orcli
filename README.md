@@ -33,7 +33,8 @@ termorcli resume [id]          Resumes a past session: a list of this folder's, 
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
-termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder
+termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
+                               its manifest, then its daemon started apart, must speak its RPC protocol
 ```
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
@@ -134,8 +135,9 @@ for this system.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
 `[Image #N]` and the image is sent with the message, in its `images` (at most 10, 3.75 MB each; the harness
-checks the rest and only Codex and Claude Code take them); any other file reference is written as a plain
-path. A placeholder is one block: Backspace removes it whole, and a click selects it so that
+checks the rest; Codex, Claude Code and an ACP agent that announces image prompts take them, OpenCode
+2.2.6 among them; a message the harness refuses comes back to the input with its images); any other
+file reference is written as a plain path. A placeholder is one block: Backspace removes it whole, and a click selects it so that
 Backspace or typed text replaces it. As in OpenCode, dragging selects text in the input or the
 conversation and copies it to the clipboard; the wheel scrolls the conversation. Hold shift for the
 terminal's own selection.
