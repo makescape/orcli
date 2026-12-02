@@ -133,7 +133,7 @@ engine's bridge (`claude-sdk/dist` of termorcharness, built with Bun) is install
 for this system.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
-`[Image #N]` and the image is sent with the message, in its `images` (at most 10, 2 MB each; the harness
+`[Image #N]` and the image is sent with the message, in its `images` (at most 10, 3.75 MB each; the harness
 checks the rest and only Codex and Claude Code take them); any other file reference is written as a plain
 path. A placeholder is one block: Backspace removes it whole, and a click selects it so that
 Backspace or typed text replaces it. As in OpenCode, dragging selects text in the input or the

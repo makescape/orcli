@@ -47,9 +47,9 @@ pub const BYPASS: &str = "full";
 pub const PLAN: &str = "plan";
 
 /// The images one message may join, and the size of each, as the harness takes them
-/// (`MAX_IMAGES_PER_TURN`, `MAX_IMAGE_BYTES` of `termorcharness-protocol`).
+/// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorcharness-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
-const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 3_750_000;
 
 /// What a turn that has shown nothing yet is waiting for, read from the task's journal:
 /// a first turn spends seconds before the model is even asked.
@@ -1378,10 +1378,12 @@ impl App {
                 )
             })?;
             if bytes.len() > MAX_IMAGE_BYTES {
-                let (size, limit) = (bytes.len() / 1024, MAX_IMAGE_BYTES / 1024 / 1024);
+                let megabytes = |bytes: usize| format!("{:.2}", bytes as f64 / 1_000_000.0);
+                let (size, limit) = (megabytes(bytes.len()), megabytes(MAX_IMAGE_BYTES));
+                let (taille, plafond) = (size.replace('.', ","), limit.replace('.', ","));
                 return Err(trf!(
-                    "image #{number} is {size} KB: the harness takes {limit} MB at most",
-                    "l’image #{number} fait {size} Ko : le harness en prend {limit} Mo au plus"
+                    "image #{number} is {size} MB: the harness takes {limit} MB at most",
+                    "l’image #{number} fait {taille} Mo : le harness en prend {plafond} Mo au plus"
                 ));
             }
             let media = paste::image_type(path).unwrap_or("image/png");
@@ -3450,12 +3452,23 @@ mod tests {
     #[test]
     fn images_beyond_what_the_harness_takes_are_refused_before_sending() {
         let dir = tempfile::tempdir().unwrap();
+        // A 3 MB screenshot goes; one of 3.76 MB is refused before sending.
+        let screenshot = dir.path().join("screenshot.png");
+        std::fs::write(&screenshot, vec![0u8; 3_000_000]).unwrap();
         let big = dir.path().join("big.png");
-        std::fs::write(&big, vec![0u8; MAX_IMAGE_BYTES + 1]).unwrap();
+        std::fs::write(&big, vec![0u8; 3_760_000]).unwrap();
         let mut app = app();
-        app.images = vec![big];
-        let error = app.message("voir [Image #1]").unwrap_err();
-        assert!(error.starts_with("l’image #1 fait 2048 Ko"), "{error}");
+        app.images = vec![screenshot, big];
+        assert!(app.message("voir [Image #1]").is_ok());
+        let error = app.message("voir [Image #2]").unwrap_err();
+        assert_eq!(
+            error,
+            "l’image #2 fait 3,76 Mo : le harness en prend 3,75 Mo au plus"
+        );
+        assert_eq!(
+            i18n::with(Lang::En, || app.message("voir [Image #2]")).unwrap_err(),
+            "image #2 is 3.76 MB: the harness takes 3.75 MB at most"
+        );
         let small = dir.path().join("small.png");
         std::fs::write(&small, b"png").unwrap();
         app.images = vec![small; MAX_IMAGES + 1];
