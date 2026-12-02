@@ -475,7 +475,7 @@ mod tests {
         let french = render(&report, &head).join("\n");
         assert!(french.starts_with(&format!(
             "termorcli      {}\nharness        0.2.4+3d0eb48\ndonnées        /d\n\
-             sandbox        appcontainer\nprotocole      2 (termorcli : ",
+             sandbox        appcontainer\nprotocole      2 (termorcli : 2)\n",
             env!("CARGO_PKG_VERSION")
         )));
         assert!(french.contains(
