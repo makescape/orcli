@@ -1324,7 +1324,8 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
         let trimmed = line.trim_start();
         let indented = line.len() > trimmed.len();
         let style = match trimmed.starts_with(crate::doctor::VERDICT) {
-            true if trimmed == usable => theme::on_surface(GREEN),
+            // Usable, or usable on its CLI's login (« utilisable : connecté via … »).
+            true if trimmed.starts_with(&usable) => theme::on_surface(GREEN),
             true => theme::on_surface(RED),
             // An engine's name, the head of its block.
             false if !indented && trimmed.ends_with(')') => {

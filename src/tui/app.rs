@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -125,6 +125,9 @@ pub enum Call {
     Engines,
     /// Whether the account of the engine at this index of `engines` is signed in.
     Account(usize),
+    /// Whether the account of the instance at this index of `instances`, which borrows
+    /// its CLI's login, is signed in.
+    CliAccount(usize),
     /// A task set up ahead of its first message (`harness_prepare`), or one removed.
     Prepare,
     /// The last events of the task's journal, while a turn has shown nothing yet.
@@ -328,6 +331,11 @@ pub struct App {
     pub engines: Vec<Value>,
     /// Whether each engine with accounts is signed in, by its id, as `harness_account` said.
     pub signed_in: HashMap<String, bool>,
+    /// The engines whose own account runs on their CLI's login (`borrowed`), by id.
+    pub borrows_cli: HashSet<String>,
+    /// Whether the account of each instance borrowing a CLI's login (`claude-cli`) is
+    /// signed in, by instance id: what a session runs on when its engine's own is not.
+    pub cli_signed_in: HashMap<String, bool>,
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
     pub models: Vec<Value>,
@@ -512,6 +520,8 @@ impl App {
             settings,
             engines: Vec::new(),
             signed_in: HashMap::new(),
+            borrows_cli: HashSet::new(),
+            cli_signed_in: HashMap::new(),
             models_error: None,
             instances: Vec::new(),
             models: Vec::new(),
@@ -831,6 +841,7 @@ impl App {
             (true, _) => Some(tr!("off", "désactivé")),
             (false, _) if key == Some(true) => Some(tr!("key saved", "clé enregistrée")),
             (false, _) if key == Some(false) => Some(tr!("no API key", "pas de clé d’API")),
+            (false, _) if self.via_cli(id) => Some(crate::doctor::via_cli(id)),
             (false, Some(true)) => Some(tr!("signed in", "connecté")),
             (false, Some(false)) => Some(tr!("not signed in", "non connecté")),
             (false, None) => None,
@@ -858,14 +869,54 @@ impl App {
             .and_then(|instance| instance["id"].as_str())
     }
 
-    /// The instance the engine in use runs on, when it is billed to the API.
+    /// The instance the engine in use runs on: its key when it is billed to the API, its
+    /// CLI's login when its own account is signed out (`cli_login`), else none.
     fn instance(&self) -> Option<String> {
         let id = self.settings.engine.as_deref()?;
         let engine = self.engines.iter().find(|engine| engine["id"] == id)?;
-        (engine["api"] == true)
-            .then(|| self.key_instance(id))
-            .flatten()
-            .map(str::to_owned)
+        match engine["api"] == true {
+            true => self.key_instance(id),
+            false => self.cli_login(id),
+        }
+        .map(str::to_owned)
+    }
+
+    /// The instance of the engine's own CLI its sessions run on, its own account being
+    /// signed out (`doctor::cli_login`): the harness never takes it in place of the
+    /// account termorcli would name, so termorcli names it.
+    fn cli_login(&self, engine: &str) -> Option<&str> {
+        let signed_out = self.signed_in.get(engine) == Some(&false);
+        crate::doctor::cli_login(signed_out, engine, &self.instances, |instance| {
+            self.cli_signed_in.get(instance) == Some(&true)
+        })
+    }
+
+    /// The engine's sessions run on its CLI's login: its own account borrows it, or
+    /// termorcli names its CLI's instance.
+    fn via_cli(&self, engine: &str) -> bool {
+        self.borrows_cli.contains(engine) || self.cli_login(engine).is_some()
+    }
+
+    /// Whether each instance borrowing a CLI's login is signed in, for the engines that
+    /// sign in: only one the harness lists ready can run a session.
+    fn load_cli_accounts(&mut self) {
+        for (at, instance) in self.instances.iter().enumerate() {
+            let engine = self
+                .engines
+                .iter()
+                .find(|engine| engine["id"] == instance["driver"] && engine["accounts"] == true);
+            let ready = instance["auth"] == "subscription"
+                && instance["borrowed"] == true
+                && instance["availability"]["state"] == "ready";
+            if let (true, Some(provider), Some(id)) = (
+                ready,
+                engine.and_then(|engine| engine["provider"].as_str()),
+                instance["id"].as_str(),
+            ) {
+                let params = json!({ "provider": provider, "instance": id });
+                self.call(Call::CliAccount(at), "harness_account", params);
+            }
+        }
     }
 
     /// Whether each engine that signs in is, and the keys kept: the engine and sign-in
@@ -968,6 +1019,13 @@ impl App {
                 endpoint_name: endpoint_name.to_owned(),
             };
             self.dialog = Some(Dialog::SignIn(SignIn::new(id, &name, kind)));
+        } else if engine["accounts"] == true && self.via_cli(id) {
+            // Its CLI's login runs its sessions: nothing to sign in to here.
+            let via = crate::doctor::via_cli(id);
+            self.flash(trf!(
+                "{name}: {via}, nothing to sign in",
+                "{name} : {via}, rien à connecter"
+            ));
         } else if let (true, Some(provider)) =
             (engine["accounts"] == true, engine["provider"].as_str())
         {
@@ -1731,6 +1789,7 @@ impl App {
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 self.signed_in.clear();
+                self.borrows_cli.clear();
                 self.load_accounts();
                 if self.settings.engine.is_none() {
                     let usable = |engine: &&Value| engine["enabled"] != false;
@@ -1753,6 +1812,7 @@ impl App {
                 self.load_catalog();
             }
             (Call::Account(at), Ok(account)) => {
+                let before = self.instance();
                 if let (Some(id), Some(connected)) = (
                     self.engines
                         .get(at)
@@ -1760,6 +1820,28 @@ impl App {
                     account["connected"].as_bool(),
                 ) {
                     self.signed_in.insert(id.to_owned(), connected);
+                    match connected && account["borrowed"] == true {
+                        true => self.borrows_cli.insert(id.to_owned()),
+                        false => self.borrows_cli.remove(id),
+                    };
+                }
+                // Signed out: its sessions and models may go through its CLI's login.
+                if self.instance() != before {
+                    self.load_models();
+                }
+            }
+            (Call::CliAccount(at), Ok(account)) => {
+                let before = self.instance();
+                if let (Some(id), Some(connected)) = (
+                    self.instances
+                        .get(at)
+                        .and_then(|instance| instance["id"].as_str()),
+                    account["connected"].as_bool(),
+                ) {
+                    self.cli_signed_in.insert(id.to_owned(), connected);
+                }
+                if self.instance() != before {
+                    self.load_models();
                 }
             }
             (Call::Phase, result) => {
@@ -1777,6 +1859,8 @@ impl App {
             (Call::Instances, Ok(instances)) => {
                 let before = self.instance();
                 self.instances = instances.as_array().cloned().unwrap_or_default();
+                self.cli_signed_in.clear();
+                self.load_cli_accounts();
                 // The models of an engine billed to the API come through its key.
                 if self.instance() != before {
                     self.load_models();
@@ -2864,7 +2948,9 @@ impl App {
                 }
                 let no_key = engine.is_some_and(|engine| engine["api"] == true)
                     && self.key_instance(&choice.id).is_none();
-                if self.signed_in.get(&choice.id) == Some(&false) || no_key {
+                let signed_out = self.signed_in.get(&choice.id) == Some(&false)
+                    && self.cli_login(&choice.id).is_none();
+                if signed_out || no_key {
                     self.flash(trf!(
                         "{}: not signed in, its turns will be refused: /login",
                         "{} : non connecté, ses tours seront refusés : /connexion",
@@ -3240,6 +3326,69 @@ mod tests {
             Some(Dialog::SignIn(sign_in)) => sign_in,
             _ => panic!("no sign-in"),
         }
+    }
+
+    #[test]
+    fn an_engine_signed_out_runs_on_its_cli_s_login_and_login_says_so() {
+        let mut app = app();
+        for (at, provider) in [(1, "chatgpt"), (2, "claude")] {
+            app.engines[at]["accounts"] = json!(true);
+            app.engines[at]["provider"] = json!(provider);
+        }
+        // Codex's own account borrows its CLI's login; Claude's own is signed out.
+        app.update(Msg::Reply(
+            Call::Account(1),
+            Ok(json!({ "connected": true, "borrowed": true })),
+        ));
+        app.update(Msg::Reply(
+            Call::Account(2),
+            Ok(json!({ "connected": false, "borrowed": false })),
+        ));
+        app.update(Msg::Reply(
+            Call::Instances,
+            Ok(json!([
+                { "id": "claude", "driver": "claude", "auth": "subscription", "borrowed": false,
+                  "availability": { "state": "ready" } },
+                { "id": "claude-cli", "driver": "claude", "auth": "subscription",
+                  "borrowed": true, "availability": { "state": "ready" } },
+            ])),
+        ));
+        app.settings.engine = Some("claude".into());
+        // Until its CLI's account reads signed in, nothing is named.
+        assert_eq!(app.instance(), None);
+        app.update(Msg::Reply(
+            Call::CliAccount(1),
+            Ok(json!({ "connected": true, "borrowed": true })),
+        ));
+        assert_eq!(app.instance().as_deref(), Some("claude-cli"));
+        assert_eq!(
+            app.engine_hint(&app.engines[2]),
+            "Claude · connecté via Claude Code"
+        );
+        assert_eq!(
+            app.engine_hint(&app.engines[1]),
+            "ChatGPT · connecté via le CLI Codex"
+        );
+        // Codex's own account runs on its CLI's login: nothing to name.
+        app.settings.engine = Some("codex".into());
+        assert_eq!(app.instance(), None);
+        // /login starts no sign-in for either: it says where the login comes from.
+        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.flash_text(),
+            Some("Claude Code : connecté via Claude Code, rien à connecter")
+        );
+        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.flash_text(),
+            Some("Codex : connecté via le CLI Codex, rien à connecter")
+        );
+        // A CLI login the harness lists as one it cannot run is no way in: sign in here.
+        app.instances[1]["availability"] = json!({ "state": "unavailable" });
+        app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
+        assert!(matches!(app.dialog, Some(Dialog::SignIn(_))));
     }
 
     #[test]

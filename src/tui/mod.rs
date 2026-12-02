@@ -311,13 +311,18 @@ mod tests {
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
             ] },
             "instances": { "ok": [{ "id": "claude-cli", "driver": "claude",
-                "auth": "subscription", "availability": { "state": "ready" } }] },
+                "auth": "subscription", "borrowed": true, "availability": { "state": "ready" } }] },
             "accounts": {
                 "codex": { "own": { "ok": { "connected": true, "plan": "pro" } }, "cli": {} },
                 "claude": { "own": { "ok": { "connected": false } },
-                    "cli": { "claude-cli": { "ok": { "connected": true, "plan": "max" } } } },
+                    "cli": { "claude-cli": { "ok": { "connected": true, "borrowed": true,
+                        "plan": "max" } } } },
             },
-            "models": { "codex": { "ok": [{ "id": "a" }] }, "claude": { "ok": [] } },
+            "models": {
+                "codex": { "error": "le compte n’a accès à aucun modèle de ce programme, \
+                    mets à jour Codex puis vérifie à nouveau" },
+                "claude": { "ok": [] },
+            },
         });
         app.update(Msg::Reply(app::Call::Doctor, Ok(answers)));
         let buffer = {
@@ -332,13 +337,20 @@ mod tests {
             has(&report, "  compte         connecté · pro"),
             "{report:#?}"
         );
-        assert!(has(&report, "  → utilisable"), "{report:#?}");
+        // Claude's own account is signed out: its sessions run on its CLI's login.
         assert!(
-            has(&report, "  compte du CLI  claude-cli: connecté · max"),
+            has(
+                &report,
+                "  compte du CLI  claude-cli: connecté via Claude Code · max"
+            ),
             "{report:#?}"
         );
         assert!(
-            has(&report, "→ inutilisable : aucun compte propre à termorcli"),
+            has(&report, "  → utilisable : connecté via Claude Code"),
+            "{report:#?}"
+        );
+        assert!(
+            has(&report, "→ inutilisable : ses modèles sont refusés"),
             "{report:#?}"
         );
         assert!(has(&report, "↑↓ défiler · esc fermer"), "{report:#?}");
@@ -355,7 +367,7 @@ mod tests {
                 .count();
             buffer[(x as u16, y as u16)].fg
         };
-        assert_eq!(colour("→ utilisable"), theme::GREEN);
+        assert_eq!(colour("→ utilisable : connecté via"), theme::GREEN);
         assert_eq!(colour("→ inutilisable"), theme::RED);
         let next = report
             .iter()
@@ -367,12 +379,12 @@ mod tests {
         assert_eq!(colour(words), theme::RED);
         // Too low for all of it: the wheel of the keyboard brings the end.
         let low = screen(&mut app, 100, 20);
-        assert!(!has(&low, "→ inutilisable"), "{low:#?}");
+        assert!(!has(&low, "→ utilisable"), "{low:#?}");
         for _ in 0..30 {
             press(&mut app, KeyCode::Down);
         }
         let end = screen(&mut app, 100, 20);
-        assert!(has(&end, "→ inutilisable"), "{end:#?}");
+        assert!(has(&end, "→ utilisable"), "{end:#?}");
         assert!(!has(&end, "harness        0.2.4"), "{end:#?}");
     }
 

@@ -44,9 +44,10 @@ pub fn run(
         let _ = tx.send(incoming);
     })?;
     daemon.call("subscribe", Value::Null)?;
+    let engines = daemon.call("harness_engines", Value::Null)?;
     let engine = match request.engine.clone() {
         Some(engine) => engine,
-        None => first_engine(&daemon.call("harness_engines", Value::Null)?).ok_or_else(|| {
+        None => first_engine(&engines).ok_or_else(|| {
             tr!(
                 "the harness announces no usable engine",
                 "le harness n’annonce aucun moteur utilisable"
@@ -76,6 +77,17 @@ pub fn run(
     }
     if let Some(effort) = &request.effort {
         params["effort"] = json!(effort);
+    }
+    let described = engines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|one| one["id"] == engine.as_str());
+    if let Some(instance) = described
+        .map(|one| cli_instance(&daemon, one))
+        .transpose()?
+    {
+        params["instance"] = json!(instance);
     }
     let started = Instant::now();
     daemon.call("harness_start", params)?;
@@ -207,6 +219,34 @@ fn first_engine(engines: &Value) -> Option<String> {
         .find(|engine| engine["enabled"] != false)
         .and_then(|engine| engine["id"].as_str())
         .map(str::to_owned)
+}
+
+/// The instance of the engine's own CLI the turn runs on, its own account being signed
+/// out (`doctor::cli_login`), as the interface picks it. The accounts are read only when
+/// the harness lists such an instance ready.
+fn cli_instance(daemon: &Daemon, engine: &Value) -> Result<Option<String>, String> {
+    let (true, Some(provider), Some(id)) = (
+        engine["accounts"] == true,
+        engine["provider"].as_str(),
+        engine["id"].as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let listed = daemon.call("harness_provider_instances", Value::Null)?;
+    let instances = listed.as_array().map(Vec::as_slice).unwrap_or_default();
+    // Every instance counts as signed in here: is there one to ask about at all?
+    if crate::doctor::cli_login(true, id, instances, |_| true).is_none() {
+        return Ok(None);
+    }
+    let own = daemon.call("harness_account", json!({ "provider": provider }))?;
+    let connected = |instance: &str| {
+        let params = json!({ "provider": provider, "instance": instance });
+        daemon
+            .call("harness_account", params)
+            .is_ok_and(|account| account["connected"] == true)
+    };
+    let picked = crate::doctor::cli_login(own["connected"] == false, id, instances, connected);
+    Ok(picked.map(str::to_owned))
 }
 
 /// The text of the assistant's messages among committed entries.
