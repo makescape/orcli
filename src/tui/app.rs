@@ -3978,7 +3978,7 @@ mod tests {
             Err("images[0] refusée : 4000x10 px, au-delà de 3000 px".into()),
         ));
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [shot.clone()]);
+        assert_eq!(app.images, std::slice::from_ref(&shot));
         // Sent again, it carries its image, not a bare marker.
         let message = app.message(app.editor.text()).unwrap();
         assert!(message["images"][0]["content"]
