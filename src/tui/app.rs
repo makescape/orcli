@@ -752,7 +752,7 @@ impl App {
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
         self.turns = past.turns as u32;
         self.settings.folder = past.repo.clone();
-        self.settings.engine = Some(past.engine.clone());
+        self.settings.engine = Some(self.engine_of(&past));
         self.settings.model = None;
         self.settings.effort = None;
         self.settings.placement = Some(past.placement.clone());
@@ -879,6 +879,40 @@ impl App {
             false => self.cli_login(id),
         }
         .map(str::to_owned)
+    }
+
+    /// The engine a past session ran on: the one its journal names, else the driver of its
+    /// instance as the harness lists it (`claude-cli` runs on `claude`). Until both lists
+    /// are known, its instance's id, which is its engine's for a default instance.
+    fn engine_of(&self, past: &Past) -> String {
+        if self
+            .engines
+            .iter()
+            .any(|engine| engine["id"] == past.engine.as_str())
+        {
+            return past.engine.clone();
+        }
+        past.instance
+            .as_deref()
+            .and_then(|id| self.instances.iter().find(|listed| listed["id"] == id))
+            .and_then(|listed| listed["driver"].as_str())
+            .map_or_else(|| past.engine.clone(), str::to_owned)
+    }
+
+    /// The past session opened before the engines or instances were listed gets its
+    /// engine once they are, unless another was picked meanwhile. Whether it changed: its
+    /// models are then to be asked again.
+    fn settle_past_engine(&mut self) -> bool {
+        let Some(past) = &self.past else {
+            return false;
+        };
+        let engine = self.engine_of(past);
+        let unsettled = self.settings.engine.as_deref() == Some(past.engine.as_str());
+        if unsettled && engine != past.engine {
+            self.settings.engine = Some(engine);
+            return true;
+        }
+        false
     }
 
     /// The instance of the engine's own CLI its sessions run on, its own account being
@@ -1809,6 +1843,7 @@ impl App {
                         .and_then(|engine| engine["id"].as_str())
                         .map(str::to_owned);
                 }
+                self.settle_past_engine();
                 self.load_models();
                 // The engine is known: the skills and agents a task on it would get.
                 self.load_catalog();
@@ -1867,8 +1902,9 @@ impl App {
                 self.instances = instances.as_array().cloned().unwrap_or_default();
                 self.cli_signed_in.clear();
                 self.load_cli_accounts();
+                let settled = self.settle_past_engine();
                 // The models of an engine billed to the API come through its key.
-                if self.instance() != before {
+                if settled || self.instance() != before {
                     self.load_models();
                 }
             }
@@ -3395,6 +3431,27 @@ mod tests {
         app.instances[1]["availability"] = json!({ "state": "unavailable" });
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
         assert!(matches!(app.dialog, Some(Dialog::SignIn(_))));
+    }
+
+    #[test]
+    fn a_past_session_on_a_cli_instance_resumes_on_its_driver_s_engine() {
+        // As the harness journals a task started on `claude-cli`: no `engine`.
+        let created = json!([{ "kind": "task.created", "taskId": "desk-cli", "tsMs": 10,
+            "payload": { "repo": "/projets/demo", "instance": "claude-cli", "inPlace": true } }]);
+        let past = sessions::read(&created, &json!([])).remove(0);
+        let instances = json!([{ "id": "claude-cli", "driver": "claude",
+            "auth": "subscription", "borrowed": true, "availability": { "state": "ready" } }]);
+        // Opened before the instances are listed: settled once they are.
+        let mut late = app();
+        late.open_past(past.clone());
+        late.update(Msg::Reply(Call::Instances, Ok(instances.clone())));
+        assert_eq!(late.settings.engine.as_deref(), Some("claude"));
+        assert_eq!(late.past.unwrap().instance.as_deref(), Some("claude-cli"));
+        // Opened once they are: its engine at once.
+        let mut known = app();
+        known.update(Msg::Reply(Call::Instances, Ok(instances)));
+        known.open_past(past);
+        assert_eq!(known.settings.engine.as_deref(), Some("claude"));
     }
 
     #[test]
