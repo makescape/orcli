@@ -1039,18 +1039,15 @@ impl App {
 
     /// The past session's engine is one the harness announced: until then nothing is
     /// sent to it, since its journal may name only an instance (`claude-cli`).
-    /// The instance a closed past session's journal names alone (`claude-cli`), its engine
-    /// being no engine id: that instance's driver in the latest listing decides.
+    /// The instance a closed past session's journal names without its engine
+    /// (`claude-cli`, or a default `claude`, whatever its name): that instance's driver in
+    /// the latest listing decides.
     fn past_instance_only(&self) -> Option<&str> {
         let past = self
             .past
             .as_ref()
             .filter(|_| self.task.is_some() && self.closed)?;
-        let named = self
-            .engines
-            .iter()
-            .any(|engine| engine["id"] == past.engine.as_str());
-        past.instance.as_deref().filter(|_| !named)
+        past.instance.as_deref().filter(|_| !past.engine_named)
     }
 
     fn past_engine_known(&self) -> bool {
@@ -4138,6 +4135,33 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_naming_only_a_default_instance_waits_for_the_latest_listing() {
+        // As an older harness journaled a task on Claude's default instance: no `engine`.
+        let created = json!([{ "kind": "task.created", "taskId": "desk-own", "tsMs": 10,
+            "payload": { "repo": "/projets/demo", "instance": "claude", "inPlace": true } }]);
+        let past = sessions::read(&created, &json!([])).remove(0);
+        assert!(!past.engine_named);
+        let mut app = claude_app();
+        app.open_past(past);
+        // The listing is still read: nothing goes.
+        send_text(&mut app, "suite");
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        // Refused, then without the instance: said, never resumed.
+        listing(&mut app, Err("liste refusée".into()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.flash_text().unwrap().starts_with("liste refusée"));
+        listing(&mut app, Ok(json!([])));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        // Listed with it: resumed once.
+        listing(&mut app, Ok(cli_listing()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let resumed = calls_of(&app, "harness_resume");
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0]["instance"], "claude");
+    }
+
+    #[test]
     fn a_past_session_whose_instance_cannot_be_found_says_why_and_reads_again() {
         // The listing refused: said, and Enter lists again.
         let mut app = claude_app();
@@ -4327,6 +4351,7 @@ mod tests {
         let mut app = claude_app();
         app.settings.resume = Some(Resume::Last { all: false });
         account(&mut app, 2, Ok(json!({ "connected": true })));
+        listing(&mut app, Ok(cli_listing()));
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("a.png");
         std::fs::write(&image, b"png").unwrap();
@@ -4934,6 +4959,16 @@ mod tests {
         let mut app = app();
         app.settings.folder = std::env::current_dir().unwrap();
         app.settings.resume = Some(resume);
+        // The journal names instances only: the listing maps them to their engines.
+        listing(
+            &mut app,
+            Ok(json!([
+                { "id": "codex", "driver": "codex", "auth": "subscription",
+                  "availability": { "state": "ready" } },
+                { "id": "claude", "driver": "claude", "auth": "subscription",
+                  "availability": { "state": "ready" } },
+            ])),
+        );
         let (created, turns) = journal();
         app.update(Msg::Reply(
             Call::Created(app.sessions_asked.get()),
