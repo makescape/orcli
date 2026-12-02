@@ -383,6 +383,9 @@ pub struct App {
     /// Listings asked so far: an answer to an older one, and a CLI read it numbered,
     /// are dropped.
     pub listing_generation: u32,
+    /// A key was saved: the engines billed to the API wait for the listing asked since;
+    /// the others keep the one before (`refresh_keys`).
+    keys_reading: bool,
     /// The engine list answered (`harness_engines`), or why it did not.
     engines_listed: bool,
     engines_error: Option<String>,
@@ -610,6 +613,7 @@ impl App {
             logins: HashMap::new(),
             listing: None,
             listing_generation: 0,
+            keys_reading: false,
             engines_listed: false,
             engines_error: None,
             send_waits: false,
@@ -1145,6 +1149,7 @@ impl App {
         // saved, refused or not.
         if described["api"] == true {
             return match &self.listing {
+                _ if self.keys_reading => Destination::Reading,
                 None => Destination::Reading,
                 Some(Err(error)) => Destination::Failed(error.clone()),
                 Some(Ok(())) => Destination::Own,
@@ -1209,6 +1214,17 @@ impl App {
         for login in self.logins.values_mut() {
             login.cli.clear();
         }
+        let call = Call::Instances(self.listing_generation);
+        self.call(call, "harness_provider_instances", Value::Null);
+    }
+
+    /// Lists the instances again after a key was saved: only the engines billed to the
+    /// API wait for it. The other engines' accounts, and the CLI reads already answered
+    /// (by instance id), stand: a key changes none of them.
+    fn refresh_keys(&mut self) {
+        self.models_stale = true;
+        self.keys_reading = true;
+        self.listing_generation += 1;
         let call = Call::Instances(self.listing_generation);
         self.call(call, "harness_provider_instances", Value::Null);
     }
@@ -1670,7 +1686,11 @@ impl App {
                     (_, Some(name)) => trf!("signed in to {name}", "connecté à {name}"),
                     _ => tr!("signed in", "connecté").to_owned(),
                 });
-                self.load_accounts();
+                // A key changes the listing alone; a sign-in, the accounts.
+                match call {
+                    Call::KeyAdd(_) => self.refresh_keys(),
+                    _ => self.load_accounts(),
+                }
             }
             (Call::Login(_) | Call::KeyAdd(_), Err(error)) => match sign_in {
                 Some(sign_in) => {
@@ -2444,6 +2464,12 @@ impl App {
             (Call::Instances(listed), result) => {
                 if listed != self.listing_generation {
                     return;
+                }
+                self.keys_reading = false;
+                // CLI reads numbered by the listing before and still out are dropped:
+                // asked again by this one. Those answered stand, read by instance id.
+                for login in self.logins.values_mut() {
+                    login.cli.retain(|_, read| read.is_some());
                 }
                 match result {
                     Ok(instances) => {
@@ -4865,6 +4891,64 @@ mod tests {
         ));
         assert_eq!(sign_in(&keys).input, "sk-or-2");
         assert_eq!(keys.flash_text(), Some("clé enregistrée"));
+    }
+
+    #[test]
+    fn a_key_saved_late_reads_no_account_and_the_draft_still_sends() {
+        // Claude signed in, its message typed, when an OpenRouter key closed since saves.
+        let mut app = claude_app();
+        with_openrouter(&mut app);
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        listing(&mut app, Ok(json!([])));
+        app.pick(
+            PickerKind::Login,
+            Choice::new("openrouter", "OpenRouter", ""),
+        );
+        let saved = sign_in(&app).attempt;
+        type_text(&mut app, "sk-or-1");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        type_text(&mut app, "salut");
+        let reads = calls_of(&app, "harness_account").len();
+        app.update(Msg::Reply(
+            Call::KeyAdd(saved),
+            Ok(json!({ "id": "openrouter-1" })),
+        ));
+        assert_eq!(calls_of(&app, "harness_account").len(), reads);
+        assert_eq!(app.destination("openrouter"), Destination::Reading);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+        // Signed in through its CLI instead: the listing asked again leaves it there.
+        let mut cli = on_claude_cli();
+        with_openrouter(&mut cli);
+        cli.update(Msg::Reply(
+            Call::KeyAdd(saved),
+            Ok(json!({ "id": "openrouter-1" })),
+        ));
+        send_text(&mut cli, "salut");
+        assert_eq!(calls_of(&cli, "harness_start")[0]["instance"], "claude-cli");
+        listing(&mut cli, Ok(cli_listing()));
+        assert_eq!(
+            cli.destination("claude"),
+            Destination::Cli("claude-cli".into())
+        );
+        // A CLI read still out when the key saves is asked again by the new listing.
+        let mut out = claude_app();
+        with_openrouter(&mut out);
+        account(&mut out, 2, Ok(json!({ "connected": false })));
+        listing(&mut out, Ok(cli_listing()));
+        out.update(Msg::Reply(
+            Call::KeyAdd(saved),
+            Ok(json!({ "id": "openrouter-1" })),
+        ));
+        let reads = calls_of(&out, "harness_account").len();
+        listing(&mut out, Ok(cli_listing()));
+        assert_eq!(calls_of(&out, "harness_account").len(), reads + 1);
+        cli_account(&mut out, 1, Ok(json!({ "connected": true })));
+        assert_eq!(
+            out.destination("claude"),
+            Destination::Cli("claude-cli".into())
+        );
     }
 
     #[test]
