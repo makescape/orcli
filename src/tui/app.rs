@@ -46,6 +46,11 @@ pub const BYPASS: &str = "full";
 /// The permission mode that reads and plans, and changes nothing (shift+tab).
 pub const PLAN: &str = "plan";
 
+/// The images one message may join, and the size of each, as the harness takes them
+/// (`MAX_IMAGES_PER_TURN`, `MAX_IMAGE_BYTES` of `termorcharness-protocol`).
+const MAX_IMAGES: usize = 10;
+const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
 /// What a turn that has shown nothing yet is waiting for, read from the task's journal:
 /// a first turn spends seconds before the model is even asked.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1355,9 +1360,11 @@ impl App {
         self.editor.insert_str(&text);
     }
 
-    /// The images the message still names, as the harness takes them: `data:` URLs.
-    fn attachments(&self, text: &str) -> Result<Vec<Value>, String> {
-        let mut attachments = Vec::new();
+    /// The images the message still names, as the harness takes them in `images`: `data:`
+    /// URLs, at most `MAX_IMAGES` of at most `MAX_IMAGE_BYTES` each. The harness checks the
+    /// rest (format, pixels) and says what it refuses.
+    fn images(&self, text: &str) -> Result<Vec<Value>, String> {
+        let mut images = Vec::new();
         for (at, path) in self.images.iter().enumerate() {
             let number = at + 1;
             if !text.contains(&format!("[Image #{number}]")) {
@@ -1370,18 +1377,32 @@ impl App {
                     "image #{number} illisible ({path}) : {e}"
                 )
             })?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                let (size, limit) = (bytes.len() / 1024, MAX_IMAGE_BYTES / 1024 / 1024);
+                return Err(trf!(
+                    "image #{number} is {size} KB: the harness takes {limit} MB at most",
+                    "l’image #{number} fait {size} Ko : le harness en prend {limit} Mo au plus"
+                ));
+            }
             let media = paste::image_type(path).unwrap_or("image/png");
             let extension = path
                 .extension()
                 .and_then(|extension| extension.to_str())
                 .unwrap_or("png")
                 .to_ascii_lowercase();
-            attachments.push(json!({
+            images.push(json!({
                 "name": format!("image-{number}.{extension}"),
                 "content": format!("data:{media};base64,{}", paste::base64(&bytes)),
             }));
         }
-        Ok(attachments)
+        if images.len() > MAX_IMAGES {
+            let count = images.len();
+            return Err(trf!(
+                "{count} images in one message: the harness takes {MAX_IMAGES} at most",
+                "{count} images dans un message : le harness en prend {MAX_IMAGES} au plus"
+            ));
+        }
+        Ok(images)
     }
 
     /// While a turn has shown nothing, reads the end of its task's journal twice a second:
@@ -2448,7 +2469,7 @@ impl App {
                 .to_owned(),
             });
         }
-        let attachments = self.attachments(&text)?;
+        let mut params = self.message(&text)?;
         self.history.push(&text, &self.settings.folder);
         self.history_at = None;
         self.draft = None;
@@ -2463,17 +2484,6 @@ impl App {
         // A new task has spent nothing yet; a past one, what its journal says once read.
         self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
         self.footer_open = false;
-        let mut params = json!({
-            "consigne": text,
-            "attachments": attachments,
-            "permissionMode": self.settings.mode,
-        });
-        if let Some(model) = &self.settings.model {
-            params["model"] = json!(model);
-        }
-        if let Some(effort) = &self.settings.effort {
-            params["effort"] = json!(effort);
-        }
         match &self.task {
             Some(_) => self.send_turn(params),
             None => {
@@ -2505,6 +2515,27 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// The parameters of a turn carrying `text`, its pasted images in `images` (never as
+    /// files in `attachments`), before the task is named.
+    fn message(&self, text: &str) -> Result<Value, String> {
+        let mut params = json!({
+            "consigne": text,
+            "attachments": [],
+            "permissionMode": self.settings.mode,
+        });
+        let images = self.images(text)?;
+        if !images.is_empty() {
+            params["images"] = json!(images);
+        }
+        if let Some(model) = &self.settings.model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.settings.effort {
+            params["effort"] = json!(effort);
+        }
+        Ok(params)
     }
 
     /// A message to the task of this session: resumed when it is closed, else sent.
@@ -3396,11 +3427,15 @@ mod tests {
         type_text(&mut app, "et ");
         app.update(Msg::Term(Event::Paste(format!("\"{}\"", second.display()))));
         assert_eq!(app.editor.text(), "[Image #1] et [Image #2] ");
-        let attachments = app.attachments("seulement [Image #2]").unwrap();
+        // The image goes in `images`, as the harness gives it to the model; nothing is
+        // joined as a file.
+        let message = app.message("seulement [Image #2]").unwrap();
         assert_eq!(
-            attachments,
-            [json!({ "name": "image-2.jpg", "content": "data:image/jpeg;base64,anBn" })]
+            message["images"],
+            json!([{ "name": "image-2.jpg", "content": "data:image/jpeg;base64,anBn" }])
         );
+        assert_eq!(message["attachments"], json!([]));
+        assert_eq!(app.message("rien").unwrap().get("images"), None);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.images.is_empty() && app.busy);
         // A file gone since the paste: the message stays, with what went wrong.
@@ -3410,6 +3445,28 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] ");
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
+    }
+
+    #[test]
+    fn images_beyond_what_the_harness_takes_are_refused_before_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.png");
+        std::fs::write(&big, vec![0u8; MAX_IMAGE_BYTES + 1]).unwrap();
+        let mut app = app();
+        app.images = vec![big];
+        let error = app.message("voir [Image #1]").unwrap_err();
+        assert!(error.starts_with("l’image #1 fait 2048 Ko"), "{error}");
+        let small = dir.path().join("small.png");
+        std::fs::write(&small, b"png").unwrap();
+        app.images = vec![small; MAX_IMAGES + 1];
+        let text: String = (1..=MAX_IMAGES + 1)
+            .map(|n| format!("[Image #{n}] "))
+            .collect();
+        let error = i18n::with(Lang::En, || app.message(&text)).unwrap_err();
+        assert_eq!(
+            error,
+            "11 images in one message: the harness takes 10 at most"
+        );
     }
 
     fn journal() -> (Value, Value) {
