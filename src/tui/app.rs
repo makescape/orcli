@@ -1360,7 +1360,8 @@ impl App {
         if in_order && found.len() == self.images.len() {
             return;
         }
-        // A number with no image (typed by hand) stays as it is.
+        // A number with no image (typed by hand, recalled from the history) becomes
+        // `[Image #0]`, which never names one: an image pasted later never takes it.
         let mut images = Vec::new();
         let renumbered: Vec<Option<usize>> = found
             .iter()
@@ -1374,9 +1375,9 @@ impl App {
         let mut rewrite = |side: &str| {
             let mut out = String::with_capacity(side.len());
             let mut at = 0;
-            for (range, number) in paste::placeholders(side) {
+            for (range, _) in paste::placeholders(side) {
                 out.push_str(&side[at..range.start]);
-                let number = next.next().flatten().unwrap_or(number);
+                let number = next.next().flatten().unwrap_or(0);
                 out.push_str(&format!("[Image #{number}]"));
                 at = range.end;
             }
@@ -1581,14 +1582,15 @@ impl App {
         // The turn shows something: it no longer waits.
         if tail && self.mine(event) {
             (self.waiting, self.phase) = (false, None);
-            // The model answered: the message reached it. The user's own text, journaled as
-            // the turn starts (before a budget may refuse it), is not an answer.
+            // The model answered: the message reached it. Only the model's own output counts,
+            // never the user's text the turn journals as it starts, nor a notice of the harness
+            // (a refusal of the turn is one).
             let answered = event["type"] == "delta"
                 || event["entries"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .any(|entry| entry["role"] != "user");
+                    .any(|entry| entry["role"] == "assistant");
             if answered {
                 self.in_flight = None;
             }
@@ -4114,6 +4116,13 @@ mod tests {
                 { "role": "user", "content": [{ "type": "text", "text": "[Image #1] regarde" }] },
             ] }),
         );
+        // The harness's notice of the failed turn (`turn.failed`): not the model's output.
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+                { "role": "system", "content": [{ "type": "text", "text": "budget de la tâche épuisé" }] },
+            ] }),
+        );
         pushed(
             &mut app,
             json!({ "type": "status", "taskId": task, "state": "idle",
@@ -4145,7 +4154,38 @@ mod tests {
         );
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(!app.busy);
-        assert_eq!(app.editor.text(), "voir [Image #1]");
+        // Its marker, with no image, is #0 from the first key on.
+        assert_eq!(app.editor.text(), "voir [Image #0]");
+    }
+
+    #[test]
+    fn a_recalled_marker_queued_and_taken_back_never_takes_an_image_pasted_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, later) = (dir.path().join("first.png"), dir.path().join("later.png"));
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&later, b"later").unwrap();
+        let mut app = app();
+        // A message with an image goes: the turn runs, the history holds `[Image #1] voir`.
+        app.update(Msg::Term(Event::Paste(first.display().to_string())));
+        type_text(&mut app, "voir");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.busy);
+        // Recalled from the history (without its image), queued, taken back with up.
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "[Image #0] voir");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.queued.len(), 1);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "[Image #0] voir");
+        // A new paste is #1, alone with its image.
+        app.editor.end();
+        app.update(Msg::Term(Event::Paste(later.display().to_string())));
+        assert_eq!(app.editor.text(), "[Image #0] voir[Image #1] ");
+        assert_eq!(app.images, std::slice::from_ref(&later));
+        assert!(app
+            .message(&outgoing(&app, app.editor.text()))
+            .unwrap_err()
+            .starts_with("[Image #0] n’a plus d’image jointe"));
     }
 
     #[test]
