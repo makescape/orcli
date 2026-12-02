@@ -1237,6 +1237,44 @@ fn sign_in_box(
     };
     let mut lines = Vec::new();
     let prompt = match &sign_in.kind {
+        // A sign-in by device code (ChatGPT on Linux): no browser opens, the page is opened
+        // by hand on any device and the code typed there, the code alone on its row.
+        SignInKind::Browser { .. } if sign_in.device.is_some() => {
+            if let Some(device) = &sign_in.device {
+                let (url, code) = (&device.url, &device.code);
+                lines.extend(say(
+                    &trf!(
+                        "Open {url} and type the code {code}",
+                        "Ouvre {url} et saisis le code {code}"
+                    ),
+                    TEXT,
+                ));
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    format!("  {code}"),
+                    theme::on_surface(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::default());
+                lines.extend(say(
+                    tr!(
+                        "ctrl+y copies the code · the sign-in ends here by itself",
+                        "ctrl+y copie le code · la connexion se termine ici d’elle-même"
+                    ),
+                    MUTED,
+                ));
+            }
+            None
+        }
+        SignInKind::Browser { .. } if sign_in.device_done => {
+            lines.extend(say(
+                tr!(
+                    "Code accepted: signing in…",
+                    "Code accepté : connexion en cours…"
+                ),
+                TEXT,
+            ));
+            None
+        }
         SignInKind::Browser { provider } => {
             lines.extend(say(
                 tr!(

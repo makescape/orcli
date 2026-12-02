@@ -76,7 +76,10 @@ The interface speaks English by default; `--lang fr` (or `TERMORCLI_LANG=fr`) sw
 `/lang` opens a choice of the two at runtime. Slash commands answer to their names in both languages (`/new` and
 `/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
 `/login` (`/connexion`) signs an engine in: in the browser for an account, with a key for an API
-provider, and in a terminal the harness opens for an agent that signs in there (OpenCode).
+provider, and in a terminal the harness opens for an agent that signs in there (OpenCode). On
+Linux, ChatGPT signs in by device code: the box shows the page to open on any device and the code
+to type there (`ctrl+y` copies it); a harness without `harness_login_device_code` keeps the browser
+sign-in.
 
 ### When an engine cannot be used
 

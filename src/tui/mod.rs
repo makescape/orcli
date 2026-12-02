@@ -1206,6 +1206,49 @@ mod tests {
     }
 
     #[test]
+    fn a_device_code_sign_in_says_where_to_go_and_the_code_no_browser() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(json!([{ "id": "codex", "name": "Codex", "accounts": true,
+                "provider": "chatgpt" }])),
+        ));
+        app.editor.set("/connexion".into());
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let generation = app.logins["codex"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": false })),
+        ));
+        let listed = app.listing_generation;
+        app.update(Msg::Reply(Call::Instances(listed), Ok(json!([]))));
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode,
+            Ok(json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" })),
+        ));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            rows.contains("Ouvre https://auth.openai.com/codex/device et saisis le code"),
+            "{rows}"
+        );
+        assert!(rows.contains("  ABCD-1234"), "{rows}");
+        assert!(rows.contains("ctrl+y copie le code"), "{rows}");
+        assert!(!rows.contains("navigateur"), "{rows}");
+        // Accepted: the code goes, the box says the sign-in goes on.
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode,
+            Ok(serde_json::Value::Null),
+        ));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            !rows.contains("ABCD-1234") && rows.contains("Code accepté"),
+            "{rows}"
+        );
+    }
+
+    #[test]
     fn a_low_terminal_elides_the_changed_files_rather_than_cover_them() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

@@ -3,7 +3,9 @@
 //! message, so the screen never waits for the harness.
 use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
-use super::dialog::{self, Choice, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
+use super::dialog::{
+    self, Choice, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
+};
 use super::editor::Editor;
 use super::paste;
 use super::sessions::{self, Past, Resume};
@@ -177,6 +179,8 @@ pub enum Call {
     Login,
     /// The page of the sign-in in progress, once the harness has it.
     LoginUrl,
+    /// The page and code of a sign-in by device code, while it waits for them.
+    LoginDeviceCode,
     /// The sign-in in progress stopped (Esc).
     LoginCancel,
     /// The code pasted for the sign-in in progress.
@@ -427,6 +431,9 @@ pub struct App {
     pub hover: Option<LinkArea>,
     /// The last page a click opened.
     pub opened: Option<String>,
+    /// The harness does not know `harness_login_device_code` (an older one): not asked
+    /// again, its answer read as no code.
+    device_code_unknown: bool,
     /// The next frame reads the selected text of the conversation, to copy it.
     pub copy_screen: std::cell::Cell<bool>,
     /// Text to copy to the clipboard after the next frame.
@@ -619,6 +626,7 @@ impl App {
             screen_selection: None,
             hover: None,
             opened: None,
+            device_code_unknown: false,
             copy_screen: std::cell::Cell::new(false),
             copy: RefCell::new(None),
             drag: None,
@@ -1502,9 +1510,15 @@ impl App {
                 }
                 self.dialog = None;
             }
+            // The code of a sign-in by device code is what is typed elsewhere: it is what
+            // ctrl+y copies then; otherwise the page.
             KeyCode::Char('y') if ctrl => {
-                if let Some(url) = sign_in.url.clone() {
-                    self.copied(url);
+                let copy = match &sign_in.device {
+                    Some(device) => Some(device.code.clone()),
+                    None => sign_in.url.clone(),
+                };
+                if let Some(copy) = copy {
+                    self.copied(copy);
                 }
             }
             KeyCode::Char(ch) if !ctrl && !sign_in.saving => {
@@ -1556,6 +1570,30 @@ impl App {
                         .find(|part| part.starts_with("http"))
                         .unwrap_or(url);
                     sign_in.url = Some(page.to_owned());
+                }
+            }
+            // A sign-in by device code: its page and code while the harness has them, none
+            // once ChatGPT accepted it. An older harness that does not know the method
+            // gives none, and is not asked again; no error is said for it.
+            (Call::LoginDeviceCode, result) => {
+                let device =
+                    match &result {
+                        Ok(device) => device["url"].as_str().zip(device["code"].as_str()).map(
+                            |(url, code)| DeviceCode {
+                                url: url.to_owned(),
+                                code: code.to_owned(),
+                            },
+                        ),
+                        Err(error) => {
+                            self.device_code_unknown |= error.contains("méthode inconnue");
+                            None
+                        }
+                    };
+                if let Some(sign_in) =
+                    sign_in.filter(|sign_in| sign_in.provider() == Some("chatgpt"))
+                {
+                    sign_in.device_done |= sign_in.device.is_some() && device.is_none();
+                    sign_in.device = device;
                 }
             }
             // Left with Esc: nothing more to say.
@@ -1740,13 +1778,18 @@ impl App {
         match msg {
             Msg::Tick => {
                 self.tick += 1;
-                // The page of a sign-in in the browser, asked each second until known.
+                // The page of a sign-in in the browser, asked each second until known; for
+                // ChatGPT its device code too, each second while the sign-in lasts: it goes
+                // once ChatGPT accepts it.
                 if let Some(Dialog::SignIn(sign_in)) = &self.dialog {
-                    if let (Some(provider), None, 0) =
-                        (sign_in.provider(), &sign_in.url, self.tick % 4)
-                    {
+                    let due = self.tick.is_multiple_of(4);
+                    if let (Some(provider), None, true) = (sign_in.provider(), &sign_in.url, due) {
                         let params = json!({ "provider": provider });
                         self.call(Call::LoginUrl, "harness_login_url", params);
+                    }
+                    if sign_in.provider() == Some("chatgpt") && due && !self.device_code_unknown {
+                        let params = json!({ "provider": "chatgpt" });
+                        self.call(Call::LoginDeviceCode, "harness_login_device_code", params);
                     }
                 }
                 if self
@@ -2343,6 +2386,7 @@ impl App {
             (
                 call @ (Call::Login
                 | Call::LoginUrl
+                | Call::LoginDeviceCode
                 | Call::LoginCode
                 | Call::LoginTerminal
                 | Call::KeyAdd),
@@ -4585,6 +4629,72 @@ mod tests {
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
         account(&mut app, 2, Ok(json!({ "connected": true })));
         assert_eq!(last_models(&app)["instance"], Value::Null);
+    }
+
+    /// The ChatGPT sign-in box open, as /login opens it once Codex reads signed out.
+    fn chatgpt_sign_in() -> App {
+        let mut app = app();
+        app.engines[1]["accounts"] = json!(true);
+        app.engines[1]["provider"] = json!("chatgpt");
+        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        account(&mut app, 1, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(json!([])));
+        assert_eq!(sign_in(&app).provider(), Some("chatgpt"));
+        app
+    }
+
+    fn tick(app: &mut App, times: usize) {
+        for _ in 0..times {
+            app.update(Msg::Tick);
+        }
+    }
+
+    fn device() -> Value {
+        json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" })
+    }
+
+    #[test]
+    fn a_device_code_sign_in_shows_its_code_and_ctrl_y_copies_it() {
+        let mut app = chatgpt_sign_in();
+        tick(&mut app, 4);
+        assert_eq!(
+            calls_of(&app, "harness_login_device_code")[0]["provider"],
+            "chatgpt"
+        );
+        app.update(Msg::Reply(Call::LoginDeviceCode, Ok(device())));
+        let shown = sign_in(&app).device.clone().expect("the device code");
+        assert_eq!(
+            (shown.url.as_str(), shown.code.as_str()),
+            ("https://auth.openai.com/codex/device", "ABCD-1234")
+        );
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.copy.borrow().as_deref(), Some("ABCD-1234"));
+        // termorcli opens no page for it, and asks the code again while the box is open.
+        assert_eq!(app.opened, None);
+        tick(&mut app, 4);
+        assert_eq!(calls_of(&app, "harness_login_device_code").len(), 2);
+    }
+
+    #[test]
+    fn a_device_code_that_goes_is_no_longer_shown() {
+        let mut app = chatgpt_sign_in();
+        app.update(Msg::Reply(Call::LoginDeviceCode, Ok(device())));
+        app.update(Msg::Reply(Call::LoginDeviceCode, Ok(Value::Null)));
+        assert_eq!(sign_in(&app).device, None);
+        assert!(sign_in(&app).device_done);
+    }
+
+    #[test]
+    fn an_older_harness_without_device_codes_is_asked_once_and_says_nothing() {
+        let mut app = chatgpt_sign_in();
+        tick(&mut app, 4);
+        let unknown = "méthode inconnue : harness_login_device_code";
+        app.update(Msg::Reply(Call::LoginDeviceCode, Err(unknown.into())));
+        assert_eq!(sign_in(&app).device, None);
+        assert_eq!(sign_in(&app).error, None);
+        assert_eq!(app.flash_text(), None);
+        tick(&mut app, 12);
+        assert_eq!(calls_of(&app, "harness_login_device_code").len(), 1);
     }
 
     #[test]
