@@ -343,6 +343,9 @@ pub struct App {
     pub editor: Editor,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
     pub images: Vec<PathBuf>,
+    /// The message sent last, with the images its `[Image #N]` name, until the harness
+    /// shows it took the turn: a refusal (of an image, for one) puts both back in the input.
+    in_flight: Option<(String, Vec<PathBuf>)>,
     /// Where the last frame drew the input.
     pub drawn: RefCell<Drawn>,
     /// Text of the conversation selected with the mouse, highlighted until the next click or key.
@@ -483,6 +486,7 @@ impl App {
             transcript: Transcript::default(),
             editor: Editor::default(),
             images: Vec::new(),
+            in_flight: None,
             drawn: RefCell::default(),
             screen_selection: None,
             hover: None,
@@ -1542,6 +1546,7 @@ impl App {
         // The turn shows something: it no longer waits.
         if tail && self.mine(event) {
             (self.waiting, self.phase) = (false, None);
+            self.in_flight = None;
         }
         match event["type"].as_str().unwrap_or_default() {
             // What the task uses and the tools it calls, live (harness 0.2.4+).
@@ -1566,6 +1571,11 @@ impl App {
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
                     self.transcript.push(Item::Error(error.to_owned()));
+                    // Refused before showing anything (an engine that takes no image): the
+                    // message comes back to be changed and sent again.
+                    if self.waiting {
+                        self.restore_sent();
+                    }
                 }
                 match event["state"].as_str() {
                     Some("running") => self.ran = true,
@@ -1617,6 +1627,7 @@ impl App {
         }
         self.busy = false;
         (self.waiting, self.phase) = (false, None);
+        self.in_flight = None;
         self.turns += u32::from(self.ran);
         self.close_turn(outcome);
         if let Some(task) = &self.task {
@@ -1826,15 +1837,18 @@ impl App {
                 self.busy = false;
                 self.closed = true;
                 self.restore_queue();
+                self.restore_sent();
                 self.transcript.push(Item::Error(error));
             }
             (Call::Start, Err(error)) => {
                 self.transcript.push(Item::Error(error));
                 self.start_failed();
+                self.restore_sent();
             }
             (Call::Send, Err(error)) => {
                 self.transcript.push(Item::Error(error));
                 self.restore_queue();
+                self.restore_sent();
                 if std::mem::take(&mut self.busy) {
                     self.close_turn(Outcome::Failed);
                 }
@@ -2446,6 +2460,29 @@ impl App {
         self.editor.set(parts.join("\n"));
     }
 
+    /// The message the harness refused goes back to the start of the input with its images,
+    /// numbered after any pasted since, so that it can be changed and sent again.
+    fn restore_sent(&mut self) {
+        let Some((text, images)) = self.in_flight.take() else {
+            return;
+        };
+        let offset = self.images.len();
+        let mut text = text;
+        for number in (1..=images.len()).rev() {
+            text = text.replace(
+                &format!("[Image #{number}]"),
+                &format!("[Image #{}]", number + offset),
+            );
+        }
+        self.images.extend(images);
+        let typed = self.editor.take();
+        self.editor.set(match typed.trim().is_empty() {
+            true => text,
+            false => format!("{text}\n{typed}"),
+        });
+        self.number_images();
+    }
+
     /// Sends a message, or says why it cannot go yet, having sent nothing.
     fn send(&mut self, text: String) -> Result<(), String> {
         let Some(engine) = self.settings.engine.clone() else {
@@ -2472,6 +2509,7 @@ impl App {
             });
         }
         let mut params = self.message(&text)?;
+        self.in_flight = Some((text.clone(), self.images.clone()));
         self.history.push(&text, &self.settings.folder);
         self.history_at = None;
         self.draft = None;
@@ -2528,6 +2566,16 @@ impl App {
             "permissionMode": self.settings.mode,
         });
         let images = self.images(text)?;
+        // A marker with no image (a message recalled from the history) would go as bare text.
+        if let Some((_, number)) = paste::placeholders(text)
+            .into_iter()
+            .find(|(_, number)| self.images.get(number.wrapping_sub(1)).is_none())
+        {
+            return Err(trf!(
+                "[Image #{number}] has no image attached any more: paste it again, or remove it",
+                "[Image #{number}] n’a plus d’image jointe : colle-la à nouveau, ou retire-la"
+            ));
+        }
         if !images.is_empty() {
             params["images"] = json!(images);
         }
@@ -3911,7 +3959,61 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         app.update(Msg::Reply(Call::Send, Err("refusé".into())));
         assert!(!app.busy && app.queued.is_empty());
-        assert_eq!(app.editor.text(), "deux");
+        // The message in flight, which showed nothing yet, comes back before the queue.
+        assert_eq!(app.editor.text(), "premier\ndeux");
+    }
+
+    #[test]
+    fn a_message_whose_image_the_harness_refuses_comes_back_with_its_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let mut app = app();
+        app.update(Msg::Term(Event::Paste(shot.display().to_string())));
+        type_text(&mut app, "regarde");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.editor.is_empty() && app.images.is_empty() && app.busy);
+        app.update(Msg::Reply(
+            Call::Start,
+            Err("images[0] refusée : 4000x10 px, au-delà de 3000 px".into()),
+        ));
+        assert_eq!(app.editor.text(), "[Image #1] regarde");
+        assert_eq!(app.images, [shot.clone()]);
+        // Sent again, it carries its image, not a bare marker.
+        let message = app.message(app.editor.text()).unwrap();
+        assert!(message["images"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        // An engine that takes no image refuses it once the turn started: back as well.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle",
+                "error": "OpenCode ne prend pas d’image jointe à un message" }),
+        );
+        assert_eq!(app.editor.text(), "[Image #1] regarde");
+        assert_eq!(app.images, [shot]);
+    }
+
+    #[test]
+    fn a_recalled_message_naming_an_image_it_lost_is_not_sent_bare() {
+        let mut app = app();
+        app.editor.set("voir [Image #1]".into());
+        let error = app.message(app.editor.text()).unwrap_err();
+        assert_eq!(
+            error,
+            "[Image #1] n’a plus d’image jointe : colle-la à nouveau, ou retire-la"
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.busy);
+        assert_eq!(app.editor.text(), "voir [Image #1]");
     }
 
     #[test]
