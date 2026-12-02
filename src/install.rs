@@ -129,7 +129,7 @@ pub fn check_folder(home: &Path) -> Result<PathBuf, String> {
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age > STALE_CHECK);
         if is_dir && mark.is_file() && stale {
-            if let Err(e) = std::fs::remove_dir_all(&path) {
+            if let Err(e) = remove_check(&path) {
                 let path = path.display();
                 eprintln!(
                     "{}",
@@ -160,6 +160,25 @@ pub fn check_folder(home: &Path) -> Result<PathBuf, String> {
         .open(&mark)
         .map_err(|e| failed(&mark, e))?;
     Ok(folder)
+}
+
+/// Removes a check folder, its mark last: what stays after a failure (a log still open on
+/// Windows) keeps its mark, so that a later sweep takes the folder again.
+fn remove_check(folder: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_name() == CHECK_MARK {
+            continue;
+        }
+        let path = entry.path();
+        // A link goes as a link: what it points to is never touched.
+        match std::fs::symlink_metadata(&path)?.is_dir() {
+            true => std::fs::remove_dir_all(&path)?,
+            false => std::fs::remove_file(&path)?,
+        }
+    }
+    std::fs::remove_file(folder.join(CHECK_MARK))?;
+    std::fs::remove_dir(folder)
 }
 
 /// The file `check_folder` writes in each folder it creates: the sweep removes no folder
@@ -356,6 +375,39 @@ mod tests {
             assert!(!first.exists() && second.exists());
             assert!(data.exists() && unmarked.exists() && file.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_folder_that_could_not_be_removed_whole_is_swept_again_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let left = check_folder(home.path()).unwrap();
+        // A file that cannot be removed yet, as a log still open on Windows.
+        let locked = left.join("data/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("termorcharnessd.log"), "").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // The mark written again, newest: a folder lists it first on tmpfs, where a removal
+        // in listing order took it before failing on the rest.
+        std::fs::remove_file(left.join(CHECK_MARK)).unwrap();
+        std::fs::write(left.join(CHECK_MARK), "").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::open(left.join(CHECK_MARK))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        check_folder(home.path()).unwrap();
+        if !locked.join("termorcharnessd.log").exists() {
+            // As root, permissions do not hold the file: nothing to test here.
+            eprintln!("skipped: the read-only folder did not hold its file (root?)");
+            return;
+        }
+        // The first sweep failed inside: the mark stays, so the next one takes it again.
+        assert!(left.join(CHECK_MARK).is_file());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        check_folder(home.path()).unwrap();
+        assert!(!left.exists());
     }
 
     #[cfg(unix)]
