@@ -16,7 +16,7 @@ mod trace;
 mod tui;
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// The usage, in the language of the interface.
@@ -31,6 +31,7 @@ termorcli <command> [options]
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
+  check-package <folder> Whether this termorcli can run the harness package in that folder (installers)
   help, --help, -h       This help
 
 Session
@@ -60,6 +61,7 @@ termorcli <commande> [options]
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
+  check-package <chemin> Si ce termorcli peut lancer le paquet harness de ce dossier (installeurs)
   help, --help, -h       Cette aide
 
 Session
@@ -458,6 +460,7 @@ fn main() -> ExitCode {
         ["doctor"] => doctor(&options),
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
+        ["check-package", folder] => install::package(Path::new(folder)).map(|_| ()),
         ["help"] => {
             println!("{}", usage());
             Ok(())

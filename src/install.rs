@@ -105,7 +105,13 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
             "{pointer} : nom de paquet invalide"
         ));
     }
-    let package = root.join(name);
+    package(&root.join(name))
+}
+
+/// The package in `package`, read from its manifest; refused when it speaks another RPC
+/// protocol. The installers ask it of a package before it becomes the active one
+/// (`termorcli check-package`).
+pub fn package(package: &Path) -> Result<Harness, String> {
     let manifest = package.join("harness.json");
     let shown = manifest.display();
     let text = std::fs::read(&manifest).map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;

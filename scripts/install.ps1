@@ -15,7 +15,7 @@
 .PARAMETER DebugBuild
   Build both in the dev profile: faster to compile, slower to run.
 .PARAMETER SkipHarness
-  Only rebuild and install termorcli; keep the installed harness.
+  Only rebuild and install termorcli; keep the installed harness (refused if its RPC protocol differs).
 .PARAMETER NoPath
   Do not touch the user's PATH.
 #>
@@ -84,8 +84,10 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 Write-Step "Compilation de termorcli ($flavor)"
 Invoke-Cargo $root $buildArgs
-New-Item -ItemType Directory -Force $binDir | Out-Null
-Copy-Program (Join-Path $root "target\$flavor\termorcli.exe") (Join-Path $binDir 'termorcli.exe')
+# Put in place last: the new termorcli first checks the harness it will run, and a refusal
+# keeps the installed pair as it was.
+$cli = Join-Path $root "target\$flavor\termorcli.exe"
+if (-not (Test-Path $cli)) { throw "$cli introuvable après la compilation" }
 
 if (-not $SkipHarness) {
     if (-not $Harness) { $Harness = Join-Path $root '..\termorcharness' }
@@ -111,16 +113,18 @@ if (-not $SkipHarness) {
     Write-Step "Compilation de termorcharnessd ($flavor) depuis $Harness"
     Invoke-Cargo $Harness ($buildArgs + @('-p', 'termorcharness-host', '--bin', 'termorcharnessd'))
 
-    Write-Step "Installation du harness $build"
+    # Staged beside the packages, checked by the new termorcli, then put in place.
     $package = Join-Path $TermorcliHome "harness\$name"
-    New-Item -ItemType Directory -Force (Join-Path $package 'bin') | Out-Null
-    Copy-Program (Join-Path $Harness "target\$flavor\termorcharnessd.exe") (Join-Path $package 'bin\termorcharnessd.exe')
+    $staging = Join-Path $TermorcliHome "harness\.staging.$PID"
+    if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    New-Item -ItemType Directory -Force (Join-Path $staging 'bin') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Harness "target\$flavor\termorcharnessd.exe") -Destination (Join-Path $staging 'bin\termorcharnessd.exe')
 
     # The Claude engine needs its bridge beside the daemon; it is built apart, with Bun.
     $sdkManifest = Join-Path $Harness 'claude-sdk\dist\manifest.json'
     if (Test-Path $sdkManifest) {
         $sdk = Get-Content -Raw $sdkManifest | ConvertFrom-Json
-        Copy-Program (Join-Path $Harness "claude-sdk\dist\$($sdk.executable)") (Join-Path $package 'bin\termorcharness-claude-sdk.exe')
+        Copy-Item -LiteralPath (Join-Path $Harness "claude-sdk\dist\$($sdk.executable)") -Destination (Join-Path $staging 'bin\termorcharness-claude-sdk.exe')
     } else {
         Write-Host "    pont Claude SDK absent : le moteur Claude ne démarrera pas. Pour l'ajouter : cd $Harness\claude-sdk; bun install; bun run build, puis relance ce script" -ForegroundColor DarkGray
     }
@@ -134,9 +138,36 @@ if (-not $SkipHarness) {
         rpcProtocol = $protocol
     }
     # Without a byte order mark: termorcli reads these two files as plain UTF-8.
-    [System.IO.File]::WriteAllText((Join-Path $package 'harness.json'), ($manifest | ConvertTo-Json -Depth 4) + "`n", $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $staging 'harness.json'), ($manifest | ConvertTo-Json -Depth 4) + "`n", $utf8)
+
+    Write-Step "Vérification du protocole RPC du harness $build"
+    & $cli check-package $staging
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $staging -Recurse -Force
+        throw "harness refusé par ce termorcli : l'installation précédente reste en place"
+    }
+
+    Write-Step "Installation du harness $build"
+    New-Item -ItemType Directory -Force (Join-Path $package 'bin') | Out-Null
+    foreach ($file in @('bin\termorcharnessd.exe', 'bin\termorcharness-claude-sdk.exe')) {
+        if (Test-Path (Join-Path $staging $file)) { Copy-Program (Join-Path $staging $file) (Join-Path $package $file) }
+    }
+    Copy-Item -LiteralPath (Join-Path $staging 'harness.json') -Destination (Join-Path $package 'harness.json') -Force
     [System.IO.File]::WriteAllText((Join-Path $TermorcliHome 'harness\current'), "$name`n", $utf8)
+    Remove-Item -LiteralPath $staging -Recurse -Force
+} else {
+    $current = Join-Path $TermorcliHome 'harness\current'
+    if (Test-Path $current) {
+        # The harness stays: the new termorcli must speak its protocol.
+        Write-Step 'Vérification du protocole RPC du harness installé'
+        $active = Join-Path $TermorcliHome "harness\$((Get-Content -LiteralPath $current -TotalCount 1).Trim())"
+        & $cli check-package $active
+        if ($LASTEXITCODE -ne 0) { throw "harness installé refusé par ce termorcli : l'installation précédente reste en place" }
+    }
 }
+
+New-Item -ItemType Directory -Force $binDir | Out-Null
+Copy-Program $cli (Join-Path $binDir 'termorcli.exe')
 
 if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
