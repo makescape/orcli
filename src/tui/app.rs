@@ -1625,9 +1625,9 @@ impl App {
             // A sign-in by device code: its page and code while the harness has them, none
             // once ChatGPT accepted it (`null` after a code). An answer for another box (one
             // closed, or reopened since) is dropped. A failed read, or an answer that is no
-            // page and code (control characters included), keeps what is shown. An older
-            // harness that does not know the method gives none, and is not asked again; no
-            // error is said for it.
+            // page and code (a control character anywhere included), keeps what is shown. An
+            // older harness that does not know the method gives none, and is not asked
+            // again; no error is said for it.
             (Call::LoginDeviceCode(_), result) => {
                 let Some(sign_in) = sign_in else {
                     return;
@@ -1638,10 +1638,9 @@ impl App {
                         let clean = |key: &str| {
                             device[key]
                                 .as_str()
+                                .filter(|text| !text.chars().any(char::is_control))
                                 .map(str::trim)
-                                .filter(|text| {
-                                    !text.is_empty() && !text.chars().any(char::is_control)
-                                })
+                                .filter(|text| !text.is_empty())
                                 .map(str::to_owned)
                         };
                         clean("url")
@@ -5011,6 +5010,18 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(calls_of(&app, "harness_login_code").is_empty());
         assert_eq!(sign_in(&app).error.as_deref(), Some("code expiré"));
+    }
+
+    #[test]
+    fn a_code_with_a_control_character_at_its_end_keeps_the_one_shown() {
+        let mut app = chatgpt_sign_in();
+        device_reply(&mut app, Ok(device()));
+        let url = "https://auth.openai.com/codex/device";
+        device_reply(&mut app, Ok(json!({ "url": url, "code": "AUTRE\r" })));
+        assert_eq!(
+            sign_in(&app).device.as_ref().map(|d| d.code.as_str()),
+            Some("ABCD-1234")
+        );
     }
 
     #[test]
