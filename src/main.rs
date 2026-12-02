@@ -292,7 +292,7 @@ fn start_trace(options: &Options) {
 fn doctor(options: &Options) -> Result<(), String> {
     let harness = harness(options)?;
     let data = data_dir(options)?;
-    let daemon = daemon::Daemon::start(&harness.program, &data, |_| {})?;
+    let daemon = daemon::Daemon::spawn(&harness.program, &data, |_| {})?;
     let report = doctor::collect(&|method, params| daemon.call(method, params));
     if let Some(error) = report["version"]["error"]
         .as_str()
@@ -308,6 +308,7 @@ fn doctor(options: &Options) -> Result<(), String> {
              dedans : un seul harness par dossier de données."
         ));
     }
+    daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {})?;
     if options.json {
         println!("{report}");
         return Ok(());

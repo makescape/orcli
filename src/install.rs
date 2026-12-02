@@ -58,25 +58,31 @@ fn stays_inside(path: &Path) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
-/// Why termorcli refuses `harness`, which speaks RPC protocol `theirs`: both versions, and
-/// which side to update. The package manifest and the running daemon say it the same way.
-pub fn protocol_refused(harness: &str, theirs: u64) -> String {
+/// Why termorcli refuses `harness`, which speaks RPC protocol `theirs` (`Err`: it did not
+/// say, and why): both versions, and which side to update. The package manifest, the
+/// installer and the running daemon say it the same way.
+pub fn protocol_refused(harness: &str, theirs: Result<u64, String>) -> String {
     let ours = termorcharness_rpc::PROTOCOL_VERSION;
     let cli = env!("CARGO_PKG_VERSION");
-    if theirs < u64::from(ours) {
-        trf!(
-            "{harness} speaks RPC protocol {theirs}, this termorcli ({cli}) speaks {ours}: \
-             install a harness package of protocol {ours}",
-            "{harness} parle le protocole RPC {theirs}, ce termorcli ({cli}) le {ours} : \
-             installe un paquet harness du protocole {ours}"
-        )
-    } else {
-        trf!(
+    match theirs {
+        Ok(theirs) if theirs > u64::from(ours) => trf!(
             "{harness} speaks RPC protocol {theirs}, this termorcli ({cli}) speaks {ours}: \
              update termorcli to a version of protocol {theirs}",
             "{harness} parle le protocole RPC {theirs}, ce termorcli ({cli}) le {ours} : \
              mets termorcli à jour vers une version du protocole {theirs}"
-        )
+        ),
+        Ok(theirs) => trf!(
+            "{harness} speaks RPC protocol {theirs}, this termorcli ({cli}) speaks {ours}: \
+             install a harness package of protocol {ours}",
+            "{harness} parle le protocole RPC {theirs}, ce termorcli ({cli}) le {ours} : \
+             installe un paquet harness du protocole {ours}"
+        ),
+        Err(why) => trf!(
+            "{harness} did not say which RPC protocol it speaks ({why}), this termorcli ({cli}) \
+             speaks {ours}: install a harness package of protocol {ours}",
+            "{harness} n’a pas dit quel protocole RPC il parle ({why}), ce termorcli ({cli}) \
+             parle le {ours} : installe un paquet harness du protocole {ours}"
+        ),
     }
 }
 
@@ -113,7 +119,7 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
             "the harness package {version}",
             "le paquet harness {version}"
         );
-        return Err(protocol_refused(&harness, rpc_protocol.into()));
+        return Err(protocol_refused(&harness, Ok(rpc_protocol.into())));
     }
     let program = Path::new(&launch.program);
     if !stays_inside(program) {

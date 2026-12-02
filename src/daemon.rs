@@ -4,11 +4,17 @@ use crate::client::{Client, CALL_LIMIT};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// How long the daemon gets to exit by itself once its stdin is closed.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a new daemon gets to say which RPC protocol it speaks; past it, it is refused.
+pub const PROTOCOL_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the protocol check runs before the waiting is said (`on_wait`).
+const WAIT_NOTICE: Duration = Duration::from_millis(300);
 
 /// What the daemon pushes between answers, then the end of its output.
 pub enum Incoming {
@@ -24,8 +30,32 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Starts `program` on `data`; its log (stderr) goes to `termorcharnessd.log` there.
+    /// Starts `program` on `data` and checks its RPC protocol (`check`).
     pub fn start(
+        program: &Path,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::start_waiting(program, data, on_incoming, PROTOCOL_WAIT, || {})
+    }
+
+    /// `start`, with `on_wait` called when the daemon is slow to say its protocol.
+    pub fn start_waiting(
+        program: &Path,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+        limit: Duration,
+        on_wait: impl FnOnce(),
+    ) -> Result<Self, String> {
+        let daemon = Self::spawn(program, data, on_incoming)?;
+        daemon.check(program, limit, on_wait)?;
+        Ok(daemon)
+    }
+
+    /// Starts `program` on `data`, unchecked; its log (stderr) goes to `termorcharnessd.log`
+    /// there. Only the doctor calls it directly: it explains a daemon that stops at start
+    /// before it checks the protocol.
+    pub fn spawn(
         program: &Path,
         data: &Path,
         mut on_incoming: impl FnMut(Incoming) + Send + 'static,
@@ -58,15 +88,34 @@ impl Daemon {
             reader.read(output, |event| on_incoming(Incoming::Event(event)));
             on_incoming(Incoming::Closed);
         });
-        let daemon = Self { child, client, log };
-        // A daemon of another protocol is refused before any other call. One that does not
-        // answer is left to the caller: the doctor explains a daemon that stopped at start.
-        if let Ok(status) = daemon.call("harness_status", Value::Null) {
-            if let Some(refused) = refused(&status, program) {
-                return Err(refused);
-            }
+        Ok(Self { child, client, log })
+    }
+
+    /// Refuses the daemon unless its `harness_status` announces termorcli's RPC protocol
+    /// within `limit`: another protocol, none, or no answer stops termorcli before any
+    /// other call. `on_wait` is called once the answer is late.
+    pub fn check(
+        &self,
+        program: &Path,
+        limit: Duration,
+        on_wait: impl FnOnce(),
+    ) -> Result<(), String> {
+        let client = Arc::clone(&self.client);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.call("harness_status", Value::Null, limit));
+        });
+        let answer = rx.recv_timeout(WAIT_NOTICE).or_else(|_| {
+            on_wait();
+            rx.recv()
+        });
+        let answer = answer
+            .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))
+            .map_err(|error| self.with_log(error));
+        match refused(answer, program) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
         }
-        Ok(daemon)
     }
 
     /// One call; a lost connection names the log, where the daemon says why it stopped
@@ -74,21 +123,39 @@ impl Daemon {
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.client
             .call(method, params, CALL_LIMIT)
-            .map_err(|error| match crate::client::is_lost(&error) {
-                true => {
-                    let log = self.log.display();
-                    trf!("{error} (log: {log})", "{error} (journal : {log})")
-                }
-                false => error,
-            })
+            .map_err(|error| self.with_log(error))
+    }
+
+    /// A lost connection names the log.
+    fn with_log(&self, error: String) -> String {
+        match crate::client::is_lost(&error) {
+            true => {
+                let log = self.log.display();
+                trf!("{error} (log: {log})", "{error} (journal : {log})")
+            }
+            false => error,
+        }
     }
 }
 
-/// Why the daemon at `program` is refused, when its `harness_status` announces another
-/// RPC protocol than termorcli's.
-fn refused(status: &Value, program: &Path) -> Option<String> {
-    let theirs = status["rpcProtocol"].as_u64()?;
-    if theirs == u64::from(termorcharness_rpc::PROTOCOL_VERSION) {
+/// Why the daemon at `program` is refused, from its answer to `harness_status`: it
+/// announces another RPC protocol than termorcli's, none, or did not answer.
+fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
+    let theirs = status.and_then(|status| match &status["rpcProtocol"] {
+        Value::Null => Err(tr!(
+            "harness_status has no rpcProtocol",
+            "harness_status n’a pas de rpcProtocol"
+        )
+        .to_owned()),
+        value => value.as_u64().ok_or_else(|| {
+            tr!(
+                "its rpcProtocol is not a number",
+                "son rpcProtocol n’est pas un nombre"
+            )
+            .to_owned()
+        }),
+    });
+    if theirs == Ok(u64::from(termorcharness_rpc::PROTOCOL_VERSION)) {
         return None;
     }
     let program = program.display();
@@ -132,24 +199,139 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_daemon_of_another_protocol_is_refused_with_both_versions() {
+    fn a_daemon_of_another_protocol_or_none_is_refused_with_both_versions() {
         let program = Path::new("termorcharnessd");
         let cli = env!("CARGO_PKG_VERSION");
-        assert_eq!(refused(&json!({ "rpcProtocol": 2 }), program), None);
-        assert_eq!(refused(&json!({ "sandbox": "landlock" }), program), None);
+        assert_eq!(refused(Ok(json!({ "rpcProtocol": 2 })), program), None);
         assert_eq!(
-            refused(&json!({ "rpcProtocol": 1 }), program),
+            refused(Ok(json!({ "rpcProtocol": 1 })), program),
             Some(format!(
                 "le harness termorcharnessd parle le protocole RPC 1, ce termorcli ({cli}) le 2 : \
                  installe un paquet harness du protocole 2"
             ))
         );
         assert_eq!(
-            with(Lang::En, || refused(&json!({ "rpcProtocol": 3 }), program)),
+            with(Lang::En, || refused(
+                Ok(json!({ "rpcProtocol": 3 })),
+                program
+            )),
             Some(format!(
                 "the harness termorcharnessd speaks RPC protocol 3, this termorcli ({cli}) speaks \
                  2: update termorcli to a version of protocol 3"
             ))
         );
+        assert_eq!(
+            refused(Ok(json!({ "sandbox": "landlock" })), program),
+            Some(format!(
+                "le harness termorcharnessd n’a pas dit quel protocole RPC il parle \
+                 (harness_status n’a pas de rpcProtocol), ce termorcli ({cli}) parle le 2 : \
+                 installe un paquet harness du protocole 2"
+            ))
+        );
+        assert_eq!(
+            with(Lang::En, || refused(
+                Ok(json!({ "rpcProtocol": "2" })),
+                program
+            )),
+            Some(format!(
+                "the harness termorcharnessd did not say which RPC protocol it speaks (its \
+                 rpcProtocol is not a number), this termorcli ({cli}) speaks 2: install a harness \
+                 package of protocol 2"
+            ))
+        );
+        let error = refused(Err("méthode inconnue".into()), program).unwrap();
+        assert!(
+            error.contains("n’a pas dit quel protocole RPC il parle (méthode inconnue)"),
+            "{error}"
+        );
+    }
+
+    /// A fake `termorcharnessd`: a shell script that answers the first call with `answer`
+    /// after `delay` seconds (`None`: never), then waits for its stdin to close. Unix only:
+    /// the check itself is the same on Windows.
+    #[cfg(unix)]
+    fn fake_daemon(dir: &Path, delay: &str, answer: Option<&str>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("termorcharnessd");
+        let reply = match answer {
+            Some(answer) => format!("read line\nsleep {delay}\nprintf '%s\\n' '{answer}'\n"),
+            None => String::new(),
+        };
+        std::fs::write(&program, format!("#!/bin/sh\n{reply}cat >/dev/null\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// `start_waiting` on a fake daemon, again while another test's fork may still hold the
+    /// script open for writing (`Text file busy`).
+    #[cfg(unix)]
+    fn start_fake(
+        program: &Path,
+        data: &Path,
+        limit: Duration,
+        on_wait: impl FnOnce() + Clone,
+    ) -> Result<Daemon, String> {
+        for _ in 0..50 {
+            match Daemon::start_waiting(program, data, |_| {}, limit, on_wait.clone()) {
+                Err(error) if error.contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                other => return other,
+            }
+        }
+        panic!("{} stays busy", program.display())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_daemon_is_waited_for_and_said_then_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_daemon(
+            dir.path(),
+            "1",
+            Some(r#"{"id":1,"result":{"rpcProtocol":2}}"#),
+        );
+        let waited = std::sync::atomic::AtomicBool::new(false);
+        let daemon = start_fake(&program, &dir.path().join("data"), PROTOCOL_WAIT, || {
+            waited.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
+        assert!(daemon.is_ok());
+        assert!(waited.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mute_daemon_is_refused_within_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_daemon(dir.path(), "0", None);
+        let started = Instant::now();
+        let error = start_fake(
+            &program,
+            &dir.path().join("data"),
+            Duration::from_millis(500),
+            || {},
+        )
+        .err()
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            error.contains("n’a pas dit quel protocole RPC il parle (le daemon termorcharnessd n’a pas répondu)"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_of_protocol_1_is_refused_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_daemon(
+            dir.path(),
+            "0",
+            Some(r#"{"id":1,"result":{"rpcProtocol":1}}"#),
+        );
+        let error = start_fake(&program, &dir.path().join("data"), PROTOCOL_WAIT, || {})
+            .err()
+            .unwrap();
+        assert!(error.contains("parle le protocole RPC 1"), "{error}");
     }
 }
