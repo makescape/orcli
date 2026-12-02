@@ -126,9 +126,9 @@ pub struct Login {
     pub generation: u32,
     /// Its own account; `None` while it is read.
     pub own: Option<Result<Own, String>>,
-    /// Its CLI's accounts asked in this generation and listing, by instance id; `None`
-    /// inside while one is read.
-    pub cli: HashMap<String, Option<Result<bool, String>>>,
+    /// Its CLI's accounts asked in this generation, by instance id: the listing
+    /// generation each was asked under, and its read (`None` while out).
+    pub cli: HashMap<String, (u32, Option<Result<bool, String>>)>,
 }
 
 /// A task the harness set up before the first message (`harness_prepare`): its worktree,
@@ -152,7 +152,7 @@ impl Prepared {
 }
 
 /// A call whose answer the interface reads.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     Version,
     Subscribe,
@@ -162,10 +162,10 @@ pub enum Call {
     /// Whether the account of the engine at this index of `engines` is signed in, for the
     /// generation of its `Login`.
     Account(usize, u32),
-    /// Whether the account of the instance at this index of `instances`, which borrows
-    /// its CLI's login, is signed in: the listing that numbered it, then the generation
-    /// of its engine's `Login`.
-    CliAccount(usize, u32, u32),
+    /// Whether the account of an instance that borrows its CLI's login is signed in: its
+    /// engine, its id, the listing generation it was asked under, then the generation of
+    /// its engine's `Login`.
+    CliAccount(String, String, u32, u32),
     /// A task set up ahead of its first message (`harness_prepare`), or one removed.
     Prepare,
     /// The last events of the task's journal, while a turn has shown nothing yet.
@@ -1106,17 +1106,16 @@ impl App {
 
     /// The instances borrowing the CLI's login of `engine` that the harness lists ready,
     /// with their index in `instances`: only those can run a session.
-    fn ready_cli(&self, engine: &str) -> Vec<(usize, String)> {
+    fn ready_cli(&self, engine: &str) -> Vec<String> {
         self.instances
             .iter()
-            .enumerate()
-            .filter(|(_, listed)| {
+            .filter(|listed| {
                 listed["driver"] == engine
                     && listed["auth"] == "subscription"
                     && listed["borrowed"] == true
                     && listed["availability"]["state"] == "ready"
             })
-            .filter_map(|(at, listed)| Some((at, listed["id"].as_str()?.to_owned())))
+            .filter_map(|listed| Some(listed["id"].as_str()?.to_owned()))
             .collect()
     }
 
@@ -1175,12 +1174,12 @@ impl App {
             Some(Ok(())) => {}
         }
         let mut failed = None;
-        for (_, id) in self.ready_cli(engine) {
-            match login.cli.get(&id) {
-                None | Some(None) => return Destination::Reading,
-                Some(Some(Ok(true))) => return Destination::Cli(id),
-                Some(Some(Ok(false))) => {}
-                Some(Some(Err(error))) => {
+        for id in self.ready_cli(engine) {
+            match login.cli.get(&id).and_then(|(_, read)| read.as_ref()) {
+                None => return Destination::Reading,
+                Some(Ok(true)) => return Destination::Cli(id),
+                Some(Ok(false)) => {}
+                Some(Err(error)) => {
                     failed.get_or_insert_with(|| error.clone());
                 }
             }
@@ -1259,15 +1258,20 @@ impl App {
             .and_then(|one| one["provider"].as_str())
             .map(str::to_owned);
         let Some(provider) = provider else { return };
-        for (at, id) in self.ready_cli(engine) {
+        for id in self.ready_cli(engine) {
             let Some(login) = self.logins.get_mut(engine) else {
                 return;
             };
+            // Asked once per generation: its answer goes to its id, whatever listing
+            // came since.
             if login.cli.contains_key(&id) {
                 continue;
             }
-            login.cli.insert(id.clone(), None);
-            let call = Call::CliAccount(at, self.listing_generation, login.generation);
+            login
+                .cli
+                .insert(id.clone(), (self.listing_generation, None));
+            let (engine, asked) = (engine.to_owned(), self.listing_generation);
+            let call = Call::CliAccount(engine, id.clone(), asked, login.generation);
             let params = json!({ "provider": provider, "instance": id });
             self.call(call, "harness_account", params);
         }
@@ -1635,7 +1639,7 @@ impl App {
             }
             _ => None,
         };
-        match (call, result) {
+        match (&call, result) {
             (Call::LoginUrl(_), Ok(url)) => {
                 if let (Some(sign_in), Some(url)) = (sign_in, url.as_str()) {
                     // An address that comes wrapped in a terminal link (OSC 8) holds it
@@ -1688,7 +1692,7 @@ impl App {
                 if name.is_some() {
                     self.dialog = None;
                 }
-                self.flash(match (call, name) {
+                self.flash(match (&call, name) {
                     (Call::KeyAdd(_), Some(name)) => trf!(
                         "{name}: key saved, its sessions use it",
                         "{name} : clé enregistrée, ses sessions l’utilisent"
@@ -2428,26 +2432,13 @@ impl App {
                 self.read_cli_accounts(&id);
                 self.login_checked();
             }
-            (Call::CliAccount(at, listed, generation), result) => {
-                // Numbered by an older listing: its index may name another instance.
-                if listed != self.listing_generation {
-                    return;
-                }
-                let instance = self.instances.get(at);
-                let (Some(id), Some(engine)) = (
-                    instance
-                        .and_then(|one| one["id"].as_str())
-                        .map(str::to_owned),
-                    instance
-                        .and_then(|one| one["driver"].as_str())
-                        .map(str::to_owned),
-                ) else {
-                    return;
-                };
+            (Call::CliAccount(engine, id, asked, generation), result) => {
+                // Only the read still out for that id, as it was asked: one asked again
+                // since (another listing, another generation) waits for its own answer.
                 let Some(login) = self.logins.get_mut(&engine) else {
                     return;
                 };
-                if login.generation != generation {
+                if login.generation != generation || login.cli.get(&id) != Some(&(asked, None)) {
                     return;
                 }
                 let account = result.unwrap_or_else(|error| json!({ "error": error }));
@@ -2455,7 +2446,7 @@ impl App {
                     Some(error) => Err(error.to_owned()),
                     None => Ok(account["connected"] == true),
                 };
-                login.cli.insert(id, Some(read));
+                login.cli.insert(id, (asked, Some(read)));
                 self.login_checked();
             }
             (Call::Phase, result) => {
@@ -2477,11 +2468,6 @@ impl App {
                     return;
                 }
                 self.keys_reading = false;
-                // CLI reads numbered by the listing before and still out are dropped:
-                // asked again by this one. Those answered stand, read by instance id.
-                for login in self.logins.values_mut() {
-                    login.cli.retain(|_, read| read.is_some());
-                }
                 match result {
                     Ok(instances) => {
                         self.instances = instances.as_array().cloned().unwrap_or_default();
@@ -3801,8 +3787,13 @@ mod tests {
     /// The account of the instance at `at` of the listing answers the read in progress.
     fn cli_account(app: &mut App, at: usize, answer: Result<Value, String>) {
         let engine = app.instances[at]["driver"].as_str().unwrap().to_owned();
-        let generation = app.logins.get(&engine).map_or(0, |login| login.generation);
-        let call = Call::CliAccount(at, app.listing_generation, generation);
+        let id = app.instances[at]["id"].as_str().unwrap().to_owned();
+        let login = app.logins.get(&engine);
+        let generation = login.map_or(0, |login| login.generation);
+        let asked = login
+            .and_then(|login| login.cli.get(&id))
+            .map_or(app.listing_generation, |(asked, _)| *asked);
+        let call = Call::CliAccount(engine, id, asked, generation);
         app.update(Msg::Reply(call, answer));
     }
 
@@ -4962,7 +4953,7 @@ mod tests {
             cli.destination("claude"),
             Destination::Cli("claude-cli".into())
         );
-        // A CLI read still out when the key saves is asked again by the new listing.
+        // A CLI read still out when the key saves is not asked again: its answer counts.
         let mut out = claude_app();
         with_openrouter(&mut out);
         account(&mut out, 2, Ok(json!({ "connected": false })));
@@ -4973,11 +4964,47 @@ mod tests {
         ));
         let reads = calls_of(&out, "harness_account").len();
         listing(&mut out, Ok(cli_listing()));
-        assert_eq!(calls_of(&out, "harness_account").len(), reads + 1);
+        assert_eq!(calls_of(&out, "harness_account").len(), reads);
         cli_account(&mut out, 1, Ok(json!({ "connected": true })));
         assert_eq!(
             out.destination("claude"),
             Destination::Cli("claude-cli".into())
+        );
+    }
+
+    #[test]
+    fn a_cli_read_asked_between_a_key_and_its_listing_goes_to_its_instance_once() {
+        let mut app = claude_app();
+        with_openrouter(&mut app);
+        listing(&mut app, Ok(cli_listing()));
+        app.update(Msg::Reply(
+            Call::KeyAdd(1),
+            Ok(json!({ "id": "openrouter-1" })),
+        ));
+        // Claude reads signed out before the new listing: its CLI is read on the old one.
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        let asked = app.listing_generation;
+        let cli_reads = |app: &App| {
+            calls_of(app, "harness_account")
+                .iter()
+                .filter(|params| params["instance"] == "claude-cli")
+                .count()
+        };
+        assert_eq!(cli_reads(&app), 1);
+        // The new listing, in another order, before the answer: not asked twice.
+        let reordered = json!([cli_listing()[1], cli_listing()[0]]);
+        listing(&mut app, Ok(reordered));
+        assert_eq!(cli_reads(&app), 1);
+        let generation = app.logins["claude"].generation;
+        let call = Call::CliAccount("claude".into(), "claude-cli".into(), asked, generation);
+        app.update(Msg::Reply(call, Ok(json!({ "connected": true }))));
+        assert_eq!(
+            app.destination("claude"),
+            Destination::Cli("claude-cli".into())
+        );
+        assert_eq!(
+            app.logins["claude"].cli.get("claude").map(|(_, read)| read),
+            None
         );
     }
 
