@@ -678,8 +678,11 @@ mod tests {
             { "kind": "turn.started", "taskId": "desk-a", "tsMs": now - 14 * 60_000,
               "payload": { "consigne": "Recenser les features" } },
         ]);
-        app.update(Msg::Reply(Call::Created, Ok(created)));
-        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Ok(created),
+        ));
+        app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
         let screen_here = screen(&mut app, 100, 20);
         assert!(
             has(&screen_here, "Reprendre une session"),
@@ -1147,6 +1150,41 @@ mod tests {
         type_text(
             &mut app,
             "ajoute un test qui vérifie le panneau latéral en entier",
+        );
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 120, 24);
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let harness = at("harness ").expect("the foot");
+        let heading = at("Changements").expect("the heading of the changed files");
+        let listed = at("src/fichier")
+            .or(at(" de plus"))
+            .expect("a changed file or the counter");
+        assert!(heading < listed && listed < harness, "{rows:#?}");
+    }
+
+    #[test]
+    fn a_three_row_title_gives_up_a_row_to_the_changed_files() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(
+            &mut app,
+            "ajoute un test qui vérifie le panneau latéral en entier, avec un titre assez long pour trois lignes",
         );
         press(&mut app, KeyCode::Enter);
         app.changes = (0..40)

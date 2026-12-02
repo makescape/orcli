@@ -755,16 +755,17 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let room = usize::from(inner.width);
     let heading = |text: &str| Line::styled(text.to_owned(), theme::bold(MUTED));
-    let mut lines: Vec<Line> = wrap(
+    let title = wrap(
         app.title
             .as_deref()
             .unwrap_or(tr!("New session", "Nouvelle session")),
         room,
-    )
-    .into_iter()
-    .take(3)
-    .map(|line| Line::styled(line, theme::bold(TEXT)))
-    .collect();
+    );
+    let mut lines: Vec<Line> = title
+        .iter()
+        .take(3)
+        .map(|line| Line::styled(line.clone(), theme::bold(TEXT)))
+        .collect();
     let folder = app.settings.folder.file_name().map_or_else(
         || app.settings.folder.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -828,6 +829,18 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             tr!("none yet", "aucun pour l’instant"),
             theme::fg(FAINT),
         ));
+    }
+    // A short panel: a three-row title gives up its last row, so that a changed file or
+    // the counter keeps one above the smallest foot (harness, sandbox).
+    if title.len() >= 3
+        && !app.changes.is_empty()
+        && lines.len() + 1 + 2 > usize::from(inner.height)
+    {
+        lines.remove(2);
+        lines[1] = Line::styled(
+            truncate(&format!("{} …", title[1]), room),
+            theme::bold(TEXT),
+        );
     }
     let mut about = vec![truncate(
         &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),

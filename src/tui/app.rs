@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -195,9 +195,10 @@ pub enum Call {
     Changes,
     Apply,
     Close,
-    /// The `task.created` events of the journal, then its `turn.started` ones.
-    Created,
-    Turns,
+    /// The `task.created` events of the journal, then its `turn.started` ones, for the
+    /// `sessions_asked`-th reading: an older one answers for nobody.
+    Created(u32),
+    Turns(u32),
     Transcript,
     Resume,
     /// What the task spent and the tools it called, from its journal.
@@ -383,6 +384,8 @@ pub struct App {
     send_waits: bool,
     /// The engine `/login` was asked for: it goes on once its sign-in is read again.
     login_after_check: Option<String>,
+    /// Readings of the past sessions asked so far (`list_sessions`).
+    pub sessions_asked: Cell<u32>,
     /// The engine and instance of the model list asked last (`sync_models`).
     models_key: Option<(String, Option<String>)>,
     /// A sign-in may have changed that list: it is asked again once where the next
@@ -596,6 +599,7 @@ impl App {
             engines_error: None,
             send_waits: false,
             login_after_check: None,
+            sessions_asked: Cell::new(0),
             models_key: None,
             models_stale: false,
             models_error: None,
@@ -712,13 +716,25 @@ impl App {
 
     /// Reads the past sessions from the journal; what to do with them follows `resume`.
     fn list_sessions(&self) {
+        let asked = self.sessions_asked.get() + 1;
+        self.sessions_asked.set(asked);
         let params = json!({ "limit": sessions::JOURNAL_LIMIT, "kind": "task.created" });
-        self.call(Call::Created, "harness_journal", params);
+        self.call(Call::Created(asked), "harness_journal", params);
     }
 
     /// The journal answered: the session asked for opens, or the list to pick from.
     fn sessions_listed(&mut self, created: Value, turns: &Value) {
         self.all_sessions = sessions::read(&created, turns);
+        // Only a session opened is something Enter now sends to: what else ends the
+        // resume (none found, a list to pick from) stays on screen as said.
+        let waited = std::mem::take(&mut self.send_waits);
+        let before = self.task.clone();
+        self.open_resumed();
+        self.send_waits = waited && self.task.is_some() && self.task != before;
+    }
+
+    /// Opens the session `resume` asked for, or the list to pick from, or says none.
+    fn open_resumed(&mut self) {
         let last = match self.settings.resume.take() {
             Some(Resume::Id(id)) => {
                 return match self.all_sessions.iter().find(|past| past.id == id) {
@@ -1024,10 +1040,13 @@ impl App {
     /// The past session's engine is one the harness announced: until then nothing is
     /// sent to it, since its journal may name only an instance (`claude-cli`).
     fn past_engine_known(&self) -> bool {
-        self.settings
-            .engine
-            .as_deref()
-            .is_some_and(|id| self.engines.iter().any(|engine| engine["id"] == id))
+        // Asked again (`reread`): the previous answer no longer counts.
+        self.engines_listed
+            && self
+                .settings
+                .engine
+                .as_deref()
+                .is_some_and(|id| self.engines.iter().any(|engine| engine["id"] == id))
     }
 
     /// Whether the own account of `engine` read signed in, once a read said it.
@@ -1073,6 +1092,13 @@ impl App {
     /// instance listing, then its ready CLI instances in the listing's order. A listing,
     /// empty or refused, never decides before the own account read.
     pub fn destination(&self, engine: &str) -> Destination {
+        // The engines asked again: what the previous list said no longer counts.
+        if !self.engines_listed {
+            return match &self.engines_error {
+                Some(error) => Destination::Failed(error.clone()),
+                None => Destination::Reading,
+            };
+        }
         let Some(described) = self.engines.iter().find(|one| one["id"] == engine) else {
             // Not announced: maybe an instance's id, whose driver the listing gives
             // (`settle_engine`); nothing goes to it before.
@@ -1279,8 +1305,8 @@ impl App {
             return Destination::Reading;
         };
         // A past session asked for (`resume`) and its journal not read yet: the message
-        // is for it, never for a new task.
-        if self.task.is_none() && self.settings.resume.is_some() {
+        // is for it, never for a new task nor for the session still open.
+        if self.settings.resume.is_some() {
             return Destination::Reading;
         }
         if self.task.is_some() && (!self.closed || self.past_engine_known()) {
@@ -2329,19 +2355,24 @@ impl App {
                     self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
                 }
             }
-            (Call::Created, Ok(created)) => {
+            // An older reading of the sessions: a newer one was asked since.
+            (Call::Created(asked) | Call::Turns(asked), _)
+                if asked != self.sessions_asked.get() => {}
+            (Call::Created(asked), Ok(created)) => {
                 self.created = Some(created);
                 let params = json!({ "limit": sessions::JOURNAL_LIMIT, "kind": "turn.started" });
-                self.call(Call::Turns, "harness_journal", params);
+                self.call(Call::Turns(asked), "harness_journal", params);
             }
-            (Call::Turns, Ok(turns)) => {
+            (Call::Turns(_), Ok(turns)) => {
                 let created = self.created.take().unwrap_or_default();
                 self.sessions_listed(created, &turns);
                 self.login_checked();
             }
-            // No journal: the resume asked for ends here, a message no longer waits for it.
-            (Call::Created | Call::Turns, Err(error)) => {
+            // No journal: the resume asked for ends here, a message no longer waits for it,
+            // and its error stays on screen.
+            (Call::Created(_) | Call::Turns(_), Err(error)) => {
                 self.settings.resume = None;
+                self.send_waits = false;
                 self.flash(trf!(
                     "unreadable sessions: {error}",
                     "sessions illisibles : {error}"
@@ -4083,8 +4114,13 @@ mod tests {
             calls_of(&app, "harness_provider_instances").len(),
             listings + 1
         );
-        // Listed again with its instance: it resumes on its driver.
+        // Listed again with its instance: still nothing before the engines asked again
+        // answer, the previous list no longer counts; then it resumes on its driver.
         listing(&mut app, Ok(cli_listing()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        let engines = json!(app.engines.clone());
+        app.update(Msg::Reply(Call::Engines, Ok(engines)));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let resumed = calls_of(&app, "harness_resume");
         assert_eq!(resumed.len(), 1);
@@ -4249,8 +4285,14 @@ mod tests {
         assert_eq!(app.editor.text(), "[Image #1] suite");
         let created = json!([{ "kind": "task.created", "taskId": "desk-own", "tsMs": 10,
             "payload": { "repo": "/projets/demo", "instance": "claude", "inPlace": true } }]);
-        app.update(Msg::Reply(Call::Created, Ok(created)));
-        app.update(Msg::Reply(Call::Turns, Ok(json!([]))));
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Ok(created),
+        ));
+        app.update(Msg::Reply(
+            Call::Turns(app.sessions_asked.get()),
+            Ok(json!([])),
+        ));
         // The session opened keeps the draft and its image: Enter resumes it with both.
         assert_eq!(app.task.as_deref(), Some("desk-own"));
         assert_eq!(
@@ -4262,17 +4304,102 @@ mod tests {
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0]["images"].as_array().map(Vec::len), Some(1));
         assert!(calls_of(&app, "harness_start").is_empty());
-        // /new keeps a draft's images with its text too.
+        // The turn over, /new closes the task and keeps a draft's images with its text.
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": "desk-own", "state": "running" }),
+        );
+        idle(&mut app, "desk-own");
+        assert!(!app.busy);
         app.update(Msg::Term(Event::Paste(image.display().to_string())));
         app.command("new");
+        assert!(app.task.is_none());
+        assert_eq!(calls_of(&app, "harness_close")[0]["taskId"], "desk-own");
         assert_eq!((app.editor.text(), app.images.len()), ("[Image #1] ", 1));
         // A journal that cannot be read ends the wait.
         let mut unread = claude_app();
         unread.settings.resume = Some(Resume::Last { all: false });
         account(&mut unread, 2, Ok(json!({ "connected": true })));
-        unread.update(Msg::Reply(Call::Created, Err("journal illisible".into())));
+        unread.update(Msg::Reply(
+            Call::Created(unread.sessions_asked.get()),
+            Err("journal illisible".into()),
+        ));
         send_text(&mut unread, "salut");
         assert_eq!(calls_of(&unread, "harness_start").len(), 1);
+    }
+
+    #[test]
+    fn resume_from_an_open_session_holds_enter_until_its_journal_answers() {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        let task = running(&mut app);
+        idle(&mut app, &task);
+        assert!(!app.busy);
+        app.command("resume");
+        app.dialog = None;
+        send_text(&mut app, "encore");
+        assert!(calls_of(&app, "harness_send").is_empty());
+        assert_eq!(app.editor.text(), "encore");
+    }
+
+    #[test]
+    fn a_resume_ending_without_a_session_keeps_its_reason_on_screen() {
+        // An empty journal: « aucune session », never « prêt », even after a late read.
+        let mut app = claude_app();
+        app.settings.resume = Some(Resume::Last { all: false });
+        send_text(&mut app, "salut");
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Ok(json!([])),
+        ));
+        app.update(Msg::Reply(
+            Call::Turns(app.sessions_asked.get()),
+            Ok(json!([])),
+        ));
+        let none = app.flash_text().unwrap().to_owned();
+        assert!(none.contains("aucune session"), "{none}");
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(app.flash_text(), Some(none.as_str()));
+        // A journal that fails: its error stays too.
+        let mut app = claude_app();
+        app.settings.resume = Some(Resume::Last { all: false });
+        send_text(&mut app, "salut");
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Err("journal illisible".into()),
+        ));
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert!(app.flash_text().unwrap().contains("journal illisible"));
+    }
+
+    #[test]
+    fn an_older_journal_reading_never_ends_a_newer_resume() {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        app.command("resume");
+        let first = app.sessions_asked.get();
+        app.dialog = None;
+        app.command("resume");
+        app.update(Msg::Reply(
+            Call::Created(first),
+            Err("délai dépassé".into()),
+        ));
+        // Still waiting for the newer reading: Enter starts nothing.
+        send_text(&mut app, "salut");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        let created = json!([{ "kind": "task.created", "taskId": "desk-own", "tsMs": 10,
+            "payload": { "repo": "/projets/demo", "instance": "claude", "inPlace": true } }]);
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Ok(created),
+        ));
+        app.update(Msg::Reply(
+            Call::Turns(app.sessions_asked.get()),
+            Ok(json!([])),
+        ));
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session)
+        );
     }
 
     #[test]
@@ -4739,8 +4866,11 @@ mod tests {
         app.settings.folder = std::env::current_dir().unwrap();
         app.settings.resume = Some(resume);
         let (created, turns) = journal();
-        app.update(Msg::Reply(Call::Created, Ok(created)));
-        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Ok(created),
+        ));
+        app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
         app
     }
 
@@ -4856,8 +4986,11 @@ mod tests {
         app.settings.folder = std::env::current_dir().unwrap();
         app.settings.resume = Some(Resume::Last { all: false });
         let (created, turns) = journal();
-        app.update(Msg::Reply(Call::Created, Ok(created)));
-        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Ok(created),
+        ));
+        app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
         assert_eq!(app.task.as_deref(), Some("desk-new"));
         assert!(!app.closed);
         // Closed since: resumed again.
@@ -4875,8 +5008,11 @@ mod tests {
             app.settings.folder = PathBuf::from("/nulle/part");
             app.settings.resume = Some(resume);
             let (created, turns) = journal();
-            app.update(Msg::Reply(Call::Created, Ok(created)));
-            app.update(Msg::Reply(Call::Turns, Ok(turns)));
+            app.update(Msg::Reply(
+                Call::Created(app.sessions_asked.get()),
+                Ok(created),
+            ));
+            app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
             app
         };
         // The screen opens empty, as in Codex: `tab` shows the other folders' sessions.
