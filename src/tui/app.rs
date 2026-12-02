@@ -1039,6 +1039,20 @@ impl App {
 
     /// The past session's engine is one the harness announced: until then nothing is
     /// sent to it, since its journal may name only an instance (`claude-cli`).
+    /// The instance a closed past session's journal names alone (`claude-cli`), its engine
+    /// being no engine id: that instance's driver in the latest listing decides.
+    fn past_instance_only(&self) -> Option<&str> {
+        let past = self
+            .past
+            .as_ref()
+            .filter(|_| self.task.is_some() && self.closed)?;
+        let named = self
+            .engines
+            .iter()
+            .any(|engine| engine["id"] == past.engine.as_str());
+        past.instance.as_deref().filter(|_| !named)
+    }
+
     fn past_engine_known(&self) -> bool {
         // Asked again (`reread`): the previous answer no longer counts.
         self.engines_listed
@@ -1309,7 +1323,26 @@ impl App {
         if self.settings.resume.is_some() {
             return Destination::Reading;
         }
-        if self.task.is_some() && (!self.closed || self.past_engine_known()) {
+        if self.task.is_some() && !self.closed {
+            return Destination::Own;
+        }
+        // A journal naming only an instance resumes once the latest listing, asked last,
+        // still maps it to the engine: never on what an earlier listing said.
+        if let Some(instance) = self.past_instance_only() {
+            if !self.past_engine_known() {
+                return self.destination(engine);
+            }
+            return match &self.listing {
+                None => Destination::Reading,
+                Some(Err(error)) => Destination::Failed(error.clone()),
+                Some(Ok(())) if self.driver_of(instance) == Some(engine) => Destination::Own,
+                Some(Ok(())) => Destination::Failed(trf!(
+                    "the harness no longer lists instance {instance}",
+                    "le harness ne liste plus l’instance {instance}"
+                )),
+            };
+        }
+        if self.task.is_some() && self.past_engine_known() {
             return Destination::Own;
         }
         self.destination(engine)
@@ -3009,6 +3042,12 @@ impl App {
                 "le daemon s’est arrêté : relance termorcli"
             ));
         }
+        // A resume is pending: the message is for the session it opens, never the queue
+        // of the one still open; it stays in the input.
+        if self.settings.resume.is_some() {
+            self.send_waits = true;
+            return self.flash(tr!("loading the session…", "session en chargement…"));
+        }
         let message = Outgoing {
             text,
             images: self.images.clone(),
@@ -3144,6 +3183,10 @@ impl App {
             }
             Destination::Failed(error) => {
                 self.reread(&engine);
+                // A past session's instance missing from a listing: listed again.
+                if self.past_instance_only().is_some() && self.listing.is_some() {
+                    self.refresh_listing();
+                }
                 self.send_waits = true;
                 return Err(trf!(
                     "{error} · checking again…",
@@ -4121,6 +4164,16 @@ mod tests {
         assert!(calls_of(&app, "harness_resume").is_empty());
         let engines = json!(app.engines.clone());
         app.update(Msg::Reply(Call::Engines, Ok(engines)));
+        // The engines answer asks the instances again: the earlier listing no longer
+        // counts, and one without the instance is said, never resumed.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        listing(&mut app, Ok(json!([])));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        assert!(app.flash_text().unwrap().contains("claude-cli"));
+        // Listed again, with it: resumed on its driver.
+        listing(&mut app, Ok(cli_listing()));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let resumed = calls_of(&app, "harness_resume");
         assert_eq!(resumed.len(), 1);
@@ -4340,6 +4393,22 @@ mod tests {
         send_text(&mut app, "encore");
         assert!(calls_of(&app, "harness_send").is_empty());
         assert_eq!(app.editor.text(), "encore");
+    }
+
+    #[test]
+    fn enter_during_a_resume_after_esc_neither_queues_nor_clears() {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        let task = running(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.halting);
+        app.command("resume");
+        send_text(&mut app, "encore");
+        assert!(app.queued.is_empty());
+        assert_eq!(app.editor.text(), "encore");
+        // The stopped turn ends: nothing goes to the task being left.
+        idle(&mut app, &task);
+        assert!(calls_of(&app, "harness_send").is_empty());
     }
 
     #[test]
