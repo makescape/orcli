@@ -1275,7 +1275,10 @@ mod tests {
             Call::LoginDeviceCode(attempt),
             Ok(serde_json::Value::Null),
         ));
-        app.update(Msg::Reply(Call::Login, Err("code expiré".into())));
+        app.update(Msg::Reply(
+            app::Call::Login(attempt),
+            Err("code expiré".into()),
+        ));
         let rows = screen(&mut app, 100, 30).join("\n");
         assert!(
             rows.contains("code expiré") && !rows.contains("Code accepté"),

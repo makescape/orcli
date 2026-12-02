@@ -18,8 +18,16 @@ type Answer = mpsc::Sender<Result<Value, String>>;
 struct Line {
     id: Option<u64>,
     event: Option<Value>,
+    /// `Some(Value::Null)` for an explicit `"result": null`; `None` when the line has no
+    /// `result` at all, which the daemon never sends (`Response` always holds one).
+    #[serde(default, deserialize_with = "present")]
     result: Option<Value>,
     error: Option<String>,
+}
+
+/// A field that is there, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(field).map(Some)
 }
 
 pub struct Client {
@@ -130,9 +138,16 @@ impl Client {
             if let Some(event) = message.event {
                 on_event(event);
             } else if let Some((sender, _)) = waiting {
-                let _ = sender.send(match message.error {
-                    Some(error) => Err(error),
-                    None => Ok(message.result.unwrap_or(Value::Null)),
+                // An answer with neither an error nor a result is malformed: never read as
+                // a `null` result, which means something to some calls (no device code).
+                let _ = sender.send(match (message.error, message.result) {
+                    (Some(error), _) => Err(error),
+                    (None, Some(result)) => Ok(result),
+                    (None, None) => Err(tr!(
+                        "the harness answered without a result",
+                        "le harness a répondu sans résultat"
+                    )
+                    .to_owned()),
                 });
             }
         }
@@ -176,6 +191,20 @@ mod tests {
         assert_eq!(events, vec![json!(1)]);
         assert_eq!(first.join().unwrap(), Err("non".into()));
         assert_eq!(second.join().unwrap(), Ok(json!("for b")));
+    }
+
+    #[test]
+    fn an_answer_without_a_result_is_no_null_result() {
+        let client = Arc::new(Client::new(std::io::sink()));
+        let (a, missing) = pending_call(&client, "harness_login_device_code");
+        let (b, null) = pending_call(&client, "harness_login_device_code");
+        let lines = format!("{{\"id\":{a}}}\n{{\"id\":{b},\"result\":null}}\n");
+        client.read(lines.as_bytes(), |_| {});
+        assert_eq!(
+            missing.join().unwrap(),
+            Err("le harness a répondu sans résultat".into())
+        );
+        assert_eq!(null.join().unwrap(), Ok(Value::Null));
     }
 
     #[test]
