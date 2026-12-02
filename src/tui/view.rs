@@ -527,9 +527,6 @@ fn status_line(app: &App) -> Line<'static> {
                     let engine = app.engine_name();
                     // Before the turn shows anything, what it waits for instead.
                     let doing = match app.phase {
-                        Some(Phase::SignIn) => {
-                            tr!("checking the sign-in", "vérification de la connexion").to_owned()
-                        }
                         Some(Phase::Preparing) => {
                             tr!("preparing the session", "préparation de la session").to_owned()
                         }
@@ -841,21 +838,41 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         false => "…".to_owned(),
     };
     about.extend(wrap(&format!("sandbox {sandbox}"), room));
-    // Why it confines partially: its first rows here, all of it in /doctor.
+    // Why it confines partially: its first rows here, as many as the panel leaves
+    // above the foot (the sections above and a row of the changed files first), all
+    // of it in /doctor.
     if let Some(reason) = crate::doctor::sandbox_reason(&app.status) {
+        let pointer = tr!("all of it: /doctor", "en entier : /doctor").to_owned();
+        let reserved = lines.len() + about.len() + usize::from(!app.changes.is_empty());
+        let fits = usize::from(inner.height)
+            .saturating_sub(reserved)
+            .min(REASON_ROWS + 1);
         let rows = wrap(&reason, room);
-        if rows.len() > REASON_ROWS {
-            about.extend(rows[..REASON_ROWS - 1].iter().cloned());
-            about.push(truncate(&format!("{} …", rows[REASON_ROWS - 1]), room));
-            about.push(tr!("all of it: /doctor", "en entier : /doctor").to_owned());
-        } else {
+        if rows.len() <= fits {
             about.extend(rows);
+        } else if fits > 0 {
+            let kept = fits - 1;
+            about.extend(rows[..kept.saturating_sub(1)].iter().cloned());
+            if kept > 0 {
+                about.push(truncate(&format!("{} …", rows[kept - 1]), room));
+            }
+            about.push(pointer);
         }
     }
-    // The rows left for the changed files: under them « … more » and « /apply », then
-    // the foot of the panel, as tall as the sandbox and its reason make it.
-    let left = usize::from(inner.height).saturating_sub(lines.len() + 2 + about.len());
-    for change in app.changes.iter().take(left) {
+    // The rows left above the foot of the panel, as tall as the sandbox and its reason
+    // make it: the changed files, then « … more » when they do not all fit, then
+    // « /apply ». What has no row left is not drawn, rather than drawn under the foot.
+    let free = usize::from(inner.height).saturating_sub(lines.len() + about.len());
+    // « /apply » only below a changed file or the counter, never in their place.
+    let apply = !app.changes.is_empty()
+        && app.settings.placement.as_deref() == Some("worktree")
+        && free > 1;
+    let rows = free - usize::from(apply);
+    let shown = match app.changes.len() <= rows {
+        true => app.changes.len(),
+        false => rows.saturating_sub(1),
+    };
+    for change in app.changes.iter().take(shown) {
         let counts = format!(" +{} −{}", change.add, change.del);
         let color = match change.status.as_str() {
             "A" => GREEN,
@@ -871,14 +888,14 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(counts, theme::fg(MUTED)),
         ]));
     }
-    if app.changes.len() > left {
-        let more = app.changes.len() - left;
+    if app.changes.len() > shown && rows > 0 {
+        let more = app.changes.len() - shown;
         lines.push(Line::styled(
             trf!("… {more} more", "… {more} de plus"),
             theme::fg(FAINT),
         ));
     }
-    if !app.changes.is_empty() && app.settings.placement.as_deref() == Some("worktree") {
+    if apply {
         lines.push(Line::styled(
             tr!("/apply to bring them over", "/appliquer pour les reporter"),
             theme::fg(FAINT),

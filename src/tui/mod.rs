@@ -1097,6 +1097,44 @@ mod tests {
     }
 
     #[test]
+    fn a_low_terminal_elides_the_changed_files_rather_than_cover_them() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 120, 24);
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let harness = at("harness ").expect("the foot");
+        // The changed files keep their heading and a row above the foot: a path, or
+        // the counter; the reason shrinks to make room, the rest in /doctor.
+        let heading = at("Changements").expect("the heading of the changed files");
+        let listed = at("src/fichier")
+            .or(at(" de plus"))
+            .expect("a changed file or the counter");
+        assert!(heading < listed && listed < harness, "{rows:#?}");
+        if let Some(apply) = at("/appliquer") {
+            assert!(apply < harness, "{rows:#?}");
+        }
+        assert!(at("sandbox landlock (confinement").is_some(), "{rows:#?}");
+    }
+
+    #[test]
     fn a_session_shows_the_conversation_the_status_and_the_sidebar() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
