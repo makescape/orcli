@@ -837,7 +837,16 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         true => crate::doctor::sandbox_line(&app.status),
         false => "…".to_owned(),
     };
-    about.extend(wrap(&format!("sandbox {sandbox}"), room));
+    // On one row when the panel is short: the sections above and a row of the changed
+    // files come first, the foot never grows over them.
+    let label = format!("sandbox {sandbox}");
+    let rows_above = lines.len() + usize::from(!app.changes.is_empty());
+    let room_below = usize::from(inner.height).saturating_sub(rows_above);
+    let wrapped = wrap(&label, room);
+    match about.len() + wrapped.len() > room_below {
+        true => about.push(truncate(&label, room)),
+        false => about.extend(wrapped),
+    }
     // Why it confines partially: its first rows here, as many as the panel leaves
     // above the foot (the sections above and a row of the changed files first), all
     // of it in /doctor.

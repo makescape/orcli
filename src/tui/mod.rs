@@ -1097,6 +1097,77 @@ mod tests {
     }
 
     #[test]
+    fn at_80_columns_the_footer_shows_the_reason_then_ready() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(
+                json!([{ "id": "claude", "name": "Claude Code", "accounts": true,
+                "provider": "claude" }]),
+            ),
+        ));
+        let generation = app.logins["claude"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": false, "error": "délai dépassé" })),
+        ));
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter);
+        let failed = screen(&mut app, 80, 24);
+        assert!(
+            failed.last().unwrap().contains("délai dépassé"),
+            "{failed:#?}"
+        );
+        // Read again: signed in, and the footer says Enter sends it, whole.
+        let generation = app.logins["claude"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": true })),
+        ));
+        let ready = screen(&mut app, 80, 24);
+        assert!(
+            ready.last().unwrap().contains("prêt : appuie sur entrée"),
+            "{ready:#?}"
+        );
+    }
+
+    #[test]
+    fn a_long_title_still_leaves_the_changed_files_a_row() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(
+            &mut app,
+            "ajoute un test qui vérifie le panneau latéral en entier",
+        );
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 120, 24);
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let harness = at("harness ").expect("the foot");
+        let heading = at("Changements").expect("the heading of the changed files");
+        let listed = at("src/fichier")
+            .or(at(" de plus"))
+            .expect("a changed file or the counter");
+        assert!(heading < listed && listed < harness, "{rows:#?}");
+    }
+
+    #[test]
     fn a_low_terminal_elides_the_changed_files_rather_than_cover_them() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
