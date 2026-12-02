@@ -714,7 +714,7 @@ mod tests {
         );
         app.update(engines());
         app.update(Msg::Reply(
-            Call::Models,
+            Call::Models(app.models_asked),
             Ok(
                 json!([{ "id": "gpt-sol", "name": "GPT-Sol", "defaultEffort": "low",
                 "efforts": ["low", "high"] }]),

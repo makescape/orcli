@@ -148,7 +148,9 @@ pub enum Call {
     LoginTerminal,
     /// An API key kept as a new provider instance.
     KeyAdd,
-    Models,
+    /// The models of the engine, as the `models_asked`-th request asked them: an older
+    /// answer is for another engine or instance.
+    Models(u32),
     Start,
     Send,
     Stop,
@@ -345,6 +347,11 @@ pub struct App {
     pub sandbox: Option<String>,
     /// The harness prepares sessions ahead (`prepareProtocol` in `harness_status`).
     can_prepare: bool,
+    /// The instance the task of this session runs on, fixed when it starts or is opened
+    /// (`None` inside: none named); `None` without a task.
+    task_instance: Option<Option<String>>,
+    /// Requests of models sent so far: only the answer to the last one is kept.
+    pub models_asked: u32,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
     pub transcript: Transcript,
@@ -526,6 +533,8 @@ impl App {
             instances: Vec::new(),
             models: Vec::new(),
             harness_version: None,
+            task_instance: None,
+            models_asked: 0,
             sandbox: None,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -749,6 +758,7 @@ impl App {
         self.activity_events.clear();
         self.scroll = 0;
         self.task = Some(past.id.clone());
+        self.task_instance = Some(past.instance.clone());
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
         self.turns = past.turns as u32;
         self.settings.folder = past.repo.clone();
@@ -869,9 +879,14 @@ impl App {
             .and_then(|instance| instance["id"].as_str())
     }
 
-    /// The instance the engine in use runs on: its key when it is billed to the API, its
-    /// CLI's login when its own account is signed out (`cli_login`), else none.
+    /// The instance the engine in use runs on: the task's own once there is one, else its
+    /// key when it is billed to the API, its CLI's login when its own account is signed
+    /// out (`cli_login`), else none.
     fn instance(&self) -> Option<String> {
+        // A task keeps the instance it started or was journaled on.
+        if let (Some(_), Some(fixed)) = (&self.task, &self.task_instance) {
+            return fixed.clone();
+        }
         let id = self.settings.engine.as_deref()?;
         let engine = self.engines.iter().find(|engine| engine["id"] == id)?;
         match engine["api"] == true {
@@ -1781,6 +1796,7 @@ impl App {
     /// task, the next message starts one. What the harness says of the folder may be why.
     fn start_failed(&mut self) {
         self.task = None;
+        self.task_instance = None;
         self.title = None;
         self.restore_queue();
         match std::mem::take(&mut self.busy) {
@@ -1916,13 +1932,15 @@ impl App {
                 | Call::KeyAdd),
                 result,
             ) => self.signed(call, result),
-            (Call::Models, Ok(models)) => {
+            // An answer to an older request: the engine or its instance changed since.
+            (Call::Models(asked), _) if asked != self.models_asked => {}
+            (Call::Models(_), Ok(models)) => {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
             }
             // The models of an engine that is not signed in, or is off: the model list
             // says why, as the harness said it.
-            (Call::Models, Err(error)) => {
+            (Call::Models(_), Err(error)) => {
                 self.models.clear();
                 self.models_error = Some(error);
             }
@@ -2040,12 +2058,14 @@ impl App {
     fn load_models(&mut self) {
         self.models.clear();
         self.models_error = None;
+        // Whatever an earlier request answers now is for another engine or instance.
+        self.models_asked += 1;
         if let Some(engine) = &self.settings.engine {
             let mut params = json!({ "engine": engine });
             if let Some(instance) = self.instance() {
                 params["instance"] = json!(instance);
             }
-            self.call(Call::Models, "harness_models", params);
+            self.call(Call::Models(self.models_asked), "harness_models", params);
         }
     }
 
@@ -2722,6 +2742,7 @@ impl App {
                 }
                 self.remember_engine(&engine);
                 self.title = text.lines().next().map(str::to_owned);
+                self.task_instance = Some(self.instance());
                 self.task = Some(task);
                 self.call(Call::Start, "harness_start", params);
             }
@@ -2806,6 +2827,7 @@ impl App {
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                 }
+                self.task_instance = None;
                 self.transcript = Transcript::default();
                 self.title = None;
                 self.activity = Activity::default();
@@ -3257,12 +3279,12 @@ mod tests {
         );
         // Nothing changed: the same task stays prepared, whatever answers come.
         app.update(Msg::Reply(Call::Prepare, Err("refusé".into())));
-        app.update(Msg::Reply(Call::Models, Ok(json!([]))));
+        app.update(Msg::Reply(Call::Models(app.models_asked), Ok(json!([]))));
         assert_eq!(app.prepared.as_ref(), Some(&first));
         // Another engine: another task is prepared for it.
         std::thread::sleep(std::time::Duration::from_millis(2));
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
-        app.update(Msg::Reply(Call::Models, Ok(json!([]))));
+        app.update(Msg::Reply(Call::Models(app.models_asked), Ok(json!([]))));
         let second = app.prepared.clone().expect("a task prepared for Claude");
         assert_eq!(second.engine, "claude");
         assert_ne!(second.task, first.task);
@@ -3276,7 +3298,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         app.busy = false;
         app.command("new");
-        app.update(Msg::Reply(Call::Models, Ok(json!([]))));
+        app.update(Msg::Reply(Call::Models(app.models_asked), Ok(json!([]))));
         let third = app.prepared.clone().expect("a task prepared after /new");
         assert_ne!(third.task, second.task);
         app.update(Msg::Reply(Call::Folder, Err("trop gros".into())));
@@ -3455,6 +3477,41 @@ mod tests {
     }
 
     #[test]
+    fn the_models_follow_the_session_s_own_instance_and_its_last_request() {
+        let mut app = app();
+        app.engines[2]["accounts"] = json!(true);
+        app.engines[2]["provider"] = json!("claude");
+        app.settings.engine = Some("claude".into());
+        app.update(Msg::Reply(
+            Call::Instances,
+            Ok(
+                json!([{ "id": "claude-cli", "driver": "claude", "auth": "subscription",
+                "borrowed": true, "availability": { "state": "ready" } }]),
+            ),
+        ));
+        app.update(Msg::Reply(
+            Call::Account(2),
+            Ok(json!({ "connected": false })),
+        ));
+        let first = app.models_asked;
+        app.update(Msg::Reply(
+            Call::CliAccount(0),
+            Ok(json!({ "connected": true, "borrowed": true })),
+        ));
+        // Asked again through the CLI's login: the first answer, late, is dropped.
+        assert_eq!(app.instance().as_deref(), Some("claude-cli"));
+        assert!(app.models_asked > first);
+        app.update(Msg::Reply(Call::Models(first), Err("non connecté".into())));
+        assert_eq!(app.models_error, None);
+        // A session journaled on Claude's own instance keeps it, though its account is
+        // signed out now: its models are that instance's, as its resume is.
+        let created = json!([{ "kind": "task.created", "taskId": "desk-own", "tsMs": 10,
+            "payload": { "repo": "/projets/demo", "instance": "claude", "inPlace": true } }]);
+        app.open_past(sessions::read(&created, &json!([])).remove(0));
+        assert_eq!(app.instance().as_deref(), Some("claude"));
+    }
+
+    #[test]
     fn a_failed_read_of_the_own_account_keeps_the_cli_login_out() {
         let mut app = app();
         app.engines[2]["accounts"] = json!(true);
@@ -3620,7 +3677,7 @@ mod tests {
     fn the_model_list_of_an_engine_without_models_says_why_as_the_harness_did() {
         let mut app = app();
         let why = "OpenRouter demande une connexion avec sa propre clé d’API dans Fournisseurs";
-        app.update(Msg::Reply(Call::Models, Err(why.into())));
+        app.update(Msg::Reply(Call::Models(app.models_asked), Err(why.into())));
         app.command("model");
         assert!(app.dialog.is_none());
         assert_eq!(app.flash_text(), Some(why));
@@ -4002,7 +4059,7 @@ mod tests {
 
     fn with_models(app: &mut App) {
         app.update(Msg::Reply(
-            Call::Models,
+            Call::Models(app.models_asked),
             Ok(json!([
                 { "id": "gpt-sol", "name": "GPT-Sol", "defaultEffort": "low",
                   "efforts": ["low", "medium", "high", "xhigh"] },
