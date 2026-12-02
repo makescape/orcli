@@ -1063,6 +1063,40 @@ mod tests {
     }
 
     #[test]
+    fn the_changed_files_stop_above_a_tall_sandbox_foot() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 140, 40);
+        // The tail of the list stays whole above the foot, which stays whole too.
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let (more, apply) = (at(" de plus"), at("/appliquer pour les reporter"));
+        let (harness, doctor) = (at("harness "), at("en entier : /doctor"));
+        assert!(
+            more.is_some() && apply.is_some() && doctor.is_some(),
+            "{rows:#?}"
+        );
+        assert!(apply < harness, "{rows:#?}");
+    }
+
+    #[test]
     fn a_session_shows_the_conversation_the_status_and_the_sidebar() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

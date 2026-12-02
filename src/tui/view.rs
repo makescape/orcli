@@ -832,7 +832,29 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             theme::fg(FAINT),
         ));
     }
-    let left = usize::from(inner.height).saturating_sub(lines.len() + 4);
+    let mut about = vec![truncate(
+        &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),
+        room,
+    )];
+    let sandbox = match app.status["sandbox"].is_string() {
+        true => crate::doctor::sandbox_line(&app.status),
+        false => "…".to_owned(),
+    };
+    about.extend(wrap(&format!("sandbox {sandbox}"), room));
+    // Why it confines partially: its first rows here, all of it in /doctor.
+    if let Some(reason) = crate::doctor::sandbox_reason(&app.status) {
+        let rows = wrap(&reason, room);
+        if rows.len() > REASON_ROWS {
+            about.extend(rows[..REASON_ROWS - 1].iter().cloned());
+            about.push(truncate(&format!("{} …", rows[REASON_ROWS - 1]), room));
+            about.push(tr!("all of it: /doctor", "en entier : /doctor").to_owned());
+        } else {
+            about.extend(rows);
+        }
+    }
+    // The rows left for the changed files: under them « … more » and « /apply », then
+    // the foot of the panel, as tall as the sandbox and its reason make it.
+    let left = usize::from(inner.height).saturating_sub(lines.len() + 2 + about.len());
     for change in app.changes.iter().take(left) {
         let counts = format!(" +{} −{}", change.add, change.del);
         let color = match change.status.as_str() {
@@ -863,26 +885,6 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    let mut about = vec![truncate(
-        &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),
-        room,
-    )];
-    let sandbox = match app.status["sandbox"].is_string() {
-        true => crate::doctor::sandbox_line(&app.status),
-        false => "…".to_owned(),
-    };
-    about.extend(wrap(&format!("sandbox {sandbox}"), room));
-    // Why it confines partially: its first rows here, all of it in /doctor.
-    if let Some(reason) = crate::doctor::sandbox_reason(&app.status) {
-        let rows = wrap(&reason, room);
-        if rows.len() > REASON_ROWS {
-            about.extend(rows[..REASON_ROWS - 1].iter().cloned());
-            about.push(truncate(&format!("{} …", rows[REASON_ROWS - 1]), room));
-            about.push(tr!("all of it: /doctor", "en entier : /doctor").to_owned());
-        } else {
-            about.extend(rows);
-        }
-    }
     let height = (about.len() as u16).min(inner.height);
     let foot = Rect {
         y: inner.y + inner.height.saturating_sub(height),
