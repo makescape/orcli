@@ -1222,7 +1222,14 @@ impl App {
     /// API wait for it. The other engines' accounts, and the CLI reads already answered
     /// (by instance id), stand: a key changes none of them.
     fn refresh_keys(&mut self) {
-        self.models_stale = true;
+        // The models of an engine billed to the API may follow its key; another engine's
+        // stay, its instance unchanged.
+        let api = |engine: &str| {
+            self.engines
+                .iter()
+                .any(|one| one["id"] == engine && one["api"] == true)
+        };
+        self.models_stale |= self.settings.engine.as_deref().is_some_and(api);
         self.keys_reading = true;
         self.listing_generation += 1;
         let call = Call::Instances(self.listing_generation);
@@ -4949,6 +4956,27 @@ mod tests {
             out.destination("claude"),
             Destination::Cli("claude-cli".into())
         );
+    }
+
+    #[test]
+    fn a_key_saved_late_keeps_the_models_of_another_engine() {
+        let mut app = claude_app();
+        with_openrouter(&mut app);
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        listing(&mut app, Ok(json!([])));
+        let model = json!([{ "id": "opus" }]);
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(model.clone()),
+        ));
+        let asked = calls_of(&app, "harness_models").len();
+        app.update(Msg::Reply(
+            Call::KeyAdd(1),
+            Ok(json!({ "id": "openrouter-1" })),
+        ));
+        listing(&mut app, Ok(json!([])));
+        assert_eq!(calls_of(&app, "harness_models").len(), asked);
+        assert_eq!(json!(app.models), model);
     }
 
     #[test]
