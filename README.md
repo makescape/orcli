@@ -19,7 +19,11 @@ OpenCode RPC methods removed) needs both updated together: a termorcli of protoc
   data/                      journal, tasks, accounts: termorcli's own, never shared
   history.jsonl              the messages sent, for the arrows of the composer
   last.json                  the engine last used: the next session opens on it
+  checks/<pid>-<random>/     where `check-package` starts a candidate daemon; removed when it ends
 ```
+
+A folder in `checks/` that stays was left by an interrupted `check-package` (a Ctrl+C): termorcli never
+removes it later, and it is safe to delete by hand.
 
 `<home>` is `%LOCALAPPDATA%\termorcli` on Windows, `~/Library/Application Support/termorcli` on macOS,
 `$XDG_DATA_HOME/termorcli` or `~/.local/share/termorcli` on Linux; `TERMORCLI_HOME` replaces it.

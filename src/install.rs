@@ -88,59 +88,21 @@ pub fn protocol_refused(harness: &str, theirs: Result<u64, String>) -> String {
     }
 }
 
-/// How old a folder of `check-package` must be for a later check to remove it: one an
-/// interrupted check left (a check takes seconds).
-const STALE_CHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
 /// A new folder for `check-package` to start a daemon in: `<home>/checks/<pid>-<random>`,
 /// created by this call alone (never an existing one, `0700` on Unix), so that nothing
 /// planted there (a link to real data) is used. `<home>/checks` itself must be a folder,
-/// not a link; folders older than [`STALE_CHECK`] in it are removed first.
+/// not a link. Nothing else in it is ever removed: a folder an interrupted check left
+/// stays, safe to delete by hand.
 pub fn check_folder(home: &Path) -> Result<PathBuf, String> {
     use std::hash::{BuildHasher, Hasher};
-    let failed = |path: &Path, e: std::io::Error| {
-        let path = path.display();
-        trf!("{path}: {e}", "{path} : {e}")
-    };
     let checks = home.join("checks");
     std::fs::create_dir_all(&checks).map_err(|e| failed(&checks, e))?;
-    let kind = std::fs::symlink_metadata(&checks).map_err(|e| failed(&checks, e))?;
-    if !kind.is_dir() {
+    if !real_folder(&checks) {
         let checks = checks.display();
         return Err(trf!(
             "{checks} is not a folder (a link?): remove it",
             "{checks} n’est pas un dossier (un lien ?) : supprime-le"
         ));
-    }
-    for entry in std::fs::read_dir(&checks).map_err(|e| failed(&checks, e))? {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        if !is_check_name(&entry.file_name().to_string_lossy()) {
-            continue;
-        }
-        // A folder, not a link, holding the mark this function writes: never anything else.
-        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|kind| kind.is_dir());
-        let Ok(mark) = std::fs::symlink_metadata(path.join(CHECK_MARK)) else {
-            continue;
-        };
-        let stale = mark
-            .modified()
-            .ok()
-            .and_then(|at| at.elapsed().ok())
-            .is_some_and(|age| age > STALE_CHECK);
-        if is_dir && mark.is_file() && stale {
-            if let Err(e) = remove_check(&path) {
-                let path = path.display();
-                eprintln!(
-                    "{}",
-                    trf!(
-                        "warning: {path}, left by an interrupted check, could not be removed: {e}",
-                        "attention : {path}, laissé par un contrôle interrompu, n’a pas pu être \
-                         supprimé : {e}"
-                    )
-                );
-            }
-        }
     }
     let mut random = std::collections::hash_map::RandomState::new().build_hasher();
     random.write_u128(
@@ -149,52 +111,51 @@ pub fn check_folder(home: &Path) -> Result<PathBuf, String> {
             .map_or(0, |since| since.as_nanos()),
     );
     let folder = checks.join(format!("{}-{:016x}", std::process::id(), random.finish()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&folder).map_err(|e| failed(&folder, e))?;
-    let mark = folder.join(CHECK_MARK);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&mark)
-        .map_err(|e| failed(&mark, e))?;
+    new_private_folder(&folder)?;
     Ok(folder)
 }
 
-/// Removes a check folder, its mark last: what stays after a failure (a log still open on
-/// Windows) keeps its mark, so that a later sweep takes the folder again.
-fn remove_check(folder: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        if entry.file_name() == CHECK_MARK {
-            continue;
-        }
-        let path = entry.path();
-        // A link goes as a link: what it points to is never touched.
-        match std::fs::symlink_metadata(&path)?.is_dir() {
-            true => std::fs::remove_dir_all(&path)?,
-            false => std::fs::remove_file(&path)?,
-        }
-    }
-    std::fs::remove_file(folder.join(CHECK_MARK))?;
-    std::fs::remove_dir(folder)
+/// `folder`, created now and readable by its owner alone on Unix; refused when anything
+/// already has that name.
+fn new_private_folder(folder: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(folder).map_err(|e| failed(folder, e))
 }
 
-/// The file `check_folder` writes in each folder it creates: the sweep removes no folder
-/// without it.
-const CHECK_MARK: &str = ".termorcli-check";
-
-/// `<pid>-<16 hex digits>`, the name `check_folder` gives, and the only one the sweep takes.
-fn is_check_name(name: &str) -> bool {
-    name.split_once('-').is_some_and(|(pid, random)| {
-        !pid.is_empty()
-            && pid.bytes().all(|b| b.is_ascii_digit())
-            && random.len() == 16
-            && random
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+/// Removes the folder `check_folder` gave this run, by that path alone: refused when it is
+/// no longer a real folder (a link put in its place). A failure names the folder.
+pub fn remove_check_folder(folder: &Path) -> Result<(), String> {
+    let shown = folder.display();
+    if !real_folder(folder) {
+        return Err(trf!(
+            "{shown} is no longer a folder (a link?): left as it is",
+            "{shown} n’est plus un dossier (un lien ?) : laissé tel quel"
+        ));
+    }
+    std::fs::remove_dir_all(folder).map_err(|e| {
+        trf!(
+            "{shown} could not be removed: {e}",
+            "{shown} n’a pas pu être supprimé : {e}"
+        )
     })
+}
+
+/// A folder itself, not a link (nor a Windows junction) to one.
+fn real_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|kind| {
+        #[cfg(windows)]
+        let link = std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind.file_type());
+        #[cfg(not(windows))]
+        let link = false;
+        kind.is_dir() && !kind.file_type().is_symlink() && !link
+    })
+}
+
+fn failed(path: &Path, e: std::io::Error) -> String {
+    let path = path.display();
+    trf!("{path}: {e}", "{path} : {e}")
 }
 
 /// The RPC protocol `whose` (`harness.json`, `harness_status`) announces in `value`, or
@@ -333,81 +294,82 @@ mod tests {
     }
 
     #[test]
-    fn a_check_folder_is_new_and_private_and_stale_ones_go() {
+    fn a_check_folder_is_new_private_and_empty() {
         let home = tempfile::tempdir().unwrap();
         let first = check_folder(home.path()).unwrap();
         let second = check_folder(home.path()).unwrap();
         assert_ne!(first, second);
         assert_eq!(first.parent(), Some(home.path().join("checks").as_path()));
-        let inside: Vec<_> = std::fs::read_dir(&first)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(inside, [CHECK_MARK]);
+        assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&first).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
-            // One left by an interrupted check, an hour ago: removed by the next one. Beside
-            // it, as old, what check_folder did not make stays: a folder of another name (a
-            // --data put there), one of its name without its mark, a file of its name.
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            let age = |path: &Path| {
-                std::fs::File::open(path)
-                    .unwrap()
-                    .set_modified(old)
-                    .unwrap()
-            };
-            age(&first.join(CHECK_MARK));
-            let checks = home.path().join("checks");
-            let data = checks.join("demo");
-            std::fs::create_dir(&data).unwrap();
-            std::fs::write(data.join(CHECK_MARK), "").unwrap();
-            age(&data.join(CHECK_MARK));
-            let unmarked = checks.join("12-0123456789abcdef");
-            std::fs::create_dir(&unmarked).unwrap();
-            age(&unmarked);
-            let file = checks.join("13-0123456789abcdef");
-            std::fs::write(&file, "").unwrap();
-            age(&file);
-            check_folder(home.path()).unwrap();
-            assert!(!first.exists() && second.exists());
-            assert!(data.exists() && unmarked.exists() && file.exists());
         }
+    }
+
+    #[test]
+    fn a_name_already_taken_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let taken = home.path().join("12-0123456789abcdef");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("journal"), "réel").unwrap();
+        assert!(new_private_folder(&taken).is_err());
+        assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_check_removes_its_own_folder_and_nothing_else() {
+        let home = tempfile::tempdir().unwrap();
+        let checks = home.path().join("checks");
+        std::fs::create_dir_all(checks.join("left-by-ctrl-c")).unwrap();
+        let folder = check_folder(home.path()).unwrap();
+        std::fs::create_dir_all(folder.join("data")).unwrap();
+        std::fs::write(folder.join("data/termorcharnessd.log"), "").unwrap();
+        remove_check_folder(&folder).unwrap();
+        assert!(!folder.exists());
+        // A folder of another run stays: nothing else in checks/ is ever removed.
+        assert!(checks.join("left-by-ctrl-c").is_dir());
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_check_folder_that_could_not_be_removed_whole_is_swept_again_later() {
+    fn a_check_folder_that_cannot_be_removed_is_reported() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let left = check_folder(home.path()).unwrap();
-        // A file that cannot be removed yet, as a log still open on Windows.
-        let locked = left.join("data/locked");
-        std::fs::create_dir_all(&locked).unwrap();
+        // Its folder swapped for a link to real data: refused, the data left alone.
+        let data = home.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("journal"), "réel").unwrap();
+        let folder = check_folder(home.path()).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&data, &folder).unwrap();
+        let error = remove_check_folder(&folder).unwrap_err();
+        assert!(
+            error.ends_with("n’est plus un dossier (un lien ?) : laissé tel quel"),
+            "{error}"
+        );
+        assert!(data.join("journal").is_file());
+        // A file it cannot remove: the failure names the folder.
+        let folder = check_folder(home.path()).unwrap();
+        let locked = folder.join("data");
+        std::fs::create_dir(&locked).unwrap();
         std::fs::write(locked.join("termorcharnessd.log"), "").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        // The mark written again, newest: a folder lists it first on tmpfs, where a removal
-        // in listing order took it before failing on the rest.
-        std::fs::remove_file(left.join(CHECK_MARK)).unwrap();
-        std::fs::write(left.join(CHECK_MARK), "").unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        std::fs::File::open(left.join(CHECK_MARK))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        check_folder(home.path()).unwrap();
-        if !locked.join("termorcharnessd.log").exists() {
+        let removed = remove_check_folder(&folder);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if removed.is_ok() {
             // As root, permissions do not hold the file: nothing to test here.
             eprintln!("skipped: the read-only folder did not hold its file (root?)");
             return;
         }
-        // The first sweep failed inside: the mark stays, so the next one takes it again.
-        assert!(left.join(CHECK_MARK).is_file());
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-        check_folder(home.path()).unwrap();
-        assert!(!left.exists());
+        let error = removed.unwrap_err();
+        let shown = folder.display().to_string();
+        assert!(
+            error.starts_with(&shown) && error.contains("n’a pas pu être supprimé"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]

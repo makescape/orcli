@@ -346,16 +346,10 @@ fn doctor(options: &Options) -> Result<(), String> {
 fn check_package(folder: &Path) -> Result<(), String> {
     let harness = install::package(folder)?;
     // A fresh private folder under termorcli's own: the daemon also keeps lock files beside
-    // its data folder. One a Ctrl+C left is removed by a later check.
+    // its data folder. Only this folder is removed after; one a Ctrl+C left stays.
     let folder = install::check_folder(&install::home()?)?;
     let started = daemon::Daemon::start(&harness.program, &folder.join("data"), |_| {}).map(drop);
-    let removed = std::fs::remove_dir_all(&folder).map_err(|e| {
-        let folder = folder.display();
-        trf!(
-            "{folder} could not be removed: {e}",
-            "{folder} n’a pas pu être supprimé : {e}"
-        )
-    });
+    let removed = install::remove_check_folder(&folder);
     match (started, removed) {
         (Ok(()), removed) => removed,
         (Err(refused), Ok(())) => Err(refused),
