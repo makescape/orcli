@@ -2,7 +2,10 @@
 
 Terminal client of the termorcharness daemon. termorcli is a product of its own: it installs a termorcharness
 package, starts its `termorcharnessd` and drives it over the JSON-lines RPC. The CLI and the harness are
-updated separately.
+updated separately as long as both speak the same RPC protocol (`rpcProtocol` of the package manifest and of
+`harness_status`): termorcli refuses a package, or a daemon given with `--harness`, of another protocol, or one
+that does not say which, and names both versions and the side to update. Protocol 2 (December 2026, the
+OpenCode RPC methods removed) needs both updated together: a termorcli of protocol 2 with a harness of protocol 2.
 
 ## Layout on a machine
 
@@ -30,6 +33,7 @@ termorcli resume [id]          Resumes a past session: a list of this folder's, 
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
+termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder
 ```
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
@@ -110,7 +114,10 @@ Windows:
 Builds termorcli and `termorcharnessd` (from `..\termorcharness`, or `-Harness <dir>`) in release, installs
 them under `%LOCALAPPDATA%\termorcli` as the layout above describes, and adds `bin\` to the user's
 PATH: `termorcli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
-only replaces termorcli, `-NoPath` leaves PATH alone.
+only replaces termorcli, `-NoPath` leaves PATH alone. The new harness is staged and checked by the new
+termorcli (`check-package`) before anything installed changes: a pair of different RPC protocols is refused and
+the previous pair stays. `-SkipHarness` keeps the installed harness, so it is refused when that harness speaks
+another protocol: across a protocol change (to 2), install both.
 
 Linux and macOS:
 
@@ -120,12 +127,14 @@ scripts/install.sh
 
 The same, under the `<home>` of the layout above, and `~/.local/bin/termorcli` linked to the app (the
 script says what to add to the shell's profile when that folder is not in PATH). `--harness <dir>`,
-`--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options. The Claude
+`--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options, the protocol check and
+the refusal of `--skip-harness` across a protocol change included. The Claude
 engine's bridge (`claude-sdk/dist` of termorcharness, built with Bun) is installed when it was built
 for this system.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
-`[Image #N]` and the image is sent with the message; any other file reference is written as a plain
+`[Image #N]` and the image is sent with the message, in its `images` (at most 10, 2 MB each; the harness
+checks the rest and only Codex and Claude Code take them); any other file reference is written as a plain
 path. A placeholder is one block: Backspace removes it whole, and a click selects it so that
 Backspace or typed text replaces it. As in OpenCode, dragging selects text in the input or the
 conversation and copies it to the clipboard; the wheel scrolls the conversation. Hold shift for the
