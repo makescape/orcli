@@ -2,7 +2,10 @@
 
 Terminal client of the termorcharness daemon. termorcli is a product of its own: it installs a termorcharness
 package, starts its `termorcharnessd` and drives it over the JSON-lines RPC. The CLI and the harness are
-updated separately.
+updated separately as long as both speak the same RPC protocol (`rpcProtocol` of the package manifest and of
+`harness_status`): termorcli refuses a package, or a daemon given with `--harness`, of another protocol, or one
+that does not say which, and names both versions and the side to update. Protocol 2 (December 2026, the
+OpenCode RPC methods removed) needs both updated together: a termorcli of protocol 2 with a harness of protocol 2.
 
 ## Layout on a machine
 
@@ -30,6 +33,8 @@ termorcli resume [id]          Resumes a past session: a list of this folder's, 
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
+termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
+                               its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
 ```
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
@@ -58,7 +63,7 @@ on the engine last used (`last.json`; `--engine` wins), so that this starts with
 the engine is picked again: an engine's own start takes seconds (about seven for Claude Code under
 the sandbox on Windows), and a message sent before it is over waits for the rest. Another engine
 prepares another task; one never used is removed (on `/new`, on leaving, or by the harness itself
-after 15 minutes). A harness without `harness_prepare`, or an engine it does not prepare (OpenCode),
+after 15 minutes). A harness without `harness_prepare`, or an engine it does not prepare,
 starts with the first message as before.
 
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
@@ -73,6 +78,8 @@ package; `--data <dir>` uses another data folder.
 The interface speaks English by default; `--lang fr` (or `TERMORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Slash commands answer to their names in both languages (`/new` and
 `/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
+`/login` (`/connexion`) signs an engine in: in the browser for an account, with a key for an API
+provider, and in a terminal the harness opens for an agent that signs in there (OpenCode).
 
 ### When an engine cannot be used
 
@@ -96,8 +103,7 @@ The interface follows [DESIGN.md](DESIGN.md); the bot of the opening screen is `
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
 - Updating termorcli itself.
-- Signing in to an engine from termorcli, attachments other than pasted images, Markdown beyond
-  headings and code fences.
+- Attachments other than pasted images, Markdown beyond headings and code fences.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when termorcli is killed.
 
@@ -112,7 +118,10 @@ Windows:
 Builds termorcli and `termorcharnessd` (from `..\termorcharness`, or `-Harness <dir>`) in release, installs
 them under `%LOCALAPPDATA%\termorcli` as the layout above describes, and adds `bin\` to the user's
 PATH: `termorcli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
-only replaces termorcli, `-NoPath` leaves PATH alone.
+only replaces termorcli, `-NoPath` leaves PATH alone. The new harness is staged and checked by the new
+termorcli (`check-package`) before anything installed changes: a pair of different RPC protocols is refused and
+the previous pair stays. `-SkipHarness` keeps the installed harness, so it is refused when that harness speaks
+another protocol: across a protocol change (to 2), install both.
 
 Linux and macOS:
 
@@ -122,13 +131,16 @@ scripts/install.sh
 
 The same, under the `<home>` of the layout above, and `~/.local/bin/termorcli` linked to the app (the
 script says what to add to the shell's profile when that folder is not in PATH). `--harness <dir>`,
-`--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options. The Claude
+`--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options, the protocol check and
+the refusal of `--skip-harness` across a protocol change included. The Claude
 engine's bridge (`claude-sdk/dist` of termorcharness, built with Bun) is installed when it was built
 for this system.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
-`[Image #N]` and the image is sent with the message; any other file reference is written as a plain
-path. A placeholder is one block: Backspace removes it whole, and a click selects it so that
+`[Image #N]` and the image is sent with the message, in its `images` (at most 10, 3.75 MB each; the harness
+checks the rest; Codex, Claude Code and an ACP agent that announces image prompts take them, OpenCode
+2.2.6 among them; a message the harness refuses comes back to the input with its images); any other
+file reference is written as a plain path. A placeholder is one block: Backspace removes it whole, and a click selects it so that
 Backspace or typed text replaces it. As in OpenCode, dragging selects text in the input or the
 conversation and copies it to the clipboard; the wheel scrolls the conversation. Hold shift for the
 terminal's own selection.

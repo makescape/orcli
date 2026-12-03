@@ -477,7 +477,8 @@ fn queue_lines(app: &App, room: usize) -> Vec<Line<'static>> {
         .queued
         .iter()
         .take(QUEUE_SHOWN)
-        .map(|text| {
+        .map(|message| {
+            let text = &message.text;
             let first = text.lines().next().unwrap_or_default();
             let more = if text.lines().nth(1).is_some() {
                 " …"

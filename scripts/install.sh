@@ -14,7 +14,7 @@
 #   --harness <dir>   the termorcharness checkout to build the daemon from (default: ../termorcharness)
 #   --home <dir>      the termorcli folder (default: see above)
 #   --debug           build both in the dev profile: faster to compile, slower to run
-#   --skip-harness    only rebuild and install termorcli; keep the installed harness
+#   --skip-harness    only rebuild and install termorcli; keep the installed harness (refused if its RPC protocol differs)
 #   --no-link         do not link ~/.local/bin/termorcli
 set -euo pipefail
 
@@ -73,7 +73,10 @@ json_text() {
 
 step "Compilation de termorcli ($flavor)"
 (cd "$root" && cargo "${build_args[@]}")
-put "$root/target/$flavor/termorcli" "$home/bin/termorcli" 755
+# Put in place last: the new termorcli first checks the harness it will run, and a refusal
+# keeps the installed pair as it was.
+cli="$root/target/$flavor/termorcli"
+[ -f "$cli" ] || fail "$cli introuvable après la compilation"
 
 if [ "$skip_harness" = 0 ]; then
     [ -n "$harness" ] || harness="$root/../termorcharness"
@@ -94,22 +97,25 @@ if [ "$skip_harness" = 0 ]; then
     # Baked into the daemon, so that it reports the build its manifest names.
     (cd "$harness" && TERMORCHARNESS_BUILD_ID="$build" cargo "${build_args[@]}" -p termorcharness-host --bin termorcharnessd)
 
-    step "Installation du harness $build"
+    # Staged beside the packages, checked by the new termorcli, then put in place.
     package="$home/harness/$name"
-    put "$harness/target/$flavor/termorcharnessd" "$package/bin/termorcharnessd" 755
+    staging="$home/harness/.staging.$$"
+    rm -rf "$staging"
+    trap 'rm -rf "$staging"' EXIT
+    put "$harness/target/$flavor/termorcharnessd" "$staging/bin/termorcharnessd" 755
 
     # The Claude engine needs its bridge beside the daemon; it is built apart, with Bun, per system.
     sdk_manifest="$harness/claude-sdk/dist/manifest.json"
     host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
     if [ -f "$sdk_manifest" ] && [ "$(json_text "$sdk_manifest" target)" = "$host" ]; then
         put "$harness/claude-sdk/dist/$(json_text "$sdk_manifest" executable)" \
-            "$package/bin/termorcharness-claude-sdk" 755
+            "$staging/bin/termorcharness-claude-sdk" 755
     else
         printf '    pont Claude SDK absent pour %s : le moteur Claude ne démarrera pas. Pour l’ajouter : cd %s/claude-sdk && bun install && bun run build, puis relance ce script\n' \
             "${host:-ce système}" "$harness"
     fi
 
-    cat > "$package/harness.json.new.$$" <<EOF
+    cat > "$staging/harness.json" <<EOF
 {
   "format": 1,
   "id": "termorcharness",
@@ -119,10 +125,26 @@ if [ "$skip_harness" = 0 ]; then
   "rpcProtocol": $protocol
 }
 EOF
-    mv -f "$package/harness.json.new.$$" "$package/harness.json"
+
+    step "Vérification du protocole RPC du harness $build"
+    "$cli" check-package "$staging" || fail "harness refusé par ce termorcli : l'installation précédente reste en place"
+
+    step "Installation du harness $build"
+    for file in bin/termorcharnessd bin/termorcharness-claude-sdk; do
+        if [ -f "$staging/$file" ]; then put "$staging/$file" "$package/$file" 755; fi
+    done
+    put "$staging/harness.json" "$package/harness.json" 644
     printf '%s\n' "$name" > "$home/harness/current.new.$$"
     mv -f "$home/harness/current.new.$$" "$home/harness/current"
+    rm -rf "$staging"
+elif [ -f "$home/harness/current" ]; then
+    # The harness stays: the new termorcli must speak its protocol.
+    step "Vérification du protocole RPC du harness installé"
+    active="$home/harness/$(head -n 1 "$home/harness/current")"
+    "$cli" check-package "$active" || fail "harness installé refusé par ce termorcli : l'installation précédente reste en place"
 fi
+
+put "$cli" "$home/bin/termorcli" 755
 
 if [ "$link" = 1 ]; then
     links="$HOME/.local/bin"

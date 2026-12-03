@@ -67,9 +67,25 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     }
     let (tx, rx) = channel();
     let events = tx.clone();
-    let daemon = Arc::new(Daemon::start(program, data, move |incoming| {
-        let _ = events.send(Msg::Daemon(incoming));
-    })?);
+    // The interface opens once the daemon has said its protocol; until then, a line says why
+    // nothing shows yet.
+    let daemon = Arc::new(Daemon::start_waiting(
+        program,
+        data,
+        move |incoming| {
+            let _ = events.send(Msg::Daemon(incoming));
+        },
+        crate::daemon::PROTOCOL_WAIT,
+        || {
+            eprintln!(
+                "{}",
+                tr!(
+                    "Waiting for the harness to answer…",
+                    "En attente de la réponse du harness…"
+                )
+            )
+        },
+    )?);
     let mut app = App::new(Some(daemon), tx.clone(), settings);
     app.boot();
 
@@ -289,7 +305,7 @@ mod tests {
         assert!(has(&asking, "interrogation du harness…"), "{asking:#?}");
         let answers = json!({
             "version": { "ok": "0.2.4" },
-            "status": { "ok": { "sandbox": "appcontainer", "rpcProtocol": 1 } },
+            "status": { "ok": { "sandbox": "appcontainer", "rpcProtocol": 2 } },
             "engines": { "ok": [
                 { "id": "codex", "name": "Codex", "accounts": true, "provider": "chatgpt" },
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
