@@ -62,8 +62,11 @@ after 15 minutes). A harness without `harness_prepare`, or an engine it does not
 starts with the first message as before.
 
 Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
-`--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: no
-permission card and no sandbox, with the user's own rights, said in red in the composer;
+`--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: the
+kernel (the code the model runs) leaves the sandbox and runs with the user's own rights, said in red in
+the composer; the usual permission cards are lifted, the harness's own decisions still ask (see
+termorcharness's `docs/agents/permission-modes.md`); Codex and Claude Code keep their engine sandbox
+while `engine.sandbox` is on;
 `--harness <path>` (or `TERMORCLI_HARNESS`) runs a given `termorcharnessd` instead of the installed
 package; `--data <dir>` uses another data folder.
 

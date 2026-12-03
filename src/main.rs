@@ -38,7 +38,7 @@ Session
   --model <id>           Model (default: the engine's own)
   --effort <level>       Reasoning effort: low, medium, high, xhigh, max (default: the model's)
   --mode <mode>          Permissions: ask (default), auto, plan or full
-  --yolo                 No card and no sandbox (full mode), with your rights: at your own risk
+  --yolo                 Full mode: kernel outside the sandbox, with your rights: at your own risk
   --last                 resume: the most recent one, without a list
   --all                  resume: the sessions of every folder
   --placement <place>    worktree or folder (default: what the harness says of the folder)
@@ -67,7 +67,7 @@ Session
   --model <id>           Modèle (défaut : celui du moteur)
   --effort <niveau>      Effort de raisonnement : low, medium, high, xhigh, max (défaut : celui du modèle)
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
-  --yolo                 Ni carte ni sandbox (mode full), avec tes droits : à tes risques
+  --yolo                 Mode full : noyau hors sandbox, avec tes droits : à tes risques
   --last                 resume : la plus récente, sans liste
   --all                  resume : les sessions de tous les dossiers
   --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)
