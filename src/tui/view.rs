@@ -738,6 +738,9 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
     ]
 }
 
+/// Rows of the side panel for why the sandbox confines partially.
+const REASON_ROWS: usize = 5;
+
 fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::new()
         .borders(Borders::LEFT)
@@ -752,16 +755,17 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let room = usize::from(inner.width);
     let heading = |text: &str| Line::styled(text.to_owned(), theme::bold(MUTED));
-    let mut lines: Vec<Line> = wrap(
+    let title = wrap(
         app.title
             .as_deref()
             .unwrap_or(tr!("New session", "Nouvelle session")),
         room,
-    )
-    .into_iter()
-    .take(3)
-    .map(|line| Line::styled(line, theme::bold(TEXT)))
-    .collect();
+    );
+    let mut lines: Vec<Line> = title
+        .iter()
+        .take(3)
+        .map(|line| Line::styled(line.clone(), theme::bold(TEXT)))
+        .collect();
     let folder = app.settings.folder.file_name().map_or_else(
         || app.settings.folder.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -826,8 +830,71 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             theme::fg(FAINT),
         ));
     }
-    let left = usize::from(inner.height).saturating_sub(lines.len() + 4);
-    for change in app.changes.iter().take(left) {
+    // A short panel: a three-row title gives up its last row, so that a changed file or
+    // the counter keeps one above the smallest foot (harness, sandbox).
+    if title.len() >= 3
+        && !app.changes.is_empty()
+        && lines.len() + 1 + 2 > usize::from(inner.height)
+    {
+        lines.remove(2);
+        lines[1] = Line::styled(
+            truncate(&format!("{} …", title[1]), room),
+            theme::bold(TEXT),
+        );
+    }
+    let mut about = vec![truncate(
+        &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),
+        room,
+    )];
+    let sandbox = match app.status["sandbox"].is_string() {
+        true => crate::doctor::sandbox_line(&app.status),
+        false => "…".to_owned(),
+    };
+    // On one row when the panel is short: the sections above and a row of the changed
+    // files come first, the foot never grows over them.
+    let label = format!("sandbox {sandbox}");
+    let rows_above = lines.len() + usize::from(!app.changes.is_empty());
+    let room_below = usize::from(inner.height).saturating_sub(rows_above);
+    let wrapped = wrap(&label, room);
+    match about.len() + wrapped.len() > room_below {
+        true => about.push(truncate(&label, room)),
+        false => about.extend(wrapped),
+    }
+    // Why it confines partially: its first rows here, as many as the panel leaves
+    // above the foot (the sections above and a row of the changed files first), all
+    // of it in /doctor.
+    if let Some(reason) = crate::doctor::sandbox_reason(&app.status) {
+        let pointer = tr!("all of it: /doctor", "en entier : /doctor").to_owned();
+        let reserved = lines.len() + about.len() + usize::from(!app.changes.is_empty());
+        let fits = usize::from(inner.height)
+            .saturating_sub(reserved)
+            .min(REASON_ROWS + 1);
+        let rows = wrap(&reason, room);
+        if rows.len() <= fits {
+            about.extend(rows);
+        } else if fits > 0 {
+            let kept = fits - 1;
+            about.extend(rows[..kept.saturating_sub(1)].iter().cloned());
+            if kept > 0 {
+                about.push(truncate(&format!("{} …", rows[kept - 1]), room));
+            }
+            about.push(pointer);
+        }
+    }
+    // The rows left above the foot of the panel, as tall as the sandbox and its reason
+    // make it: the changed files, then « … more » when they do not all fit, then
+    // « /apply ». What has no row left is not drawn, rather than drawn under the foot.
+    let free = usize::from(inner.height).saturating_sub(lines.len() + about.len());
+    // « /apply » only below a changed file or the counter, never in their place.
+    let apply = !app.changes.is_empty()
+        && app.settings.placement.as_deref() == Some("worktree")
+        && free > 1;
+    let rows = free - usize::from(apply);
+    let shown = match app.changes.len() <= rows {
+        true => app.changes.len(),
+        false => rows.saturating_sub(1),
+    };
+    for change in app.changes.iter().take(shown) {
         let counts = format!(" +{} −{}", change.add, change.del);
         let color = match change.status.as_str() {
             "A" => GREEN,
@@ -843,38 +910,30 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(counts, theme::fg(MUTED)),
         ]));
     }
-    if app.changes.len() > left {
-        let more = app.changes.len() - left;
+    if app.changes.len() > shown && rows > 0 {
+        let more = app.changes.len() - shown;
         lines.push(Line::styled(
             trf!("… {more} more", "… {more} de plus"),
             theme::fg(FAINT),
         ));
     }
-    if !app.changes.is_empty() && app.settings.placement.as_deref() == Some("worktree") {
+    if apply {
         lines.push(Line::styled(
             tr!("/apply to bring them over", "/appliquer pour les reporter"),
             theme::fg(FAINT),
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    let about = vec![
-        Line::styled(
-            truncate(
-                &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),
-                room,
-            ),
-            theme::fg(FAINT),
-        ),
-        Line::styled(
-            format!("sandbox {}", app.sandbox.as_deref().unwrap_or("…")),
-            theme::fg(FAINT),
-        ),
-    ];
+    let height = (about.len() as u16).min(inner.height);
     let foot = Rect {
-        y: inner.y + inner.height.saturating_sub(2),
-        height: inner.height.min(2),
+        y: inner.y + inner.height.saturating_sub(height),
+        height,
         ..inner
     };
+    let about: Vec<Line> = about
+        .into_iter()
+        .map(|row| Line::styled(row, theme::fg(FAINT)))
+        .collect();
     frame.render_widget(Paragraph::new(about), foot);
 }
 
@@ -1178,6 +1237,62 @@ fn sign_in_box(
     };
     let mut lines = Vec::new();
     let prompt = match &sign_in.kind {
+        // A sign-in that ended: nothing to wait for, open or type any more; its error and
+        // how to leave or try again.
+        SignInKind::Browser { .. } if sign_in.ended => None,
+        // A sign-in by device code (ChatGPT on Linux): no browser opens, the page is opened
+        // by hand on any device and the code typed there, the code alone on its row.
+        SignInKind::Browser { .. } if sign_in.device.is_some() => {
+            if let Some(device) = &sign_in.device {
+                let (url, code) = (&device.url, &device.code);
+                lines.extend(say(
+                    &trf!(
+                        "Open {url} and type the code {code}",
+                        "Ouvre {url} et saisis le code {code}"
+                    ),
+                    TEXT,
+                ));
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    format!("  {code}"),
+                    theme::on_surface(ACCENT).add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::default());
+                lines.extend(say(
+                    tr!(
+                        "ctrl+y copies the code · the sign-in ends here by itself",
+                        "ctrl+y copie le code · la connexion se termine ici d’elle-même"
+                    ),
+                    MUTED,
+                ));
+            }
+            None
+        }
+        // Accepted, unless the sign-in failed since: its error, below, has the last word.
+        SignInKind::Browser { .. } if sign_in.device_done && sign_in.error.is_none() => {
+            lines.extend(say(
+                tr!(
+                    "Code accepted: signing in…",
+                    "Code accepté : connexion en cours…"
+                ),
+                TEXT,
+            ));
+            None
+        }
+        // A device code is expected (Linux) and not there yet: no browser to speak of, and
+        // no page offered to click.
+        SignInKind::Browser { .. } if sign_in.device_expected || sign_in.device_done => {
+            if sign_in.error.is_none() {
+                lines.extend(say(
+                    tr!(
+                        "waiting for the sign-in code…",
+                        "en attente du code de connexion…"
+                    ),
+                    FAINT,
+                ));
+            }
+            None
+        }
         SignInKind::Browser { provider } => {
             lines.extend(say(
                 tr!(
@@ -1249,16 +1364,19 @@ fn sign_in_box(
         lines.extend(say(error, RED));
     }
     lines.push(Line::default());
-    lines.push(Line::styled(
-        match prompt {
-            Some(_) => tr!(
-                "enter to send · esc to cancel",
-                "entrée pour envoyer · échap pour annuler"
-            ),
-            None => tr!("esc to cancel", "échap pour annuler"),
-        },
-        theme::on_surface(FAINT),
-    ));
+    // Wrapped at its spaces: `/login` is never cut on a narrow terminal.
+    let hint = match prompt {
+        _ if sign_in.ended => tr!(
+            "esc to close · /login to try again",
+            "échap pour fermer · /login pour réessayer"
+        ),
+        Some(_) => tr!(
+            "enter to send · esc to cancel",
+            "entrée pour envoyer · échap pour annuler"
+        ),
+        None => tr!("esc to cancel", "échap pour annuler"),
+    };
+    lines.extend(say(hint, FAINT));
     let title = trf!("Sign in to {}", "Connexion à {}", sign_in.name);
     let inner = overlay(frame, area, 70, lines.len() as u16 + 2, &title);
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1324,7 +1442,8 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
         let trimmed = line.trim_start();
         let indented = line.len() > trimmed.len();
         let style = match trimmed.starts_with(crate::doctor::VERDICT) {
-            true if trimmed == usable => theme::on_surface(GREEN),
+            // Usable, or usable on its CLI's login (« utilisable : connecté via … »).
+            true if trimmed.starts_with(&usable) => theme::on_surface(GREEN),
             true => theme::on_surface(RED),
             // An engine's name, the head of its block.
             false if !indented && trimmed.ends_with(')') => {

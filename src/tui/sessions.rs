@@ -24,6 +24,9 @@ pub struct Past {
     pub repo: PathBuf,
     /// `task.created` names the instance; its engine when it names one.
     pub engine: String,
+    /// The journal names the engine itself; otherwise `engine` is the instance's id,
+    /// whatever it is (`claude-cli`, or `claude` for a default instance).
+    pub engine_named: bool,
     pub instance: Option<String>,
     pub account: Option<String>,
     /// `folder` when the task worked in the folder itself, else `worktree`.
@@ -79,6 +82,7 @@ pub fn read(created: &Value, turns: &Value) -> Vec<Past> {
             id: id.to_owned(),
             repo: PathBuf::from(repo),
             engine: engine.to_owned(),
+            engine_named: text(payload, "engine").is_some(),
             instance: instance.map(str::to_owned),
             account: text(payload, "account").map(str::to_owned),
             placement: match payload["inPlace"].as_bool() {

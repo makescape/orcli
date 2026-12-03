@@ -311,13 +311,18 @@ mod tests {
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
             ] },
             "instances": { "ok": [{ "id": "claude-cli", "driver": "claude",
-                "auth": "subscription", "availability": { "state": "ready" } }] },
+                "auth": "subscription", "borrowed": true, "availability": { "state": "ready" } }] },
             "accounts": {
                 "codex": { "own": { "ok": { "connected": true, "plan": "pro" } }, "cli": {} },
                 "claude": { "own": { "ok": { "connected": false } },
-                    "cli": { "claude-cli": { "ok": { "connected": true, "plan": "max" } } } },
+                    "cli": { "claude-cli": { "ok": { "connected": true, "borrowed": true,
+                        "plan": "max" } } } },
             },
-            "models": { "codex": { "ok": [{ "id": "a" }] }, "claude": { "ok": [] } },
+            "models": {
+                "codex": { "error": "le compte n’a accès à aucun modèle de ce programme, \
+                    mets à jour Codex puis vérifie à nouveau" },
+                "claude": { "ok": [] },
+            },
         });
         app.update(Msg::Reply(app::Call::Doctor, Ok(answers)));
         let buffer = {
@@ -332,13 +337,20 @@ mod tests {
             has(&report, "  compte         connecté · pro"),
             "{report:#?}"
         );
-        assert!(has(&report, "  → utilisable"), "{report:#?}");
+        // Claude's own account is signed out: its sessions run on its CLI's login.
         assert!(
-            has(&report, "  compte du CLI  claude-cli: connecté · max"),
+            has(
+                &report,
+                "  compte du CLI  claude-cli: connecté via Claude Code · max"
+            ),
             "{report:#?}"
         );
         assert!(
-            has(&report, "→ inutilisable : aucun compte propre à termorcli"),
+            has(&report, "  → utilisable : connecté via Claude Code"),
+            "{report:#?}"
+        );
+        assert!(
+            has(&report, "→ inutilisable : ses modèles sont refusés"),
             "{report:#?}"
         );
         assert!(has(&report, "↑↓ défiler · esc fermer"), "{report:#?}");
@@ -355,7 +367,7 @@ mod tests {
                 .count();
             buffer[(x as u16, y as u16)].fg
         };
-        assert_eq!(colour("→ utilisable"), theme::GREEN);
+        assert_eq!(colour("→ utilisable : connecté via"), theme::GREEN);
         assert_eq!(colour("→ inutilisable"), theme::RED);
         let next = report
             .iter()
@@ -367,12 +379,12 @@ mod tests {
         assert_eq!(colour(words), theme::RED);
         // Too low for all of it: the wheel of the keyboard brings the end.
         let low = screen(&mut app, 100, 20);
-        assert!(!has(&low, "→ inutilisable"), "{low:#?}");
+        assert!(!has(&low, "→ utilisable"), "{low:#?}");
         for _ in 0..30 {
             press(&mut app, KeyCode::Down);
         }
         let end = screen(&mut app, 100, 20);
-        assert!(has(&end, "→ inutilisable"), "{end:#?}");
+        assert!(has(&end, "→ utilisable"), "{end:#?}");
         assert!(!has(&end, "harness        0.2.4"), "{end:#?}");
     }
 
@@ -666,8 +678,11 @@ mod tests {
             { "kind": "turn.started", "taskId": "desk-a", "tsMs": now - 14 * 60_000,
               "payload": { "consigne": "Recenser les features" } },
         ]);
-        app.update(Msg::Reply(Call::Created, Ok(created)));
-        app.update(Msg::Reply(Call::Turns, Ok(turns)));
+        app.update(Msg::Reply(
+            Call::Created(app.sessions_asked.get()),
+            Ok(created),
+        ));
+        app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
         let screen_here = screen(&mut app, 100, 20);
         assert!(
             has(&screen_here, "Reprendre une session"),
@@ -702,7 +717,7 @@ mod tests {
         );
         app.update(engines());
         app.update(Msg::Reply(
-            Call::Models,
+            Call::Models(app.models_asked),
             Ok(
                 json!([{ "id": "gpt-sol", "name": "GPT-Sol", "defaultEffort": "low",
                 "efforts": ["low", "high"] }]),
@@ -919,6 +934,85 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_sign_in_shows_its_error_and_how_to_leave_and_takes_no_input() {
+        use super::dialog::{Dialog, SignIn, SignInKind};
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let sign_in = SignIn::new(
+            "claude",
+            "Claude Code",
+            SignInKind::Browser {
+                provider: "claude".into(),
+            },
+        );
+        let attempt = sign_in.attempt;
+        app.dialog = Some(Dialog::SignIn(sign_in));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(rows.contains("entrée pour envoyer"), "{rows}");
+        app.update(Msg::Reply(Call::Login(attempt), Err("code expiré".into())));
+        type_text(&mut app, "abc");
+        app.update(Msg::Term(Event::Paste("def".into())));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(rows.contains("code expiré"), "{rows}");
+        assert!(
+            rows.contains("échap pour fermer · /login pour réessayer"),
+            "{rows}"
+        );
+        assert!(!rows.contains("entrée pour envoyer"), "{rows}");
+        assert!(!rows.contains("colle-le ici"), "{rows}");
+        assert!(!rows.contains("abc") && !rows.contains("def"), "{rows}");
+        let Some(Dialog::SignIn(sign_in)) = &app.dialog else {
+            panic!("no sign-in box");
+        };
+        assert_eq!(sign_in.input, "");
+    }
+
+    /// A Claude sign-in box open on its own, with the page the harness gave, if any.
+    fn claude_box(url: Option<&str>) -> App {
+        use super::dialog::{Dialog, SignIn, SignInKind};
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let mut sign_in = SignIn::new(
+            "claude",
+            "Claude Code",
+            SignInKind::Browser {
+                provider: "claude".into(),
+            },
+        );
+        sign_in.url = url.map(str::to_owned);
+        app.dialog = Some(Dialog::SignIn(sign_in));
+        app
+    }
+
+    #[test]
+    fn an_ended_sign_in_waits_for_no_link_and_offers_none() {
+        let mut waiting = claude_box(None);
+        waiting.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
+        let rows = screen(&mut waiting, 100, 30).join("\n");
+        assert!(rows.contains("refusée"), "{rows}");
+        assert!(!rows.contains("en attente"), "{rows}");
+        let url = "https://claude.ai/oauth/authorize?code=true";
+        let mut linked = claude_box(Some(url));
+        linked.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
+        let rows = screen(&mut linked, 100, 30).join("\n");
+        assert!(
+            !rows.contains("claude.ai") && !rows.contains("navigateur"),
+            "{rows}"
+        );
+        assert!(linked.drawn.borrow().links.is_empty());
+    }
+
+    #[test]
+    fn a_narrow_ended_sign_in_says_login_whole() {
+        let mut app = claude_box(None);
+        app.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
+        let rows = screen(&mut app, 32, 30).join("\n");
+        assert!(rows.contains("/login pour réessayer"), "{rows}");
+    }
+
+    #[test]
     fn a_sign_in_link_over_two_rows_is_one_link_under_the_mouse() {
         use super::dialog::{Dialog, SignIn, SignInKind};
         use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -1021,6 +1115,339 @@ mod tests {
         // An unknown name stays text.
         let (x, y) = find(&mut app, "$autre");
         assert_ne!(buffer[(x, y)].fg, theme::BLUE);
+    }
+
+    #[test]
+    fn the_sidebar_says_a_partial_sandbox_and_its_reason_in_the_language_of_the_moment() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : kernel.apparmor_restrict_unprivileged_userns=1 refuse les espaces \
+                      de noms. Perdu : 1) la vue du système de fichiers ; 2) le réseau isolé ; \
+                      3) les processus isolés ; 4) le reste";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        // The side panel comes with a session.
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        let french = screen(&mut app, 140, 40);
+        assert!(has(&french, "sandbox landlock (confinement"), "{french:#?}");
+        assert!(has(&french, "partiel)"), "{french:#?}");
+        assert!(has(&french, "Linux : confinement partiel"), "{french:#?}");
+        assert!(has(&french, "en entier : /doctor"), "{french:#?}");
+        // Said again in the language picked since, from the status as received.
+        let english = crate::i18n::with(crate::i18n::Lang::En, || screen(&mut app, 140, 40));
+        assert!(has(&english, "(partial"), "{english:#?}");
+        assert!(has(&english, "all of it: /doctor"), "{english:#?}");
+    }
+
+    #[test]
+    fn the_changed_files_stop_above_a_tall_sandbox_foot() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 140, 40);
+        // The tail of the list stays whole above the foot, which stays whole too.
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let (more, apply) = (at(" de plus"), at("/appliquer pour les reporter"));
+        let (harness, doctor) = (at("harness "), at("en entier : /doctor"));
+        assert!(
+            more.is_some() && apply.is_some() && doctor.is_some(),
+            "{rows:#?}"
+        );
+        assert!(apply < harness, "{rows:#?}");
+    }
+
+    #[test]
+    fn at_80_columns_the_footer_shows_the_reason_then_ready() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(
+                json!([{ "id": "claude", "name": "Claude Code", "accounts": true,
+                "provider": "claude" }]),
+            ),
+        ));
+        let generation = app.logins["claude"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": false, "error": "délai dépassé" })),
+        ));
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter);
+        let failed = screen(&mut app, 80, 24);
+        assert!(
+            failed.last().unwrap().contains("délai dépassé"),
+            "{failed:#?}"
+        );
+        // Read again: signed in, and the footer says Enter sends it, whole.
+        let generation = app.logins["claude"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": true })),
+        ));
+        let ready = screen(&mut app, 80, 24);
+        assert!(
+            ready.last().unwrap().contains("prêt : appuie sur entrée"),
+            "{ready:#?}"
+        );
+    }
+
+    #[test]
+    fn a_long_title_still_leaves_the_changed_files_a_row() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(
+            &mut app,
+            "ajoute un test qui vérifie le panneau latéral en entier",
+        );
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 120, 24);
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let harness = at("harness ").expect("the foot");
+        let heading = at("Changements").expect("the heading of the changed files");
+        let listed = at("src/fichier")
+            .or(at(" de plus"))
+            .expect("a changed file or the counter");
+        assert!(heading < listed && listed < harness, "{rows:#?}");
+    }
+
+    #[test]
+    fn a_three_row_title_gives_up_a_row_to_the_changed_files() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(
+            &mut app,
+            "ajoute un test qui vérifie le panneau latéral en entier, avec un titre assez long pour trois lignes",
+        );
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 120, 24);
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let harness = at("harness ").expect("the foot");
+        let heading = at("Changements").expect("the heading of the changed files");
+        let listed = at("src/fichier")
+            .or(at(" de plus"))
+            .expect("a changed file or the counter");
+        assert!(heading < listed && listed < harness, "{rows:#?}");
+    }
+
+    /// The ChatGPT sign-in box open, Codex read signed out; its attempt.
+    fn chatgpt_box(app: &mut App) -> u32 {
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(json!([{ "id": "codex", "name": "Codex", "accounts": true,
+                "provider": "chatgpt" }])),
+        ));
+        app.editor.set("/connexion".into());
+        press(app, KeyCode::Enter);
+        press(app, KeyCode::Enter);
+        let generation = app.logins["codex"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": false })),
+        ));
+        let listed = app.listing_generation;
+        app.update(Msg::Reply(Call::Instances(listed), Ok(json!([]))));
+        match &app.dialog {
+            Some(dialog::Dialog::SignIn(sign_in)) => sign_in.attempt,
+            _ => panic!("no sign-in box"),
+        }
+    }
+
+    /// On Linux, from its opening, the box waits for the code: no browser said, and the
+    /// page the harness gives first is no link to click.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_chatgpt_box_waits_for_its_code_without_a_browser() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        let attempt = chatgpt_box(&mut app);
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(rows.contains("en attente du code de connexion…"), "{rows}");
+        assert!(!rows.contains("navigateur"), "{rows}");
+        let page = "https://auth.openai.com/codex/device";
+        app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(page))));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            !rows.contains("navigateur") && !rows.contains("ctrl+clic"),
+            "{rows}"
+        );
+        assert!(app.drawn.borrow().links.is_empty());
+    }
+
+    #[test]
+    fn a_device_code_read_that_fails_keeps_the_code_and_a_sign_in_error_wins() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        let attempt = chatgpt_box(&mut app);
+        let code = json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" });
+        app.update(Msg::Reply(Call::LoginDeviceCode(attempt), Ok(code)));
+        // A failed read, then an answer that is no page and code: the code stays.
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Err("délai dépassé".into()),
+        ));
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Ok(json!({ "url": 3 })),
+        ));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            rows.contains("  ABCD-1234") && !rows.contains("Code accepté"),
+            "{rows}"
+        );
+        // The code goes, then the sign-in fails: its error, not « Code accepté ».
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Ok(serde_json::Value::Null),
+        ));
+        app.update(Msg::Reply(
+            app::Call::Login(attempt),
+            Err("code expiré".into()),
+        ));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            rows.contains("code expiré") && !rows.contains("Code accepté"),
+            "{rows}"
+        );
+    }
+
+    #[test]
+    fn a_device_code_sign_in_says_where_to_go_and_the_code_no_browser() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(Msg::Reply(
+            Call::Engines,
+            Ok(json!([{ "id": "codex", "name": "Codex", "accounts": true,
+                "provider": "chatgpt" }])),
+        ));
+        app.editor.set("/connexion".into());
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let generation = app.logins["codex"].generation;
+        app.update(Msg::Reply(
+            Call::Account(0, generation),
+            Ok(json!({ "connected": false })),
+        ));
+        let listed = app.listing_generation;
+        app.update(Msg::Reply(Call::Instances(listed), Ok(json!([]))));
+        let attempt = match &app.dialog {
+            Some(dialog::Dialog::SignIn(sign_in)) => sign_in.attempt,
+            _ => panic!("no sign-in box"),
+        };
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Ok(json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" })),
+        ));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            rows.contains("Ouvre https://auth.openai.com/codex/device et saisis le code"),
+            "{rows}"
+        );
+        assert!(rows.contains("  ABCD-1234"), "{rows}");
+        assert!(rows.contains("ctrl+y copie le code"), "{rows}");
+        assert!(!rows.contains("navigateur"), "{rows}");
+        // Accepted: the code goes, the box says the sign-in goes on.
+        app.update(Msg::Reply(
+            Call::LoginDeviceCode(attempt),
+            Ok(serde_json::Value::Null),
+        ));
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            !rows.contains("ABCD-1234") && rows.contains("Code accepté"),
+            "{rows}"
+        );
+    }
+
+    #[test]
+    fn a_low_terminal_elides_the_changed_files_rather_than_cover_them() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : les espaces de noms sont refusés. Perdu : la vue du système de \
+                      fichiers, le réseau isolé, les processus isolés et le reste encore";
+        app.update(Msg::Reply(
+            app::Call::Status,
+            Ok(json!({ "sandbox": "landlock", "sandboxReason": reason })),
+        ));
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        app.changes = (0..40)
+            .map(|at| Change {
+                status: "M".into(),
+                path: format!("src/fichier{at}.rs"),
+                add: 1,
+                del: 0,
+            })
+            .collect();
+        let rows = screen(&mut app, 120, 24);
+        let at = |text: &str| rows.iter().position(|row| row.contains(text));
+        let harness = at("harness ").expect("the foot");
+        // The changed files keep their heading and a row above the foot: a path, or
+        // the counter; the reason shrinks to make room, the rest in /doctor.
+        let heading = at("Changements").expect("the heading of the changed files");
+        let listed = at("src/fichier")
+            .or(at(" de plus"))
+            .expect("a changed file or the counter");
+        assert!(heading < listed && listed < harness, "{rows:#?}");
+        if let Some(apply) = at("/appliquer") {
+            assert!(apply < harness, "{rows:#?}");
+        }
+        assert!(at("sandbox landlock (confinement").is_some(), "{rows:#?}");
     }
 
     #[test]

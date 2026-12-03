@@ -44,9 +44,14 @@ pub fn run(
         let _ = tx.send(incoming);
     })?;
     daemon.call("subscribe", Value::Null)?;
+    // Listed only when needed: to pick the engine, or a CLI's login below.
+    let engines = match &request.engine {
+        Some(_) => None,
+        None => Some(daemon.call("harness_engines", Value::Null)?),
+    };
     let engine = match request.engine.clone() {
         Some(engine) => engine,
-        None => first_engine(&daemon.call("harness_engines", Value::Null)?).ok_or_else(|| {
+        None => first_engine(engines.as_ref().unwrap_or(&Value::Null)).ok_or_else(|| {
             tr!(
                 "the harness announces no usable engine",
                 "le harness n’annonce aucun moteur utilisable"
@@ -76,6 +81,10 @@ pub fn run(
     }
     if let Some(effort) = &request.effort {
         params["effort"] = json!(effort);
+    }
+    let call = |method: &str, params: Value| daemon.call(method, params);
+    if let Some(instance) = cli_instance(&call, &engine, engines)? {
+        params["instance"] = json!(instance);
     }
     let started = Instant::now();
     daemon.call("harness_start", params)?;
@@ -209,6 +218,58 @@ fn first_engine(engines: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The instance of the engine's own CLI the turn runs on, its own account reading signed
+/// out (`doctor::cli_login`), as the interface picks it. Only the listing of instances is
+/// asked when none of them borrows a ready CLI's login of `engine`; then the engines (for
+/// its provider, unless `engines` has them) and its own account. Its CLI's account is
+/// read only once the own one reads signed out. A refused listing fails only an engine
+/// that signs in, whose choice needs it.
+fn cli_instance(
+    call: &dyn Fn(&str, Value) -> Result<Value, String>,
+    engine: &str,
+    engines: Option<Value>,
+) -> Result<Option<String>, String> {
+    let listed = call("harness_provider_instances", Value::Null);
+    let instances = match &listed {
+        Ok(listed) => listed.as_array().map(Vec::as_slice).unwrap_or_default(),
+        Err(_) => &[],
+    };
+    // Every instance counts as signed in here: is there one to ask about at all?
+    if listed.is_ok() && crate::doctor::cli_login(true, engine, instances, |_| true).is_none() {
+        return Ok(None);
+    }
+    let engines = match engines {
+        Some(engines) => engines,
+        None => call("harness_engines", Value::Null)?,
+    };
+    let provider = engines
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|described| described["id"] == engine && described["accounts"] == true)
+        .and_then(|described| described["provider"].as_str());
+    // An engine without accounts never runs on a CLI's login: a refused listing is not
+    // its concern, and the harness says at the start what it lacks.
+    let Some(provider) = provider else {
+        return Ok(None);
+    };
+    if let Err(error) = &listed {
+        return Err(error.clone());
+    }
+    let own = call("harness_account", json!({ "provider": provider }))?;
+    let connected = |instance: &str| {
+        let params = json!({ "provider": provider, "instance": instance });
+        call("harness_account", params).is_ok_and(|account| account["connected"] == true)
+    };
+    let picked = crate::doctor::cli_login(
+        crate::doctor::signed_out(&own),
+        engine,
+        instances,
+        connected,
+    );
+    Ok(picked.map(str::to_owned))
+}
+
 /// The text of the assistant's messages among committed entries.
 fn assistant_text(entries: &Value) -> Vec<String> {
     entries
@@ -250,6 +311,78 @@ mod tests {
         ]);
         assert_eq!(first_engine(&engines), Some("codex".into()));
         assert_eq!(first_engine(&json!([])), None);
+    }
+
+    /// A harness with Claude's CLI listed ready: its own account and its CLI's as given.
+    /// Every call is kept in `calls`.
+    fn harness<'a>(
+        own: Value,
+        cli: Value,
+        calls: &'a std::cell::RefCell<Vec<String>>,
+    ) -> impl Fn(&str, Value) -> Result<Value, String> + 'a {
+        move |method, params| {
+            calls.borrow_mut().push(method.to_owned());
+            match (method, params["instance"].as_str()) {
+                ("harness_provider_instances", _) => Ok(json!([
+                    { "id": "claude-cli", "driver": "claude", "auth": "subscription",
+                      "borrowed": true, "availability": { "state": "ready" } },
+                ])),
+                ("harness_engines", _) => Ok(json!([
+                    { "id": "codex", "accounts": true, "provider": "chatgpt" },
+                    { "id": "claude", "accounts": true, "provider": "claude" },
+                ])),
+                ("harness_account", None) => Ok(own.clone()),
+                ("harness_account", Some(_)) => Ok(cli.clone()),
+                _ => Err(format!("méthode inconnue : {method}")),
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_names_the_cli_s_instance_only_when_the_own_account_reads_signed_out() {
+        let calls = std::cell::RefCell::default();
+        let signed_in = json!({ "connected": true });
+        let cli = json!({ "connected": true, "borrowed": true });
+        // An engine without a ready CLI's login: the listing alone is asked.
+        let call = harness(signed_in.clone(), cli.clone(), &calls);
+        assert_eq!(cli_instance(&call, "codex", None), Ok(None));
+        assert_eq!(*calls.borrow(), ["harness_provider_instances"]);
+        // Its own account signed in: the CLI's account is not read.
+        calls.borrow_mut().clear();
+        assert_eq!(cli_instance(&call, "claude", None), Ok(None));
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "harness_provider_instances",
+                "harness_engines",
+                "harness_account"
+            ]
+        );
+        // Signed out: its CLI's instance; a failed read of its own is not signed out.
+        let call = harness(json!({ "connected": false }), cli.clone(), &calls);
+        assert_eq!(
+            cli_instance(&call, "claude", None),
+            Ok(Some("claude-cli".into()))
+        );
+        let failed = json!({ "connected": false, "error": "délai dépassé" });
+        let call = harness(failed, cli, &calls);
+        assert_eq!(cli_instance(&call, "claude", None), Ok(None));
+    }
+
+    #[test]
+    fn a_refused_listing_stops_only_an_engine_that_signs_in() {
+        let calls = std::cell::RefCell::default();
+        let call = harness(json!({ "connected": true }), json!({}), &calls);
+        let refused = |method: &str, params: Value| match method {
+            "harness_provider_instances" => Err("liste refusée".to_owned()),
+            _ => call(method, params),
+        };
+        let engines = json!([{ "id": "opencode", "accounts": false }]);
+        assert_eq!(cli_instance(&refused, "opencode", Some(engines)), Ok(None));
+        assert_eq!(
+            cli_instance(&refused, "claude", None),
+            Err("liste refusée".to_owned())
+        );
     }
 
     #[test]

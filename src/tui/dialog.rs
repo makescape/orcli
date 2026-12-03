@@ -175,6 +175,26 @@ pub struct SignIn {
     pub error: Option<String>,
     /// A key is being saved: Enter waits for the answer.
     pub saving: bool,
+    /// A sign-in by device code (ChatGPT on Linux): the page to open on any device and
+    /// the code to type there, while the harness gives them (`harness_login_device_code`).
+    pub device: Option<DeviceCode>,
+    /// A device code was shown, then went: ChatGPT accepted it, the sign-in ends.
+    pub device_done: bool,
+    /// Which sign-in this box is (`App::sign_ins`): a device code asked for another one
+    /// is not this one's.
+    pub attempt: u32,
+    /// The sign-in ended (`harness_login` answered): nothing more is asked for it.
+    pub ended: bool,
+    /// ChatGPT signs in by device code here (Linux) as far as is known: until its code
+    /// comes, the box says it waits, not that a page opens in the browser.
+    pub device_expected: bool,
+}
+
+/// The page and the code of a sign-in by device code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceCode {
+    pub url: String,
+    pub code: String,
 }
 
 impl SignIn {
@@ -187,6 +207,11 @@ impl SignIn {
             input: String::new(),
             error: None,
             saving: false,
+            device: None,
+            device_done: false,
+            attempt: 0,
+            ended: false,
+            device_expected: false,
         }
     }
 

@@ -17,7 +17,7 @@ fn list(entry: &Value) -> &[Value] {
 }
 
 /// The instances that borrow the sign-in of the engine's own CLI (`claude-cli`,
-/// `codex-cli`): seen by the harness, though a session of termorcli does not run on them.
+/// `codex-cli`), as the harness lists them.
 fn cli_instances<'a>(instances: &'a [Value], engine: &str) -> Vec<&'a str> {
     instances
         .iter()
@@ -28,6 +28,77 @@ fn cli_instances<'a>(instances: &'a [Value], engine: &str) -> Vec<&'a str> {
         })
         .filter_map(|instance| instance["id"].as_str())
         .collect()
+}
+
+/// The instance of the engine's own CLI a session of termorcli runs on: none unless the
+/// engine's own account reads signed out (`own_signed_out`), then the first borrowed
+/// instance the harness lists ready whose account reads signed in (`connected`, asked
+/// in that order and no further). The harness never puts the CLI's login in place of an
+/// account or instance it is given, so termorcli names it.
+pub fn cli_login<'a>(
+    own_signed_out: bool,
+    engine: &str,
+    instances: &'a [Value],
+    connected: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    if !own_signed_out {
+        return None;
+    }
+    let ready = |id: &&str| {
+        instances
+            .iter()
+            .any(|listed| listed["id"] == *id && listed["availability"]["state"] == "ready")
+    };
+    cli_instances(instances, engine)
+        .into_iter()
+        .filter(ready)
+        .find(|id| connected(id))
+}
+
+/// The account reads signed out, as a read that worked says it: `connected` false and no
+/// error. A failed read (`claude auth status` refused) answers `connected` false with
+/// its error, and says nothing of the sign-in: the CLI's login never replaces it then.
+pub fn signed_out(account: &Value) -> bool {
+    account["connected"] == false && account["error"].as_str().is_none_or(str::is_empty)
+}
+
+/// Where the engine's sign-in comes from, said in place of « signed in » when it is the
+/// login of its own CLI: Claude Code's, or the Codex CLI's.
+pub fn via_cli(engine: &str) -> &'static str {
+    match engine {
+        "claude" => tr!("signed in via Claude Code", "connecté via Claude Code"),
+        "codex" => tr!("signed in via the Codex CLI", "connecté via le CLI Codex"),
+        _ => tr!("signed in via its CLI", "connecté via son CLI"),
+    }
+}
+
+/// The sandbox in one line: its name, said partial when the harness gives a reason under
+/// Landlock (no user namespaces: Landlock and seccomp alone).
+pub fn sandbox_line(status: &Value) -> String {
+    let name = text(&status["sandbox"]);
+    match (
+        status["sandbox"].as_str(),
+        status["sandboxReason"].is_string(),
+    ) {
+        (Some("landlock"), true) => trf!(
+            "{name} (partial confinement)",
+            "{name} (confinement partiel)"
+        ),
+        _ => name,
+    }
+}
+
+/// Why the harness confines partially, or not at all (`sandboxReason`), for a reader: a
+/// control character it may carry from a launcher's output (a line break, an escape
+/// sequence) becomes a space. The raw JSON keeps it as received.
+pub fn sandbox_reason(status: &Value) -> Option<String> {
+    let reason = status["sandboxReason"].as_str()?;
+    Some(
+        reason
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect(),
+    )
 }
 
 /// The instance holding a ready API key for `engine`: what an engine billed to the API
@@ -56,6 +127,7 @@ pub fn collect(call: &dyn Fn(&str, Value) -> Result<Value, String>) -> Value {
         let Some(id) = engine["id"].as_str() else {
             continue;
         };
+        let mut picked = None;
         if let (true, Some(provider)) = (engine["accounts"] == true, engine["provider"].as_str()) {
             let own = entry(call("harness_account", json!({ "provider": provider })));
             let mut cli = Map::new();
@@ -63,14 +135,19 @@ pub fn collect(call: &dyn Fn(&str, Value) -> Result<Value, String>) -> Value {
                 let params = json!({ "provider": provider, "instance": instance });
                 cli.insert(instance.to_owned(), entry(call("harness_account", params)));
             }
+            picked = cli_login(signed_out(&own["ok"]), id, list(&instances), |at| {
+                cli[at]["ok"]["connected"] == true
+            });
             accounts.insert(id.to_owned(), json!({ "own": own, "cli": cli }));
         }
         // An engine that is off has no models to ask for.
         if engine["enabled"] != false {
             let mut params = json!({ "engine": id });
-            if let (true, Some(instance)) =
-                (engine["api"] == true, key_instance(list(&instances), id))
-            {
+            let key = (engine["api"] == true)
+                .then(|| key_instance(list(&instances), id))
+                .flatten();
+            // Through the instance its sessions run on: its key, or its CLI's login.
+            if let Some(instance) = key.or(picked) {
                 params["instance"] = json!(instance);
             }
             models.insert(id.to_owned(), entry(call("harness_models", params)));
@@ -90,14 +167,15 @@ pub fn collect(call: &dyn Fn(&str, Value) -> Result<Value, String>) -> Value {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
     Usable,
+    /// Usable on the login of the engine's own CLI (`via_cli`): its own account borrows
+    /// it, or termorcli names that CLI's instance.
+    UsableViaCli(String),
     /// Turned off, or not installed, on this machine.
     Off,
     /// Billed to the API, and no key kept.
     NoKey,
-    /// Its account is not signed in; `cli` names the instance of its own CLI that is.
-    SignedOut {
-        cli: Option<String>,
-    },
+    /// Neither its account nor a login of its CLI the harness can run is signed in.
+    SignedOut,
     /// The harness could not say whether its account is signed in.
     AccountUnknown(String),
     /// The engine's own program is not ready, in the harness's word for its state.
@@ -116,29 +194,34 @@ pub fn verdict(engine: &Value, report: &Value) -> Verdict {
         return Verdict::NoKey;
     }
     let account = &report["accounts"][id];
+    let mut via_cli = false;
     if engine["api"] != true && account.is_object() {
         if let Some(error) = account["own"]["error"].as_str() {
             return Verdict::AccountUnknown(error.to_owned());
         }
         let own = &account["own"]["ok"];
-        if own["connected"] != true {
-            // The sign-in of its CLI holds its account only where the harness lists that
-            // instance ready: one it says it cannot run (Claude's under the sandbox on
-            // Windows and Linux) leaves the same account free to sign in here.
-            let ready = |instance: &str| {
-                list(&report["instances"]).iter().any(|listed| {
-                    listed["id"] == instance && listed["availability"]["state"] == "ready"
-                })
-            };
-            let cli = account["cli"].as_object().and_then(|instances| {
-                instances
-                    .iter()
-                    .find(|(instance, answer)| answer["ok"]["connected"] == true && ready(instance))
-                    .map(|(instance, _)| instance.clone())
-            });
-            return Verdict::SignedOut { cli };
+        if let Some(error) = own["error"].as_str().filter(|error| !error.is_empty()) {
+            if own["connected"] != true {
+                return Verdict::AccountUnknown(error.to_owned());
+            }
         }
-        if let Some(state) = own["runtime"]["state"]
+        // The account a session runs on: its own, else its CLI's login, which the
+        // harness must list ready (Claude's may not run under a sandbox somewhere).
+        let runs_on = match own["connected"] == true {
+            true => own,
+            false => {
+                let instances = list(&report["instances"]);
+                let picked = cli_login(true, id, instances, |at| {
+                    account["cli"][at]["ok"]["connected"] == true
+                });
+                match picked {
+                    Some(instance) => &account["cli"][instance]["ok"],
+                    None => return Verdict::SignedOut,
+                }
+            }
+        };
+        via_cli = runs_on["borrowed"] == true;
+        if let Some(state) = runs_on["runtime"]["state"]
             .as_str()
             .filter(|state| *state != "ready")
         {
@@ -147,6 +230,7 @@ pub fn verdict(engine: &Value, report: &Value) -> Verdict {
     }
     match report["models"][id]["error"].as_str() {
         Some(error) => Verdict::Models(error.to_owned()),
+        None if via_cli => Verdict::UsableViaCli(id.to_owned()),
         None => Verdict::Usable,
     }
 }
@@ -156,6 +240,10 @@ impl Verdict {
     pub fn text(&self) -> String {
         match self {
             Self::Usable => tr!("usable", "utilisable").to_owned(),
+            Self::UsableViaCli(engine) => {
+                let via = via_cli(engine);
+                trf!("usable: {via}", "utilisable : {via}")
+            }
             Self::Off => tr!(
                 "not usable: off or not installed on this machine",
                 "inutilisable : désactivé ou non installé sur cette machine"
@@ -166,20 +254,11 @@ impl Verdict {
                 "inutilisable : aucune clé d’API enregistrée : /connexion"
             )
             .to_owned(),
-            Self::SignedOut { cli: None } => tr!(
+            Self::SignedOut => tr!(
                 "not usable: not signed in: /login",
                 "inutilisable : non connecté : /connexion"
             )
             .to_owned(),
-            Self::SignedOut { cli: Some(cli) } => trf!(
-                "not usable: no account of termorcli's own is signed in: /login. Its CLI is \
-                 signed in ({cli}), but a session of termorcli does not run on that sign-in, and \
-                 the harness lists an account once: sign in to another account than its CLI’s",
-                "inutilisable : aucun compte propre à termorcli n’est connecté : /connexion. Son \
-                 CLI est connecté ({cli}), mais une session de termorcli ne tourne pas sur cette \
-                 connexion, et le harness ne liste un compte qu’une fois : connecte un autre \
-                 compte que celui de son CLI"
-            ),
             Self::AccountUnknown(error) => trf!(
                 "unknown: the harness did not say whether it is signed in: {error}",
                 "inconnu : le harness n’a pas dit s’il est connecté : {error}"
@@ -215,9 +294,11 @@ fn said(entry: &Value, shown: impl Fn(&Value) -> String) -> String {
     }
 }
 
-/// An account in one line: signed in or not, then its plan and its email as received.
-fn account_line(account: &Value) -> String {
+/// An account of `engine` in one line: signed in or not (through its CLI's login when it
+/// borrows it), then its plan and its email as received.
+fn account_line(engine: &str, account: &Value) -> String {
     let state = match account["connected"].as_bool() {
+        Some(true) if account["borrowed"] == true => via_cli(engine),
         Some(true) => tr!("signed in", "connecté"),
         Some(false) => tr!("not signed in", "non connecté"),
         None => tr!("unknown", "inconnu"),
@@ -258,10 +339,11 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     lines.push(row("harness", said(&report["version"], text)));
     lines.extend(head.iter().map(|(label, value)| row(label, value.clone())));
     let status = &report["status"];
-    lines.push(row(
-        "sandbox",
-        said(status, |status| text(&status["sandbox"])),
-    ));
+    lines.push(row("sandbox", said(status, sandbox_line)));
+    // Why it confines partially, or not at all, as the harness said it.
+    if let Some(reason) = sandbox_reason(&status["ok"]) {
+        lines.push(row("", reason));
+    }
     let ours = termorcharness_rpc::PROTOCOL_VERSION;
     lines.push(row(
         tr!("protocol", "protocole"),
@@ -315,10 +397,10 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
         if account.is_object() {
             lines.push(indented(
                 tr!("account", "compte"),
-                said(&account["own"], account_line),
+                said(&account["own"], |own| account_line(id, own)),
             ));
             for (instance, answer) in account["cli"].as_object().into_iter().flatten() {
-                let line = said(answer, account_line);
+                let line = said(answer, |cli| account_line(id, cli));
                 lines.push(indented(
                     tr!("CLI account", "compte du CLI"),
                     format!("{instance}: {line}"),
@@ -365,7 +447,8 @@ mod tests {
     use crate::i18n::{with, Lang};
 
     /// A harness as the real one answered on Windows: Codex on the sign-in of its CLI,
-    /// Claude with no account of its own, OpenRouter with no key, OpenCode unavailable here.
+    /// Claude with no account of its own and its CLI signed in, OpenRouter with no key,
+    /// OpenCode unavailable here. Claude's models come only through its CLI's instance.
     fn harness(method: &str, params: Value) -> Result<Value, String> {
         let runtime = json!({ "state": "ready", "expected": "2.1.319", "found": "2.1.332",
             "installCommand": null });
@@ -402,6 +485,11 @@ mod tests {
             ("harness_models", ..) if params["engine"] == "openrouter" => {
                 Err("clé d’API absente".into())
             }
+            ("harness_models", ..)
+                if params["engine"] == "claude" && params["instance"] != "claude-cli" =>
+            {
+                Err("non connecté".into())
+            }
             ("harness_models", ..) => Ok(json!([{ "id": "default" }, { "id": "opus" }])),
             _ => Err(format!("méthode inconnue : {method}")),
         }
@@ -418,13 +506,11 @@ mod tests {
     fn each_engine_gets_the_first_check_that_fails() {
         let report = collect(&harness);
         let of = |id: &str| verdict(engine(&report, id), &report);
-        assert_eq!(of("codex"), Verdict::Usable);
-        assert_eq!(
-            of("claude"),
-            Verdict::SignedOut {
-                cli: Some("claude-cli".into())
-            }
-        );
+        // Codex's own account borrows its CLI's login; Claude's is signed out, so its
+        // CLI's instance is the one named, its models asked through it.
+        assert_eq!(of("codex"), Verdict::UsableViaCli("codex".into()));
+        assert_eq!(of("claude"), Verdict::UsableViaCli("claude".into()));
+        assert_eq!(report["models"]["claude"]["ok"][1]["id"], "opus");
         assert_eq!(of("openrouter"), Verdict::NoKey);
         assert_eq!(of("opencode"), Verdict::Off);
         // An engine that is off is asked for no models.
@@ -439,7 +525,7 @@ mod tests {
         // A CLI sign-in the harness lists as one it cannot run holds no account: /login.
         report["instances"]["ok"][1]["availability"] =
             json!({ "state": "unavailable", "reason": "pas sous le sandbox" });
-        assert_eq!(verdict(&claude, &report), Verdict::SignedOut { cli: None });
+        assert_eq!(verdict(&claude, &report), Verdict::SignedOut);
         let lines = render(&report, &[]);
         assert!(lines
             .iter()
@@ -448,7 +534,7 @@ mod tests {
             .iter()
             .any(|line| line.contains("claude-cli subscription unavailable")));
         report["accounts"]["claude"]["cli"] = json!({});
-        assert_eq!(verdict(&claude, &report), Verdict::SignedOut { cli: None });
+        assert_eq!(verdict(&claude, &report), Verdict::SignedOut);
         report["accounts"]["claude"]["own"]["ok"]["connected"] = json!(true);
         report["accounts"]["claude"]["own"]["ok"]["runtime"]["state"] = json!("missing");
         assert_eq!(
@@ -480,27 +566,63 @@ mod tests {
         )));
         assert!(french.contains(
             "\nClaude Code (claude)\n  activé         oui\n  compte         non connecté\n  \
-             compte du CLI  claude-cli: connecté · max\n  programme      ready (attendu \
-             2.1.319, trouvé 2.1.332)\n  instances      claude-cli subscription ready, claude \
-             subscription ready\n  modèles        2\n  → inutilisable : aucun compte propre à \
-             termorcli n’est connecté : /connexion. Son CLI est connecté (claude-cli)"
+             compte du CLI  claude-cli: connecté via Claude Code · max\n  programme      ready \
+             (attendu 2.1.319, trouvé 2.1.332)\n  instances      claude-cli subscription ready, \
+             claude subscription ready\n  modèles        2\n  → utilisable : connecté via \
+             Claude Code\n"
         ));
-        assert!(french.contains("  compte         connecté · pro · a@b.c\n"));
+        assert!(french.contains("  compte         connecté via le CLI Codex · pro · a@b.c\n"));
+        assert!(french.contains("  → utilisable : connecté via le CLI Codex\n"));
         assert!(french.contains("  modèles        erreur : clé d’API absente\n"));
         assert!(french.contains(
             "OpenCode (opencode)\n  activé         non\n  indisponible   OpenCode indisponible \
              sur cette machine : boucle locale refusée\n  → inutilisable"
         ));
-        assert!(french.contains("  → utilisable\n"));
         let english = with(Lang::En, || render(&report, &[])).join("\n");
         assert!(english.contains("  unavailable    OpenCode indisponible sur cette machine"));
         assert!(english.contains("  account        not signed in\n"));
-        assert!(english.contains("  CLI account    claude-cli: signed in · max\n"));
-        assert!(
-            english.contains("  → not usable: no account of termorcli's own is signed in: /login")
-        );
+        assert!(english.contains("  CLI account    claude-cli: signed in via Claude Code · max\n"));
+        assert!(english.contains("  → usable: signed in via Claude Code\n"));
+        assert!(english.contains("  account        signed in via the Codex CLI · pro · a@b.c\n"));
         assert!(english.contains("  models         error: clé d’API absente\n"));
         assert!(!english.contains("compte") && !english.contains("inutilisable"));
+    }
+
+    #[test]
+    fn a_failed_read_of_the_own_account_never_falls_back_on_the_cli_login() {
+        // `claude auth status` failed: the harness answers signed out with its error.
+        let failed = |method: &str, params: Value| match (method, params["instance"].as_str()) {
+            ("harness_account", None) if params["provider"] == "claude" => Ok(json!({
+                "connected": false, "error": "claude auth status : délai dépassé" })),
+            _ => harness(method, params),
+        };
+        let report = collect(&failed);
+        let claude = engine(&report, "claude");
+        assert_eq!(
+            verdict(claude, &report),
+            Verdict::AccountUnknown("claude auth status : délai dépassé".into())
+        );
+        // Its models are not asked through the CLI's login either.
+        assert_eq!(report["models"]["claude"]["error"], "non connecté");
+    }
+
+    #[test]
+    fn landlock_without_namespaces_is_said_partial_with_the_harness_s_reason() {
+        let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
+                      Cause : kernel.apparmor_restrict_unprivileged_userns=1";
+        let status = json!({ "sandbox": "landlock", "sandboxReason": reason, "rpcProtocol": 2 });
+        let report = json!({ "status": { "ok": status } });
+        let french = render(&report, &[]);
+        assert_eq!(french[2], "sandbox        landlock (confinement partiel)");
+        assert_eq!(french[3], format!("               {reason}"));
+        let english = with(Lang::En, || sandbox_line(&status));
+        assert_eq!(english, "landlock (partial confinement)");
+        // A reason that carries a launcher's line break or escape stays on its row.
+        let noisy = json!({ "sandbox": "landlock", "sandboxReason": "a\nb\r\u{1b}[31mc" });
+        let lines = render(&json!({ "status": { "ok": noisy } }), &[]);
+        assert_eq!(lines[3], "               a b  [31mc");
+        // With namespaces, no reason: Landlock alone in its name.
+        assert_eq!(sandbox_line(&json!({ "sandbox": "landlock" })), "landlock");
     }
 
     #[test]
