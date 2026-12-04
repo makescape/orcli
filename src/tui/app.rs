@@ -9,6 +9,7 @@ use super::dialog::{
 use super::editor::Editor;
 use super::paste;
 use super::sessions::{self, Past, Resume};
+use super::shrink;
 use super::theme::Family;
 use super::transcript::{Head, Item, Outcome, Transcript};
 use crate::daemon::{Daemon, Incoming};
@@ -52,6 +53,9 @@ pub const PLAN: &str = "plan";
 /// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorcharness-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
 const MAX_IMAGE_BYTES: usize = 3_750_000;
+/// The longest side of an image the harness takes (`MAX_USER_IMAGE_EDGE` of
+/// `termorcharness-core`), in pixels: a larger one is scaled down before it is sent.
+const MAX_IMAGE_EDGE: u32 = 3000;
 
 /// What a turn that has shown nothing yet is waiting for, read from the task's journal:
 /// a first turn spends seconds before the model is even asked.
@@ -2046,8 +2050,9 @@ impl App {
     }
 
     /// The images the message still names, as the harness takes them in `images`: `data:`
-    /// URLs, at most `MAX_IMAGES` of at most `MAX_IMAGE_BYTES` each. The harness checks the
-    /// rest (format, pixels) and says what it refuses.
+    /// URLs, at most `MAX_IMAGES` of at most `MAX_IMAGE_BYTES` each, one larger than
+    /// `MAX_IMAGE_EDGE` or `MAX_IMAGE_BYTES` scaled down first. The harness checks the rest
+    /// (format, pixels) and says what it refuses.
     fn images(message: &Outgoing) -> Result<Vec<Value>, String> {
         let text = &message.text;
         let mut images = Vec::new();
@@ -2063,6 +2068,7 @@ impl App {
                     "image #{number} illisible ({path}) : {e}"
                 )
             })?;
+            let (bytes, shrunk) = shrink::fit(bytes, MAX_IMAGE_EDGE, MAX_IMAGE_BYTES);
             if bytes.len() > MAX_IMAGE_BYTES {
                 let megabytes = |bytes: usize| format!("{:.2}", bytes as f64 / 1_000_000.0);
                 let (size, limit) = (megabytes(bytes.len()), megabytes(MAX_IMAGE_BYTES));
@@ -2072,12 +2078,17 @@ impl App {
                     "l’image #{number} fait {taille} Mo : le harness en prend {plafond} Mo au plus"
                 ));
             }
-            let media = paste::image_type(path).unwrap_or("image/png");
-            let extension = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or("png")
-                .to_ascii_lowercase();
+            let media = shrunk
+                .or_else(|| paste::image_type(path))
+                .unwrap_or("image/png");
+            let extension = match shrunk {
+                Some(media) => media.trim_start_matches("image/").replace("jpeg", "jpg"),
+                None => path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("png")
+                    .to_ascii_lowercase(),
+            };
             images.push(json!({
                 "name": format!("image-{number}.{extension}"),
                 "content": format!("data:{media};base64,{}", paste::base64(&bytes)),
@@ -5574,6 +5585,24 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] ");
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
+    }
+
+    /// The harness refused a 3180x1363 px screenshot (past its 3000 px): it now goes smaller.
+    #[test]
+    fn an_image_past_the_longest_side_the_harness_takes_is_sent_scaled_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let wide = dir.path().join("wide.png");
+        image::RgbImage::new(3180, 8).save(&wide).unwrap();
+        let mut app = app();
+        app.images = vec![wide];
+        let message = app.message(&outgoing(&app, "voir [Image #1]")).unwrap();
+        let image = &message["images"][0];
+        assert_eq!(image["name"], "image-1.jpg");
+        let content = image["content"].as_str().unwrap();
+        assert!(
+            content.starts_with("data:image/jpeg;base64,"),
+            "{content:.40}"
+        );
     }
 
     #[test]

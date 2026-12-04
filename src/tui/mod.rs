@@ -26,6 +26,7 @@ mod icon;
 mod markdown;
 mod paste;
 mod sessions;
+mod shrink;
 mod theme;
 mod transcript;
 mod view;

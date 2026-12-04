@@ -15,6 +15,8 @@ serde_json = "1"
 # Code blocks of answers: the grammars and themes `bat` uses, pure Rust (fancy-regex).
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 unicode-width = "0.2.3"
+# An image too large for the harness is scaled down before it is sent, as OpenCode does.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
 tempfile = "3"
