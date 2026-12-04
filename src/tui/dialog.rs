@@ -259,11 +259,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Permission mode", "Mode de permissions"),
             "/mode",
         ),
-        (
-            "plan",
-            tr!("Plan / build", "Plan / construction"),
-            tr!("shift+tab", "maj+tab"),
-        ),
+        ("plan", tr!("Plan / build", "Plan / construction"), "/plan"),
         (
             "skills",
             tr!("Skills & agents", "Compétences et agents"),
@@ -408,7 +404,7 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
             tr!("commands", "commandes"),
         ),
         (
-            tr!("shift+tab, /plan", "maj+tab, /plan"),
+            "/plan",
             tr!(
                 "plan mode, or back to build",
                 "mode plan, ou retour à la construction"
@@ -586,7 +582,7 @@ mod tests {
                     .map(|command| command.2)
             })
         };
-        assert_eq!(hint(crate::i18n::Lang::En, "plan"), Some("shift+tab"));
+        assert_eq!(hint(crate::i18n::Lang::En, "plan"), Some("/plan"));
         assert_eq!(hint(crate::i18n::Lang::Fr, "skills"), Some("$"));
     }
 }

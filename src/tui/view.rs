@@ -162,7 +162,7 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 /// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a
-/// click; `⏎ send · ⇧⇥ mode` on the right when it fits.
+/// click; `⏎ send` on the right when it fits.
 fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
     let arrow = || Span::styled(" ▾", theme::on_surface(FAINT));
     let mut parts: Vec<(Vec<Span<'static>>, &'static str)> = vec![
@@ -225,7 +225,7 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
     }
     let left = usize::from(x.saturating_sub(bar.x));
     frame.render_widget(Paragraph::new(Line::from(spans)), bar);
-    let keys = tr!("⏎ send · ⇧⇥ mode", "⏎ envoyer · ⇧⇥ mode");
+    let keys = tr!("⏎ send", "⏎ envoyer");
     if left + width(keys) + 4 <= usize::from(bar.width) {
         frame.render_widget(
             Paragraph::new(Line::styled(keys, theme::on_surface(FAINT)).right_aligned()),
@@ -892,19 +892,10 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn footer(frame: &mut Frame, area: Rect, app: &App) {
-    let short = tr!(
+    let keys = tr!(
         "ctrl+p commands · ctrl+o tools · ctrl+c quit ",
         "ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
     );
-    // Shift+tab too when the row leaves room for the folder beside the keys.
-    let long = tr!(
-        "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit ",
-        "maj+tab plan · ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
-    );
-    let keys = match usize::from(area.width) >= width(long) + 40 {
-        true => long,
-        false => short,
-    };
     let room = usize::from(area.width).saturating_sub(width(keys) + 2);
     let hovered = app.drawn.borrow().hovered.clone();
     let left = match (hovered, app.flash_text()) {

@@ -589,10 +589,8 @@ mod tests {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
-        app.update(Msg::Term(Event::Key(KeyEvent::new(
-            KeyCode::BackTab,
-            KeyModifiers::SHIFT,
-        ))));
+        app.editor.set("/plan".into());
+        press(&mut app, KeyCode::Enter);
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
@@ -612,14 +610,13 @@ mod tests {
             assert!(has(&english, "❚❚ plan"), "{english:#?}");
             assert!(has(
                 &english,
-                "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit"
+                "ctrl+p commands · ctrl+o tools · ctrl+c quit"
             ));
+            assert!(!has(&english, "shift+tab"), "{english:#?}");
         });
         // Back to build: as before.
-        app.update(Msg::Term(Event::Key(KeyEvent::new(
-            KeyCode::BackTab,
-            KeyModifiers::SHIFT,
-        ))));
+        app.editor.set("/plan".into());
+        press(&mut app, KeyCode::Enter);
         assert!(has(&screen(&mut app, 160, 30), "▾  mode ask"));
     }
 
@@ -1773,7 +1770,7 @@ mod tests {
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "Codex ▾").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::GREEN);
-        assert!(locate(&buffer, "⏎ envoyer · ⇧⇥ mode").is_some());
+        assert!(locate(&buffer, "⏎ envoyer").is_some());
         // The text kept all it had.
         assert_eq!(app.editor.text(), "[Image #1] lis $pdf");
     }
