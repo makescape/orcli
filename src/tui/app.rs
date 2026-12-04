@@ -2031,6 +2031,12 @@ impl App {
 
     /// A paste goes into the message, its images as `[Image #N]`.
     fn paste(&mut self, text: &str) {
+        if paste::names_absent_image(text) {
+            self.flash(tr!(
+                "this image is not on this machine (pasted through SSH?): copy it here, then paste its path",
+                "cette image n’est pas sur cette machine (collée via SSH ?) : copie-la ici, puis colle son chemin"
+            ));
+        }
         let (mut text, images) = paste::resolve(text, self.images.len());
         if !images.is_empty() && placeholders_end(&text) {
             text.push(' ');
@@ -6053,6 +6059,25 @@ mod tests {
         assert!(!app.busy && app.queued.is_empty());
         // The message in flight, which showed nothing yet, comes back before the queue.
         assert_eq!(app.editor.text(), "premier\ndeux");
+    }
+
+    /// Pasted through SSH, the path of a screenshot names a file of the other computer.
+    #[test]
+    fn a_pasted_image_path_absent_from_this_machine_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("ScreenClip").join("{72C9}.png");
+        let mut app = app();
+        app.update(Msg::Term(Event::Paste(absent.display().to_string())));
+        assert!(app.images.is_empty());
+        assert_eq!(app.editor.text(), absent.display().to_string());
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .starts_with("cette image n’est pas sur cette machine"));
+        // A word that only ends like an image is not a path: nothing is said.
+        let mut prose = self::app();
+        prose.update(Msg::Term(Event::Paste("regarde shot.png".into())));
+        assert_eq!(prose.flash_text(), None);
     }
 
     #[test]

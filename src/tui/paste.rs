@@ -393,6 +393,16 @@ fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<Pa
     (out, images)
 }
 
+/// Whether a word of `text` is the path of an image that is not on this machine: copied
+/// on another computer, the one an SSH session comes from for instance.
+pub fn names_absent_image(text: &str) -> bool {
+    words(text).into_iter().any(|(space, word)| {
+        !space
+            && word.contains(['/', '\\'])
+            && path_of(&word).is_some_and(|path| image_type(&path).is_some() && !path.exists())
+    })
+}
+
 /// Standard base64, for a `data:` URL.
 pub fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
