@@ -110,6 +110,16 @@ if [ "$skip_harness" = 0 ]; then
     if [ -f "$sdk_manifest" ] && [ "$(json_text "$sdk_manifest" target)" = "$host" ]; then
         put "$harness/claude-sdk/dist/$(json_text "$sdk_manifest" executable)" \
             "$staging/bin/termorcharness-claude-sdk" 755
+        # The daemon takes a bridge only with its bridge.json beside it, naming it and its sha256.
+        put "$harness/claude-sdk/dist/bridge.json" "$staging/bin/bridge.json" 644
+        if command -v sha256sum >/dev/null 2>&1; then
+            digest="$(sha256sum "$staging/bin/termorcharness-claude-sdk" | cut -d' ' -f1)"
+        else
+            digest="$(shasum -a 256 "$staging/bin/termorcharness-claude-sdk" | cut -d' ' -f1)"
+        fi
+        [ "$(json_text "$staging/bin/bridge.json" executable)" = termorcharness-claude-sdk ] \
+            && [ "$(json_text "$staging/bin/bridge.json" sha256)" = "$digest" ] \
+            || fail "le bridge.json de $harness/claude-sdk/dist ne correspond pas au pont : relance bun run build dans claude-sdk"
     else
         printf '    pont Claude SDK absent pour %s : le moteur Claude ne démarrera pas. Pour l’ajouter : cd %s/claude-sdk && bun install && bun run build, puis relance ce script\n' \
             "${host:-ce système}" "$harness"
@@ -133,6 +143,7 @@ EOF
     for file in bin/termorcharnessd bin/termorcharness-claude-sdk; do
         if [ -f "$staging/$file" ]; then put "$staging/$file" "$package/$file" 755; fi
     done
+    if [ -f "$staging/bin/bridge.json" ]; then put "$staging/bin/bridge.json" "$package/bin/bridge.json" 644; fi
     put "$staging/harness.json" "$package/harness.json" 644
     printf '%s\n' "$name" > "$home/harness/current.new.$$"
     mv -f "$home/harness/current.new.$$" "$home/harness/current"

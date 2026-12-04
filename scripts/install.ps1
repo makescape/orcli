@@ -125,6 +125,13 @@ if (-not $SkipHarness) {
     if (Test-Path $sdkManifest) {
         $sdk = Get-Content -Raw $sdkManifest | ConvertFrom-Json
         Copy-Item -LiteralPath (Join-Path $Harness "claude-sdk\dist\$($sdk.executable)") -Destination (Join-Path $staging 'bin\termorcharness-claude-sdk.exe')
+        # The daemon takes a bridge only with its bridge.json beside it, naming it and its sha256.
+        Copy-Item -LiteralPath (Join-Path $Harness 'claude-sdk\dist\bridge.json') -Destination (Join-Path $staging 'bin\bridge.json')
+        $bridge = Get-Content -Raw (Join-Path $staging 'bin\bridge.json') | ConvertFrom-Json
+        $digest = (Get-FileHash -Algorithm SHA256 (Join-Path $staging 'bin\termorcharness-claude-sdk.exe')).Hash.ToLowerInvariant()
+        if ($bridge.executable -ne 'termorcharness-claude-sdk.exe' -or $bridge.sha256 -ne $digest) {
+            throw "le bridge.json de $Harness\claude-sdk\dist ne correspond pas au pont : relance bun run build dans claude-sdk"
+        }
     } else {
         Write-Host "    pont Claude SDK absent : le moteur Claude ne démarrera pas. Pour l'ajouter : cd $Harness\claude-sdk; bun install; bun run build, puis relance ce script" -ForegroundColor DarkGray
     }
@@ -149,7 +156,7 @@ if (-not $SkipHarness) {
 
     Write-Step "Installation du harness $build"
     New-Item -ItemType Directory -Force (Join-Path $package 'bin') | Out-Null
-    foreach ($file in @('bin\termorcharnessd.exe', 'bin\termorcharness-claude-sdk.exe')) {
+    foreach ($file in @('bin\termorcharnessd.exe', 'bin\termorcharness-claude-sdk.exe', 'bin\bridge.json')) {
         if (Test-Path (Join-Path $staging $file)) { Copy-Program (Join-Path $staging $file) (Join-Path $package $file) }
     }
     Copy-Item -LiteralPath (Join-Path $staging 'harness.json') -Destination (Join-Path $package 'harness.json') -Force
