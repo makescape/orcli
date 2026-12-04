@@ -14,8 +14,6 @@ pub const BLUE: Color = Color::Rgb(122, 172, 224);
 pub const YELLOW: Color = Color::Rgb(229, 192, 123);
 /// OpenCode's colour.
 pub const VIOLET: Color = Color::Rgb(180, 142, 222);
-/// The background of a chip of the input (an image, a `$name`), under `BLUE`.
-pub const CHIP: Color = Color::Rgb(38, 50, 70);
 /// The background of text selected with the mouse.
 pub const SELECTION: Color = Color::Rgb(58, 74, 102);
 

@@ -6,7 +6,7 @@ use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind
 use super::icon;
 use super::paste;
 use super::sessions;
-use super::theme::{self, ACCENT, BLUE, CHIP, FAINT, GREEN, MUTED, RED, SURFACE, TEXT, YELLOW};
+use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, SURFACE, TEXT, YELLOW};
 use super::transcript::SPINNER;
 use super::wrap::{pad, truncate, width, wrap};
 use crate::i18n;
@@ -71,33 +71,9 @@ fn input_text_width(outer: u16) -> usize {
     usize::from(outer.saturating_sub(4)).max(1)
 }
 
-/// The images and the `$name`s of the message, as the chips above its text show them.
-fn chips(app: &App) -> Vec<String> {
-    let text = app.editor.text();
-    let names = app.mention_names();
-    let mut found: Vec<(usize, String)> = paste::placeholders(text)
-        .into_iter()
-        .map(|(range, number)| (range.start, format!("Image #{number}")))
-        .chain(
-            paste::mentions(text, &names)
-                .into_iter()
-                .map(|range| (range.start, text[range].to_owned())),
-        )
-        .collect();
-    found.sort_by_key(|(at, _)| *at);
-    let mut chips: Vec<String> = Vec::new();
-    for (_, chip) in found {
-        if !chips.contains(&chip) {
-            chips.push(chip);
-        }
-    }
-    chips
-}
-
 fn input_height(app: &App, outer: u16) -> u16 {
     let rows = app.editor.layout(input_text_width(outer)).0.len();
-    let chips = u16::from(!chips(app).is_empty());
-    rows.min(INPUT_ROWS) as u16 + 4 + chips
+    rows.min(INPUT_ROWS) as u16 + 4
 }
 
 /// A raised panel with the accent bar on its left: a card.
@@ -117,8 +93,7 @@ fn panel(frame: &mut Frame, area: Rect) -> Rect {
     }
 }
 
-/// The composer: a rounded panel on the surface; the chips of the message's images and
-/// mentions, its text, then a toolbar (engine, model, effort, mode, each a click away from
+/// The composer: a rounded panel on the surface; its text, then a toolbar (engine, model, effort, mode, each a click away from
 /// its list) and the keys.
 fn input(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered()
@@ -132,29 +107,8 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
         width: inside.width.saturating_sub(2),
         ..inside
     };
-    let chips = chips(app);
-    let chip_rows = u16::from(!chips.is_empty());
-    if chip_rows > 0 {
-        let room = usize::from(inner.width);
-        let mut used = 0;
-        let mut spans = Vec::new();
-        for chip in &chips {
-            let shown = format!(" {chip} ");
-            if used + width(&shown) > room {
-                break;
-            }
-            used += width(&shown) + 1;
-            spans.push(Span::styled(shown, Style::new().fg(BLUE).bg(CHIP)));
-            spans.push(Span::styled(" ", theme::on_surface(TEXT)));
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)),
-            Rect { height: 1, ..inner },
-        );
-    }
     let text = Rect {
-        y: inner.y + chip_rows,
-        height: inner.height.saturating_sub(2 + chip_rows),
+        height: inner.height.saturating_sub(2),
         ..inner
     };
     let columns = input_text_width(area.width);

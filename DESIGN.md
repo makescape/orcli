@@ -37,7 +37,6 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 | `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` and `$name`, plan mode, the model and effort in the sidebar, Grok |
 | `YELLOW`  | `#E5C07B` | a session waiting for an answer, a context over 70 %       |
 | `VIOLET`  | `#B48EDE` | OpenCode                                                    |
-| `CHIP`    | `#263246` | background of a chip of the composer, under `BLUE`          |
 | `SELECTION` | `#3A4A66` | background of text selected with the mouse                |
 
 **Engine colours** (`theme::Family`, read from the engine's id or name): Codex (or OpenAI) `GREEN`,
@@ -110,9 +109,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 
 ## Components
 
-- **Composer** (the input): a `SURFACE` panel in a rounded `FAINT` border. Above the text, when the
-  message has some, a row of chips: each `[Image #N]` as `Image #N` and each known `$name`, in
-  `BLUE` on `CHIP`. The text, its placeholder `Ask anything…` in `FAINT`. Then a blank row and the
+- **Composer** (the input): a `SURFACE` panel in a rounded `FAINT` border. The text, its
+  `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its placeholder
+  `Ask anything…` in `FAINT`. Then a blank row and the
   toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
   `TEXT`, the effort in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
   `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send · ⇧⇥ mode` on the right in `FAINT` when it

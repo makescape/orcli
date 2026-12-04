@@ -1732,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_shows_chips_and_its_toolbar_opens_the_lists() {
+    fn the_composer_shows_its_images_once_and_its_toolbar_opens_the_lists() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("a.png");
         std::fs::write(&image, b"png").unwrap();
@@ -1748,14 +1748,14 @@ mod tests {
         type_text(&mut app, "lis ");
         app.editor.insert_str("$pdf");
         let shown = screen(&mut app, 100, 30);
-        // The panel is rounded; the chips above the text.
+        // The panel is rounded; the image and the mention are shown once, in the text.
         assert!(has(&shown, "╭") && has(&shown, "╰"), "{shown:#?}");
-        assert!(has(&shown, " Image #1   $pdf "), "{shown:#?}");
-        let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "Image #1   $pdf").unwrap();
-        assert_eq!(buffer[(x, y)].fg, theme::BLUE);
-        assert_eq!(buffer[(x, y)].bg, theme::CHIP);
         assert!(has(&shown, "[Image #1] lis $pdf"));
+        let images = shown.iter().filter(|row| row.contains("Image #1")).count();
+        assert_eq!(images, 1, "{shown:#?}");
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "[Image #1]").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::BLUE);
         // Each part of the toolbar opens its list.
         for (part, title) in [
             ("Codex ▾", "Moteur"),
