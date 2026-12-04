@@ -27,6 +27,25 @@ pub struct Daemon {
     child: Child,
     client: Arc<Client>,
     log: PathBuf,
+    data: PathBuf,
+}
+
+/// The lock a `termorcharnessd` holds on its data folder for its whole life
+/// (`termorcharness-host`, `daemon/local.rs`, `LOCK`). A second daemon on the same folder
+/// waits up to 15 s for it, longer than [`PROTOCOL_WAIT`], before it gives up.
+const DATA_LOCK: &str = "termorcharnessd.lock";
+
+/// Whether another process holds `data`'s daemon lock: another termorcli session, or a
+/// harness, is running on that folder. Asked only once a start failed, so a lock held a
+/// moment by a daemon that is exiting does not refuse a start that would have worked.
+fn data_in_use(data: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(data.join(DATA_LOCK))
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 impl Daemon {
@@ -88,7 +107,12 @@ impl Daemon {
             reader.read(output, |event| on_incoming(Incoming::Event(event)));
             on_incoming(Incoming::Closed);
         });
-        Ok(Self { child, client, log })
+        Ok(Self {
+            child,
+            client,
+            log,
+            data: data.to_owned(),
+        })
     }
 
     /// Refuses the daemon unless its `harness_status` announces termorcli's RPC protocol
@@ -119,6 +143,16 @@ impl Daemon {
                 self.client.close();
                 let _ = self.child.kill();
                 let _ = self.child.wait();
+                if data_in_use(&self.data) {
+                    let data = self.data.display();
+                    return Err(trf!(
+                        "the data folder {data} is already used by another termorcli session or \
+                         harness: close it, or start this one with --data <another folder>",
+                        "le dossier de données {data} est déjà utilisé par une autre session \
+                         termorcli ou un autre harness : ferme-la, ou lance celle-ci avec \
+                         --data <autre dossier>"
+                    ));
+                }
                 Err(refusal)
             }
             None => Ok(()),
@@ -665,6 +699,29 @@ pub(crate) mod tests {
             error.contains("n’a pas dit quel protocole RPC il parle (le daemon termorcharnessd n’a pas répondu)"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mute_daemon_on_a_data_folder_in_use_is_refused_saying_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_daemon(dir.path(), "0", None);
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let held = std::fs::File::create(data.join(DATA_LOCK)).unwrap();
+        held.lock().unwrap();
+        let error = start_fake(&program, &data, Duration::from_millis(500), || {})
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("est déjà utilisé par une autre session termorcli"),
+            "{error}"
+        );
+        drop(held);
+        let error = start_fake(&program, &data, Duration::from_millis(500), || {})
+            .err()
+            .unwrap();
+        assert!(error.contains("n’a pas dit quel protocole RPC"), "{error}");
     }
 
     #[cfg(unix)]
