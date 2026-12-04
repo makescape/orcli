@@ -1754,20 +1754,12 @@ impl App {
         Family::of(id, &self.engine_name())
     }
 
-    /// The header of a turn run now: the engine, the model as it will run (the engine's
-    /// default named when it is known), the effort.
+    /// The header of a turn run now: the engine, the model as it will run, the effort.
     fn head(&self) -> Head {
-        let model = match &self.settings.model {
-            Some(_) => self.model_name(),
-            None => self
-                .model_entry()
-                .and_then(|model| model["name"].as_str().or(model["id"].as_str()))
-                .map_or_else(|| self.model_name(), str::to_owned),
-        };
         Head {
             family: self.family(),
             engine: self.engine_name(),
-            model,
+            model: self.model_name(),
             effort: self.effort_name(),
         }
     }
@@ -1869,17 +1861,27 @@ impl App {
         true
     }
 
+    /// The name of the model the next turn runs with; without one chosen, the engine's
+    /// default by its own name. Claude Code lists it as `default`, its model named first in
+    /// its description (`Opus 5.5 · Best for…`). `…` while the list is read.
     pub fn model_name(&self) -> String {
-        match &self.settings.model {
-            None => tr!("default model", "modèle par défaut").to_owned(),
-            Some(id) => self
-                .models
-                .iter()
-                .find(|model| model["id"] == id.as_str())
-                .and_then(|model| model["name"].as_str())
-                .unwrap_or(id)
-                .to_owned(),
-        }
+        let Some(entry) = self.model_entry() else {
+            return self
+                .settings
+                .model
+                .clone()
+                .unwrap_or_else(|| "…".to_owned());
+        };
+        let described = entry["description"]
+            .as_str()
+            .and_then(|description| description.split_once(" · "))
+            .map(|(model, _)| model)
+            .filter(|_| self.settings.model.is_none() && entry["id"] == "default");
+        described
+            .or(entry["name"].as_str())
+            .or(entry["id"].as_str())
+            .unwrap_or("…")
+            .to_owned()
     }
 
     pub fn update(&mut self, msg: Msg) {
@@ -5585,6 +5587,26 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] ");
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
+    }
+
+    /// Without a model chosen, the composer names the engine's default model, never
+    /// "default model": Claude Code's `default` entry by the model its description names.
+    #[test]
+    fn the_default_model_is_shown_by_its_own_name() {
+        let mut app = app();
+        assert_eq!(app.model_name(), "…");
+        app.models = vec![
+            json!({ "id": "default", "name": "Default (recommended)",
+                    "description": "Opus 5.5 · Best for everyday, complex tasks" }),
+            json!({ "id": "sonnet", "name": "Sonnet 5.5", "description": "Most efficient" }),
+        ];
+        assert_eq!(app.model_name(), "Opus 5.5");
+        app.settings.model = Some("sonnet".into());
+        assert_eq!(app.model_name(), "Sonnet 5.5");
+        // An engine whose first model is a real one (Codex) shows its name.
+        app.settings.model = None;
+        app.models = vec![json!({ "id": "gpt-sol", "name": "GPT-Sol", "description": "a · b" })];
+        assert_eq!(app.model_name(), "GPT-Sol");
     }
 
     /// The harness refused a 3180x1363 px screenshot (past its 3000 px): it now goes smaller.

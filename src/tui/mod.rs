@@ -412,8 +412,8 @@ mod tests {
         let screen = screen(&mut app, 100, 30);
         assert!(has(&screen, "▌termorcli"), "{screen:#?}");
         assert!(has(&screen, "Demande quelque chose…"));
-        assert!(has(&screen, "Codex ▾  modèle par défaut ▾  mode ask"));
-        assert!(has(&screen, "⏎ envoyer · ⇧⇥ mode"));
+        assert!(has(&screen, "Codex ▾  … ▾  mode ask"));
+        assert!(has(&screen, "⏎ envoyer"));
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert!(has(&screen, "ctrl+p commandes"));
     }
@@ -427,8 +427,8 @@ mod tests {
             let screen = screen(&mut app, 100, 30);
             assert!(has(&screen, "Ask anything…"), "{screen:#?}");
             assert!(has(&screen, "a coding agent in your terminal"));
-            assert!(has(&screen, "Codex ▾  default model ▾  mode ask"));
-            assert!(has(&screen, "⏎ send · ⇧⇥ mode"));
+            assert!(has(&screen, "Codex ▾  … ▾  mode ask"));
+            assert!(has(&screen, "⏎ send"));
             assert!(has(&screen, "/projets/demo · isolated worktree"));
             assert!(has(
                 &screen,
@@ -596,10 +596,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
-        assert!(
-            has(&home, "Codex ▾  modèle par défaut ▾  ❚❚ plan"),
-            "{home:#?}"
-        );
+        assert!(has(&home, "Codex ▾  … ▾  ❚❚ plan"), "{home:#?}");
         let buffer = terminal.backend().buffer().clone();
         let blue = (0..30u16)
             .flat_map(|y| (0..100u16).map(move |x| (x, y)))
@@ -1760,7 +1757,7 @@ mod tests {
         // Each part of the toolbar opens its list.
         for (part, title) in [
             ("Codex ▾", "Moteur"),
-            ("modèle par défaut ▾", "Modèle"),
+            ("… ▾", "Modèle"),
             ("mode ask", "Mode de permissions"),
         ] {
             let buffer = frame(&mut app, 100, 30);

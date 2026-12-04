@@ -113,10 +113,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its placeholder
   `Ask anything…` in `FAINT`. Then a blank row and the
   toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
-  `TEXT`, the effort in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
-  `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send · ⇧⇥ mode` on the right in `FAINT` when it
+  `TEXT` (with none chosen, the engine's default by its own name, `Opus 5.5`, never "default
+  model"; `…` while the list is read), the effort in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
+  `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
   fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
-  Shift+tab switches plan and build (the last other mode, `ask` at first) and the footer says which.
+  `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
+  no key does.
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
