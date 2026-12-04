@@ -137,6 +137,11 @@ EOF
     printf '%s\n' "$name" > "$home/harness/current.new.$$"
     mv -f "$home/harness/current.new.$$" "$home/harness/current"
     rm -rf "$staging"
+    # Only the package just installed stays: the others are no longer reachable from `current`.
+    for old in "$home/harness"/*/; do
+        old="${old%/}"
+        [ "$(basename "$old")" = "$name" ] || [ ! -f "$old/harness.json" ] || rm -rf "$old"
+    done
 elif [ -f "$home/harness/current" ]; then
     # The harness stays: the new termorcli must speak its protocol.
     step "Vérification du protocole RPC du harness installé"

@@ -155,6 +155,11 @@ if (-not $SkipHarness) {
     Copy-Item -LiteralPath (Join-Path $staging 'harness.json') -Destination (Join-Path $package 'harness.json') -Force
     [System.IO.File]::WriteAllText((Join-Path $TermorcliHome 'harness\current'), "$name`n", $utf8)
     Remove-Item -LiteralPath $staging -Recurse -Force
+    # Only the package just installed stays: the others are no longer reachable from `current`.
+    # A package whose daemon is still running is locked on Windows: it goes at the next install.
+    Get-ChildItem -LiteralPath (Join-Path $TermorcliHome 'harness') -Directory |
+        Where-Object { $_.Name -ne $name -and -not $_.Name.StartsWith('.') -and (Test-Path (Join-Path $_.FullName 'harness.json')) } |
+        ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop } catch {} }
 } else {
     $current = Join-Path $TermorcliHome 'harness\current'
     if (Test-Path $current) {
