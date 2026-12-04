@@ -2973,7 +2973,11 @@ impl App {
     fn toggle_plan(&mut self) {
         if self.settings.mode == PLAN {
             self.settings.mode = self.build_mode.clone();
-            let mode = &self.settings.mode;
+            // The daemon's `full` is `yolo` on screen, as in the list of modes.
+            let mode = match self.settings.mode.as_str() {
+                BYPASS => "yolo",
+                mode => mode,
+            };
             self.flash(trf!(
                 "build mode ({mode}): the next turn may change files",
                 "mode construction ({mode}) : le prochain tour peut modifier les fichiers"
@@ -3542,7 +3546,7 @@ impl App {
             "mode" => {
                 let choices = dialog::modes()
                     .into_iter()
-                    .map(|(id, hint)| Choice::new(id, id, hint))
+                    .map(|(id, label, hint)| Choice::new(id, label, hint))
                     .collect();
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Mode,
@@ -6477,6 +6481,12 @@ mod tests {
         app.editor.set("/mode".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(kind(&app), Some(PickerKind::Mode));
+        // The daemon's `full` is listed as `yolo`.
+        let Some(Dialog::Picker(modes)) = &app.dialog else {
+            panic!("no list of modes");
+        };
+        let yolo = modes.choices.iter().find(|choice| choice.id == BYPASS);
+        assert_eq!(yolo.map(|choice| choice.label.as_str()), Some("yolo"));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
     }
@@ -6589,6 +6599,10 @@ mod tests {
         app.busy = false;
         back_tab(&mut app);
         assert_eq!(app.settings.mode, BYPASS);
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .starts_with("mode construction (yolo)"));
         // `/plan` does the same; started in plan, build is `ask`.
         app.editor.set("/plan".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);

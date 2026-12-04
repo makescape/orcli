@@ -328,10 +328,12 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("quit", &["quit", "quitter"]),
 ];
 
-/// The permission modes, as `(id, what it does)`.
-pub fn modes() -> Vec<(&'static str, &'static str)> {
+/// The permission modes, as `(id, name shown, what it does)`. The daemon's `full` is
+/// shown as `yolo`, the name of the flag that asks for it.
+pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
+            "ask",
             "ask",
             tr!(
                 "Ask before running code",
@@ -340,6 +342,7 @@ pub fn modes() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "auto",
+            "auto",
             tr!(
                 "Run without asking, always in the sandbox",
                 "Exécute sans demander, toujours en sandbox"
@@ -347,12 +350,17 @@ pub fn modes() -> Vec<(&'static str, &'static str)> {
         ),
         (
             "plan",
+            "plan",
             tr!(
                 "Read and plan, change nothing",
                 "Lit et planifie, ne modifie rien"
             ),
         ),
-        ("full", tr!("Kernel out of sandbox", "Noyau hors sandbox")),
+        (
+            "full",
+            "yolo",
+            tr!("Kernel out of sandbox", "Noyau hors sandbox"),
+        ),
     ]
 }
 
