@@ -52,6 +52,9 @@ The last line has `type: "result"` and all the fields of `--json`.
 Use `-o <file>` or `--output <file>` to also write the last assistant message as plain text to a file.
 A write error goes to stderr and exits nonzero after the turn.
 
+With `git diff | termorcli -p "review this"`, the diff follows the prompt in a `<stdin>`
+block. With `termorcli -p` and no prompt argument, stdin provides the whole prompt.
+
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
 line, the composer, and on a wide terminal a sidebar with the session (its values in colour), its
 context (tokens, share of the model's context window, cost, tool calls, read from the task's journal

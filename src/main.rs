@@ -49,7 +49,7 @@ Options
   --harness <path>       termorcharnessd to run instead of the installed package (also TERMORCLI_HARNESS)
   --data <folder>        Data folder (default: <termorcli folder>/data)
   --lang <en|fr>         Language of the interface (default: en; also TERMORCLI_LANG)
-  -p, --print            One turn, no interface; the prompt as argument or on stdin
+  -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
   --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
   --json-stream          -p: live JSON events, one object per line, then the result
   -o, --output <file>    -p: also write the last answer to a file
@@ -82,7 +82,7 @@ Options
   --harness <chemin>     termorcharnessd à lancer au lieu du paquet installé (aussi TERMORCLI_HARNESS)
   --data <dossier>       Dossier de données (défaut : <dossier de termorcli>/data)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi TERMORCLI_LANG)
-  -p, --print            Un tour, sans interface ; la consigne en argument ou sur stdin
+  -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
   --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
   -o, --output <fichier> -p : écrit aussi la dernière réponse dans un fichier
@@ -428,14 +428,23 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
     )
 }
 
-/// `-p`: the prompt is what follows on the command line, else standard input.
+/// `-p`: a prompt from the command line, standard input, or both.
 fn print_turn(options: &Options) -> Result<bool, String> {
-    let mut prompt = options.positional.join(" ");
-    if prompt.trim().is_empty() && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut prompt)
+    let prompt = options.positional.join(" ");
+    let mut stdin = std::io::stdin();
+    let mut input = String::new();
+    if !std::io::IsTerminal::is_terminal(&stdin) {
+        std::io::Read::read_to_string(&mut stdin, &mut input)
             .map_err(|e| trf!("standard input: {e}", "entrée standard : {e}"))?;
     }
-    let prompt = prompt.trim().to_owned();
+    let prompt = match prompt.trim() {
+        "" => input.trim().to_owned(),
+        prompt if input.is_empty() => prompt.to_owned(),
+        prompt => {
+            let newline = if input.ends_with('\n') { "" } else { "\n" };
+            format!("{prompt}\n\n<stdin>\n{input}{newline}</stdin>")
+        }
+    };
     if prompt.is_empty() {
         return Err(tr!(
             "-p expects a prompt, as argument or on standard input",

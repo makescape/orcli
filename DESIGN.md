@@ -132,6 +132,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   the `--json` object.
 - **Answer file** (`-o <file>`, `--output <file>`): after a print turn, writes its last answer
   as plain text to the file as well. A write error goes to standard error and fails the command.
+- **Piped input**: with a print prompt on the command line, text read from a pipe follows it
+  between `<stdin>` and `</stdin>`. With no argument, the pipe supplies the whole prompt.
 
 ## Components
 

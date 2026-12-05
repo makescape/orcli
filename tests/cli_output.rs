@@ -85,6 +85,37 @@ fn an_answer_file_preserves_stdout_and_a_write_failure_exits_after_the_turn() {
 }
 
 #[test]
+fn piped_input_is_context_for_a_prompt_and_a_prompt_on_its_own() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    for (args, expected) in [
+        (
+            &["review this"][..],
+            "review this\n\n<stdin>\n+ new line\n</stdin>",
+        ),
+        (&[][..], "+ new line"),
+    ] {
+        let mut cli = print_cli(dir.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cli.stdin
+            .take()
+            .unwrap()
+            .write_all(b"+ new line\n")
+            .unwrap();
+        let output = cli.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let start = std::fs::read(dir.path().join("start.json")).unwrap();
+        let start: serde_json::Value = serde_json::from_slice(&start).unwrap();
+        assert_eq!(start["params"]["consigne"], expected);
+    }
+}
+
+#[test]
 fn json_stream_writes_only_live_json_lines_and_the_same_result_as_json() {
     use serde_json::{json, Value};
     let dir = tempfile::tempdir().unwrap();
