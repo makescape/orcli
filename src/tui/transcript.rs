@@ -418,6 +418,50 @@ fn web_call(code: &str) -> Option<(&'static str, String)> {
     (!hosts.is_empty()).then(|| ("fetch", hosts.join(", ")))
 }
 
+/// A change of permission mode in termorcli's words; `restarted`: it also says that the
+/// kernel restarted and where.
+fn mode_line(mode: &str, restarted: bool) -> String {
+    match (restarted, mode) {
+        (false, _) => trf!("mode {mode}", "mode {mode}"),
+        (true, "yolo") => trf!(
+            "mode {mode}: the Python kernel restarted outside the sandbox, its variables are gone",
+            "mode {mode} : le noyau Python a redémarré hors sandbox, ses variables sont perdues"
+        ),
+        (true, _) => trf!(
+            "mode {mode}: the Python kernel restarted in the sandbox, its variables are gone",
+            "mode {mode} : le noyau Python a redémarré dans le sandbox, ses variables sont perdues"
+        ),
+    }
+}
+
+/// The harness's notice of a missed prompt cache (`Cache du prompt manqué : 12 616 jetons
+/// renvoyés sans cache (début du contexte modifié)`) in the language of the interface.
+/// `None`: a text that no longer reads so, shown as received.
+fn cache_miss(said: &str) -> Option<String> {
+    let rest = said.strip_prefix("Cache du prompt manqué : ")?;
+    let (tokens, rest) = rest.split_once(" jetons renvoyés sans cache (")?;
+    let cause = rest.strip_suffix(')')?;
+    let digits: String = tokens.chars().filter(char::is_ascii_digit).collect();
+    let tokens = super::activity::count(digits.parse().ok()?);
+    let cause = match (cause, cause.strip_suffix(" min sans requête")) {
+        ("changement de modèle", _) => tr!("the model changed", "changement de modèle").to_owned(),
+        ("début du contexte modifié", _) => tr!(
+            "the start of the context changed",
+            "début du contexte modifié"
+        )
+        .to_owned(),
+        (_, Some(minutes)) => trf!(
+            "{minutes} min without a request",
+            "{minutes} min sans requête"
+        ),
+        _ => return None,
+    };
+    Some(trf!(
+        "Prompt cache missed: {tokens} tokens sent again without the cache ({cause})",
+        "Cache du prompt manqué : {tokens} jetons renvoyés sans cache ({cause})"
+    ))
+}
+
 /// What a call that runs code is for, when its code calls a helper of the harness that
 /// says it: the web ([`web_call`]), a skill loaded, a file written, a search of the files.
 /// The step is named for it, with what it acts on.
@@ -966,9 +1010,14 @@ impl Transcript {
                 // Code that searches the web, fetches pages or calls one helper of the
                 // harness is a step named for it; any other code says its telling line.
                 let code = input["code"].as_str();
-                let (name, target) = match code.and_then(code_call) {
-                    Some((name, target)) => (name.to_owned(), target),
-                    None => (name, code.map_or_else(|| target_of(input), code_line)),
+                // What the model says the cell does comes before what its code lets guess;
+                // a web step keeps its name, which its count of results goes with.
+                let title = input["title"].as_str().map(str::trim).unwrap_or_default();
+                let (name, target) = match (code.and_then(code_call), title) {
+                    (Some((web @ ("web_search" | "fetch"), target)), _) => (web.to_owned(), target),
+                    (Some((name, target)), "") => (name.to_owned(), target),
+                    (None, "") => (name, code.map_or_else(|| target_of(input), code_line)),
+                    (_, title) => (name, title.to_owned()),
                 };
                 let todos = todos_of(&name, input);
                 self.add(
@@ -1049,18 +1098,15 @@ impl Transcript {
                     "full" => "yolo",
                     mode => mode,
                 };
-                let line = match (restarted, mode) {
-                    (false, _) => trf!("mode {mode}", "mode {mode}"),
-                    (true, "yolo") => trf!(
-                        "mode {mode}: the Python kernel restarted outside the sandbox, its variables are gone",
-                        "mode {mode} : le noyau Python a redémarré hors sandbox, ses variables sont perdues"
-                    ),
-                    (true, _) => trf!(
-                        "mode {mode}: the Python kernel restarted in the sandbox, its variables are gone",
-                        "mode {mode} : le noyau Python a redémarré dans le sandbox, ses variables sont perdues"
-                    ),
-                };
+                // Why the kernel restarted is for a diagnosis (`--debug`), not for every session.
+                let debug = crate::trace::active().is_some();
+                let line = mode_line(mode, restarted && debug);
                 self.add(Item::Info(line), now);
+            }
+            // The harness says it in French: said here in the language of the interface.
+            ("notice", _) if text("kind") == "cache.miss" => {
+                let said = text("text");
+                self.add(Item::Notice(cache_miss(&said).unwrap_or(said)), now);
             }
             ("notice", _) => self.add(Item::Notice(text("text")), now),
             ("agent", _) => {
@@ -2362,6 +2408,32 @@ mod tests {
             assert_eq!(code_call(code), Some((name, target.to_owned())), "{code}");
         }
         assert_eq!(code_call("termorcharness.skill(name)"), None);
+        // The title the model gives a cell is what its row says; a web step keeps its name.
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "a", "name": "run_code",
+              "input": { "title": "Lire la config", "code": "import os\nprint(1)" } },
+            { "type": "tool_use", "id": "b", "name": "run_code",
+              "input": { "title": "Chercher", "code": "termorcharness.web_search('rust tui')" } },
+            { "type": "tool_use", "id": "c", "name": "run_code",
+              "input": { "title": " ", "code": "termorcharness.skill('x')" } },
+        ] }]));
+        let said: Vec<(&str, &str)> = transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Tool(tool) => Some((tool.name.as_str(), tool.target.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("run_code", "Lire la config"),
+                ("web_search", "rust tui"),
+                ("skill", "x")
+            ]
+        );
         assert_eq!(input_language("shell", &json!({ "code": "ls" })), "sh");
         assert_eq!(input_language("Read", &json!({ "file_path": "a" })), "json");
     }
@@ -2381,11 +2453,39 @@ mod tests {
         assert_eq!(
             transcript.items,
             [
-                Item::Info(
-                    "mode yolo : le noyau Python a redémarré hors sandbox, ses variables sont perdues"
-                        .into()
-                ),
+                // Without `--debug`, the restart of the kernel is not said.
+                Item::Info("mode yolo".into()),
                 Item::Info("mode plan".into()),
+            ]
+        );
+        assert_eq!(
+            mode_line("yolo", true),
+            "mode yolo : le noyau Python a redémarré hors sandbox, ses variables sont perdues"
+        );
+        assert!(mode_line("plan", true).ends_with("dans le sandbox, ses variables sont perdues"));
+        // A missed cache is said in the language of the interface; an unknown text stays.
+        let missed = "Cache du prompt manqué : 12\u{202f}616 jetons renvoyés sans cache (début du contexte modifié)";
+        let idle = "Cache du prompt manqué : 900 jetons renvoyés sans cache (7 min sans requête)";
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(
+                cache_miss(missed).unwrap(),
+                "Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context changed)"
+            );
+            assert!(cache_miss(idle)
+                .unwrap()
+                .ends_with("(7 min without a request)"));
+        });
+        assert!(cache_miss(idle).unwrap().ends_with("(7 min sans requête)"));
+        assert_eq!(cache_miss("Cache du prompt : autre chose"), None);
+        transcript.entries(&json!([{ "role": "system", "content": [
+            { "type": "notice", "kind": "cache.miss", "text": "autre chose" },
+            { "type": "notice", "kind": "cache.miss", "text": idle },
+        ] }]));
+        assert_eq!(
+            transcript.items[2..],
+            [
+                Item::Notice("autre chose".into()),
+                Item::Notice(idle.into()),
             ]
         );
     }
