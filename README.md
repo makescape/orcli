@@ -30,11 +30,40 @@ OpenCode RPC methods removed) needs both updated together: a termorcli of protoc
 termorcli                      Opens an interactive session in the current folder
 termorcli resume [id]          Resumes a past session: a list of this folder's, the last one
                                (--last), all folders' (--all), or the one of this id
+termorcli -p <prompt>          Runs one turn, with the answer on stdout
+termorcli -p --last <prompt>   Continues the latest session of this folder
+termorcli -p --resume <id> <prompt>
+                               Continues the named session, wherever it ran
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
+termorcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
 termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
+```
+
+Print mode's `--last` and `--resume` keep the past session's engine and account. A missing
+session reports an error on stderr and exits nonzero.
+
+In print mode, use `--json` for one final object, or `--json-stream` for live JSON lines on
+stdout. The stream emits `text` (with `text`), `tool` (with `id`, `name`, `target`,
+and `status`), and `question` (with the request in `question` and `status: "skipped"`).
+The last line has `type: "result"` and all the fields of `--json`.
+
+Use `-o <file>` or `--output <file>` to also write the last assistant message as plain text to a file.
+A write error goes to stderr and exits nonzero after the turn.
+
+With `git diff | termorcli -p "review this"`, the diff follows the prompt in a `<stdin>`
+block. With `termorcli -p` and no prompt argument, stdin provides the whole prompt.
+
+Enable completions with the command for your shell.
+
+```bash
+source <(termorcli completions bash)         # Bash
+autoload -Uz compinit && compinit           # Zsh, if not already initialized
+source <(termorcli completions zsh)          # Zsh
+termorcli completions fish | source          # Fish
+termorcli completions powershell | Out-String | Invoke-Expression  # PowerShell
 ```
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
@@ -85,6 +114,28 @@ provider, and in a terminal the harness opens for an agent that signs in there (
 Linux, ChatGPT signs in by device code: the box shows the page to open on any device and the code
 to type there (`ctrl+y` copies it); a harness without `harness_login_device_code` keeps the browser
 sign-in.
+
+### Defaults and profiles
+
+The optional `config.json` lives in the [termorcli folder](#layout-on-a-machine). Help and
+`termorcli doctor` display its path.
+
+```json
+{
+  "engine": "codex",
+  "mode": "ask",
+  "profiles": {
+    "planning": { "mode": "plan", "effort": "high", "lang": "fr" }
+  }
+}
+```
+
+The file and each profile can set `engine`, `model`, `effort`, `mode` and `lang`.
+Select a profile with `--profile <name>` or `TERMORCLI_PROFILE`. For each setting, an
+explicit option takes precedence, followed by the chosen profile, the file defaults,
+the saved engine, model or effort, and the built-in default. `TERMORCLI_LANG` sets the
+fallback language when neither the options nor the file supply one. A resumed session
+keeps its engine and account. Invalid settings and unknown profiles report the file and key.
 
 ### When an engine cannot be used
 

@@ -1,15 +1,18 @@
 //! `termorcli -p`: one turn without the interface, as `claude -p` does. The answer is
 //! written to standard output as the engine writes it; what the turn spent goes to
 //! standard error, so a pipe receives the answer alone. With `--json`, one JSON object
-//! on standard output instead.
+//! on standard output instead, or live JSON lines with `--json-stream`.
 //!
 //! The daemon keeps its guarantees: a permission card is refused (no one is there to
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
+use crate::choices;
 use crate::daemon::{Daemon, Incoming};
 use crate::tui::activity::{self, Activity};
+use crate::tui::sessions::{self, Past};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,21 @@ pub struct Request {
     pub effort: Option<String>,
     pub mode: String,
     pub placement: Option<String>,
-    pub json: bool,
+    pub format: Format,
+    pub resume: Option<Resume>,
+    pub output: Option<PathBuf>,
+}
+
+pub enum Resume {
+    Last,
+    Id(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    Json,
+    JsonStream,
 }
 
 /// How the turn ended, as `--json` and the summary say it.
@@ -34,60 +51,99 @@ struct Outcome {
     denied: Vec<String>,
 }
 
-pub fn run(
-    program: &std::path::Path,
-    data: &std::path::Path,
-    request: Request,
-) -> Result<bool, String> {
+pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String> {
     let (tx, rx) = channel();
     let daemon = Daemon::start(program, data, move |incoming| {
         let _ = tx.send(incoming);
     })?;
     daemon.call("subscribe", Value::Null)?;
-    // Listed only when needed: to pick the engine, or a CLI's login below.
-    let engines = match &request.engine {
-        Some(_) => None,
-        None => Some(daemon.call("harness_engines", Value::Null)?),
-    };
-    let engine = match request.engine.clone() {
-        Some(engine) => engine,
-        None => first_engine(engines.as_ref().unwrap_or(&Value::Null)).ok_or_else(|| {
-            tr!(
-                "the harness announces no usable engine",
-                "le harness n’annonce aucun moteur utilisable"
-            )
-            .to_owned()
-        })?,
-    };
-    let placement = match request.placement.clone() {
-        Some(placement) => placement,
-        None => {
-            let info = daemon.call("harness_folder_kind", json!({ "folder": request.folder }))?;
-            info["kind"].as_str().unwrap_or("folder").to_owned()
-        }
-    };
-    let task = crate::tui::new_task_id();
+    let kept = choices::read(choices::path().as_deref());
     let mut params = json!({
-        "taskId": task,
         "consigne": request.prompt,
         "attachments": [],
         "permissionMode": request.mode,
-        "repo": request.folder,
-        "engine": engine,
-        "placement": placement,
     });
-    if let Some(model) = &request.model {
+    let call = |method: &str, params: Value| daemon.call(method, params);
+    let (method, task, engine) = match &request.resume {
+        Some(resume) => {
+            let past = past_session(&call, resume, &request.folder)?;
+            // Older journals name only the instance, which may have a different id.
+            let engine = if past.engine_named {
+                past.engine
+            } else {
+                let listed = call("harness_provider_instances", Value::Null)?;
+                listed
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|instance| instance["id"] == past.engine)
+                    .and_then(|instance| instance["driver"].as_str())
+                    .map_or(past.engine, str::to_owned)
+            };
+            if let Some(account) = past.account {
+                params["account"] = json!(account);
+            }
+            if let Some(instance) = past.instance {
+                params["instance"] = json!(instance);
+            }
+            ("harness_resume", past.id, engine)
+        }
+        None => {
+            // Listed only when needed: to pick the engine, or a CLI's login below.
+            let engines = match &request.engine {
+                Some(_) => None,
+                None => Some(call("harness_engines", Value::Null)?),
+            };
+            let engine = request
+                .engine
+                .or_else(|| {
+                    let listed = engines.as_ref().and_then(Value::as_array);
+                    choices::engine(
+                        listed.map(Vec::as_slice).unwrap_or_default(),
+                        kept["engine"].as_str(),
+                    )
+                })
+                .ok_or_else(|| {
+                    tr!(
+                        "the harness announces no usable engine",
+                        "le harness n’annonce aucun moteur utilisable"
+                    )
+                    .to_owned()
+                })?;
+            let placement = match request.placement {
+                Some(placement) => placement,
+                None => {
+                    let info = call("harness_folder_kind", json!({ "folder": request.folder }))?;
+                    info["kind"].as_str().unwrap_or("folder").to_owned()
+                }
+            };
+            params["repo"] = json!(request.folder);
+            params["placement"] = json!(placement);
+            if let Some(instance) = cli_instance(&call, &engine, engines)? {
+                params["instance"] = json!(instance);
+            }
+            ("harness_start", crate::tui::new_task_id(), engine)
+        }
+    };
+    let previous = &kept["engines"][&engine];
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .or_else(|| previous["model"].as_str())
+    {
         params["model"] = json!(model);
     }
-    if let Some(effort) = &request.effort {
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .or_else(|| previous["effort"].as_str())
+    {
         params["effort"] = json!(effort);
     }
-    let call = |method: &str, params: Value| daemon.call(method, params);
-    if let Some(instance) = cli_instance(&call, &engine, engines)? {
-        params["instance"] = json!(instance);
-    }
+    params["taskId"] = json!(task);
+    params["engine"] = json!(engine);
     let started = Instant::now();
-    daemon.call("harness_start", params)?;
+    daemon.call(method, params)?;
 
     let mut outcome = Outcome {
         text: String::new(),
@@ -95,8 +151,10 @@ pub fn run(
         denied: Vec::new(),
     };
     let mut streamed = false;
+    let mut last_answer = None;
     let mut ran = false;
     let mut stdout = std::io::stdout();
+    let mut tools = ToolEvents::default();
     loop {
         let left = TURN_LIMIT.saturating_sub(started.elapsed());
         let event = match rx.recv_timeout(left) {
@@ -131,14 +189,26 @@ pub fn run(
             );
             outcome.denied.push(name);
             let answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
-            daemon.call("harness_answer", answer)?;
+            if let Err(error) = daemon.call("harness_answer", answer) {
+                outcome.error = Some(error);
+                break;
+            }
             continue;
         }
         // A question of the model: no one is here to answer, it goes on without waiting
         // for the harness to give up on an answer.
         if event["type"] == "question" {
-            let skipped = json!({ "questionId": event["question"]["id"], "answers": {} });
-            daemon.call("harness_answer_question", skipped)?;
+            let question = &event["question"];
+            let skipped = json!({ "questionId": question["id"], "answers": {} });
+            if let Err(error) = daemon.call("harness_answer_question", skipped) {
+                outcome.error = Some(error);
+                break;
+            }
+            if request.format == Format::JsonStream {
+                crate::say(
+                    json!({ "type": "question", "question": question, "status": "skipped" }),
+                );
+            }
             continue;
         }
         if event["taskId"].as_str() != Some(task.as_str()) {
@@ -148,19 +218,21 @@ pub fn run(
             "delta" if event["kind"].as_str().unwrap_or("text") == "text" => {
                 let text = event["text"].as_str().unwrap_or_default();
                 streamed = true;
-                outcome.text.push_str(text);
-                if !request.json {
-                    let _ = stdout.write_all(text.as_bytes());
-                    let _ = stdout.flush();
-                }
+                emit_text(&mut stdout, &mut outcome, request.format, text);
             }
-            // An engine that does not stream: its committed text, once.
-            "entries" if !streamed => {
-                for text in assistant_text(&event["entries"]) {
-                    if !request.json {
-                        let _ = stdout.write_all(text.as_bytes());
+            "entries" => {
+                let entries = &event["entries"];
+                if !streamed || request.output.is_some() {
+                    for text in assistant_text(entries) {
+                        // An engine that does not stream: its committed text, once.
+                        if !streamed {
+                            emit_text(&mut stdout, &mut outcome, request.format, &text);
+                        }
+                        last_answer = Some(text);
                     }
-                    outcome.text.push_str(&text);
+                }
+                if request.format == Format::JsonStream {
+                    tools.emit(entries, crate::say);
                 }
             }
             "status" => {
@@ -188,9 +260,19 @@ pub fn run(
         .call("harness_journal", activity::params(&task))
         .map(|events| Activity::read(&events))
         .unwrap_or_default();
+    let saved = request.output.map_or(Ok(()), |path| {
+        let answer = last_answer.as_deref().unwrap_or(&outcome.text);
+        std::fs::write(&path, answer).map_err(|error| {
+            let path = path.display();
+            trf!(
+                "could not write the answer to {path}: {error}",
+                "impossible d’écrire la réponse dans {path} : {error}"
+            )
+        })
+    });
 
-    if request.json {
-        let answer = json!({
+    if request.format != Format::Text {
+        let mut answer = json!({
             "result": outcome.text,
             "isError": outcome.error.is_some(),
             "error": outcome.error,
@@ -202,6 +284,9 @@ pub fn run(
             "toolCalls": spent.tools,
             "permissionDenials": outcome.denied,
         });
+        if request.format == Format::JsonStream {
+            answer["type"] = json!("result");
+        }
         crate::say(answer);
     } else {
         if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
@@ -212,17 +297,131 @@ pub fn run(
         }
         eprintln!("{}", summary(took, &spent, &task));
     }
+    saved?;
     Ok(outcome.error.is_none())
 }
 
-/// The first engine the harness announces that is not turned off, as the interface picks it.
-fn first_engine(engines: &Value) -> Option<String> {
-    engines
-        .as_array()?
-        .iter()
-        .find(|engine| engine["enabled"] != false)
-        .and_then(|engine| engine["id"].as_str())
-        .map(str::to_owned)
+fn emit_text(stdout: &mut impl Write, outcome: &mut Outcome, format: Format, text: &str) {
+    outcome.text.push_str(text);
+    match format {
+        Format::Text => {
+            let _ = stdout.write_all(text.as_bytes());
+            let _ = stdout.flush();
+        }
+        Format::Json => {}
+        Format::JsonStream => crate::say(json!({ "type": "text", "text": text })),
+    }
+}
+
+/// The result block names its call by id. Keep the start's name and target for it.
+#[derive(Default)]
+struct ToolEvents {
+    running: HashMap<String, Value>,
+}
+
+impl ToolEvents {
+    fn emit(&mut self, entries: &Value, mut emit: impl FnMut(Value)) {
+        for block in entries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+        {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    let Some(id) = block["id"].as_str() else {
+                        continue;
+                    };
+                    let input = &block["input"];
+                    let target = input["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        .map_or_else(|| crate::tui::target_of(input), str::to_owned);
+                    let step = json!({
+                        "type": "tool", "id": id, "name": block["name"],
+                        "target": target, "status": "running",
+                    });
+                    self.running.insert(id.to_owned(), step.clone());
+                    emit(step);
+                }
+                Some("tool_result") => {
+                    let Some(id) = block["toolUseId"].as_str() else {
+                        continue;
+                    };
+                    let mut step = self.running.remove(id).unwrap_or_else(
+                        || json!({ "type": "tool", "id": id, "name": null, "target": null }),
+                    );
+                    step["status"] = block["status"].clone();
+                    emit(step);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// An exact id can be looked up directly. For the last session, creation and turn
+/// events share the same journal order. Read pages until one belongs to this folder.
+fn past_session(
+    call: &dyn Fn(&str, Value) -> Result<Value, String>,
+    resume: &Resume,
+    folder: &Path,
+) -> Result<Past, String> {
+    let by_id = |id: &str| {
+        let created = call(
+            "harness_journal",
+            json!({ "limit": 1, "taskId": id, "kind": "task.created" }),
+        )?;
+        Ok::<_, String>(sessions::read(&created, &Value::Null).pop())
+    };
+    if let Resume::Id(id) = resume {
+        return by_id(id)?.ok_or_else(|| {
+            trf!(
+                "no session {id} in the journal",
+                "aucune session {id} dans le journal"
+            )
+        });
+    }
+
+    let mut before = None;
+    let mut seen = HashSet::new();
+    loop {
+        let page = call(
+            "harness_journal",
+            json!({ "limit": sessions::JOURNAL_LIMIT, "beforeSeq": before }),
+        )?;
+        let Some(last) = page.as_array().and_then(|page| page.last()) else {
+            break;
+        };
+        for event in page.as_array().into_iter().flatten() {
+            let Some(id) = event["taskId"].as_str() else {
+                continue;
+            };
+            let past = match event["kind"].as_str() {
+                Some("task.created") if seen.insert(id.to_owned()) => {
+                    sessions::read(&json!([event]), &Value::Null).pop()
+                }
+                Some("turn.started") if seen.insert(id.to_owned()) => by_id(id)?,
+                _ => continue,
+            };
+            if let Some(past) = past.filter(|past| sessions::same_folder(&past.repo, folder)) {
+                return Ok(past);
+            }
+        }
+        before = Some(last["seq"].as_i64().ok_or_else(|| {
+            tr!(
+                "the journal page has no sequence number",
+                "la page du journal n’a pas de numéro de séquence"
+            )
+            .to_owned()
+        })?);
+    }
+    Err(tr!(
+        "no session to resume in this folder",
+        "aucune session à reprendre dans ce dossier"
+    )
+    .to_owned())
 }
 
 /// The instance of the engine's own CLI the turn runs on, its own account reading signed
@@ -277,18 +476,27 @@ fn cli_instance(
     Ok(picked.map(str::to_owned))
 }
 
-/// The text of the assistant's messages among committed entries.
-fn assistant_text(entries: &Value) -> Vec<String> {
+/// The text of each committed assistant message, with its blocks joined.
+fn assistant_text(entries: &Value) -> impl Iterator<Item = String> + '_ {
     entries
         .as_array()
         .into_iter()
         .flatten()
         .filter(|entry| entry["role"] == "assistant")
-        .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
-        // A plan the harness sets apart is the model's answer too.
-        .filter(|block| block["type"] == "text" || block["type"] == "plan")
-        .filter_map(|block| block["text"].as_str().map(str::to_owned))
-        .collect()
+        .filter_map(|entry| {
+            let mut blocks = entry["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                // A plan the harness sets apart is the model's answer too.
+                .filter(|block| block["type"] == "text" || block["type"] == "plan")
+                .filter_map(|block| block["text"].as_str());
+            let mut text = blocks.next()?.to_owned();
+            for block in blocks {
+                text.push_str(block);
+            }
+            Some(text)
+        })
 }
 
 /// `done in 3.2 s · 11,279 tokens · $0.0016 · desk-cli-…`, on standard error.
@@ -312,13 +520,52 @@ mod tests {
     use crate::i18n::{with, Lang};
 
     #[test]
+    fn a_print_resume_finds_the_latest_session_here_or_an_exact_id_anywhere() {
+        let here = Path::new("here");
+        let created = |id: &str, repo: &str| {
+            json!({ "kind": "task.created", "taskId": id, "payload": {
+                "repo": repo, "engine": "claude", "instance": "claude-cli", "account": "default"
+            } })
+        };
+        let call = |method: &str, params: Value| {
+            assert_eq!(method, "harness_journal");
+            Ok(match params["taskId"].as_str() {
+                Some("old") => json!([created("old", "here")]),
+                Some("new") => json!([created("new", "elsewhere")]),
+                Some("unknown") => json!([]),
+                None if params["beforeSeq"].is_null() => json!([
+                    { "kind": "turn.started", "seq": 8, "taskId": "new" },
+                    { "kind": "turn.started", "seq": 7, "taskId": "new" },
+                ]),
+                None => {
+                    assert_eq!(params["beforeSeq"], 7);
+                    json!([{ "kind": "turn.started", "seq": 6, "taskId": "old" }])
+                }
+                _ => panic!("unexpected parameters: {params}"),
+            })
+        };
+        let last = past_session(&call, &Resume::Last, here).unwrap();
+        assert_eq!(last.id, "old");
+        assert_eq!(last.engine, "claude");
+        assert_eq!(last.instance.as_deref(), Some("claude-cli"));
+        assert_eq!(last.account.as_deref(), Some("default"));
+        let named = past_session(&call, &Resume::Id("new".into()), here).unwrap();
+        assert_eq!(named.id, "new");
+        let error = past_session(&call, &Resume::Id("unknown".into()), here).unwrap_err();
+        assert_eq!(error, "aucune session unknown dans le journal");
+    }
+
+    #[test]
     fn the_first_engine_not_turned_off_answers() {
-        let engines = json!([
-            { "id": "opencode", "enabled": false },
-            { "id": "codex" },
-        ]);
-        assert_eq!(first_engine(&engines), Some("codex".into()));
-        assert_eq!(first_engine(&json!([])), None);
+        let engines = [
+            json!({ "id": "opencode", "enabled": false }),
+            json!({ "id": "codex" }),
+        ];
+        assert_eq!(
+            choices::engine(&engines, Some("opencode")),
+            Some("codex".into())
+        );
+        assert_eq!(choices::engine(&[], None), None);
     }
 
     /// A harness with Claude's CLI listed ready: its own account and its CLI's as given.
@@ -403,7 +650,10 @@ mod tests {
                 { "type": "plan", "text": "1. lire" },
             ] },
         ]);
-        assert_eq!(assistant_text(&entries), ["bonjour", "1. lire"]);
+        assert_eq!(
+            assistant_text(&entries).collect::<Vec<_>>(),
+            ["bonjour1. lire"]
+        );
     }
 
     #[test]

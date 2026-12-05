@@ -8,11 +8,12 @@ use super::dialog::{
 };
 use super::editor::Editor;
 use super::files;
+use super::markdown;
 use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::theme::Family;
-use super::transcript::{Head, Item, Outcome, Transcript};
+use super::transcript::{Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -339,10 +340,13 @@ fn open_page(url: &str) -> std::io::Result<()> {
 pub struct Drawn {
     pub input: Option<InputArea>,
     pub conversation: Option<Area>,
+    pub viewport: Option<(Rows, usize)>,
+    pub back_to_bottom: Option<Area>,
     /// The parts of the composer's toolbar, each with the command a click on it runs.
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
-    pub opens: Vec<(u16, usize)>,
+    pub opens: Vec<(u16, Action)>,
+    pub more_output: Option<usize>,
     /// What leads to a page on screen: the mouse over one underlines it, and a click with
     /// ctrl held opens it.
     pub links: Vec<LinkArea>,
@@ -350,6 +354,23 @@ pub struct Drawn {
     pub hovered: Option<String>,
     /// Read from the frame's own cells when a selection of the conversation ends.
     pub copy: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadingPosition {
+    pub anchor: Option<Anchor>,
+    pub new_activity: bool,
+    pub revision: usize,
+}
+
+pub struct Find {
+    pub editor: Editor,
+    pub selected: usize,
+    pub total: usize,
+    pub movement: isize,
+    pub seek: bool,
+    pub size: (usize, usize),
+    before: ReadingPosition,
 }
 
 /// Rows of the conversation one turn of the mouse wheel scrolls.
@@ -523,10 +544,13 @@ pub struct App {
     pub asking: dialog::Asking,
     /// A plan turn just ended: the row selected among what to do with the plan.
     pub plan_offer: Option<usize>,
+    /// Rows of the help scrolled past, when it is taller than the screen.
+    pub help_scroll: usize,
     pub dialog: Option<Dialog>,
     pub changes: Vec<Change>,
-    /// Lines scrolled up from the end of the conversation; 0 follows it.
-    pub scroll: usize,
+    /// With no anchor, the conversation follows its end.
+    pub reading: ReadingPosition,
+    pub find: Option<Find>,
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
@@ -731,9 +755,11 @@ impl App {
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
+            help_scroll: 0,
             dialog: None,
             changes: Vec::new(),
-            scroll: 0,
+            reading: ReadingPosition::default(),
+            find: None,
             expanded: false,
             tick: 0,
             flash: None,
@@ -938,7 +964,8 @@ impl App {
         // The input keeps its text and its images together: a draft goes to this session.
         self.activity = Activity::default();
         self.activity_events.clear();
-        self.scroll = 0;
+        self.reading = ReadingPosition::default();
+        self.find = None;
         self.task = Some(past.id.clone());
         self.task_instance = Some(past.instance.clone());
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
@@ -2026,8 +2053,9 @@ impl App {
                 self.ask_phase();
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                let finding = self.find.is_some();
                 self.key(key);
-                if self.history_search.is_none() {
+                if !finding && self.find.is_none() && self.history_search.is_none() {
                     self.absorb_images();
                     self.number_images();
                 }
@@ -2056,6 +2084,16 @@ impl App {
                         .extend(text.chars().filter(|ch| !ch.is_control()));
                 }
                 self.preview_match(None);
+            }
+            Msg::Term(Event::Paste(text))
+                if self.find.is_some() && self.dialog.is_none() && self.cards.is_empty() =>
+            {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor
+                        .insert_str(&text.lines().collect::<Vec<_>>().join(" "));
+                    find.selected = 0;
+                    find.seek = true;
+                }
             }
             Msg::Term(Event::Paste(text))
                 if self.typing() && self.cards.is_empty() && self.questions.is_empty() =>
@@ -2479,13 +2517,7 @@ impl App {
     /// for each engine the model and effort chosen and the model's name. `{}` when nothing
     /// is kept or the file cannot be read.
     fn kept(&self) -> Value {
-        self.settings
-            .last
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}))
+        crate::choices::read(self.settings.last.as_deref())
     }
 
     /// Changes what is kept for the next session. A file that cannot be written only costs
@@ -2496,11 +2528,6 @@ impl App {
             change(&mut kept);
             let _ = std::fs::write(path, format!("{kept}\n"));
         }
-    }
-
-    /// The engine the last session ran on or chose, if termorcli kept it.
-    fn last_engine(&self) -> Option<String> {
-        self.kept()["engine"].as_str().map(str::to_owned)
     }
 
     /// Keeps `engine` as the one the next termorcli opens on.
@@ -2527,17 +2554,26 @@ impl App {
         });
     }
 
-    /// The model and effort kept for the engine in use, and the name to show until the
-    /// harness lists the models.
+    /// Fill the missing model and effort from the engine's last choices. Use their
+    /// names until the harness lists the models, if these are still the same choices.
     fn recall_choice(&mut self) {
         let Some(engine) = self.settings.engine.clone() else {
             return;
         };
         let kept = &self.kept()["engines"][engine];
         let text = |key: &str| kept[key].as_str().map(str::to_owned);
-        (self.settings.model, self.settings.effort) = (text("model"), text("effort"));
-        self.model_kept = text("name");
-        self.effort_kept = text("effortName");
+        if self.settings.model.is_none() {
+            self.settings.model = text("model");
+        }
+        if self.settings.effort.is_none() {
+            self.settings.effort = text("effort");
+        }
+        let same_model = self.settings.model.as_deref() == kept["model"].as_str();
+        let same_effort = self.settings.effort.as_deref() == kept["effort"].as_str();
+        self.model_kept = same_model.then(|| text("name")).flatten();
+        self.effort_kept = (same_model && same_effort)
+            .then(|| text("effortName"))
+            .flatten();
     }
 
     /// termorcli leaves: the task prepared and never used is removed before the daemon
@@ -2758,26 +2794,14 @@ impl App {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 (self.engines_listed, self.engines_error) = (true, None);
                 self.load_accounts();
-                // A model or an effort named on the command line wins over the kept ones.
-                let named = self.settings.model.is_some() || self.settings.effort.is_some();
                 if self.settings.engine.is_none() {
-                    let usable = |engine: &&Value| engine["enabled"] != false;
                     // The engine of last time, when it is still there: its session is
                     // prepared from the start, not from the moment it is picked again.
-                    let last = self.last_engine();
-                    let again = |engine: &&Value| {
-                        usable(engine) && last.is_some() && engine["id"].as_str() == last.as_deref()
-                    };
-                    self.settings.engine = self
-                        .engines
-                        .iter()
-                        .find(again)
-                        .or_else(|| self.engines.iter().find(usable))
-                        .and_then(|engine| engine["id"].as_str())
-                        .map(str::to_owned);
+                    self.settings.engine =
+                        crate::choices::engine(&self.engines, self.kept()["engine"].as_str());
                 }
                 self.settle_engine();
-                if !named && self.models.is_empty() {
+                if self.models.is_empty() {
                     self.recall_choice();
                 }
                 self.login_checked();
@@ -3115,13 +3139,20 @@ impl App {
                     }
                     Some(Dialog::Report(report)) => report.scroll += WHEEL_ROWS,
                     Some(_) => {}
-                    None if up => self.scroll += WHEEL_ROWS,
-                    None => self.scroll = self.scroll.saturating_sub(WHEEL_ROWS),
+                    None => self.scroll_conversation(up, WHEEL_ROWS),
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
                 self.screen_selection = None;
                 self.drag = None;
+                let back = self
+                    .drawn
+                    .borrow()
+                    .back_to_bottom
+                    .is_some_and(|area| area.contains(column, row));
+                if back {
+                    return self.follow_conversation();
+                }
                 let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
                     let tool = drawn
@@ -3198,7 +3229,9 @@ impl App {
                 Some(Drag::Input { moved: true, .. }) => {
                     if let Some(range) = self.editor.selection() {
                         let text = self.editor.text()[range].to_owned();
-                        self.copied(text);
+                        if !text.trim().is_empty() {
+                            self.copied(text);
+                        }
                     }
                 }
                 Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
@@ -3214,8 +3247,8 @@ impl App {
                         .iter()
                         .find(|(at, _)| *at == row)
                         .map(|(_, item)| *item);
-                    if let Some(item) = found.filter(|_| area.contains(column, row)) {
-                        self.transcript.toggle(item);
+                    if let Some(action) = found.filter(|_| area.contains(column, row)) {
+                        self.transcript.act(action);
                     }
                 }
                 _ => {}
@@ -3259,11 +3292,128 @@ impl App {
 
     /// `text` goes to the clipboard after the next frame, and the footer says so.
     pub fn copied(&mut self, text: String) {
-        if text.trim().is_empty() {
-            return;
-        }
         *self.copy.borrow_mut() = Some(text);
         self.flash(tr!("copied", "copié"));
+    }
+
+    fn copy_answer(&mut self) {
+        let Some(answer) = self.transcript.last_answer(self.busy || self.halting) else {
+            return self.flash(tr!("no answer to copy", "aucune réponse à copier"));
+        };
+        let blocks = markdown::fenced_blocks(answer);
+        if blocks.is_empty() {
+            return self.copied(answer.to_owned());
+        }
+        let mut choices = vec![Choice::new(
+            answer,
+            tr!("whole answer", "réponse entière"),
+            "",
+        )];
+        for (language, code) in blocks {
+            let label = if language.is_empty() {
+                tr!("code", "code")
+            } else {
+                language
+            };
+            let first = code.lines().next().unwrap_or_default().trim();
+            choices.push(Choice::new(&code, label, first));
+        }
+        self.dialog = Some(Dialog::Picker(Picker::new(
+            PickerKind::Copy,
+            tr!("Copy to clipboard", "Copier dans le presse-papiers"),
+            choices,
+        )));
+    }
+
+    fn follow_conversation(&mut self) {
+        self.reading = ReadingPosition {
+            revision: self.transcript.revision,
+            ..ReadingPosition::default()
+        };
+    }
+
+    fn scroll_conversation(&mut self, up: bool, count: usize) {
+        let drawn = self.drawn.borrow();
+        let Some((rows, height)) = &drawn.viewport else {
+            return;
+        };
+        let last = rows.total.saturating_sub(*height);
+        let first = self
+            .reading
+            .anchor
+            .and_then(|anchor| rows.row(anchor))
+            .unwrap_or(last)
+            .min(last);
+        let next = if up {
+            first.saturating_sub(count)
+        } else {
+            (first + count).min(last)
+        };
+        if next == last {
+            drop(drawn);
+            self.follow_conversation();
+        } else {
+            self.reading.anchor = rows.anchor(next);
+        }
+    }
+
+    fn open_find(&mut self) {
+        self.find = Some(Find {
+            editor: Editor::default(),
+            selected: 0,
+            total: 0,
+            movement: 0,
+            seek: false,
+            size: (0, 0),
+            before: self.reading,
+        });
+    }
+
+    fn close_find(&mut self) {
+        if let Some(find) = self.find.take() {
+            self.reading = find.before;
+        }
+    }
+
+    pub fn finding(&self) -> bool {
+        self.find.is_some() && self.cards.is_empty() && self.questions.is_empty()
+    }
+
+    fn find_key(&mut self, key: KeyEvent, ctrl: bool) {
+        if matches!(key.code, KeyCode::Esc | KeyCode::F(3)) {
+            return self.close_find();
+        }
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter => {
+                find.movement += if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    -1
+                } else {
+                    1
+                };
+                find.seek = true;
+                return;
+            }
+            KeyCode::Left if ctrl => return find.editor.word_left(),
+            KeyCode::Right if ctrl => return find.editor.word_right(),
+            KeyCode::Left => return find.editor.left(),
+            KeyCode::Right => return find.editor.right(),
+            KeyCode::Home => return find.editor.home(),
+            KeyCode::End => return find.editor.end(),
+            KeyCode::Backspace if ctrl => find.editor.delete_word(),
+            KeyCode::Backspace => find.editor.backspace(),
+            KeyCode::Delete => find.editor.delete(),
+            KeyCode::Char('u') if ctrl => {
+                find.editor.take();
+            }
+            KeyCode::Char(ch) if !ctrl => find.editor.insert(ch),
+            _ => return,
+        }
+        find.selected = 0;
+        find.movement = 0;
+        find.seek = true;
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -3274,6 +3424,9 @@ impl App {
             return self.history_key(key, ctrl);
         }
         if ctrl && key.code == KeyCode::Char('c') {
+            if self.finding() {
+                return self.close_find();
+            }
             return self.interrupt_or_quit();
         }
         self.quit_armed = None;
@@ -3291,6 +3444,18 @@ impl App {
         }
         if self.dialog.is_some() {
             return self.dialog_key(key);
+        }
+        if ctrl && key.code == KeyCode::End {
+            return self.follow_conversation();
+        }
+        if ctrl
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('o' | 'O'))
+        {
+            if let Some(at) = self.drawn.borrow().more_output {
+                self.transcript.act(Action::Output(at));
+            }
+            return;
         }
         if !self.cards.is_empty() {
             // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
@@ -3317,6 +3482,12 @@ impl App {
                 (false, _) => self.question_key(key),
             }
             return;
+        }
+        if self.find.is_some() {
+            return self.find_key(key, ctrl);
+        }
+        if key.code == KeyCode::F(3) {
+            return self.open_find();
         }
         if ctrl && key.code == KeyCode::Char('v') {
             return self.read_clipboard();
@@ -3436,8 +3607,8 @@ impl App {
             KeyCode::Right => self.editor.right(),
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
-            KeyCode::Up if ctrl => self.scroll += 1,
-            KeyCode::Down if ctrl => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Up if ctrl => self.scroll_conversation(true, 1),
+            KeyCode::Down if ctrl => self.scroll_conversation(false, 1),
             // The last message in line comes back to be edited.
             KeyCode::Up if self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
@@ -3451,8 +3622,8 @@ impl App {
             KeyCode::Down => {
                 self.move_in_draft(true);
             }
-            KeyCode::PageUp => self.scroll += 10,
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::PageUp => self.scroll_conversation(true, 10),
+            KeyCode::PageDown => self.scroll_conversation(false, 10),
             _ => {}
         }
     }
@@ -3890,6 +4061,7 @@ impl App {
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
+            PickerKind::Copy => "copy",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -4157,7 +4329,7 @@ impl App {
         self.draft = None;
         self.transcript.push(Item::User(text.clone()));
         self.transcript.begin_turn(self.head());
-        (self.scroll, self.busy, self.ran, self.stop_asked) = (0, true, false, false);
+        (self.busy, self.ran, self.stop_asked) = (true, false, false);
         self.turn_started = Some(Instant::now());
         self.turn_sent_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4296,7 +4468,9 @@ impl App {
                 self.forget_asked();
                 // The input keeps its text and its images together for the new session.
                 (self.past, self.closed) = (None, false);
-                (self.turns, self.scroll) = (0, 0);
+                self.turns = 0;
+                self.reading = ReadingPosition::default();
+                self.find = None;
                 // A new session: where it goes is read again, its model list follows.
                 if let Some(engine) = self.settings.engine.clone() {
                     self.refresh_login(&engine);
@@ -4393,6 +4567,8 @@ impl App {
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "editor" => self.open_editor(),
+            "find" => self.open_find(),
+            "copy" => self.copy_answer(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -4429,8 +4605,18 @@ impl App {
             _ => key,
         };
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
-            // The help closes on any key.
-            self.dialog = None;
+            // The help scrolls when it is taller than the screen, and closes on any other
+            // key; the view keeps the scroll within its rows.
+            match key.code {
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down => self.help_scroll += 1,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.help_scroll += 10,
+                _ => {
+                    self.dialog = None;
+                    self.help_scroll = 0;
+                }
+            }
             return;
         };
         match key.code {
@@ -4467,6 +4653,7 @@ impl App {
     fn pick(&mut self, kind: PickerKind, choice: Choice) {
         match kind {
             PickerKind::Command => self.command(&choice.id),
+            PickerKind::Copy => self.copied(choice.id),
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;
@@ -4497,6 +4684,8 @@ impl App {
                 }
                 self.remember_engine(&choice.id);
                 self.settings.engine = Some(choice.id);
+                self.settings.model = None;
+                self.settings.effort = None;
                 self.recall_choice();
                 self.sync_models();
                 self.load_catalog();
@@ -4979,7 +5168,7 @@ mod tests {
         assert!(app.models.is_empty());
         assert_eq!(app.model_name(), "Sonnet 5.5");
         assert_eq!(app.effort_name().as_deref(), Some("high"));
-        // A model named on the command line wins over the kept one.
+        // An explicit model wins over the kept one, with the effort still read.
         let mut app = open();
         app.settings.model = Some("opus".into());
         app.update(announced());
@@ -4988,8 +5177,9 @@ mod tests {
                 app.settings.model.as_deref(),
                 app.settings.effort.as_deref()
             ),
-            (Some("opus"), None)
+            (Some("opus"), Some("high"))
         );
+        assert_eq!(app.model_name(), "opus");
     }
 
     #[test]

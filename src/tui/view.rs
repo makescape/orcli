@@ -1,7 +1,7 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
-use super::app::{App, Area, InputArea, LinkArea, Phase, BYPASS, PLAN};
+use super::app::{App, Area, Find, InputArea, LinkArea, Phase, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
 use super::files;
 use super::icon;
@@ -44,7 +44,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    if app.home() {
+    if app.home() && !app.finding() {
         home(frame, main, app);
     } else {
         let side = if main.width >= WIDE { SIDEBAR } else { 0 };
@@ -64,8 +64,11 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             sign_in_box(frame, area, sign_in, app.hover.as_ref(), &app.drawn)
         }
         Some(Dialog::Report(report)) => report_box(frame, area, report),
-        Some(Dialog::Help) => help_box(frame, area),
-        None => {}
+        // Drawn below: it keeps its scroll within its rows.
+        Some(Dialog::Help) | None => {}
+    }
+    if matches!(app.dialog, Some(Dialog::Help)) {
+        help_box(frame, area, app);
     }
 }
 
@@ -599,21 +602,77 @@ fn plan_lines(selected: usize, room: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
+fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     let width = usize::from(area.width);
     app.transcript.set_tick(app.tick);
+    let finding = app.finding();
+    let query = app
+        .find
+        .as_ref()
+        .filter(|_| finding)
+        .map_or("", |find| find.editor.text());
+    app.transcript.set_search(query);
     // Only the rows on screen are copied out of the transcript's lines.
-    let total = app.transcript.line_count(width, app.expanded);
+    let rows = app.transcript.rows(width, app.expanded);
     let shown = usize::from(area.height);
-    let most = total.saturating_sub(shown);
-    app.scroll = app.scroll.min(most);
-    let (visible, opens) = app
-        .transcript
-        .window(width, app.expanded, most - app.scroll, shown);
-    frame.render_widget(Paragraph::new(visible), area);
-    let links: Vec<LinkArea> = app
-        .transcript
-        .links(width, app.expanded, most - app.scroll, shown)
+    let most = rows.total.saturating_sub(shown);
+    let mut first = app
+        .reading
+        .anchor
+        .and_then(|anchor| rows.row(anchor))
+        .unwrap_or(most)
+        .min(most);
+    let mut highlights = Vec::new();
+    if let Some(find) = app.find.as_mut().filter(|_| finding) {
+        highlights = app.transcript.hits(&rows);
+        let total = highlights.len();
+        let seek = find.seek || find.total == 0 || find.size != (width, shown);
+        find.total = total;
+        find.size = (width, shown);
+        find.seek = false;
+        let movement = std::mem::take(&mut find.movement);
+        if total > 0 {
+            let selected = find.selected.min(total - 1) as isize;
+            find.selected = (selected + movement).rem_euclid(total as isize) as usize;
+            if seek {
+                let hit = &highlights[find.selected];
+                let target = hit[0].row;
+                let last = hit.last().unwrap().row;
+                if target < first || last >= first + shown {
+                    first = target.min(most);
+                }
+                app.reading.anchor = rows.anchor(first);
+            }
+        }
+    }
+    if first < most {
+        app.reading.new_activity |=
+            app.transcript
+                .activity_below(&rows, first + shown, app.reading.revision);
+    }
+    app.reading.revision = app.transcript.revision;
+    let window = app.transcript.window(&rows, first, shown);
+    frame.render_widget(Paragraph::new(window.lines), area);
+    if let Some(find) = &app.find {
+        let buffer = frame.buffer_mut();
+        for (index, hit) in highlights.into_iter().enumerate() {
+            let style = if index == find.selected {
+                theme::selected()
+            } else {
+                Style::new().fg(TEXT).bg(theme::SELECTION)
+            };
+            for part in hit {
+                if (first..first + shown).contains(&part.row) {
+                    let y = area.y + (part.row - first) as u16;
+                    for column in part.columns.take_while(|&column| column < width) {
+                        buffer[(area.x + column as u16, y)].set_style(style);
+                    }
+                }
+            }
+        }
+    }
+    let links: Vec<LinkArea> = window
+        .links
         .into_iter()
         .map(|link| LinkArea {
             row: area.y + link.row as u16,
@@ -640,17 +699,21 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
     }
     drawn.links = links;
     // The rows a click opens or closes: a reasoning, a step.
-    drawn.opens = opens
+    drawn.opens = window
+        .actions
         .iter()
         .enumerate()
         .filter_map(|(row, item)| item.map(|item| (area.y + row as u16, item)))
         .collect();
+    drawn.more_output = window.more_output;
     drawn.conversation = Some(Area {
         x: area.x,
         y: area.y,
         width: area.width,
         height: area.height,
     });
+    drawn.viewport = Some((rows, shown));
+    most - first
 }
 
 /// The conversation's cells selected with the mouse, on the selection's background; when the
@@ -763,7 +826,7 @@ fn phase_bar(phase: Phase, tick: usize) -> Vec<Span<'static>> {
 
 /// `sidebar`: the side panel is shown, and says the engine's rate limit; without it, the
 /// status line says it while nothing else is said there.
-fn status_line(app: &App, sidebar: bool) -> Line<'static> {
+fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
     if !app.cards.is_empty() || !app.questions.is_empty() {
         return Line::styled(
             tr!("  waiting for your answer", "  en attente de ta réponse"),
@@ -824,8 +887,7 @@ fn status_line(app: &App, sidebar: bool) -> Line<'static> {
             theme::fg(color),
         ));
     }
-    if app.scroll > 0 {
-        let below = app.scroll;
+    if below > 0 {
         spans.push(Span::styled(
             trf!(
                 "  ↑ {below} line(s) below · pgdn to go back",
@@ -847,7 +909,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     // What waits for an answer takes the place of the input, under the conversation: a
     // permission first, then a question of the model, then what to do with a plan.
     let room = usize::from(area.width.saturating_sub(4)).max(1);
-    let card = match (app.cards.front(), app.questions.front(), app.plan_offer) {
+    let finding = app.finding();
+    let card = match (
+        app.cards.front(),
+        app.questions.front(),
+        app.plan_offer.filter(|_| !finding),
+    ) {
         (Some(card), _, _) => Some(card_lines(card, room, app.card_selected, app.cards.len())),
         (None, Some(request), _) => Some(question_lines(
             request,
@@ -860,11 +927,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     };
     let low = match &card {
         Some(lines) => lines.len() as u16 + 2,
+        None if finding => 3,
         None => input_height(app, area.width),
     };
     let queue = queue_lines(app, usize::from(area.width));
     // A blank row between the status line and the composer, so that neither touches.
-    let [talk, waiting, status, _, bottom] = Layout::vertical([
+    let [talk, waiting, status, activity, bottom] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(queue.len() as u16),
         Constraint::Length(1),
@@ -872,16 +940,75 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         Constraint::Length(low),
     ])
     .areas(area);
-    conversation(frame, talk, app);
+    let below = conversation(frame, talk, app);
     frame.render_widget(Paragraph::new(queue), waiting);
-    frame.render_widget(Paragraph::new(status_line(app, sidebar)), status);
+    frame.render_widget(Paragraph::new(status_line(app, sidebar, below)), status);
+    if below > 0 && app.reading.new_activity && activity.height > 0 {
+        let label = tr!(
+            "new activity · ↓ back to bottom",
+            "nouvelle activité · ↓ retour en bas"
+        );
+        frame.render_widget(
+            Paragraph::new(Line::styled(label, theme::fg(ACCENT))),
+            activity,
+        );
+        app.drawn.borrow_mut().back_to_bottom = Some(Area {
+            x: activity.x,
+            y: activity.y,
+            width: activity.width.min(width(label) as u16),
+            height: 1,
+        });
+    }
     match card {
         Some(lines) => {
             let inner = panel(frame, bottom);
             frame.render_widget(Paragraph::new(lines), inner);
         }
-        None => input(frame, bottom, app),
+        None => match &app.find {
+            Some(find) => find_box(frame, bottom, find),
+            None => input(frame, bottom, app),
+        },
     }
+}
+
+fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
+    let border = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::on_surface(FAINT))
+        .style(theme::on_surface(TEXT));
+    let inside = border.inner(area);
+    frame.render_widget(border, area);
+    if inside.height == 0 || inside.width < 5 {
+        return;
+    }
+    let count = if find.total == 0 {
+        tr!("no match", "aucun résultat").to_owned()
+    } else {
+        let (at, total) = (find.selected + 1, find.total);
+        trf!("{at} of {total}", "{at} sur {total}")
+    };
+    let count = truncate(&count, usize::from(inside.width / 2));
+    let room = usize::from(inside.width) - width(&count) - 3;
+    let (rows, (row, column)) = find.editor.layout(room);
+    let field = if find.editor.is_empty() {
+        tr!("find in session…", "chercher dans la session…").to_owned()
+    } else {
+        rows[row].clone()
+    };
+    let field_style = if find.editor.is_empty() { FAINT } else { TEXT };
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            pad(&truncate(&field, room), room),
+            theme::on_surface(field_style),
+        ),
+        Span::styled(format!(" {count} "), theme::on_surface(MUTED)),
+    ]);
+    frame.render_widget(Paragraph::new(line), inside);
+    frame.set_cursor_position(Position::new(
+        inside.x + 1 + column.min(room) as u16,
+        inside.y,
+    ));
 }
 
 fn centered(text: impl Into<Line<'static>>) -> Line<'static> {
@@ -1791,11 +1918,18 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn help_box(frame: &mut Frame, area: Rect) {
+fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {
     let help = dialog::help();
-    let inner = overlay(frame, area, 70, help.len() as u16 + 4, tr!("Help", "Aide"));
+    // The box, its title and the closing row take six rows; the keys scroll in the rest.
+    let room = usize::from(area.height.saturating_sub(6)).max(1);
+    let shown = help.len().min(room);
+    let hidden = help.len() - shown;
+    app.help_scroll = app.help_scroll.min(hidden);
+    let inner = overlay(frame, area, 70, shown as u16 + 4, tr!("Help", "Aide"));
     let mut lines: Vec<Line> = help
         .iter()
+        .skip(app.help_scroll)
+        .take(shown)
         .map(|(keys, what)| {
             Line::from(vec![
                 Span::styled(pad(keys, 32), theme::on_surface(ACCENT)),
@@ -1805,7 +1939,13 @@ fn help_box(frame: &mut Frame, area: Rect) {
         .collect();
     lines.push(Line::default());
     lines.push(Line::styled(
-        tr!("any key to close", "une touche pour fermer"),
+        match hidden {
+            0 => tr!("any key to close", "une touche pour fermer"),
+            _ => tr!(
+                "↑↓ more · any key to close",
+                "↑↓ la suite · une touche pour fermer"
+            ),
+        },
         theme::on_surface(FAINT),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
