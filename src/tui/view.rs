@@ -894,10 +894,19 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn footer(frame: &mut Frame, area: Rect, app: &App) {
-    let keys = tr!(
+    let short = tr!(
         "ctrl+p commands · ctrl+o tools · ctrl+c quit ",
         "ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
     );
+    // Shift+tab too when the row leaves room for the folder beside the keys.
+    let long = tr!(
+        "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit ",
+        "maj+tab plan · ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
+    );
+    let keys = match usize::from(area.width) >= width(long) + 40 {
+        true => long,
+        false => short,
+    };
     let room = usize::from(area.width).saturating_sub(width(keys) + 2);
     let hovered = app.drawn.borrow().hovered.clone();
     let left = match (hovered, app.flash_text()) {

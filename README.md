@@ -51,7 +51,7 @@ until it is answered. The composer shows the message's images and `$names` as ch
 whose engine, model, effort and mode each open their list on a click. `ctrl+p` or `/` opens the
 commands (new session, resume, engine, model, effort, permission mode, plan / build, skills and
 agents, apply changes, language), `esc` stops the running turn.
-`/plan` switches between plan mode and the mode used before it. `$` at the start of
+`shift+tab` (or `/plan`) switches between plan mode and the mode used before it. `$` at the start of
 a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
 harness) and inserts the one chosen as `$name`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
 back; elsewhere it works in the folder itself. termorcli refuses to open outside a terminal.

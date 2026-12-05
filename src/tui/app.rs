@@ -46,7 +46,7 @@ pub struct Settings {
 
 /// The permission mode without cards nor sandbox (`--yolo`).
 pub const BYPASS: &str = "full";
-/// The permission mode that reads and plans, and changes nothing (`/plan`).
+/// The permission mode that reads and plans, and changes nothing (shift+tab).
 pub const PLAN: &str = "plan";
 
 /// The images one message may join, and the size of each, as the harness takes them
@@ -532,7 +532,7 @@ pub struct App {
     pub catalog: Catalog,
     /// The harness has no `harness_catalog`: the list comes from the task's journal.
     catalog_from_journal: bool,
-    /// The mode `/plan` comes back to from `plan`: the last other one used.
+    /// The mode shift+tab comes back to from `plan`: the last other one used.
     build_mode: String,
     /// The `$` picker opened on a `$` typed in the input, which its choice replaces.
     dollar_typed: bool,
@@ -2983,6 +2983,7 @@ impl App {
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc if self.busy => self.stop(),
+            KeyCode::BackTab => self.toggle_plan(),
             KeyCode::Char('p') if ctrl => self.open_commands(String::new()),
             KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
             KeyCode::Char('d') if ctrl && self.editor.is_empty() => self.quit = true,
@@ -3046,7 +3047,7 @@ impl App {
         before.is_none_or(char::is_whitespace)
     }
 
-    /// `/plan`: `plan`, or back to the mode used before it (`ask` at first). The next
+    /// Shift+tab: `plan`, or back to the mode used before it (`ask` at first). The next
     /// turn runs with it.
     fn toggle_plan(&mut self) {
         if self.settings.mode == PLAN {
@@ -6776,15 +6777,9 @@ mod tests {
     }
 
     #[test]
-    fn slash_plan_switches_plan_and_back_to_the_last_other_mode() {
-        let back_tab = |app: &mut App| {
-            app.editor.set("/plan".into());
-            press(app, KeyCode::Enter, KeyModifiers::NONE);
-        };
+    fn shift_tab_switches_plan_and_back_to_the_last_other_mode() {
+        let back_tab = |app: &mut App| press(app, KeyCode::BackTab, KeyModifiers::SHIFT);
         let mut app = app();
-        assert_eq!(app.settings.mode, "ask");
-        // Shift+tab is no shortcut: the mode stays.
-        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         assert_eq!(app.settings.mode, "ask");
         back_tab(&mut app);
         assert_eq!(app.settings.mode, PLAN);
@@ -6795,7 +6790,7 @@ mod tests {
             .flash_text()
             .unwrap()
             .starts_with("mode construction (ask)"));
-        // A mode chosen in the list is the one `/plan` comes back to; `--yolo`'s too.
+        // A mode chosen in the list is the one shift+tab comes back to; `--yolo`'s too.
         app.pick(PickerKind::Mode, Choice::new(BYPASS, BYPASS, ""));
         back_tab(&mut app);
         assert_eq!(app.settings.mode, PLAN);

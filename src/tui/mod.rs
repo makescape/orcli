@@ -591,8 +591,10 @@ mod tests {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
-        app.editor.set("/plan".into());
-        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        ))));
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
@@ -612,13 +614,14 @@ mod tests {
             assert!(has(&english, "❚❚ plan"), "{english:#?}");
             assert!(has(
                 &english,
-                "ctrl+p commands · ctrl+o tools · ctrl+c quit"
+                "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit"
             ));
-            assert!(!has(&english, "shift+tab"), "{english:#?}");
         });
         // Back to build: as before.
-        app.editor.set("/plan".into());
-        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        ))));
         assert!(has(&screen(&mut app, 160, 30), "▾  mode ask"));
     }
 

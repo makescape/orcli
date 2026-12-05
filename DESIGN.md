@@ -69,7 +69,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
 - **Footer**: one row. The folder (or a message that goes after 5 s) on the left, the main keys on
-  the right.
+  the right, `shift+tab plan` first when the row leaves 40 columns for the folder.
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
   input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
   message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
@@ -141,8 +141,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   lines are kept until it changes, so a frame wraps only the text that moved.
 - **Palette** (`ctrl+p` or `/`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, language, diagnosis, help,
-  quit). Each row's hint is its slash name in the language of the interface, or its key (`$`,
-  `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
+  quit). Each row's hint is its slash name in the language of the interface, or its key (`shift+tab`,
+  `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
 - **Skills and agents** (`$` at the start of the message or after a space): a dialog of the folder's
   skills and declared agents, each named with its kind and description as the hint, filtered by what
   is typed. Enter replaces the `$` by `$name `; Esc leaves the `$` as text. An empty list says why:
