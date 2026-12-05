@@ -340,6 +340,12 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
             "effort",
         ));
     }
+    if let Some(speed) = app.speed_name() {
+        parts.push((
+            vec![Span::styled(speed, theme::on_surface(MUTED)), arrow()],
+            "speed",
+        ));
+    }
     parts.push((
         vec![match app.settings.mode.as_str() {
             // No card and no sandbox: said where the eye goes before each message.

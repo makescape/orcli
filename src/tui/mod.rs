@@ -2403,6 +2403,18 @@ mod tests {
             );
             press(&mut app, KeyCode::Esc);
         }
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([{ "id": "sol", "name": "Sol", "efforts": ["high"],
+                "defaultEffort": "high", "fast": { "id": "priority" } }])),
+        ));
+        let buffer = frame(&mut app, 100, 30);
+        assert!(locate(&buffer, "high ▾  Standard ▾").is_some());
+        let (x, y) = locate(&buffer, "Standard ▾").unwrap();
+        tap(&mut app, x + 1, y);
+        assert!(matches!(&app.dialog, Some(dialog::Dialog::Picker(picker))
+            if picker.kind == dialog::PickerKind::Speed));
+        press(&mut app, KeyCode::Esc);
         // The engine in its colour; the keys at the right.
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "Codex ▾").unwrap();

@@ -11,6 +11,7 @@ pub enum PickerKind {
     Model,
     /// The reasoning effort of the model, after it or with `/effort`.
     Effort,
+    Speed,
     Mode,
     /// A past session to resume (`termorcli resume`).
     Session,
@@ -353,6 +354,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Reasoning effort", "Effort de raisonnement"),
             "/effort",
         ),
+        ("speed", tr!("Speed", "Vitesse"), tr!("/speed", "/vitesse")),
         (
             "mode",
             tr!("Permission mode", "Mode de permissions"),
@@ -440,6 +442,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("login", &["login", "connexion", "signin"]),
     ("model", &["model", "modele", "modèle"]),
     ("effort", &["effort"]),
+    ("speed", &["speed", "vitesse"]),
     ("mode", &["mode"]),
     ("plan", &["plan", "build", "construction"]),
     (
@@ -786,8 +789,8 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "find", "copy", "login", "lang", "doctor", "editor", "help", "quit"
+                "new", "resume", "engine", "model", "effort", "speed", "mode", "plan", "skills",
+                "apply", "details", "find", "copy", "login", "lang", "doctor", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

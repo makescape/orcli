@@ -454,6 +454,8 @@ pub struct App {
     model_kept: Option<String>,
     /// The effort last shown for this engine, kept the same way.
     effort_kept: Option<String>,
+    /// The speed chosen for this engine, with `None` before an explicit choice.
+    speed_fast: Option<bool>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
@@ -706,6 +708,7 @@ impl App {
             models: Vec::new(),
             model_kept: None,
             effort_kept: None,
+            speed_fast: None,
             harness_version: None,
             task_instance: None,
             #[cfg(test)]
@@ -980,6 +983,7 @@ impl App {
         self.settings.engine = Some(self.engine_of(&past));
         self.settings.model = None;
         self.settings.effort = None;
+        self.speed_fast = None;
         self.settings.placement = Some(past.placement.clone());
         self.placement_given = true;
         self.folder_error = None;
@@ -1928,6 +1932,23 @@ impl App {
             })
     }
 
+    fn fast_tier(&self) -> Option<&Value> {
+        let tier = &self.model_entry()?["fast"];
+        tier["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|_| tier)
+    }
+
+    pub fn speed_name(&self) -> Option<&'static str> {
+        self.fast_tier()?;
+        Some(if self.speed_fast == Some(true) {
+            tr!("Fast", "Rapide")
+        } else {
+            tr!("Standard", "Standard")
+        })
+    }
+
     /// The effort the model runs with when none is chosen: the one the harness gives, else
     /// for Claude Code the one its documentation states, since Claude Code does not say it
     /// (code.claude.com/docs/en/model-config, "Adjust effort level": Fable 5.2, Opus 5.5,
@@ -2552,6 +2573,7 @@ impl App {
         let choice = json!({
             "model": self.settings.model,
             "effort": self.settings.effort,
+            "speedFast": self.speed_fast,
             "name": Some(self.model_name()).filter(|name| name != "…"),
             "effortName": self.effort_name(),
         });
@@ -2577,6 +2599,7 @@ impl App {
         if self.settings.effort.is_none() {
             self.settings.effort = text("effort");
         }
+        self.speed_fast = kept["speedFast"].as_bool();
         let same_model = self.settings.model.as_deref() == kept["model"].as_str();
         let same_effort = self.settings.effort.as_deref() == kept["effort"].as_str();
         self.model_kept = same_model.then(|| text("name")).flatten();
@@ -4080,6 +4103,7 @@ impl App {
             PickerKind::Engine => "engine",
             PickerKind::Model => "model",
             PickerKind::Effort => "effort",
+            PickerKind::Speed => "speed",
             PickerKind::Mode => "mode",
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
@@ -4429,6 +4453,17 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
+        if let Some(speed_fast) = self.speed_fast {
+            if let Some(tier) = self.fast_tier().filter(|_| speed_fast) {
+                params["fast"] = tier["id"].clone();
+            } else if params["model"].is_null() && params["effort"].is_null() {
+                // With no named choice, the daemon keeps the session's last tier.
+                // Naming the default model clears that tier when Standard is chosen.
+                if let Some(id) = self.model_entry().and_then(|model| model["id"].as_str()) {
+                    params["model"] = json!(id);
+                }
+            }
+        }
         Ok(params)
     }
 
@@ -4551,6 +4586,29 @@ impl App {
                         "ce modèle n’a pas d’effort de raisonnement à choisir"
                     ));
                 }
+            }
+            "speed" => {
+                let Some(tier) = self.fast_tier() else {
+                    return self.flash(tr!(
+                        "this model has no fast tier",
+                        "ce modèle ne propose pas de vitesse rapide"
+                    ));
+                };
+                let choices = vec![
+                    Choice::new("standard", tr!("Standard", "Standard"), ""),
+                    Choice::new(
+                        "fast",
+                        tr!("Fast", "Rapide"),
+                        tier["description"].as_str().unwrap_or_default(),
+                    ),
+                ];
+                let mut picker = Picker::new(
+                    PickerKind::Speed,
+                    tr!("Model speed", "Vitesse du modèle"),
+                    choices,
+                );
+                picker.selected = usize::from(self.speed_fast == Some(true));
+                self.dialog = Some(Dialog::Picker(picker));
             }
             "mode" => {
                 let choices = dialog::modes()
@@ -4730,6 +4788,10 @@ impl App {
             }
             PickerKind::Effort => {
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
+                self.remember_choice();
+            }
+            PickerKind::Speed => {
+                self.speed_fast = Some(choice.id == "fast");
                 self.remember_choice();
             }
             PickerKind::Mode => {
@@ -7296,6 +7358,49 @@ mod tests {
     fn pick_in_list(app: &mut App, typed: &str) {
         type_text(app, typed);
         press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn speed_is_remembered_per_engine_and_sent_only_for_an_advertised_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.last = Some(dir.path().join("last.json"));
+        let models = |app: &mut App| {
+            with_models(app);
+            app.models[0]["fast"] = json!({ "id": "priority", "description": "2x quota" });
+        };
+        models(&mut app);
+        app.settings.effort = Some("high".into());
+        app.editor.set("/vitesse".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let picker = picker_of(&app);
+        assert_eq!(picker.kind, PickerKind::Speed);
+        assert_eq!(picker.choices[1].hint, "2x quota");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.speed_name(), Some("Rapide"));
+        let params = |app: &App| app.message(&outgoing(app, "bonjour")).unwrap();
+        assert_eq!(params(&app)["fast"], "priority");
+        assert_eq!(params(&app)["effort"], "high");
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert_eq!(app.speed_fast, None);
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        models(&mut app);
+        assert_eq!(app.speed_name(), Some("Rapide"));
+        app.pick(PickerKind::Model, Choice::new("plain", "Plain", ""));
+        assert!(app.speed_name().is_none());
+        assert!(params(&app).get("fast").is_none());
+        app.pick(PickerKind::Model, Choice::new("", "Default", ""));
+        app.editor.set("/speed".into());
+        app.dialog = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).selected, 1);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.speed_name(), Some("Standard"));
+        assert!(params(&app).get("fast").is_none());
+        assert_eq!(params(&app)["model"], "gpt-sol");
+        assert_eq!(app.kept()["engines"]["codex"]["speedFast"], false);
     }
 
     #[test]

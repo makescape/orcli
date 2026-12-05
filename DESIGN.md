@@ -151,9 +151,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `Ask anything…` in `FAINT`. Then a blank row and the
   toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
   `TEXT` (with none chosen, the engine's default by its own name, `Opus 5.5`, never "default
-  model"; `…` while the list is read), the effort in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
+  model"; `…` while the list is read), the effort and speed in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
   `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
-  fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
+  fits. A click on the engine, the model, the effort, the speed or the mode opens its list, as its
+  command does. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
+  Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
+  the chosen speed per engine, independently of effort, and applies Fast only to models that offer it.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
