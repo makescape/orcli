@@ -776,8 +776,16 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         },
         pair(tr!("Place", "Lieu"), place, room, place_color),
         pair(tr!("State", "État"), state, room, state_color),
-        Line::default(),
     ]);
+    // The engine's last rate limit, under the state: a warning in yellow, a refusal in red.
+    if let Some(limit) = &app.transcript.limit {
+        let color = match limit.contains("rejected") {
+            true => RED,
+            false => YELLOW,
+        };
+        lines.push(pair(tr!("Limit", "Limite"), limit, room, color));
+    }
+    lines.push(Line::default());
     lines.extend(context_lines(app));
     lines.extend([Line::default(), heading(tr!("Changes", "Changements"))]);
     if app.changes.is_empty() {

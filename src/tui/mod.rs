@@ -1829,6 +1829,21 @@ mod tests {
         }
         app.lost = true;
         assert_eq!(colour(&mut app, "arrêté"), theme::RED);
+        // A rate limit goes under the state, not in the conversation: a warning in yellow.
+        app.transcript
+            .entries(&json!([{ "role": "system", "content": [
+            { "type": "notice", "kind": "engine.claude.rate_limit",
+              "text": "rate limit seven_day: allowed_warning" },
+        ] }]));
+        let shown = screen(&mut app, 130, 30);
+        assert!(
+            !shown.iter().any(|row| row.contains("rate limit")),
+            "{shown:#?}"
+        );
+        let buffer = frame(&mut app, 130, 30);
+        let (x, y) = locate(&buffer, "Limite   seven_day: allowed_warning").unwrap();
+        assert_eq!(buffer[(x + 9, y)].fg, theme::YELLOW);
+        assert!(locate(&buffer, "État").is_some_and(|(_, state)| state + 1 == y));
     }
 
     /// A real turn through the real daemon, on the screen of a test: run by hand with

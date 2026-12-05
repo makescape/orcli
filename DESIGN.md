@@ -58,7 +58,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   bottom. Its labels are `MUTED`; its values carry their meaning in colour: the folder `ACCENT`, the
   engine in its colour, model and effort `BLUE`, mode `plan` `BLUE` and bypass `RED` (else `TEXT`),
   place isolated worktree `GREEN` and the folder itself `ACCENT`, state ready `GREEN`, running
-  `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`.
+  `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`. Under the state, the engine's last rate
+  limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
+  conversation.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
   `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
   (French: `Outils utilisés  4`). The

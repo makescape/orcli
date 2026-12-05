@@ -202,6 +202,9 @@ pub struct Transcript {
     toggled: HashSet<usize>,
     /// The spinner's frame of the next drawing.
     tick: Cell<usize>,
+    /// The last rate limit the engine reported (`seven_day: allowed_warning`): the sidebar
+    /// says it, not the conversation.
+    pub limit: Option<String>,
 }
 
 /// The code of a tool call when it has one, else its input as compact JSON.
@@ -877,6 +880,10 @@ impl Transcript {
                         .map(|started| now.saturating_duration_since(started));
                 }
                 self.changed(at);
+            }
+            ("notice", _) if text("kind").ends_with(".rate_limit") => {
+                let said = text("text");
+                self.limit = Some(said.strip_prefix("rate limit ").unwrap_or(&said).to_owned());
             }
             ("notice", _) => self.add(Item::Notice(text("text")), now),
             ("agent", _) => {
