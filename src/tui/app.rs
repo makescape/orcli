@@ -24,7 +24,7 @@ use ratatui::crossterm::event::{
 };
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -230,17 +230,24 @@ pub enum Call {
     Stop,
     Answer,
     /// The files the task changed: an answer for another task than the one open drops.
-    Changes(String),
+    Changes(String, Option<i64>),
     Diff(String),
     ForkPoints(String),
     ForkPrompts(String),
     Forked(String, Box<Past>, Option<String>),
+    TurnEdit(String, bool),
+    EditedTranscript(String, i64, bool),
+    EditedChanges(String, i64, bool, Value),
+    Compact(String),
     Apply,
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
     /// `sessions_asked`-th reading: an older one answers for nobody.
     Created(u32),
     Turns(u32),
+    SessionListing(u32, u64),
+    SessionTitle(String),
+    SessionArchive(bool),
     /// The conversation of a past task, for that task only.
     Transcript(String),
     Export(super::export::Export),
@@ -430,6 +437,13 @@ pub struct Change {
     pub del: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnEditProgress {
+    Requested,
+    Notified,
+    Answered,
+}
+
 /// Ticks a footer message stays on screen (a tick is about 250 ms).
 const FLASH_TICKS: usize = 20;
 const UNDO_STEPS: usize = 64;
@@ -487,6 +501,10 @@ pub struct App {
     sessions_before: Option<i64>,
     pub sessions_loading: bool,
     pub sessions_error: Option<String>,
+    pub sessions_archived: bool,
+    session_metadata: HashMap<String, sessions::Metadata>,
+    metadata_epoch: u64,
+    starting: bool,
     pub session_preview: Option<(String, sessions::Preview)>,
     preview_generation: u32,
     titles_path: Option<PathBuf>,
@@ -575,6 +593,13 @@ pub struct App {
     pub task: Option<String>,
     /// The first line of the first message.
     pub title: Option<String>,
+    undo_confirmed: HashSet<String>,
+    turn_edit: Option<TurnEditProgress>,
+    edit_revision: Option<i64>,
+    edit_reloading: bool,
+    change_files: Option<Vec<Value>>,
+    compact_requested: bool,
+    pub compacting_since: Option<Instant>,
     pub focus: Option<bool>,
     pub alerts: Vec<(String, Alert)>,
     pub sidebar_hidden: bool,
@@ -692,6 +717,13 @@ fn busy() -> &'static str {
     )
 }
 
+fn turn_edit_wait() -> &'static str {
+    tr!(
+        "updating the conversation…",
+        "mise à jour de la conversation…"
+    )
+}
+
 /// A message on its way, with the images its `[Image #N]` name: the N-th of `images`.
 /// Its images stay bound to it in line, through a refusal and back into the input.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -787,6 +819,10 @@ impl App {
             sessions_before: None,
             sessions_loading: false,
             sessions_error: None,
+            sessions_archived: false,
+            session_metadata: HashMap::new(),
+            metadata_epoch: 0,
+            starting: false,
             session_preview: None,
             preview_generation: 0,
             titles_path,
@@ -834,6 +870,13 @@ impl App {
             history_search: None,
             task: None,
             title: None,
+            undo_confirmed: HashSet::new(),
+            turn_edit: None,
+            edit_revision: None,
+            edit_reloading: false,
+            change_files: None,
+            compact_requested: false,
+            compacting_since: None,
             focus: None,
             alerts: Vec::new(),
             sidebar_hidden,
@@ -898,13 +941,56 @@ impl App {
 
     /// What the interface asks the harness as it opens.
     pub fn boot(&mut self) {
+        self.starting = true;
         self.call(Call::Version, "server_version", Value::Null);
-        self.call(Call::Subscribe, "subscribe", Value::Null);
         self.call(Call::Status, "harness_status", Value::Null);
         self.call(Call::Engines, "harness_engines", Value::Null);
         self.check_folder();
-        if self.settings.resume.is_some() {
+    }
+
+    fn supports(&self, protocol: &str) -> bool {
+        self.status[protocol]
+            .as_u64()
+            .is_some_and(|version| version > 0)
+    }
+
+    pub fn daemon_session_metadata(&self) -> bool {
+        self.supports("sessionMetadataProtocol")
+    }
+
+    fn command_available(&self, id: &str) -> bool {
+        match id {
+            "undo" | "redo" => self.supports("turnEditProtocol"),
+            "compact" => self.supports("compactionProtocol"),
+            _ => true,
+        }
+    }
+
+    fn subscribe(&self) {
+        self.call(
+            Call::Subscribe,
+            "subscribe",
+            if self.daemon_session_metadata() {
+                json!({ "includeArchived": true })
+            } else {
+                Value::Null
+            },
+        );
+    }
+
+    fn subscribed(&mut self) {
+        if std::mem::take(&mut self.starting) && self.settings.resume.is_some() {
             self.list_sessions();
+        }
+    }
+
+    fn read_changes(&self) {
+        if let Some(task) = &self.task {
+            self.call(
+                Call::Changes(task.clone(), self.edit_revision),
+                "harness_changes",
+                json!({ "taskId": task }),
+            );
         }
     }
 
@@ -954,12 +1040,32 @@ impl App {
 
     /// Reads the past sessions from the journal; what to do with them follows `resume`.
     fn list_sessions(&mut self) {
+        if self.starting {
+            return;
+        }
         let asked = self.sessions_asked.get() + 1;
         self.sessions_asked.set(asked);
+        if self.daemon_session_metadata() {
+            self.read_session_metadata(asked);
+        } else {
+            self.list_sessions_from_journal(asked);
+        }
+    }
+
+    fn read_session_metadata(&self, asked: u32) {
+        self.call(
+            Call::SessionListing(asked, self.metadata_epoch),
+            "harness_sessions",
+            json!({ "includeArchived": true }),
+        );
+    }
+
+    fn list_sessions_from_journal(&mut self, asked: u32) {
         match self.settings.resume.clone() {
             Some(Resume::Pick { all }) => {
                 self.sessions_all = all;
                 self.sessions_by_created = false;
+                self.sessions_archived = false;
                 self.sessions_before = None;
                 self.sessions_loading = false;
                 self.session_preview = None;
@@ -1081,7 +1187,13 @@ impl App {
     }
 
     fn apply_session_titles(&mut self) {
-        if let Some(titles) = self
+        if self.daemon_session_metadata() {
+            for past in &mut self.all_sessions {
+                if let Some(metadata) = self.session_metadata.get(&past.id) {
+                    past.title = metadata.title.clone().unwrap_or_default();
+                }
+            }
+        } else if let Some(titles) = self
             .titles_path
             .as_deref()
             .and_then(|path| sessions::titles(path).ok())
@@ -1105,6 +1217,7 @@ impl App {
         let before = self.task.clone();
         self.sessions_all = all;
         self.sessions_by_created = false;
+        self.sessions_archived = false;
         self.sort_sessions();
         match self.sessions.first() {
             Some(past) => self.open_past(past.clone()),
@@ -1126,6 +1239,12 @@ impl App {
         self.sessions = self
             .all_sessions
             .iter()
+            .filter(|past| {
+                self.session_metadata
+                    .get(&past.id)
+                    .is_some_and(|metadata| metadata.archived)
+                    == self.sessions_archived
+            })
             .filter(|past| all || sessions::same_folder(&past.repo, folder))
             .cloned()
             .collect();
@@ -1172,6 +1291,31 @@ impl App {
         match action {
             Some(KeyAction::SessionFolders) => self.sessions_all = !self.sessions_all,
             Some(KeyAction::SessionSort) => self.sessions_by_created = !self.sessions_by_created,
+            Some(KeyAction::SessionArchiveFilter | KeyAction::SessionArchiveToggle)
+                if !self.daemon_session_metadata() =>
+            {
+                self.flash(tr!(
+                    "the harness is too old to archive sessions",
+                    "le harness est trop ancien pour archiver des sessions"
+                ));
+                return true;
+            }
+            Some(KeyAction::SessionArchiveFilter) => {
+                self.sessions_archived = !self.sessions_archived
+            }
+            Some(KeyAction::SessionArchiveToggle) => {
+                if let Some(Dialog::Picker(picker)) = &self.dialog {
+                    if let Some(choice) = picker.chosen() {
+                        let archived = !self.sessions_archived;
+                        self.call(
+                            Call::SessionArchive(archived),
+                            "harness_session_archive_set",
+                            json!({ "taskId": choice.id, "archived": archived }),
+                        );
+                    }
+                }
+                return true;
+            }
             Some(KeyAction::SessionPreview) => {
                 self.toggle_session_preview();
                 return true;
@@ -1213,8 +1357,10 @@ impl App {
         }
         // As for `/new`: a turn stopped on the task left behind no longer holds messages.
         self.halting = false;
+        self.compact_requested = false;
+        self.compacting_since = None;
         self.transcript = Transcript::default();
-        self.changes.clear();
+        self.reset_turn_edits();
         self.cards.clear();
         self.forget_asked();
         // The input keeps its text and its images together: a draft goes to this session.
@@ -1224,12 +1370,18 @@ impl App {
         self.find = None;
         self.task = Some(past.id.clone());
         self.task_instance = Some(past.instance.clone());
-        let title = self
-            .titles_path
-            .as_deref()
-            .and_then(|path| sessions::titles(path).ok())
-            .and_then(|mut titles| titles.remove(&past.id));
-        self.title = title.or_else(|| Some(past.title.clone()).filter(|title| !title.is_empty()));
+        self.title = if self.daemon_session_metadata() {
+            self.session_metadata
+                .get(&past.id)
+                .map(|metadata| metadata.title.clone())
+        } else {
+            self.titles_path
+                .as_deref()
+                .and_then(|path| sessions::titles(path).ok())
+                .and_then(|mut titles| titles.remove(&past.id))
+                .map(Some)
+        }
+        .unwrap_or_else(|| Some(past.title.clone()).filter(|title| !title.is_empty()));
         self.turns = past.turns as u32;
         self.settings.folder = past.repo.clone();
         self.settings.engine = Some(self.engine_of(&past));
@@ -1247,11 +1399,7 @@ impl App {
             "harness_transcript",
             json!({ "taskId": past.id }),
         );
-        self.call(
-            Call::Changes(past.id.clone()),
-            "harness_changes",
-            json!({ "taskId": past.id }),
-        );
+        self.read_changes();
         self.past = Some(past);
         self.read_activity();
         self.load_catalog();
@@ -1286,7 +1434,7 @@ impl App {
     /// Something on screen moves with time: the spinner and the seconds of a turn, or a
     /// footer message that will go. Otherwise time alone redraws nothing.
     pub fn animated(&self) -> bool {
-        self.busy || self.flash.is_some() || self.revealing()
+        self.busy || self.compacting_since.is_some() || self.flash.is_some() || self.revealing()
     }
 
     /// Text received is still being revealed: frames follow each other (about 60 a second)
@@ -2604,7 +2752,12 @@ impl App {
                 }
             }
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::Rename { .. })) => {
-                if let Some(Dialog::Rename { input, .. }) = &mut self.dialog {
+                if let Some(Dialog::Rename {
+                    input,
+                    saving: false,
+                    ..
+                }) = &mut self.dialog
+                {
                     input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
                 }
             }
@@ -2658,6 +2811,10 @@ impl App {
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
                 self.lost = true;
+                self.turn_edit = None;
+                self.edit_reloading = false;
+                self.compact_requested = false;
+                self.compacting_since = None;
                 self.cancel_range_send();
                 self.restore_queue();
                 match std::mem::take(&mut self.busy) {
@@ -3224,6 +3381,10 @@ impl App {
             }
         }
         match event["type"].as_str().unwrap_or_default() {
+            "transcriptChanged" if self.mine(event) => self.transcript_changed(event),
+            "sessionMetadataChanged" if self.daemon_session_metadata() => {
+                self.session_metadata_changed(event);
+            }
             // What the task uses and the tools it calls, live (harness 0.2.4+).
             "activity" if self.mine(event) => {
                 let seq = event["seq"].as_i64();
@@ -3266,6 +3427,12 @@ impl App {
                     self.restore_sent();
                 }
                 match event["state"].as_str() {
+                    Some("running") if self.compact_requested && !self.busy => {
+                        self.compacting_since.get_or_insert_with(Instant::now);
+                    }
+                    Some("idle") if self.compacting_since.take().is_some() => {
+                        self.read_activity();
+                    }
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran && self.busy => {
@@ -3362,13 +3529,7 @@ impl App {
         self.in_flight = None;
         self.turns += u32::from(self.ran);
         self.close_turn(outcome);
-        if let Some(task) = &self.task {
-            self.call(
-                Call::Changes(task.clone()),
-                "harness_changes",
-                json!({ "taskId": task }),
-            );
-        }
+        self.read_changes();
         self.read_activity();
         // On a harness without `harness_catalog`, the journal holds the list from now on.
         if self.catalog_from_journal {
@@ -3436,12 +3597,35 @@ impl App {
                         self.states
                             .entry(id.to_owned())
                             .or_insert_with(|| state.to_owned());
+                        if self.daemon_session_metadata() {
+                            let metadata = self
+                                .session_metadata
+                                .entry(id.to_owned())
+                                .or_insert_with(|| sessions::Metadata::from_listing(task));
+                            if self.task.as_deref() == Some(id) {
+                                self.title.clone_from(&metadata.title);
+                            }
+                        }
                     }
                 }
+                self.subscribed();
+            }
+            (Call::Subscribe, Err(error)) => {
+                self.flash(error);
+                self.subscribed();
             }
             (Call::Status, Ok(status)) => {
                 self.can_prepare = status["prepareProtocol"].as_u64().is_some();
                 self.status = status;
+                if self.starting {
+                    self.subscribe();
+                }
+            }
+            (Call::Status, Err(error)) => {
+                self.flash(error);
+                if self.starting {
+                    self.subscribe();
+                }
             }
             (Call::Folder, Ok(info)) => {
                 self.folder_error = None;
@@ -3604,7 +3788,7 @@ impl App {
             // An answer about a task left meanwhile (another session opened, `/new`): it
             // tells nothing of the one on screen.
             (
-                Call::Changes(task)
+                Call::Changes(task, _)
                 | Call::Diff(task)
                 | Call::Transcript(task)
                 | Call::Compactions(task)
@@ -3669,18 +3853,37 @@ impl App {
                     }
                 }
             }
-            (Call::Changes(_), Ok(changes)) => {
-                self.changes = changes["files"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|file| Change {
-                        status: file["status"].as_str().unwrap_or("M").to_owned(),
-                        path: file["path"].as_str().unwrap_or_default().to_owned(),
-                        add: file["add"].as_u64().unwrap_or(0),
-                        del: file["del"].as_u64().unwrap_or(0),
-                    })
-                    .collect();
+            (Call::Changes(_, revision), Ok(changes)) if revision == self.edit_revision => {
+                self.update_changes(&changes);
+            }
+            (Call::TurnEdit(task, redo), answer) if self.task.as_ref() == Some(&task) => {
+                self.turn_edited(task, redo, answer);
+            }
+            (Call::EditedTranscript(task, seq, reverted), answer)
+                if self.task.as_ref() == Some(&task) && self.edit_revision == Some(seq) =>
+            {
+                let entries = answer.unwrap_or_else(|error| {
+                    self.flash(error);
+                    Value::Null
+                });
+                self.call(
+                    Call::EditedChanges(task.clone(), seq, reverted, entries),
+                    "harness_changes",
+                    json!({ "taskId": task }),
+                );
+            }
+            (Call::EditedChanges(task, seq, reverted, entries), answer)
+                if self.task.as_ref() == Some(&task) && self.edit_revision == Some(seq) =>
+            {
+                self.show_edited_transcript(&entries, reverted, answer);
+            }
+            (Call::Compact(task), answer) if self.task.as_ref() == Some(&task) => {
+                self.compact_requested = false;
+                self.compacting_since = None;
+                if let Err(error) = answer {
+                    self.flash(error);
+                }
+                self.drain();
             }
             (Call::Apply, Ok(_)) => {
                 self.transcript.push(Item::Info(
@@ -3690,14 +3893,57 @@ impl App {
                     )
                     .to_owned(),
                 ));
-                if let Some(task) = &self.task {
-                    self.call(
-                        Call::Changes(task.clone()),
-                        "harness_changes",
-                        json!({ "taskId": task }),
-                    );
+                self.read_changes();
+            }
+            (Call::SessionListing(asked, epoch), answer) if asked == self.sessions_asked.get() => {
+                match answer {
+                    Ok(_) if epoch != self.metadata_epoch => self.read_session_metadata(asked),
+                    Ok(rows) => {
+                        for row in rows.as_array().into_iter().flatten() {
+                            if let Some(task) = row["taskId"].as_str() {
+                                let metadata = sessions::Metadata::from_listing(row);
+                                if self.task.as_deref() == Some(task) {
+                                    self.title.clone_from(&metadata.title);
+                                }
+                                self.session_metadata.insert(task.to_owned(), metadata);
+                            }
+                        }
+                        self.list_sessions_from_journal(asked);
+                    }
+                    Err(error) => {
+                        self.settings.resume = None;
+                        self.send_waits = false;
+                        self.flash(error);
+                    }
                 }
             }
+            (Call::SessionTitle(task), answer) => match answer {
+                Ok(_) => self.finish_rename(&task),
+                Err(reason) => {
+                    if let Some(Dialog::Rename {
+                        task: open,
+                        saving,
+                        error,
+                        ..
+                    }) = &mut self.dialog
+                    {
+                        if *open == task && *saving {
+                            *saving = false;
+                            *error = Some(reason);
+                            return;
+                        }
+                    }
+                    self.flash(reason);
+                }
+            },
+            (Call::SessionArchive(archived), answer) => match answer {
+                Ok(_) => self.flash(if archived {
+                    tr!("session archived", "session archivée")
+                } else {
+                    tr!("session restored", "session restaurée")
+                }),
+                Err(error) => self.flash(error),
+            },
             // An older reading of the sessions: a newer one was asked since.
             (Call::Created(asked) | Call::Turns(asked), _)
                 if asked != self.sessions_asked.get() => {}
@@ -3721,6 +3967,7 @@ impl App {
                     "sessions illisibles : {error}"
                 ));
             }
+            (Call::Transcript(_), _) if self.edit_revision.is_some() => {}
             (Call::Transcript(_), Ok(entries)) => {
                 // What was sent meanwhile stays after the past conversation.
                 let typed = std::mem::take(&mut self.transcript);
@@ -3875,7 +4122,7 @@ impl App {
                 self.flash(error);
                 self.login_checked();
             }
-            (Call::Stop | Call::Answer | Call::Status, Err(error)) => self.flash(error),
+            (Call::Stop | Call::Answer, Err(error)) => self.flash(error),
             _ => {}
         }
     }
@@ -5058,13 +5305,7 @@ impl App {
             return;
         }
         self.halting = false;
-        if let Some(task) = &self.task {
-            self.call(
-                Call::Changes(task.clone()),
-                "harness_changes",
-                json!({ "taskId": task }),
-            );
-        }
+        self.read_changes();
         self.read_activity();
         self.drain();
     }
@@ -5084,10 +5325,10 @@ impl App {
                     let title = title.to_owned();
                     self.editor.take();
                     if let Some(task) = self.task.clone() {
-                        if let Err(error) = self.save_title(&task, &title) {
-                            self.flash(error);
-                        } else {
-                            self.flash(tr!("session renamed", "session renommée"));
+                        match self.save_title(&task, &title) {
+                            Ok(false) => self.finish_rename(&task),
+                            Ok(true) => {}
+                            Err(error) => self.flash(error),
                         }
                     } else {
                         self.flash(tr!(
@@ -5187,7 +5428,12 @@ impl App {
 
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
-        if self.busy || self.halting || self.range_send.is_some() {
+        if self.busy
+            || self.halting
+            || self.editing_turn()
+            || self.compact_requested
+            || self.range_send.is_some()
+        {
             return;
         }
         let Some(message) = self.queued.pop_front() else {
@@ -5217,6 +5463,7 @@ impl App {
         message: Outgoing,
         revision: Option<u64>,
     ) -> Result<bool, String> {
+        self.check_conversation_update()?;
         if self.range_send.is_some() {
             return Err(tr!("reading file lines…", "lecture des lignes de fichier…").into());
         }
@@ -5416,6 +5663,14 @@ impl App {
         mode: Option<&str>,
         blocks: &[String],
     ) -> Result<(), String> {
+        if self.starting {
+            return Err(tr!(
+                "the harness is still starting, try again in a moment",
+                "le harness démarre encore, réessaie dans un instant"
+            )
+            .to_owned());
+        }
+        self.check_conversation_update()?;
         let Some(engine) = self.settings.engine.clone() else {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -5637,6 +5892,7 @@ impl App {
     fn open_slash(&mut self, filter: String) {
         let mut choices: Vec<_> = dialog::slash_commands()
             .into_iter()
+            .filter(|(id, _, _)| self.command_available(id))
             .map(|(id, name, what)| Choice::new(id, &name, what))
             .collect();
         choices.extend(
@@ -5783,6 +6039,250 @@ impl App {
             }));
         }
         self.dialog = Some(Dialog::Diff(viewer));
+    }
+
+    fn editing_turn(&self) -> bool {
+        self.turn_edit.is_some() || self.edit_reloading
+    }
+
+    fn check_conversation_update(&self) -> Result<(), String> {
+        if self.editing_turn() {
+            return Err(turn_edit_wait().to_owned());
+        }
+        if self.compact_requested {
+            return Err(tr!(
+                "context compaction is in progress",
+                "la compaction du contexte est en cours"
+            )
+            .to_owned());
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) {
+        if !self.supports("compactionProtocol") {
+            return self.flash(tr!(
+                "the harness is too old to compact context",
+                "le harness est trop ancien pour compacter le contexte"
+            ));
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "no task in this session",
+                "aucune tâche dans cette session"
+            ));
+        };
+        if let Err(error) = self.check_conversation_update() {
+            return self.flash(error);
+        }
+        if self.range_send.is_some() {
+            return self.flash(tr!("reading file lines…", "lecture des lignes de fichier…"));
+        }
+        self.compact_requested = true;
+        self.call(
+            Call::Compact(task.clone()),
+            "harness_compact",
+            json!({ "taskId": task }),
+        );
+    }
+
+    fn reset_turn_edits(&mut self) {
+        self.turn_edit = None;
+        self.edit_revision = None;
+        self.edit_reloading = false;
+        self.changes.clear();
+        self.change_files = None;
+    }
+
+    fn edit_turn(&mut self, redo: bool, confirmed: bool) {
+        if !self.supports("turnEditProtocol") {
+            return self.flash(tr!(
+                "the harness is too old to undo or redo a turn",
+                "le harness est trop ancien pour annuler ou rétablir un tour"
+            ));
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "no task in this session",
+                "aucune tâche dans cette session"
+            ));
+        };
+        if self.editing_turn() {
+            return self.flash(turn_edit_wait());
+        }
+        if self.range_send.is_some() {
+            return self.flash(tr!("reading file lines…", "lecture des lignes de fichier…"));
+        }
+        if !redo && !confirmed && !self.undo_confirmed.contains(&task) {
+            self.dialog = Some(Dialog::ConfirmUndo);
+            return;
+        }
+        self.turn_edit = Some(TurnEditProgress::Requested);
+        self.call(
+            Call::TurnEdit(task.clone(), redo),
+            if redo {
+                "harness_redo_turn"
+            } else {
+                "harness_undo_turn"
+            },
+            json!({ "taskId": task }),
+        );
+    }
+
+    fn turn_edited(&mut self, task: String, redo: bool, answer: Result<Value, String>) {
+        let result = match answer {
+            Ok(result) => result,
+            Err(error) => {
+                self.turn_edit = None;
+                self.flash(error);
+                self.drain();
+                return;
+            }
+        };
+        self.turn_edit = match self.turn_edit {
+            Some(TurnEditProgress::Requested) => Some(TurnEditProgress::Answered),
+            _ => None,
+        };
+        if !redo {
+            self.undo_confirmed.insert(task);
+        }
+        if let Some(prompt) = result["prompt"].as_str() {
+            if !redo || (self.images.is_empty() && self.editor.expanded() == prompt) {
+                self.finish_history_search(false);
+                let before = self.snapshot();
+                self.editor.set(if redo {
+                    String::new()
+                } else {
+                    prompt.to_owned()
+                });
+                self.images.clear();
+                self.clipboard_read = None;
+                self.history_at = None;
+                self.draft = None;
+                self.remember_edit(before);
+            }
+        }
+        self.drain();
+    }
+
+    fn transcript_changed(&mut self, event: &Value) {
+        let (Some(task), Some(seq), Some(reverted)) = (
+            self.task.clone(),
+            event["seq"].as_i64(),
+            event["reverted"].as_bool(),
+        ) else {
+            return;
+        };
+        if self.edit_revision.is_some_and(|known| known >= seq) {
+            return;
+        }
+        self.turn_edit = match self.turn_edit {
+            Some(TurnEditProgress::Requested) => Some(TurnEditProgress::Notified),
+            Some(TurnEditProgress::Answered) => None,
+            other => other,
+        };
+        self.edit_revision = Some(seq);
+        self.edit_reloading = true;
+        self.call(
+            Call::EditedTranscript(task.clone(), seq, reverted),
+            "harness_transcript",
+            json!({ "taskId": task }),
+        );
+    }
+
+    fn update_changes(&mut self, changes: &Value) {
+        let files = changes["files"].as_array();
+        self.change_files = files
+            .filter(|_| changes["state"] == "ready" && changes["truncated"] == false)
+            .cloned();
+        self.changes = files
+            .into_iter()
+            .flatten()
+            .map(|file| Change {
+                status: file["status"].as_str().unwrap_or("M").to_owned(),
+                path: file["path"].as_str().unwrap_or_default().to_owned(),
+                add: file["add"].as_u64().unwrap_or(0),
+                del: file["del"].as_u64().unwrap_or(0),
+            })
+            .collect();
+    }
+
+    fn show_edited_transcript(
+        &mut self,
+        entries: &Value,
+        reverted: bool,
+        answer: Result<Value, String>,
+    ) {
+        let mut paths = Vec::new();
+        match answer {
+            Ok(changes) => {
+                if reverted && changes["state"] == "ready" && changes["truncated"] == false {
+                    if let (Some(before), Some(after)) =
+                        (&self.change_files, changes["files"].as_array())
+                    {
+                        paths = before
+                            .iter()
+                            .filter(|file| !after.contains(file))
+                            .chain(after.iter().filter(|file| !before.contains(file)))
+                            .filter_map(|file| file["path"].as_str())
+                            .map(str::to_owned)
+                            .collect();
+                        paths.sort_unstable();
+                        paths.dedup();
+                    }
+                }
+                self.update_changes(&changes);
+            }
+            Err(error) => self.flash(error),
+        }
+        if entries.is_array() {
+            let head = Head {
+                model: String::new(),
+                effort: None,
+                ..self.head()
+            };
+            self.transcript = Transcript::default();
+            self.transcript.set_mentions(self.mention_names());
+            self.transcript.history(entries, Some(head));
+            self.turns = self
+                .transcript
+                .items
+                .iter()
+                .filter(|item| matches!(item, Item::User(_)))
+                .count() as u32;
+            self.footer_open = false;
+            self.find = None;
+            self.follow_conversation();
+            self.refresh_agents_picker();
+            if self
+                .transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Compacted { .. }))
+            {
+                self.read_compactions();
+            }
+        }
+        let mut notice = if reverted {
+            tr!(
+                "1 turn undone · /redo to restore it",
+                "1 tour annulé · /retablir pour le restaurer"
+            )
+        } else {
+            tr!("1 turn restored", "1 tour rétabli")
+        }
+        .to_owned();
+        if !paths.is_empty() {
+            let paths = paths.join(", ");
+            notice.push_str(&trf!(
+                " · files restored: {paths}",
+                " · fichiers restaurés : {paths}"
+            ));
+        }
+        self.transcript.push(Item::Info(notice));
+        self.edit_reloading = false;
+        self.read_activity();
+        self.drain();
     }
 
     fn open_fork(&mut self) {
@@ -6004,6 +6504,7 @@ impl App {
     fn open_commands(&mut self, filter: String) {
         let mut choices: Vec<_> = dialog::commands()
             .into_iter()
+            .filter(|(id, _, _)| self.command_available(id))
             .map(|(id, label, hint)| Choice::new(id, label, &self.keys.command_hint(id, hint)))
             .collect();
         choices.extend(
@@ -6147,15 +6648,25 @@ impl App {
             input,
             picker,
             error: None,
+            saving: false,
         });
     }
 
-    fn save_title(&mut self, task: &str, title: &str) -> Result<(), String> {
+    /// Returns true while a daemon save is pending.
+    fn save_title(&mut self, task: &str, title: &str) -> Result<bool, String> {
         let title = title.trim();
         if title.is_empty() || title.chars().any(char::is_control) {
             return Err(
                 tr!("enter a title on one line", "saisis un titre sur une ligne").to_owned(),
             );
+        }
+        if self.daemon_session_metadata() {
+            self.call(
+                Call::SessionTitle(task.to_owned()),
+                "harness_session_title_set",
+                json!({ "taskId": task, "title": title }),
+            );
+            return Ok(true);
         }
         let Some(path) = &self.titles_path else {
             return Err(tr!(
@@ -6170,6 +6681,11 @@ impl App {
                 "impossible d’enregistrer le titre : {error}"
             )
         })?;
+        self.display_title(task, title);
+        Ok(false)
+    }
+
+    fn display_title(&mut self, task: &str, title: &str) {
         if self.task.as_deref() == Some(task) {
             self.title = Some(title.to_owned());
         }
@@ -6178,7 +6694,60 @@ impl App {
                 past.title = title.to_owned();
             }
         }
-        Ok(())
+    }
+
+    fn session_metadata_changed(&mut self, event: &Value) {
+        let Some(task) = event["taskId"].as_str() else {
+            return;
+        };
+        self.metadata_epoch += 1;
+        self.session_metadata
+            .entry(task.to_owned())
+            .or_default()
+            .update(event);
+        if let Some(title) = event["title"].as_str() {
+            self.display_title(task, title);
+        }
+        self.refresh_session_picker();
+    }
+
+    fn refresh_session_picker(&mut self) {
+        let picker = match &self.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => picker,
+            Some(Dialog::Rename {
+                picker: Some(picker),
+                ..
+            }) => picker,
+            _ => return,
+        };
+        let filter = picker.filter.clone();
+        let selected = picker.chosen();
+        let index = picker.selected;
+        self.sort_sessions();
+        let mut picker = self.session_picker(filter);
+        let visible = picker.visible();
+        picker.selected = selected
+            .and_then(|choice| visible.iter().position(|row| row.id == choice.id))
+            .unwrap_or_else(|| index.min(visible.len().saturating_sub(1)));
+        match &mut self.dialog {
+            Some(Dialog::Rename {
+                picker: previous, ..
+            }) => *previous = Some(picker),
+            _ => self.dialog = Some(Dialog::Picker(picker)),
+        }
+        self.read_older_if_needed();
+    }
+
+    fn finish_rename(&mut self, task: &str) {
+        if let Some(Dialog::Rename { task: open, .. }) = &self.dialog {
+            if open == task {
+                self.refresh_session_picker();
+                if let Some(Dialog::Rename { picker, .. }) = &mut self.dialog {
+                    self.dialog = picker.take().map(Dialog::Picker);
+                }
+            }
+        }
+        self.flash(tr!("session renamed", "session renommée"));
     }
 
     fn rename_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
@@ -6188,6 +6757,7 @@ impl App {
             input,
             picker,
             error,
+            saving: false,
         }) = &mut self.dialog
         else {
             return;
@@ -6197,28 +6767,17 @@ impl App {
                 self.dialog = picker.take().map(Dialog::Picker);
             }
             Some(Submit) => {
-                let (task, title, previous) =
-                    (task.clone(), input.text().to_owned(), picker.take());
+                let (task, title) = (task.clone(), input.text().to_owned());
                 match self.save_title(&task, &title) {
-                    Ok(()) => {
-                        self.dialog = previous.map(|previous| {
-                            let mut picker = self.session_picker(previous.filter);
-                            picker.selected = picker
-                                .visible()
-                                .iter()
-                                .position(|choice| choice.id == task)
-                                .unwrap_or_else(|| {
-                                    previous
-                                        .selected
-                                        .min(picker.visible().len().saturating_sub(1))
-                                });
-                            Dialog::Picker(picker)
-                        });
-                        self.flash(tr!("session renamed", "session renommée"));
+                    Ok(false) => self.finish_rename(&task),
+                    Ok(true) => {
+                        if let Some(Dialog::Rename { error, saving, .. }) = &mut self.dialog {
+                            *saving = true;
+                            *error = None;
+                        }
                     }
                     Err(reason) => {
-                        if let Some(Dialog::Rename { picker, error, .. }) = &mut self.dialog {
-                            *picker = previous;
+                        if let Some(Dialog::Rename { error, .. }) = &mut self.dialog {
                             *error = Some(reason);
                         }
                     }
@@ -6253,12 +6812,14 @@ impl App {
                 // A turn stopped on the task left behind ends there: its idle no longer
                 // concerns this session, whose messages go at once.
                 self.halting = false;
+                self.compact_requested = false;
+                self.compacting_since = None;
                 self.task_instance = None;
                 self.transcript = Transcript::default();
                 self.title = None;
                 self.activity = Activity::default();
                 self.activity_events.clear();
-                self.changes.clear();
+                self.reset_turn_edits();
                 self.cards.clear();
                 self.forget_asked();
                 // The input keeps its text and its images together for the new session.
@@ -6387,6 +6948,9 @@ impl App {
             "find" => self.open_find(),
             "diff" => self.open_diff(None),
             "fork" => self.open_fork(),
+            "undo" => self.edit_turn(false, false),
+            "redo" => self.edit_turn(true, false),
+            "compact" => self.compact(),
             "rename" => match self.task.clone() {
                 Some(task) => self.open_rename(task, self.title.clone().unwrap_or_default(), None),
                 None => self.flash(tr!(
@@ -6425,6 +6989,17 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent, action: Option<KeyAction>) {
+        if matches!(self.dialog, Some(Dialog::ConfirmUndo)) {
+            match action {
+                Some(KeyAction::Cancel) => self.dialog = None,
+                Some(KeyAction::Submit) => {
+                    self.dialog = None;
+                    self.edit_turn(false, true);
+                }
+                _ => {}
+            }
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::Agent { .. })) {
             return self.agent_key(action);
         }
@@ -6846,7 +7421,15 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Tab => {
+                let typed_command = (kind == PickerKind::Command
+                    && key.code == KeyCode::Enter
+                    && picker.selected == 0)
+                    .then(|| dialog::command_of(&picker.filter))
+                    .flatten();
                 self.dialog = None;
+                if typed_command.is_some_and(|id| !self.command_available(id)) {
+                    return self.submit();
+                }
                 match chosen {
                     Some(choice) => {
                         erase(self);
@@ -10485,6 +11068,13 @@ mod tests {
             "diff",
             "fork",
             "bifurquer",
+            "undo",
+            "annuler",
+            "redo",
+            "retablir",
+            "rétablir",
+            "compact",
+            "compacter",
             "rename",
             "renommer",
             "resume",
@@ -10521,6 +11111,48 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
             if picker.kind == PickerKind::Agents));
+    }
+
+    #[test]
+    fn turn_commands_keep_their_daemon_gate_even_with_a_matching_custom_file() {
+        let project = tempfile::tempdir().unwrap();
+        let commands = project.path().join(".termorcli/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        let mut app = app();
+        app.settings.folder = project.path().to_owned();
+        app.task = Some("desk-turn".into());
+        for (command, name, method) in [
+            ("undo", "annuler", "harness_undo_turn"),
+            ("redo", "retablir", "harness_redo_turn"),
+            ("compact", "compacter", "harness_compact"),
+        ] {
+            std::fs::write(commands.join(format!("{name}.md")), "Custom prompt").unwrap();
+            type_text(&mut app, &format!("/{name}"));
+            assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+                if picker.chosen().is_some_and(|choice| choice.id == format!("custom:{name}"))
+                    && picker.choices.iter().all(|choice| choice.id != command)));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app
+                .flash_text()
+                .unwrap()
+                .contains("harness est trop ancien"));
+            assert!(app.editor.is_empty());
+            assert!(calls_of(&app, method).is_empty());
+        }
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "turnEditProtocol": 1, "compactionProtocol": 1 })),
+        ));
+        type_text(&mut app, "/annuler");
+        assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+            if picker.chosen().is_some_and(|choice| choice.id == "undo")));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::ConfirmUndo)));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_undo_turn"),
+            [json!({ "taskId": "desk-turn" })]
+        );
     }
 
     #[test]
@@ -11071,7 +11703,7 @@ mod tests {
             Ok(json!([{ "role": "user", "content": [{ "type": "text", "text": "de A" }] }])),
         ));
         app.update(Msg::Reply(
-            Call::Changes("desk-a".into()),
+            Call::Changes("desk-a".into(), None),
             Ok(json!({ "files": [{ "status": "M", "path": "a.rs", "add": 1, "del": 0 }] })),
         ));
         app.update(Msg::Reply(
@@ -11083,7 +11715,7 @@ mod tests {
         assert_eq!(app.activity, Activity::default());
         // B's own answers are shown.
         app.update(Msg::Reply(
-            Call::Changes("desk-b".into()),
+            Call::Changes("desk-b".into(), None),
             Ok(json!({ "files": [{ "status": "A", "path": "b.rs", "add": 2, "del": 0 }] })),
         ));
         assert_eq!(app.changes.len(), 1);

@@ -109,15 +109,26 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   when all are shown), a separator, the keys and `n / N`. Moving to the end or searching with
   no matches reads older journal pages while keeping the selection. A session id can be opened
   directly, regardless of its position in that list. `ctrl+e` toggles the selected session's
-  latest exchanges below its row. Enter always resumes the selected session.
+  latest exchanges below its row. Enter always resumes the selected session. On a harness with
+  session metadata, `ctrl+t` switches between active and archived sessions. `ctrl+a` archives the
+  selected active session or restores the selected archived session. Its conversation stays stored.
 - **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
   a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
-  The rename box starts with the existing title, Enter saves and Esc cancels. Termorcli
+  The rename box starts with the existing title, Enter saves and Esc cancels. The harness
+  stores titles and sends updates to the picker and session. With an older harness, termorcli
   stores titles by task id in its own folder.
 - **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
   checkpoints newest first, with the start of each prompt. Enter opens a new session there.
   An earlier checkpoint puts its turn's prompt in the composer for editing. A running or
   stopping turn prevents a fork, and the footer gives the reason.
+- **Turn undo and redo** (`/undo`, `/annuler`; `/redo`, `/retablir`): before the first
+  undo of the session, a box warns that the task's files go back to their state before the
+  turn and the kernel restarts. Enter confirms and Esc cancels. Undo reloads the conversation
+  and task changes, puts the returned prompt in the composer, and adds a muted row
+  `1 turn undone · /redo to restore it`, with the paths reported changed back when known.
+  Redo restores the conversation and files and clears an untouched restored prompt.
+  The harness gives the reason if a turn is running or a new message has consumed redo.
+  An older harness reports that it cannot edit turns.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
   `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than
@@ -231,6 +242,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 - **Context compaction**: one muted row, `context compacted`, with the before and after
   token counts when the journal has them. Click the row or use `ctrl+o` to show the journaled
   summary. If the harness cut the journal payload, the opened row says the summary is unavailable.
+  `/compact` or `/compacter` asks the harness to compact an open idle session. The status line
+  spins while the harness reports it running. The same folded row appears when the summary is
+  committed. The footer shows the harness's refusal or says when the harness is too old.
 - **Question** (the model asks during a turn): in the composer's place, as a permission card is,
   and after any card. A title in `ACCENT` (`Question 2/3 · <header>`), the question, its options
   one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be

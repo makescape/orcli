@@ -1066,6 +1066,8 @@ mod tests {
             },
         );
         app.boot();
+        app.update(Msg::Reply(Call::Status, Ok(json!({}))));
+        app.update(Msg::Reply(Call::Subscribe, Ok(json!({}))));
         let page = |id: &str, before| sessions::Page {
             sessions: sessions::read(
                 &json!([{
@@ -1112,6 +1114,8 @@ mod tests {
             },
         );
         app.boot();
+        app.update(Msg::Reply(Call::Status, Ok(json!({}))));
+        app.update(Msg::Reply(Call::Subscribe, Ok(json!({}))));
         app.update(Msg::SessionsPage(app.sessions_asked.get(), Ok(sessions::Page {
             sessions: sessions::read(&json!([{
                 "kind": "task.created", "taskId": "desk-title", "payload": { "repo": ".", "engine": "codex" }
@@ -1142,6 +1146,136 @@ mod tests {
             sessions::titles(&directory.path().join("session-titles.json")).unwrap()["desk-title"],
             "Le nouveau titre"
         );
+    }
+
+    #[test]
+    fn daemon_metadata_supplies_titles_and_archives_without_deleting_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            channel().0,
+            Settings {
+                resume: Some(Resume::Pick { all: true }),
+                history: Some(directory.path().join("history.jsonl")),
+                ..settings()
+            },
+        );
+        app.boot();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "sessionMetadataProtocol": 1 })),
+        ));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("subscribe", json!({ "includeArchived": true }))
+        );
+        app.update(Msg::Reply(Call::Subscribe, Ok(json!({
+            "tasks": [{ "taskId": "desk-open", "state": "idle", "title": "Titre du snapshot", "archived": false }]
+        }))));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("harness_sessions", json!({ "includeArchived": true }))
+        );
+        let asked = app.sessions_asked.get();
+        app.update(Msg::Reply(
+            Call::SessionListing(asked, 0),
+            Ok(json!([
+                { "taskId": "desk-closed", "title": "Titre du daemon", "archived": false },
+                { "taskId": "desk-archived", "title": "Ancienne session", "archived": true },
+            ])),
+        ));
+        app.update(Msg::SessionsPage(asked, Ok(sessions::Page {
+            sessions: sessions::read(&json!([
+                { "kind": "task.created", "taskId": "desk-closed", "tsMs": 3, "payload": { "repo": ".", "engine": "codex" } },
+                { "kind": "task.created", "taskId": "desk-open", "tsMs": 2, "payload": { "repo": ".", "engine": "codex" } },
+                { "kind": "task.created", "taskId": "desk-archived", "tsMs": 1, "payload": { "repo": ".", "engine": "codex" } },
+            ]), &json!([])),
+            before: None,
+        })));
+        let rows = screen(&mut app, 120, 25);
+        assert!(has(&rows, "Titre du daemon") && has(&rows, "Titre du snapshot"));
+        assert!(!has(&rows, "Ancienne session"));
+        let ctrl = |app: &mut App, ch| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        let metadata = |task, title, archived, seq| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "sessionMetadataChanged", "taskId": task, "title": title, "archived": archived, "seq": seq
+            })))
+        };
+        ctrl(&mut app, 'r');
+        assert!(has(&screen(&mut app, 120, 25), "› Titre du daemon"));
+        ctrl(&mut app, 'u');
+        type_text(&mut app, "Nouveau titre");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_title_set",
+                json!({ "taskId": "desk-closed", "title": "Nouveau titre" })
+            )
+        );
+        let error = "le titre doit contenir de 1 à 120 caractères";
+        app.update(Msg::Reply(
+            Call::SessionTitle("desk-closed".into()),
+            Err(error.into()),
+        ));
+        assert!(has(&screen(&mut app, 120, 25), error));
+        press(&mut app, KeyCode::Enter);
+        app.update(metadata("desk-closed", Some("Nouveau titre"), None, 1));
+        app.update(Msg::Reply(
+            Call::SessionTitle("desk-closed".into()),
+            Ok(json!(null)),
+        ));
+        assert!(has(&screen(&mut app, 120, 25), "Nouveau titre"));
+
+        ctrl(&mut app, 'a');
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_archive_set",
+                json!({ "taskId": "desk-closed", "archived": true })
+            )
+        );
+        app.update(metadata("desk-closed", None, Some(true), 2));
+        app.update(Msg::Reply(Call::SessionArchive(true), Ok(json!(null))));
+        assert!(!has(&screen(&mut app, 120, 25), "Nouveau titre"));
+        ctrl(&mut app, 't');
+        let rows = screen(&mut app, 120, 25);
+        assert!(
+            has(&rows, "Nouveau titre")
+                && has(&rows, "Ancienne session")
+                && !has(&rows, "Titre du snapshot")
+        );
+        assert!(has(&rows, "ctrl+a restaurer"));
+        ctrl(&mut app, 'a');
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_archive_set",
+                json!({ "taskId": "desk-closed", "archived": false })
+            )
+        );
+        app.update(metadata("desk-closed", None, Some(false), 3));
+        app.update(Msg::Reply(Call::SessionArchive(false), Ok(json!(null))));
+        ctrl(&mut app, 't');
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Nouveau titre"));
+        type_text(&mut app, "/renommer Dernier titre");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_title_set",
+                json!({ "taskId": "desk-closed", "title": "Dernier titre" })
+            )
+        );
+        app.update(metadata("desk-closed", Some("Dernier titre"), None, 4));
+        assert_eq!(app.title.as_deref(), Some("Dernier titre"));
+        assert!(!directory.path().join("session-titles.json").exists());
     }
 
     #[test]
@@ -2073,6 +2207,198 @@ mod tests {
         assert!(has(&rows, "Sous-agents de la session") && has(&rows, "terminé"));
         press(&mut app, KeyCode::Esc);
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn turn_undo_and_redo_reload_the_conversation_and_restore_the_draft() {
+        let mut app = App::new(None, channel().0, settings());
+        let task = "desk-edit";
+        app.task = Some(task.into());
+        let command = |app: &mut App, name: &str| {
+            type_text(app, name);
+            press(app, KeyCode::Enter);
+        };
+        command(&mut app, "/annuler");
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("harness est trop ancien"));
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(name, _)| *name == "harness_undo_turn"));
+
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "turnEditProtocol": 1 })),
+        ));
+        let prompt = "Écris le fichier essai.txt";
+        let entries = json!([
+            { "role": "user", "content": [{ "type": "text", "text": prompt }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "Fichier créé." }] }
+        ]);
+        let before = json!({ "state": "ready", "truncated": false,
+            "files": [{ "path": "essai.txt", "status": "A", "add": 1, "del": 0 }] });
+        app.update(Msg::Reply(
+            Call::Transcript(task.into()),
+            Ok(entries.clone()),
+        ));
+        app.update(Msg::Reply(
+            Call::Changes(task.into(), None),
+            Ok(before.clone()),
+        ));
+        command(&mut app, "/annuler");
+        let rows = screen(&mut app, 110, 24);
+        assert!(has(&rows, "état d’avant ce tour") && has(&rows, "noyau redémarre"));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(name, _)| *name == "harness_undo_turn"));
+        command(&mut app, "/undo");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("harness_undo_turn", json!({ "taskId": task }))
+        );
+
+        let changed = |seq, reverted| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "transcriptChanged", "taskId": task, "turn": 1, "seq": seq, "reverted": reverted
+            })))
+        };
+        app.update(changed(40, true));
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_transcript");
+        app.update(Msg::Reply(
+            Call::EditedTranscript(task.into(), 40, true),
+            Ok(json!([])),
+        ));
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_changes");
+        app.update(Msg::Reply(
+            Call::EditedChanges(task.into(), 40, true, json!([])),
+            Ok(json!({ "state": "ready", "truncated": false, "files": [] })),
+        ));
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), false),
+            Ok(json!({"turn": 1, "prompt": prompt})),
+        ));
+        assert_eq!(app.editor.text(), prompt);
+        let rows = screen(&mut app, 130, 24);
+        assert!(
+            has(&rows, "1 tour annulé") && has(&rows, "fichiers restaurés : essai.txt"),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(!has(&rows, "Fichier créé."));
+        assert!(app.changes.is_empty());
+
+        // Run redo from the palette with the returned prompt still in the composer.
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ))));
+        type_text(&mut app, "rétablir");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_redo_turn");
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), true),
+            Ok(json!({"turn": 1, "prompt": prompt})),
+        ));
+        app.update(changed(42, false));
+        app.update(Msg::Reply(
+            Call::EditedTranscript(task.into(), 42, false),
+            Ok(entries.clone()),
+        ));
+        app.update(Msg::Reply(
+            Call::EditedChanges(task.into(), 42, false, entries),
+            Ok(before),
+        ));
+        assert!(app.editor.is_empty());
+        let rows = screen(&mut app, 110, 24);
+        assert!(has(&rows, prompt) && has(&rows, "Fichier créé.") && has(&rows, "1 tour rétabli"));
+
+        app.busy = true;
+        command(&mut app, "/undo");
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_undo_turn");
+        let reason = "l’agent travaille encore : attends la fin du tour pour modifier un tour";
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), false),
+            Err(reason.into()),
+        ));
+        assert_eq!(app.flash_text(), Some(reason));
+        assert!(app.busy);
+        command(&mut app, "/retablir");
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_redo_turn");
+        let reason = "aucun tour à rétablir";
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), true),
+            Err(reason.into()),
+        ));
+        assert_eq!(app.flash_text(), Some(reason));
+    }
+
+    #[test]
+    fn manual_compaction_follows_daemon_status_and_shows_its_folded_notice() {
+        let mut app = App::new(None, channel().0, settings());
+        let task = "desk-manual";
+        app.task = Some(task.into());
+        let submit = |app: &mut App, command| {
+            type_text(app, command);
+            press(app, KeyCode::Enter);
+        };
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "compactionProtocol": 0 })),
+        ));
+        submit(&mut app, "/compacter");
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("harness est trop ancien"));
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(name, _)| *name == "harness_compact"));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "compactionProtocol": 1 })),
+        ));
+        app.busy = true;
+        submit(&mut app, "/compact");
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_compact");
+        let reason = "la compaction exige une session inactive";
+        app.update(Msg::Reply(Call::Compact(task.into()), Err(reason.into())));
+        assert_eq!(app.flash_text(), Some(reason));
+        assert!(app.busy);
+        app.busy = false;
+        submit(&mut app, "/compacter");
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("harness_compact", json!({ "taskId": task }))
+        );
+        let status = |state| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "status", "taskId": task, "state": state, "error": null
+            })))
+        };
+        app.update(status("running"));
+        assert!(has(&screen(&mut app, 120, 26), "compaction du contexte ·"));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": task, "entries": [
+                { "seq": 25, "role": "system", "content": [
+                    { "type": "notice", "kind": "runtime.compacted", "text": "Résumé enregistré." }
+                ] }
+            ]
+        }))));
+        app.update(status("idle"));
+        app.update(Msg::Reply(Call::Compact(task.into()), Ok(json!(null))));
+        let rows = screen(&mut app, 120, 26);
+        assert!(has(&rows, "contexte compacté"));
+        assert!(!has(&rows, "compaction du contexte ·"));
+        assert_eq!(app.turns, 0);
     }
 
     #[test]
@@ -3262,6 +3588,143 @@ mod tests {
             "bonjour"
         );
         assert!(app.transcript.tools() >= 1);
+    }
+
+    /// Run with `TERMORCLI_HARNESS`, `TERMORCLI_E2E_DATA` and `TERMORCLI_E2E_ENGINE`
+    /// set for a harness with turn editing and a signed-in engine. It spends one turn.
+    #[test]
+    #[ignore]
+    fn a_real_turn_undoes_and_redoes_its_files_and_conversation() {
+        let program =
+            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let data =
+            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+        let engine = std::env::var("TERMORCLI_E2E_ENGINE").expect("TERMORCLI_E2E_ENGINE");
+        // A plain folder matches the in-place placement and gets private checkpoints.
+        let folder = tempfile::tempdir().unwrap();
+        let (tx, rx) = channel();
+        let events = tx.clone();
+        let daemon = Arc::new(
+            Daemon::start(&program, &data, move |incoming| {
+                let _ = events.send(Msg::Daemon(incoming));
+            })
+            .unwrap(),
+        );
+        let mut app = App::new(
+            Some(daemon),
+            tx,
+            Settings {
+                folder: folder.path().to_owned(),
+                engine: Some(engine),
+                placement: Some("folder".into()),
+                mode: "auto".into(),
+                ..settings()
+            },
+        );
+        let subscribed = std::cell::Cell::new(false);
+        let prepared = std::cell::Cell::new(false);
+        let next = |app: &mut App, stage: &str, deadline: std::time::Instant| {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let message = rx.recv_timeout(left).unwrap_or_else(|error| {
+                panic!(
+                    "{stage}: {error}; {:?}; {:?}",
+                    app.flash_text(),
+                    app.transcript.items
+                )
+            });
+            match &message {
+                Msg::Reply(Call::Subscribe, Ok(_)) => subscribed.set(true),
+                Msg::Reply(Call::Prepare(_), _) => prepared.set(true),
+                Msg::Reply(
+                    Call::Start
+                    | Call::Changes(..)
+                    | Call::TurnEdit(..)
+                    | Call::EditedTranscript(..)
+                    | Call::EditedChanges(..),
+                    Err(error),
+                ) => panic!("{stage}: {error}"),
+                _ => {}
+            }
+            app.update(message);
+        };
+        let wait = |app: &mut App, stage: &str, done: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(180);
+            while !done(app) {
+                next(app, stage, deadline);
+            }
+        };
+        app.boot();
+        // The status says what the daemon can do: nothing is known of it before it is read.
+        wait(&mut app, "startup and engine sign-in", &|app| {
+            subscribed.get()
+                && !app.status.is_null()
+                && (app.status["prepareProtocol"].as_u64().is_none() || prepared.get())
+        });
+        assert_eq!(app.status["turnEditProtocol"], 1);
+        let prompt =
+            "Crée rewind.txt avec une seule ligne contenant bonjour, puis réponds « fait ».";
+        let has_prompt = |app: &App| {
+            app.transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::User(text) if text == prompt))
+        };
+        let file = folder.path().join("rewind.txt");
+        type_text(&mut app, prompt);
+        press(&mut app, KeyCode::Enter);
+        // An engine named ahead takes the first message once its sign-in is known.
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        while !app.busy {
+            next(&mut app, "submitting the file-writing turn", deadline);
+            if !app.editor.is_empty() {
+                press(&mut app, KeyCode::Enter);
+            }
+        }
+        wait(&mut app, "file-writing turn", &|app| {
+            !app.busy && app.changes.iter().any(|change| change.path == "rewind.txt")
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "bonjour");
+        assert!(has_prompt(&app));
+
+        type_text(&mut app, "/undo");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::ConfirmUndo)));
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, "undo refresh", &|app| {
+            app.editor.text() == prompt
+                && app
+                    .transcript
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Info(text) if text.contains("1 tour annulé")))
+        });
+        assert!(!file.exists());
+        assert!(!app
+            .transcript
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User(_) | Item::Assistant { .. })));
+        assert!(has(
+            &screen(&mut app, 130, 32),
+            "fichiers restaurés : rewind.txt"
+        ));
+
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        ))));
+        type_text(&mut app, "/redo");
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, "redo refresh", &|app| {
+            app.transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Info(text) if text == "1 tour rétabli"))
+        });
+        assert!(app.editor.is_empty());
+        assert_eq!(std::fs::read_to_string(file).unwrap().trim(), "bonjour");
+        assert!(has_prompt(&app));
+        assert!(has(&screen(&mut app, 130, 32), "1 tour rétabli"));
     }
 
     /// A plan turn through the real daemon: the model's question is answered on screen, its
