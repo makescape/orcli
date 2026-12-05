@@ -21,6 +21,7 @@ mod catalog;
 mod code;
 mod dialog;
 mod editor;
+mod files;
 mod history;
 mod icon;
 mod markdown;

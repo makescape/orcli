@@ -7,6 +7,7 @@ use super::dialog::{
     self, Choice, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
 };
 use super::editor::Editor;
+use super::files;
 use super::paste;
 use super::sessions::{self, Past, Resume};
 use super::shrink;
@@ -538,6 +539,9 @@ pub struct App {
     build_mode: String,
     /// The `$` picker opened on a `$` typed in the input, which its choice replaces.
     dollar_typed: bool,
+    /// The list of files was opened by an `@` typed in the message, which the path chosen
+    /// takes the place of.
+    at_typed: bool,
 }
 
 /// Why the engine cannot change once the session started.
@@ -701,6 +705,7 @@ impl App {
             catalog_from_journal: false,
             build_mode,
             dollar_typed: false,
+            at_typed: false,
         }
     }
 
@@ -3038,6 +3043,11 @@ impl App {
                 self.editor.insert('$');
                 self.open_skills(true);
             }
+            // At the start of a word: the files and folders of the session's folder.
+            KeyCode::Char('@') if !ctrl && self.word_starts() => {
+                self.editor.insert('@');
+                self.open_files();
+            }
             KeyCode::Char(ch) if !ctrl => self.editor.insert(ch),
             // Before Shift/Alt+Enter: Ctrl+Shift+Enter forces too.
             KeyCode::Enter if ctrl => self.force(),
@@ -3148,6 +3158,32 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
     }
 
+    /// The files and folders of the session's folder, to name one in the message as
+    /// `@path`, as Claude Code and Codex do: the engine reads it from there.
+    fn open_files(&mut self) {
+        self.at_typed = true;
+        let choices = files::paths(&self.settings.folder)
+            .into_iter()
+            .map(|path| {
+                let hint = match path.ends_with('/') {
+                    true => tr!("folder", "dossier"),
+                    false => "",
+                };
+                Choice::new(&path, &path, hint)
+            })
+            .collect();
+        let mut picker = Picker::new(
+            PickerKind::File,
+            tr!("Files & folders", "Fichiers et dossiers"),
+            choices,
+        );
+        picker.empty = Some(tr!(
+            "no file in this folder",
+            "aucun fichier dans ce dossier"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
     /// The language as a choice, the current one selected.
     fn open_languages(&mut self) {
         let choices = vec![
@@ -3211,7 +3247,7 @@ impl App {
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
-            PickerKind::Command | PickerKind::Session => return,
+            PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
             let at = palette.choices.iter().position(|choice| choice.id == id);
@@ -3724,8 +3760,10 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Report(_))) {
             return self.report_key(key);
         }
-        // In the list of skills and agents, Tab takes the one selected, as Enter does.
-        let is_skill_list = matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Skill);
+        // In the list of skills and agents, or of files, Tab takes the one selected, as
+        // Enter does.
+        let is_skill_list = matches!(&self.dialog, Some(Dialog::Picker(picker))
+            if matches!(picker.kind, PickerKind::Skill | PickerKind::File));
         let key = match (key.code, is_skill_list) {
             (KeyCode::Tab, true) => KeyEvent::new(KeyCode::Enter, key.modifiers),
             _ => key,
@@ -3842,6 +3880,13 @@ impl App {
                     self.editor.backspace();
                 }
                 self.editor.insert_str(&format!("${} ", choice.id));
+            }
+            // The `@` typed becomes `@path`, a space after it.
+            PickerKind::File => {
+                if self.at_typed && self.editor.split().0.ends_with('@') {
+                    self.editor.backspace();
+                }
+                self.editor.insert_str(&format!("@{} ", choice.id));
             }
             PickerKind::Session => {
                 if let Some(past) = self.sessions.iter().find(|past| past.id == choice.id) {
@@ -6651,6 +6696,39 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "voir [Image #1]");
         assert_eq!(app.images, [PathBuf::from("privee.png")]);
+    }
+
+    /// `@` at the start of a word lists the files and folders of the session's folder; the
+    /// one chosen takes the place of the `@`. In the middle of a word (an email), it is text.
+    #[test]
+    fn at_names_a_file_or_a_folder_of_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/tui")).unwrap();
+        std::fs::write(dir.path().join("src/tui/app.rs"), "").unwrap();
+        std::fs::write(dir.path().join("README.md"), "").unwrap();
+        let mut app = app();
+        app.settings.folder = dir.path().to_path_buf();
+        type_text(&mut app, "lis ");
+        press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
+        let Some(Dialog::Picker(list)) = &app.dialog else {
+            panic!("no list of files");
+        };
+        assert_eq!(list.kind, PickerKind::File);
+        assert_eq!(list.choices.len(), 4);
+        type_text(&mut app, "tui/app");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "lis @src/tui/app.rs ");
+        // A folder too, named with its `/`.
+        press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
+        type_text(&mut app, "src/tui/");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "lis @src/tui/app.rs @src/tui/ ");
+        // Inside a word, `@` is a character.
+        app.editor.set("kev".into());
+        press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "kev@");
     }
 
     #[test]

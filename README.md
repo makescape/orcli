@@ -53,7 +53,8 @@ commands (new session, resume, engine, model, effort, permission mode, plan / bu
 agents, apply changes, language), `esc` stops the running turn.
 `shift+tab` (or `/plan`) switches between plan mode and the mode used before it. `$` at the start of
 a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
-harness) and inserts the one chosen as `$name`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
+harness) and inserts the one chosen as `$name`; `@` lists its files and folders and inserts
+`@path`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
 back; elsewhere it works in the folder itself. termorcli refuses to open outside a terminal.
 
 As soon as the engine and the folder are known, termorcli asks the harness to prepare the session

@@ -17,6 +17,8 @@ pub enum PickerKind {
     Lang,
     /// A skill or an agent to name in the message (`$`).
     Skill,
+    /// A file or a folder of the session's folder to name in the message (`@`).
+    File,
     /// The provider to sign in to (`/login`).
     Login,
 }
@@ -420,6 +422,10 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
                 "name a skill or an agent",
                 "nommer une compétence ou un agent"
             ),
+        ),
+        (
+            tr!("@ at the start of a word", "@ en début de mot"),
+            tr!("name a file or a folder", "nommer un fichier ou un dossier"),
         ),
         (
             "ctrl+o",
