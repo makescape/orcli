@@ -5,7 +5,7 @@ use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
 use super::chrome::{self, Alert};
 use super::dialog::{
-    self, Choice, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
+    self, Choice, Confirmation, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
 };
 use super::editor::Editor;
 use super::files;
@@ -227,8 +227,16 @@ pub enum Call {
     Models(u32),
     Start,
     Send,
+    Steer(String),
+    UserShell(String),
     Stop,
     Answer,
+    CardPayload(String),
+    CardAnswer(String),
+    RulesProject(u64),
+    Rules(u64, String),
+    RuleRevoked(u64, String),
+    AgentInterrupted(String),
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String, Option<i64>),
     Diff(String),
@@ -627,6 +635,10 @@ pub struct App {
     pub turns: u32,
     pub cards: VecDeque<Value>,
     pub card_selected: usize,
+    card_payload: Option<(String, Option<Result<Value, String>>)>,
+    answering_card: Option<String>,
+    rules_read: u64,
+    rules_project: Option<String>,
     /// What the model asks during a turn (`question` events), oldest first, and how far
     /// the first one is answered.
     pub questions: VecDeque<Value>,
@@ -672,10 +684,13 @@ pub struct App {
     activity_events: Vec<Value>,
     /// A turn stopped on screen whose end the harness has not said yet: what it still
     /// sends is left out.
-    halting: bool,
+    pub(super) halting: bool,
     /// Messages sent while a turn runs or is still stopping, one per turn once it is over,
     /// each with its own images.
     pub queued: VecDeque<Outgoing>,
+    steering: Option<Steering>,
+    pub shell_mode: bool,
+    shell_pending: Option<u64>,
     /// Ctrl+Enter is stopping the turn: the messages in line stay to go first.
     forcing: bool,
     /// The skills and agents `$` offers.
@@ -740,6 +755,11 @@ struct RangeSend {
     remaining: VecDeque<super::ranges::FileRange>,
     blocks: Vec<String>,
     reading: bool,
+}
+
+struct Steering {
+    message: Outgoing,
+    force_first: bool,
 }
 
 impl PartialEq<&str> for Outgoing {
@@ -889,6 +909,9 @@ impl App {
             activity_events: Vec::new(),
             halting: false,
             queued: VecDeque::new(),
+            steering: None,
+            shell_mode: false,
+            shell_pending: None,
             forcing: false,
             turn_started: None,
             turn_sent_ms: 0,
@@ -905,6 +928,10 @@ impl App {
             turns: 0,
             cards: VecDeque::new(),
             card_selected: 0,
+            card_payload: None,
+            answering_card: None,
+            rules_read: 0,
+            rules_project: None,
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
@@ -948,7 +975,7 @@ impl App {
         self.check_folder();
     }
 
-    fn supports(&self, protocol: &str) -> bool {
+    pub fn supports(&self, protocol: &str) -> bool {
         self.status[protocol]
             .as_u64()
             .is_some_and(|version| version > 0)
@@ -962,6 +989,7 @@ impl App {
         match id {
             "undo" | "redo" => self.supports("turnEditProtocol"),
             "compact" => self.supports("compactionProtocol"),
+            "rules" => self.supports("projectRuleProtocol"),
             _ => true,
         }
     }
@@ -2761,6 +2789,16 @@ impl App {
                     input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
                 }
             }
+            Msg::Term(Event::Paste(text))
+                if matches!(self.dialog, Some(Dialog::DenialNote { .. })) =>
+            {
+                if let Some(Dialog::DenialNote { card, input, error }) = &mut self.dialog {
+                    if self.answering_card.as_ref() != Some(card) {
+                        input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                        *error = None;
+                    }
+                }
+            }
             // Pasted over a question, the text is its free answer.
             Msg::Term(Event::Paste(text))
                 if self.dialog.is_none() && self.cards.is_empty() && !self.questions.is_empty() =>
@@ -2859,6 +2897,7 @@ impl App {
                 self.prepare_ahead();
             }
         }
+        self.read_card_payload();
         if self.editor.revision != revision {
             if self.range_send.as_ref().is_some_and(|pending| {
                 pending
@@ -2980,6 +3019,7 @@ impl App {
         }
         match content {
             Some(paste::Clipboard::Text(text)) => self.paste_into_draft(&text),
+            Some(paste::Clipboard::Png(_)) if self.shell_mode => {}
             Some(paste::Clipboard::Png(bytes)) => {
                 self.plan_offer = None;
                 self.editor.delete_selection();
@@ -2999,6 +3039,10 @@ impl App {
         // Pasted over the choice that follows a plan, the text refines the plan.
         self.plan_offer = None;
         self.editor.delete_selection();
+        if self.shell_mode {
+            self.editor.insert_str(text);
+            return;
+        }
         self.paste(text);
         self.absorb_images();
         self.number_images();
@@ -3008,7 +3052,7 @@ impl App {
     /// pasted in pieces (Windows Terminal hands a paste over in chunks). Each side of the
     /// cursor is read apart, so a path being typed is taken once the cursor leaves its end.
     fn absorb_images(&mut self) {
-        if !paste::may_name_image(self.editor.text()) {
+        if self.shell_mode || !paste::may_name_image(self.editor.text()) {
             return;
         }
         let count = self.images.len();
@@ -3362,6 +3406,11 @@ impl App {
         // A stopped turn's tail: its text, its entries, its error.
         let tail = matches!(event["type"].as_str(), Some("delta" | "entries"));
         if self.halting && self.mine(event) && tail {
+            if self.supports("steerProtocol") {
+                for entry in event["entries"].as_array().into_iter().flatten() {
+                    self.transcript.live_user_entry(entry, Instant::now());
+                }
+            }
             return;
         }
         // The turn shows something: it no longer waits.
@@ -3410,7 +3459,11 @@ impl App {
             }
             "entries" if self.mine(event) => {
                 let old = self.transcript.items.len();
-                self.transcript.entries(&event["entries"]);
+                self.transcript.live_entries(
+                    &event["entries"],
+                    self.supports("steerProtocol"),
+                    self.supports("codexChecklistProtocol"),
+                );
                 if self.transcript.items[old..]
                     .iter()
                     .any(|item| matches!(item, Item::Compacted { .. }))
@@ -3439,6 +3492,7 @@ impl App {
                         let offer = std::mem::take(&mut self.plan_turn)
                             && event["error"].is_null()
                             && self.queued.is_empty()
+                            && self.steering.is_none()
                             && (!matches!(
                                 self.settings.engine.as_deref(),
                                 Some("claude" | "codex")
@@ -3488,8 +3542,14 @@ impl App {
                 }
             }
             "cardClosed" => {
+                if self
+                    .cards
+                    .front()
+                    .is_some_and(|card| card["id"] == event["cardId"])
+                {
+                    self.card_selected = 0;
+                }
                 self.cards.retain(|card| card["id"] != event["cardId"]);
-                self.card_selected = 0;
             }
             "question" => {
                 let asked = &event["question"];
@@ -3625,6 +3685,119 @@ impl App {
                 self.flash(error);
                 if self.starting {
                     self.subscribe();
+                }
+            }
+            (Call::CardPayload(id), result) => {
+                if let Some((current, payload)) = &mut self.card_payload {
+                    if *current == id {
+                        *payload = Some(result);
+                    }
+                }
+            }
+            (Call::CardAnswer(id), result) if self.answering_card.as_ref() == Some(&id) => {
+                self.answering_card = None;
+                match result {
+                    Ok(_) if self.cards.front().is_some_and(|card| card["id"] == id) => {
+                        self.cards.pop_front();
+                        self.card_selected = 0;
+                    }
+                    Err(reason) => {
+                        if let Some(Dialog::DenialNote { card, error, .. }) = &mut self.dialog {
+                            if *card == id {
+                                *error = Some(reason);
+                                return;
+                            }
+                        }
+                        self.flash(reason);
+                    }
+                    _ => {}
+                }
+            }
+            (Call::RulesProject(read), result) if read == self.rules_read => {
+                if self.rules_picker().is_some() {
+                    match result {
+                        Ok(trust) => match trust["project"].as_str() {
+                            Some(project) => self.call(
+                                Call::Rules(read, project.to_owned()),
+                                "harness_project_rules",
+                                json!({ "project": project }),
+                            ),
+                            None => self.rules_failed(
+                                tr!(
+                                    "The harness did not identify this project.",
+                                    "Le harness n’a pas identifié ce projet.",
+                                )
+                                .to_owned(),
+                            ),
+                        },
+                        Err(error) => self.rules_failed(error),
+                    }
+                }
+            }
+            (Call::Rules(read, project), result) if read == self.rules_read => match result {
+                Ok(rules) => {
+                    if let Some(picker) = self.rules_picker() {
+                        picker.empty = Some(tr!("no project rules", "aucune règle de projet"));
+                        picker.choices = rules
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|rule| {
+                                Some(Choice::new(
+                                    rule["id"].as_str()?,
+                                    rule["tool"].as_str()?,
+                                    rule["server"].as_str()?,
+                                ))
+                            })
+                            .collect();
+                        self.rules_project = Some(project);
+                    }
+                }
+                Err(error) => self.rules_failed(error),
+            },
+            (Call::RuleRevoked(read, id), result) if read == self.rules_read => match result {
+                Ok(removed) => {
+                    if let Some(picker) = self.rules_picker() {
+                        picker.choices.retain(|rule| rule.id != id);
+                        picker.selected = picker
+                            .selected
+                            .min(picker.visible().len().saturating_sub(1));
+                    }
+                    self.flash(if removed == true {
+                        tr!("Project rule revoked.", "Règle de projet révoquée.")
+                    } else {
+                        tr!(
+                            "Project rule already gone.",
+                            "La règle de projet a déjà disparu."
+                        )
+                    });
+                }
+                Err(error) => self.flash(error),
+            },
+            (Call::AgentInterrupted(task), result) if self.task.as_ref() == Some(&task) => {
+                match result {
+                    Ok(answer) => {
+                        let label = match answer["status"].as_str() {
+                            Some("interrupted") => tr!("Stop requested.", "Arrêt demandé."),
+                            Some("not_running") => tr!(
+                                "Sub-agent is no longer running.",
+                                "Le sous-agent ne travaille plus."
+                            ),
+                            Some("unsupported") => tr!(
+                                "This sub-agent cannot be interrupted.",
+                                "Ce sous-agent ne peut pas être interrompu."
+                            ),
+                            _ => tr!(
+                                "Unknown interruption result.",
+                                "Résultat d’interruption inconnu."
+                            ),
+                        };
+                        self.flash(answer["reason"].as_str().map_or_else(
+                            || label.to_owned(),
+                            |reason| format!("{label} {reason}"),
+                        ));
+                    }
+                    Err(error) => self.flash(error),
                 }
             }
             (Call::Folder, Ok(info)) => {
@@ -4102,6 +4275,71 @@ impl App {
                 self.start_failed();
                 self.restore_sent();
             }
+            (Call::Steer(task), result) => {
+                if let Some(Steering {
+                    message,
+                    force_first,
+                }) = self.steering.take()
+                {
+                    match result
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value["status"].as_str())
+                    {
+                        Some("steered") => self.history.push(&message.text, &self.settings.folder),
+                        Some("busy" | "unsupported" | "unavailable" | "rejected") => {
+                            let at = usize::from(force_first && !self.queued.is_empty());
+                            self.queued.insert(at, message);
+                            self.flash(tr!(
+                                "The turn could not take the message. Message queued.",
+                                "Le tour n’a pas pu recevoir le message. Message mis en file."
+                            ));
+                        }
+                        _ => {
+                            let notice = tr!(
+                                "Delivery uncertain. The message was not queued.",
+                                "Envoi incertain. Le message n’a pas été mis en file."
+                            );
+                            self.flash(match result {
+                                Ok(_) => notice.to_owned(),
+                                Err(reason) => format!("{notice} {reason}"),
+                            });
+                        }
+                    }
+                    if self.task.as_ref() == Some(&task) {
+                        self.drain();
+                    } else {
+                        self.restore_queue();
+                    }
+                }
+            }
+            (Call::UserShell(task), result) => {
+                if let Some(revision) = self
+                    .shell_pending
+                    .take()
+                    .filter(|_| self.task.as_ref() == Some(&task))
+                {
+                    match result {
+                        Ok(answer) => {
+                            if self.shell_mode && revision == self.editor.revision {
+                                self.leave_shell();
+                            }
+                            if let Some(code) =
+                                answer["exitCode"].as_i64().filter(|code| *code != 0)
+                            {
+                                self.flash(trf!(
+                                    "Shell exited with code {code}.",
+                                    "Le shell a quitté avec le code {code}."
+                                ));
+                            } else if let Some(error) = answer["error"].as_str() {
+                                self.flash(error.to_owned());
+                            }
+                        }
+                        Err(error) => self.flash(error),
+                    }
+                    self.drain();
+                }
+            }
             (Call::Send, Err(error)) => {
                 self.transcript.push(Item::Error(error));
                 self.restore_queue();
@@ -4528,9 +4766,21 @@ impl App {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model => {
                 keymap::Scope::Model
             }
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Agents => {
+                keymap::Scope::Agent
+            }
             Some(Dialog::Diff(_)) => keymap::Scope::Diff,
             Some(Dialog::Report(_)) => keymap::Scope::Report,
+            None if !self.cards.is_empty() => keymap::Scope::Card,
             None if self.cards.is_empty() && !self.questions.is_empty() => keymap::Scope::Question,
+            None if self.find.is_none()
+                && self.history_search.is_none()
+                && !self.shell_mode
+                && self.editor.is_empty()
+                && self.supports("userShellProtocol") =>
+            {
+                keymap::Scope::Composer
+            }
 
             None if self.cards.is_empty()
                 && self.find.is_none()
@@ -4594,6 +4844,23 @@ impl App {
             // plain answer mnemonic can authorize it.
             if action == Some(Details) {
                 self.expanded = !self.expanded;
+            } else if action == Some(CardDetails) && self.supports("cardPayloadProtocol") {
+                if let Some(card) = self.cards.front().and_then(|card| card["id"].as_str()) {
+                    self.dialog = Some(Dialog::Report(Report {
+                        card: Some(card.to_owned()),
+                        ..Default::default()
+                    }));
+                }
+            } else if action == Some(CardDenyNote) && self.supports("denialNoteProtocol") {
+                if let Some(card) = self.cards.front().and_then(|card| card["id"].as_str()) {
+                    self.dialog = Some(Dialog::DenialNote {
+                        card: card.to_owned(),
+                        input: super::editor::Editor::default(),
+                        error: None,
+                    });
+                }
+            } else if action == Some(CardAllowProject) {
+                self.allow_project();
             } else if !dialog_key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -4628,7 +4895,7 @@ impl App {
         if action == Some(CycleEffort) {
             return self.cycle_effort();
         }
-        if action == Some(History) {
+        if action == Some(History) && !self.shell_mode {
             self.plan_offer = None;
             self.clipboard_read = None;
             self.history_search = Some(HistorySearch {
@@ -4672,6 +4939,15 @@ impl App {
             }
         }
         match action {
+            Some(ShellMode) => {
+                self.plan_offer = None;
+                self.history_at = None;
+                self.draft = None;
+                self.clipboard_read = None;
+                self.shell_mode = true;
+            }
+            Some(Cancel) if self.shell_mode => self.leave_shell(),
+            Some(Backspace) if self.shell_mode && self.editor.is_empty() => self.leave_shell(),
             Some(Cancel) if self.busy => self.stop(),
             Some(Cancel) if self.range_send.is_some() => self.cancel_range_send(),
             Some(FileRange) => {
@@ -4692,7 +4968,7 @@ impl App {
                     });
                 }
             }
-            Some(Yank) => {
+            Some(Yank) if !self.shell_mode => {
                 if let Some(Draft { mut editor, images }) = self.killed.clone() {
                     editor.rewrite(|text| shift_images(text, images.len(), self.images.len()));
                     self.editor.insert_fragment(editor);
@@ -4703,7 +4979,7 @@ impl App {
                 self.editor.take();
             }
             Some(DeleteWord) => self.editor.delete_word(),
-            Some(Force) => self.force(),
+            Some(Force) if !self.shell_mode => self.force(),
             Some(Submit) => self.submit(),
             Some(Backspace) => self.editor.backspace(),
             Some(Delete) => self.editor.delete(),
@@ -4716,7 +4992,7 @@ impl App {
             Some(ScrollUp) => self.scroll_conversation(true, 1),
             Some(ScrollDown) => self.scroll_conversation(false, 1),
             // The last message in line comes back to be edited.
-            Some(Up) if self.editor.is_empty() && !self.queued.is_empty() => {
+            Some(Up) if !self.shell_mode && self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
                     self.editor.set(message.text);
                     self.images = message.images;
@@ -4736,6 +5012,10 @@ impl App {
     }
 
     fn type_character(&mut self, ch: char) {
+        if self.shell_mode {
+            self.editor.insert(ch);
+            return;
+        }
         // The markup stays in the message while it opens a menu.
         match ch {
             '/' if self.editor.is_empty() => {
@@ -4760,7 +5040,7 @@ impl App {
             .borrow()
             .input
             .map_or(usize::MAX, |input| input.columns);
-        if !self.editor.vertical(columns, down) {
+        if !self.editor.vertical(columns, down) && !self.shell_mode {
             self.recall(down);
         }
     }
@@ -5155,6 +5435,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::SignIn(_))) {
             return self.sign_in_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         }
+        if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
+            return self.confirm_key(Some(KeyAction::Cancel));
+        }
         if self.dialog.take().is_some() {
             return;
         }
@@ -5231,6 +5514,7 @@ impl App {
             | PickerKind::ReviewCustom => "review",
             PickerKind::Fork => "fork",
             PickerKind::Agents => "agents",
+            PickerKind::Rules => "rules",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -5311,6 +5595,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.shell_mode {
+            return self.submit_shell();
+        }
         let typed = self.editor.text().trim_start();
         if typed.trim_end().is_empty() {
             return;
@@ -5379,8 +5666,24 @@ impl App {
             text: self.editor.expanded(),
             images: self.images.clone(),
         };
+        if let Some((task, turn)) = self
+            .steering_target()
+            .filter(|_| Self::steerable(&message.text, &message.images))
+        {
+            let task = task.to_owned();
+            let params = json!({ "taskId": task, "expectedTurn": turn, "text": message.text });
+            self.steering = Some(Steering {
+                message,
+                force_first: false,
+            });
+            self.take_input();
+            self.history_at = None;
+            self.draft = None;
+            self.call(Call::Steer(task), "harness_steer", params);
+            return;
+        }
         // It waits in line with its images.
-        if self.busy || self.halting {
+        if self.busy || self.halting || self.steering.is_some() || self.shell_pending.is_some() {
             self.take_input();
             self.history_at = None;
             self.draft = None;
@@ -5395,6 +5698,66 @@ impl App {
             Ok(false) => {}
             Err(error) => self.flash(error),
         }
+    }
+
+    fn steering_target(&self) -> Option<(&str, u64)> {
+        if !self.busy
+            || self.halting
+            || self.steering.is_some()
+            || !self.queued.is_empty()
+            || self.settings.chrome.queue_during_turn == Some(true)
+            || !self.supports("steerProtocol")
+        {
+            return None;
+        }
+        let engine = self.settings.engine.as_deref()?;
+        self.status["steeringEngines"]
+            .as_array()?
+            .iter()
+            .any(|id| id == engine)
+            .then_some((self.task.as_deref()?, self.transcript.live_user_turn?))
+    }
+
+    fn submit_shell(&mut self) {
+        if self.shell_pending.is_some() || self.editor.text().trim().is_empty() {
+            return;
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "A shell command needs an open session.",
+                "Une commande shell nécessite une session ouverte."
+            ));
+        };
+        let command = self.editor.expanded();
+        self.shell_pending = Some(self.editor.revision);
+        self.call(
+            Call::UserShell(task.clone()),
+            "harness_user_shell",
+            json!({
+                "taskId": task, "command": command
+            }),
+        );
+    }
+
+    fn leave_shell(&mut self) {
+        self.shell_mode = false;
+        self.take_input();
+    }
+
+    pub fn shell_waiting(&self) -> bool {
+        self.shell_pending.is_some()
+    }
+
+    fn steerable(text: &str, images: &[Image]) -> bool {
+        images.is_empty()
+            && text.len() <= 16_384
+            && !text.contains('\0')
+            && paste::placeholders(text).is_empty()
+            && matches!(super::ranges::mentions(text), Ok(ranges) if ranges.is_empty())
+    }
+
+    pub fn composer_steers(&self) -> bool {
+        self.steering_target().is_some() && Self::steerable(&self.editor.expanded(), &self.images)
     }
 
     /// The input is empty again: what it held went, or waits in line, with its images.
@@ -5421,6 +5784,9 @@ impl App {
         } else if self.queued.is_empty() {
             return;
         }
+        if let Some(steering) = &mut self.steering {
+            steering.force_first = true;
+        }
         self.forcing = true;
         self.stop();
         self.forcing = false;
@@ -5433,6 +5799,8 @@ impl App {
             || self.editing_turn()
             || self.compact_requested
             || self.range_send.is_some()
+            || self.steering.is_some()
+            || self.shell_pending.is_some()
         {
             return;
         }
@@ -6405,6 +6773,102 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
     }
 
+    fn open_rules(&mut self) {
+        if !self.supports("projectRuleProtocol") {
+            return self.flash(tr!(
+                "Project rules are unavailable with this harness.",
+                "Les règles de projet sont indisponibles avec ce harness."
+            ));
+        }
+        self.rules_read += 1;
+        self.rules_project = None;
+        let mut picker = Picker::new(
+            PickerKind::Rules,
+            tr!("Project approval rules", "Règles d’autorisation du projet"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("asking the harness…", "interrogation du harness…"));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.call(
+            Call::RulesProject(self.rules_read),
+            "harness_project_trust",
+            json!({
+                "folder": self.settings.folder
+            }),
+        );
+    }
+
+    fn rules_picker(&mut self) -> Option<&mut Picker> {
+        match &mut self.dialog {
+            Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. })
+                if picker.kind == PickerKind::Rules =>
+            {
+                Some(picker)
+            }
+            _ => None,
+        }
+    }
+
+    fn rules_failed(&mut self, reason: String) {
+        if let Some(picker) = self.rules_picker() {
+            picker.empty = Some(tr!(
+                "could not read project rules",
+                "lecture des règles impossible"
+            ));
+            self.flash(reason);
+        }
+    }
+
+    fn confirm_revoke_rule(&mut self) {
+        let Some(project) = self.rules_project.clone() else {
+            return;
+        };
+        let Some(choice) = self.rules_picker().and_then(|picker| picker.chosen()) else {
+            return;
+        };
+        let (tool, server) = (choice.label, choice.hint);
+        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+            self.dialog = Some(Dialog::Confirm {
+                title: tr!("Revoke project rule?", "Révoquer la règle du projet ?"),
+                message: trf!("{tool} on {server}", "{tool} sur {server}"),
+                picker,
+                action: Confirmation::RevokeRule {
+                    project,
+                    rule: choice.id,
+                },
+            });
+        }
+    }
+
+    fn confirm_key(&mut self, action: Option<KeyAction>) {
+        if !matches!(action, Some(KeyAction::Submit | KeyAction::Cancel)) {
+            return;
+        }
+        let Some(Dialog::Confirm {
+            picker,
+            action: pending,
+            ..
+        }) = self.dialog.take()
+        else {
+            return;
+        };
+        self.dialog = Some(Dialog::Picker(picker));
+        if action == Some(KeyAction::Submit) {
+            match pending {
+                Confirmation::RevokeRule { project, rule } => self.call(
+                    Call::RuleRevoked(self.rules_read, rule.clone()),
+                    "harness_project_rule_revoke",
+                    json!({ "project": project, "ruleId": rule }),
+                ),
+                Confirmation::InterruptAgent { task, turn, agent } => self.call(
+                    Call::AgentInterrupted(task.clone()),
+                    "harness_interrupt_agent",
+                    json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
+                ),
+            }
+        }
+    }
+
     fn open_agents(&mut self) {
         let mut picker = Picker::new(
             PickerKind::Agents,
@@ -6417,6 +6881,55 @@ impl App {
         ));
         self.dialog = Some(Dialog::Picker(picker));
         self.refresh_agents_picker();
+    }
+
+    pub fn agent_interrupt_target(&self, id: &str) -> Option<(&str, u64)> {
+        let task = self.task.as_deref()?;
+        if !self.supports("agentInterruptProtocol")
+            || self.halting
+            || !(self.busy
+                || self
+                    .states
+                    .get(task)
+                    .is_some_and(|state| state == "running"))
+        {
+            return None;
+        }
+        let mut turn = None;
+        for step in self.transcript.agent_steps().filter(|step| step.id == id) {
+            match step.step.as_str() {
+                "started" => turn = step.turn,
+                "finished" if step.turn == turn => turn = None,
+                _ => {}
+            }
+        }
+        Some((task, turn?))
+    }
+
+    fn confirm_interrupt_agent(&mut self) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        let Some(choice) = picker.chosen() else {
+            return;
+        };
+        let Some((task, turn)) = self.agent_interrupt_target(&choice.id) else {
+            return;
+        };
+        let task = task.to_owned();
+        let label = choice.label;
+        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+            self.dialog = Some(Dialog::Confirm {
+                title: tr!("Interrupt sub-agent?", "Interrompre le sous-agent ?"),
+                message: trf!("Stop {label}?", "Arrêter {label} ?"),
+                picker,
+                action: Confirmation::InterruptAgent {
+                    task,
+                    turn,
+                    agent: choice.id,
+                },
+            });
+        }
     }
 
     fn refresh_agents_picker(&mut self) {
@@ -6783,26 +7296,21 @@ impl App {
                     }
                 }
             }
-            Some(Backspace) => input.backspace(),
-            Some(Delete) => input.delete(),
-            Some(Home) => input.home(),
-            Some(End) => input.end(),
-            Some(Left) => input.left(),
-            Some(Right) => input.right(),
-            Some(ClearDraft) => input.set(String::new()),
-            None if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) => {
-                if let KeyCode::Char(ch) = key.code {
-                    input.insert(ch);
-                    *error = None;
-                }
-            }
-            _ => {}
+            _ => edit_line(input, error, action, key),
         }
     }
 
     fn command(&mut self, id: &str) {
         self.dialog = None;
         match id {
+            "new" | "resume" | "fork" if self.shell_pending.is_some() => self.flash(tr!(
+                "Waiting for the shell command…",
+                "En attente de la commande shell…"
+            )),
+            "new" | "resume" | "fork" if self.steering.is_some() => self.flash(tr!(
+                "Waiting for the turn to receive the follow-up…",
+                "En attente de la réponse du tour au message…"
+            )),
             "new" if self.busy => self.flash(busy()),
             "new" => {
                 self.cancel_range_send();
@@ -6917,6 +7425,7 @@ impl App {
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),
+            "rules" => self.open_rules(),
             "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
             "review" => self.open_review(),
             "lang" => self.open_languages(),
@@ -7023,6 +7532,15 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Report(_))) {
             return self.report_key(action);
         }
+        if matches!(self.dialog, Some(Dialog::DenialNote { .. })) {
+            return self.denial_note_key(action, key);
+        }
+        if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
+            return self.confirm_key(action);
+        }
+        if action == Some(KeyAction::AgentInterrupt) {
+            return self.confirm_interrupt_agent();
+        }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
             return self.menu_key(key, raw);
         }
@@ -7103,6 +7621,9 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                if picker.kind == PickerKind::Rules {
+                    return self.confirm_revoke_rule();
+                }
                 if picker.kind == PickerKind::Agents {
                     if let Some(choice) = picker.chosen() {
                         if let Some(Dialog::Picker(picker)) = self.dialog.take() {
@@ -7153,7 +7674,7 @@ impl App {
             }
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
-            PickerKind::Agents => {}
+            PickerKind::Agents | PickerKind::Rules => {}
             PickerKind::Review => match choice.id.as_str() {
                 "working" => {
                     self.run_review("Uncommitted changes: staged, unstaged and untracked files.")
@@ -7462,20 +7983,78 @@ impl App {
         }
     }
 
+    fn read_card_payload(&mut self) {
+        let current = self.cards.front().and_then(|card| card["id"].as_str());
+        if matches!(&self.dialog, Some(Dialog::Report(report))
+            if report.card.as_deref().is_some_and(|id| Some(id) != current))
+            || matches!(&self.dialog, Some(Dialog::DenialNote { card, .. })
+                if Some(card.as_str()) != current)
+        {
+            self.dialog = None;
+        }
+        if self.answering_card.as_deref() != current {
+            self.answering_card = None;
+        }
+        if !self.supports("cardPayloadProtocol") {
+            return;
+        }
+        if self.card_payload.as_ref().map(|(id, _)| id.as_str()) == current {
+            return;
+        }
+        self.card_payload = current.map(|id| (id.to_owned(), None));
+        if let Some(id) = current {
+            self.call(
+                Call::CardPayload(id.to_owned()),
+                "harness_card_payload",
+                json!({ "cardId": id }),
+            );
+        }
+    }
+
+    pub fn card_payload(&self) -> Option<&Result<Value, String>> {
+        self.card_payload
+            .as_ref()
+            .and_then(|(_, payload)| payload.as_ref())
+    }
+
+    pub fn card_project_rule(&self) -> Option<(&str, &str)> {
+        if !self.supports("projectRuleProtocol") {
+            return None;
+        }
+        let payload = self.card_payload()?.as_ref().ok()?;
+        let proposal = &payload["projectRule"];
+        Some((proposal["tool"].as_str()?, proposal["server"].as_str()?))
+    }
+
+    fn allow_project(&mut self) {
+        if self.card_project_rule().is_some() && self.answering_card.is_none() {
+            if let Some(id) = self.cards.front().and_then(|card| card["id"].as_str()) {
+                self.answer_card(id.to_owned(), "allow", "project", None);
+            }
+        }
+    }
+
     fn card_key(&mut self, key: KeyEvent) {
         let Some(card) = self.cards.front() else {
             return;
         };
+        if self.answering_card.is_some() {
+            return;
+        }
         let answers = dialog::card_answers(card);
         let refuse = answers.len() - 1;
+        let count = answers.len() + usize::from(self.card_project_rule().is_some());
         let chosen = match key.code {
             KeyCode::Left | KeyCode::Up => {
-                self.card_selected = (self.card_selected + answers.len() - 1) % answers.len();
+                self.card_selected = (self.card_selected + count - 1) % count;
                 return;
             }
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
-                self.card_selected = (self.card_selected + 1) % answers.len();
+                self.card_selected = (self.card_selected + 1) % count;
                 return;
+            }
+            KeyCode::Enter if self.card_selected == answers.len() && count > answers.len() => {
+                return self.allow_project();
             }
             KeyCode::Enter => self.card_selected.min(refuse),
             KeyCode::Esc => refuse,
@@ -7490,6 +8069,72 @@ impl App {
         self.cards.pop_front();
         self.card_selected = 0;
         self.call(Call::Answer, "harness_answer", params);
+    }
+
+    fn denial_note_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
+        let Some(Dialog::DenialNote { card, input, error }) = &mut self.dialog else {
+            return;
+        };
+        if action == Some(Cancel) {
+            self.dialog = None;
+            return;
+        }
+        if self.answering_card.as_ref() == Some(card) {
+            return;
+        }
+        match action {
+            Some(Submit) => {
+                let note = input.text();
+                if note.trim().is_empty() || note.chars().count() > 2_000 {
+                    *error = Some(
+                        tr!(
+                            "Enter a note of 1 to 2,000 characters.",
+                            "Saisis une note de 1 à 2 000 caractères."
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                let (card, note) = (card.clone(), note.to_owned());
+                self.answer_card(card, "deny", "once", Some(&note));
+            }
+            _ => edit_line(input, error, action, key),
+        }
+    }
+
+    fn answer_card(&mut self, card: String, decision: &str, scope: &str, note: Option<&str>) {
+        let mut params = json!({ "cardId": card, "decision": decision, "scope": scope });
+        if let Some(note) = note {
+            params["note"] = json!(note);
+        }
+        self.answering_card = Some(card.clone());
+        self.call(Call::CardAnswer(card), "harness_answer", params);
+    }
+}
+
+fn edit_line(
+    input: &mut Editor,
+    error: &mut Option<String>,
+    action: Option<KeyAction>,
+    key: KeyEvent,
+) {
+    use KeyAction::*;
+    match action {
+        Some(Backspace) => input.backspace(),
+        Some(Delete) => input.delete(),
+        Some(Home) => input.home(),
+        Some(End) => input.end(),
+        Some(Left) => input.left(),
+        Some(Right) => input.right(),
+        Some(ClearDraft) => input.set(String::new()),
+        None if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) => {
+            if let KeyCode::Char(ch) = key.code {
+                input.insert(ch);
+                *error = None;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -10276,6 +10921,90 @@ mod tests {
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "trois");
         assert_eq!(app.queued, ["deux"]);
+    }
+
+    #[test]
+    fn steering_uses_the_journal_turn_and_queues_only_known_refusals() {
+        let mut app = app();
+        app.settings.engine = Some("codex".into());
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({
+                "steerProtocol": 1, "steeringEngines": ["codex"]
+            })),
+        ));
+        send_text(&mut app, "premier");
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+            { "seq": 91, "role": "user", "turn": 42, "content": [{ "type": "text", "text": "premier" }] }
+        ] }),
+        );
+        assert!(app.composer_steers());
+        send_text(&mut app, "plus précis");
+        assert_eq!(
+            calls_of(&app, "harness_steer"),
+            [json!({
+                "taskId": task, "expectedTurn": 42, "text": "plus précis"
+            })]
+        );
+        assert!(!app
+            .transcript
+            .items
+            .contains(&Item::User("plus précis".into())));
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+            { "seq": 93, "role": "user", "turn": 42, "content": [{ "type": "text", "text": "texte projeté" }] }
+        ] }),
+        );
+        app.update(Msg::Reply(
+            Call::Steer(task.clone()),
+            Ok(json!({ "status": "steered" })),
+        ));
+        assert!(app
+            .transcript
+            .items
+            .contains(&Item::User("texte projeté".into())));
+        assert_eq!(
+            app.transcript
+                .items
+                .iter()
+                .filter(|item| **item == Item::User("premier".into()))
+                .count(),
+            1
+        );
+        assert!(app.queued.is_empty());
+        for status in [
+            "busy",
+            "unsupported",
+            "unavailable",
+            "rejected",
+            "uncertain",
+        ] {
+            send_text(&mut app, status);
+            app.update(Msg::Reply(
+                Call::Steer(task.clone()),
+                Ok(json!({ "status": status })),
+            ));
+            if status == "uncertain" {
+                assert!(app.queued.is_empty());
+                assert!(app.flash_text().unwrap().contains("Envoi incertain"));
+            } else {
+                assert_eq!(app.queued.pop_front().unwrap(), status);
+                assert!(app.flash_text().unwrap().contains("Message mis en file"));
+            }
+        }
+        app.settings.chrome.queue_during_turn = Some(true);
+        assert!(!app.composer_steers());
+        send_text(&mut app, "file");
+        assert_eq!(app.queued.pop_front().unwrap(), "file");
+        assert_eq!(calls_of(&app, "harness_steer").len(), 6);
     }
 
     #[test]

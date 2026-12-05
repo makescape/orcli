@@ -72,7 +72,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   cache (`cache.miss`, which it writes in French) is said in the language of the interface:
   `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
   changed)`. Under the
-  context, once the engine keeps a task list (Claude Code's `TodoWrite`),
+  context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
 - **Sidebar visibility**: `ctrl+b`, `/sidebar` or `/panneau` toggles the docked sidebar and keeps
@@ -180,6 +180,10 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 - **MCP servers** (`/mcp`): a scrollable report of the folder's MCP declarations and the
   session's journaled servers. Each server has its state and source, and the known tool
   names from the daemon. Opening the report does not start or probe servers.
+- **Project approval rules** (`/rules`, `/regles`): a list of the current project's saved
+  approvals, available when the harness supports them. Each row names the tool and server.
+  Enter opens a confirmation naming that rule. Enter again revokes it, and Esc returns to
+  the list.
 - **Background jobs** (`/ps`, `/taches`): a scrollable report of the session's kernel jobs,
   with each command, state and last output line when the daemon includes it.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
@@ -236,6 +240,18 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   recents are kept per engine, and a model becomes recent when a turn is sent with it.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
+  During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
+  into that turn and the conversation displays the harness's projected message. The toolbar
+  says `steer turn` or `queue` during the turn. Attachments and file ranges wait in the queue.
+  If the harness reports busy, unsupported, unavailable or rejected, the follow-up waits in
+  the queue and the footer says so. Uncertain delivery is reported without retrying the message.
+  Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
+  turn to send a new one.
+  When the harness supports user shell commands, typing `!` first on an empty draft enters
+  shell mode. The toolbar starts with `! Shell` in `ACCENT` and Enter runs the command in the
+  open session through the harness. Esc cancels the draft, and Backspace leaves shell mode
+  when the line is empty. The harness asks for permission as for a cell and gives the reason
+  if it refuses the command. The conversation shows its projected step and output.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
   (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
   and titled `Plan`, the last `FAINT`.
@@ -405,7 +421,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   (`Reasoning…`, `▸ Reasoned for 6s`, `Raisonnement`); the others think. A reasoning committed
   without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text
   behind the rule. An engine that sends no reasoning shows none.
-- **Task list** (Claude Code's `TodoWrite`): a step `tasks  1/3`, then one row a task under it,
+- **Task list** (Claude Code's `TodoWrite` and Codex's live checklist): a step `tasks  1/3`, then one row a task under it,
   shown open or not: `✓` `GREEN` and the text `FAINT` crossed out once done, `▸` `ACCENT` and what
   it says while under way in bold, `○` and the text `MUTED` still to do.
 - **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
@@ -436,6 +452,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   name, engine, state and last step. Enter opens only that agent's steps and follows new
   activity. Arrows and page keys read earlier steps, End returns to the live tail, and Esc
   returns to the list. The `$` catalog still lists the skills and declared agents a prompt can name.
+  When targeted interruptions are available, `ctrl+x` on a running agent in the list opens a
+  confirmation naming it. Enter asks the harness to stop that agent, and the footer gives the
+  harness's answer. The agent's existing finished step determines when its state changes.
 - **Exploration**: three or more consecutive successful reads, searches or listings in one turn
   share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
   2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step
@@ -488,6 +507,19 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   backticks.
 - **Permission card**: replaces the composer; a `SURFACE` panel with a thick `ACCENT` bar on its left; `Permission requested` in bold `ACCENT`, the tool and its
   summary, its code, then the answers as buttons, the chosen one in the selected style.
+  The input preview takes up to eight wrapped rows. When the harness offers the full payload,
+  a cut preview says `ctrl+f full details`. The details box scrolls like Diagnosis, highlights
+  code with the answer's palette and labels a payload the harness had to truncate. Esc returns
+  to the same selected answer.
+  When the harness provides a write preview, the destination and unified diff take the
+  input's place above the answers. Added and removed rows use the diff colours, and hunk
+  ranges supply old and new line numbers. Binary files and unavailable diffs have their
+  own labels. The details box holds the complete available diff and the original input.
+  When denial notes are available, `ctrl+n` beside Deny opens a single line titled
+  `Tell the model why`. Enter sends the refusal with that note, Esc returns to the card,
+  and `n` still refuses immediately without a note.
+  A rule proposed by the harness adds `Always for this project` with the exact tool and server.
+  Select it or press `p` to approve the request and save that rule.
 - **Selected row**: dark text on an `ACCENT` background, bold.
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
   blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in

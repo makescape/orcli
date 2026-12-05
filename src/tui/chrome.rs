@@ -11,6 +11,7 @@ pub struct Settings {
     pub theme: Option<theme::Preference>,
     pub reduced_motion: Option<bool>,
     pub mouse: Option<bool>,
+    pub queue_during_turn: Option<bool>,
     pub keys: keymap::Overrides,
 }
 

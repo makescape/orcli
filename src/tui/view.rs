@@ -90,7 +90,15 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     }) = &app.dialog
     {
         sessions_screen(frame, area, app, picker);
-        rename_box(frame, area, input, error.as_deref(), &app.keys);
+        line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!("Rename session", "Renommer la session"),
+            tr!("save", "enregistrer"),
+        );
         return;
     }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
@@ -134,7 +142,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.dialog {
         // A menu the message opened is drawn with the input, above it.
         Some(Dialog::Picker(picker)) if picker.inline => {}
-        Some(Dialog::Picker(picker)) => picker_box(frame, area, picker, &app.keys),
+        Some(Dialog::Picker(picker)) => picker_box(frame, area, picker, app),
         Some(Dialog::SignIn(sign_in)) => sign_in_box(
             frame,
             area,
@@ -152,8 +160,26 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer, &app.keys),
         Some(Dialog::ConfirmUndo) => confirm_undo_box(frame, area, &app.keys),
         Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
-        Some(Dialog::Rename { input, error, .. }) => {
-            rename_box(frame, area, input, error.as_deref(), &app.keys)
+        Some(Dialog::Rename { input, error, .. }) => line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!("Rename session", "Renommer la session"),
+            tr!("save", "enregistrer"),
+        ),
+        Some(Dialog::DenialNote { input, error, .. }) => line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!("Tell the model why", "Dis au modèle pourquoi"),
+            tr!("send", "envoyer"),
+        ),
+        Some(Dialog::Confirm { title, message, .. }) => {
+            confirm_box(frame, area, title, message, &app.keys);
         }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
@@ -232,6 +258,10 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     let shown = usize::from(text.height).max(1);
     let first = (row + 1).saturating_sub(shown);
     let lines: Vec<Line> = match app.editor.is_empty() {
+        true if app.shell_mode => vec![Line::styled(
+            tr!("Type a shell command…", "Saisis une commande shell…"),
+            theme::on_surface(FAINT),
+        )],
         true => vec![Line::styled(
             tr!("Ask anything…", "Demande quelque chose…"),
             theme::on_surface(FAINT),
@@ -413,6 +443,24 @@ fn file_row(
 /// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a
 /// click; `⏎ send` on the right when it fits.
 fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
+    if app.shell_mode {
+        let label = tr!("! Shell", "! Shell");
+        let hint = key_hints(
+            &app.keys,
+            &[
+                (KeyAction::Submit, tr!("run", "exécuter")),
+                (KeyAction::Cancel, tr!("leave shell", "quitter le shell")),
+            ],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, theme::on_surface(ACCENT)),
+                Span::styled(format!("  {hint}"), theme::on_surface(FAINT)),
+            ])),
+            bar,
+        );
+        return;
+    }
     let arrow = || Span::styled(" ▾", theme::on_surface(FAINT));
     let mut parts: Vec<(Vec<Span<'static>>, &'static str)> = vec![
         (
@@ -489,7 +537,15 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
         } else {
             &key
         };
-        let hint = trf!("{key} send", "{key} envoyer");
+        let hint = if app.supports("steerProtocol") && (app.busy || app.halting) {
+            if app.composer_steers() {
+                trf!("{key} steer turn", "{key} orienter le tour")
+            } else {
+                trf!("{key} queue", "{key} mettre en file")
+            }
+        } else {
+            trf!("{key} send", "{key} envoyer")
+        };
         if left + width(&hint) + 4 > usize::from(bar.width) {
             return;
         }
@@ -550,9 +606,9 @@ fn input_row(
     Line::from(spans)
 }
 
-fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec<Line<'static>> {
+fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'static>> {
     let text = |key: &str| card[key].as_str().unwrap_or_default();
-    let more = match waiting {
+    let more = match app.cards.len() {
         0 | 1 => String::new(),
         count => trf!("  ({count} waiting)", "  ({count} en attente)"),
     };
@@ -571,11 +627,36 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
         None if card["input"].is_null() => String::new(),
         None => card["input"].to_string(),
     };
-    let code = wrap(input.trim_end(), room.saturating_sub(2));
-    for line in code.iter().take(8).filter(|_| !input.is_empty()) {
-        lines.push(Line::styled(format!("│ {line}"), theme::on_surface(MUTED)));
-    }
-    if code.len() > 8 {
+    let payload = app.card_payload().and_then(|result| result.as_ref().ok());
+    let daemon_cut = payload.is_some_and(|payload| {
+        payload["truncated"] == true
+            || payload["payload"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|full| full != card["input"])
+    });
+    let diff = card_write_diff(app, payload);
+    let code = if let Some(diff) = diff {
+        lines.extend(card_destination(card, room));
+        // Leave the hint, taint, answers and conversation visible on short terminals.
+        let visible = height.saturating_sub(lines.len() + 5).min(8);
+        lines.extend(super::diff::approval_rows(diff, room, visible));
+        Vec::new()
+    } else {
+        let code = wrap(input.trim_end(), room.saturating_sub(2));
+        for line in code.iter().take(8).filter(|_| !input.is_empty()) {
+            lines.push(Line::styled(format!("│ {line}"), theme::on_surface(MUTED)));
+        }
+        code
+    };
+    let details =
+        app.supports("cardPayloadProtocol") && (code.len() > 8 || daemon_cut || diff.is_some());
+    if let Some(key) = app.keys.label(KeyAction::CardDetails).filter(|_| details) {
+        lines.push(Line::styled(
+            trf!("│ … {key} full details", "│ … {key} détails complets"),
+            theme::on_surface(FAINT),
+        ));
+    } else if code.len() > 8 {
         let left = code.len() - 8;
         lines.push(Line::styled(
             trf!("│ … {left} more line(s)", "│ … {left} ligne(s) de plus"),
@@ -587,16 +668,68 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
     }
     lines.push(Line::default());
     let mut answers = Vec::new();
-    for (at, (label, key, _, _)) in dialog::card_answers(card).into_iter().enumerate() {
-        let style = match at == selected {
+    let choices = dialog::card_answers(card);
+    for (at, (label, key, _, _)) in choices.iter().enumerate() {
+        let style = match at == app.card_selected {
             true => theme::selected(),
             false => theme::on_surface(MUTED),
         };
         answers.push(Span::styled(format!(" {label} ({key}) "), style));
         answers.push(Span::styled(" ", theme::on_surface(MUTED)));
     }
-    lines.push(Line::from(answers));
+    if let Some(key) = app
+        .keys
+        .label(KeyAction::CardDenyNote)
+        .filter(|_| app.supports("denialNoteProtocol"))
+    {
+        let label = trf!("{key} deny with a note", "{key} refuser avec une note");
+        let hint = Span::styled(label, theme::on_surface(FAINT));
+        if answers.iter().map(Span::width).sum::<usize>() + hint.width() <= room {
+            answers.push(hint);
+            lines.push(Line::from(answers));
+        } else {
+            lines.push(Line::from(answers));
+            lines.push(Line::from(hint));
+        }
+    } else {
+        lines.push(Line::from(answers));
+    }
+    if let Some((tool, server)) = app.card_project_rule() {
+        let label = trf!(
+            "Always for this project: {tool} on {server}",
+            "Toujours pour ce projet : {tool} sur {server}"
+        );
+        let label = app
+            .keys
+            .label(KeyAction::CardAllowProject)
+            .map_or_else(|| label.clone(), |key| format!("{label} ({key})"));
+        let style = if app.card_selected == choices.len() {
+            theme::selected()
+        } else {
+            theme::on_surface(MUTED)
+        };
+        lines.extend(
+            wrap(&label, room)
+                .into_iter()
+                .map(|line| Line::styled(line, style)),
+        );
+    }
     lines
+}
+
+fn card_write_diff<'a>(app: &App, payload: Option<&'a Value>) -> Option<&'a Value> {
+    if app.supports("cardWriteDiffProtocol") {
+        payload.and_then(|payload| payload.get("writeDiff"))
+    } else {
+        None
+    }
+}
+
+fn card_destination(card: &Value, room: usize) -> impl Iterator<Item = Line<'static>> {
+    let path = card["input"]["path"].as_str().unwrap_or_default();
+    wrap(&trf!("Destination: {path}", "Destination : {path}"), room)
+        .into_iter()
+        .map(|line| Line::styled(line, theme::on_surface(TEXT)))
 }
 
 /// A list row of the panel: its label, then its hint in the room left.
@@ -1078,6 +1211,12 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
             theme::fg(ACCENT),
         );
     }
+    if app.shell_waiting() && !app.busy {
+        return Line::styled(
+            tr!("  shell command in progress…", "  commande shell en cours…"),
+            theme::fg(ACCENT),
+        );
+    }
     if let Some(since) = app.compacting_since {
         let seconds = since.elapsed().as_secs();
         return Line::from(vec![
@@ -1180,7 +1319,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         app.questions.front(),
         app.plan_offer.filter(|_| !finding),
     ) {
-        (Some(card), _, _) => Some(card_lines(card, room, app.card_selected, app.cards.len())),
+        (Some(card), _, _) => Some(card_lines(
+            card,
+            room,
+            usize::from(area.height).saturating_sub(queue.len() + 5),
+            app,
+        )),
         (None, Some(request), _) => Some(question_lines(
             request,
             &mut app.asking,
@@ -1363,7 +1507,17 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         .join("   ");
     frame.render_widget(
         Paragraph::new(vec![
-            centered(Line::styled(shortcuts, theme::fg(MUTED))),
+            centered(Line::styled(
+                if app.shell_mode {
+                    key_hints(
+                        &app.keys,
+                        &[(KeyAction::Cancel, tr!("leave shell", "quitter le shell"))],
+                    )
+                } else {
+                    shortcuts
+                },
+                theme::fg(MUTED),
+            )),
             Line::default(),
             centered(where_line),
             Line::default(),
@@ -1796,7 +1950,8 @@ fn confirm_undo_box(frame: &mut Frame, area: Rect, keys: &Keys) {
     );
 }
 
-fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
+fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
+    let keys = &app.keys;
     let visible = picker.visible();
     let rows = visible.len().clamp(1, 12);
     let inner = overlay(frame, area, 66, rows as u16 + 6, picker.title);
@@ -1880,6 +2035,13 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
     ];
     if picker.kind == PickerKind::Model {
         hints.insert(1, (KeyAction::ModelFavorite, tr!("favorite", "favori")));
+    }
+    if picker.kind == PickerKind::Agents
+        && picker
+            .chosen()
+            .is_some_and(|choice| app.agent_interrupt_target(&choice.id).is_some())
+    {
+        hints.insert(1, (KeyAction::AgentInterrupt, tr!("stop", "arrêter")));
     }
     let choices = key_hints(keys, &hints);
     let keys = [
@@ -2145,20 +2307,42 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 
 /// A sign-in to a provider: its page in the browser and the code it may give, or the
 /// API key to paste, never shown.
-fn rename_box(
+fn confirm_box(frame: &mut Frame, area: Rect, title: &str, message: &str, keys: &Keys) {
+    let room = usize::from(area.width.saturating_sub(4).min(66).saturating_sub(4));
+    let mut lines: Vec<_> = wrap(message, room)
+        .into_iter()
+        .map(|line| Line::styled(line, theme::on_surface(TEXT)))
+        .collect();
+    let inner = overlay(
+        frame,
+        area,
+        66,
+        (lines.len() + 4).min(usize::from(area.height)) as u16,
+        title,
+    );
+    let hint = key_hints(
+        keys,
+        &[
+            (KeyAction::Submit, tr!("confirm", "confirmer")),
+            (KeyAction::Cancel, tr!("cancel", "annuler")),
+        ],
+    );
+    lines.truncate(usize::from(inner.height.saturating_sub(2)));
+    lines.push(Line::default());
+    lines.push(Line::styled(hint, theme::on_surface(FAINT)));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn line_input_box(
     frame: &mut Frame,
     area: Rect,
     input: &super::editor::Editor,
     error: Option<&str>,
     keys: &Keys,
+    title: &str,
+    submit: &str,
 ) {
-    let inner = overlay(
-        frame,
-        area,
-        66,
-        6,
-        tr!("Rename session", "Renommer la session"),
-    );
+    let inner = overlay(frame, area, 66, 6, title);
     let room = usize::from(inner.width.saturating_sub(2));
     let before = input.split().0;
     let skip = width(before).saturating_sub(room.saturating_sub(1));
@@ -2190,7 +2374,7 @@ fn rename_box(
                 &key_hints(
                     keys,
                     &[
-                        (KeyAction::Submit, tr!("save", "enregistrer")),
+                        (KeyAction::Submit, submit),
                         (KeyAction::Cancel, tr!("cancel", "annuler")),
                     ],
                 ),
@@ -2659,6 +2843,23 @@ fn diff_box(frame: &mut Frame, area: Rect, viewer: &super::diff::Viewer, binding
 
 /// The diagnosis or session status, as tall as the terminal allows and scrollable.
 fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
+    // The width `overlay` leaves inside its box: its borders and a column each side.
+    let room = usize::from(
+        area.width
+            .saturating_sub(4)
+            .min(REPORT_WIDTH)
+            .saturating_sub(4),
+    );
+    if report.card.is_some() {
+        return scrollable_report(
+            frame,
+            area,
+            tr!("Full details", "Détails complets"),
+            card_payload_lines(app, room),
+            report.scroll,
+            &app.keys,
+        );
+    }
     let (title, text) = match (&report.command, &report.status, &report.answers) {
         (Some(command), _, _) => (command.kind.title(), command.lines()),
         (_, Some(status), _) => (
@@ -2680,13 +2881,6 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
         ),
     };
-    // The width `overlay` leaves inside its box: its borders and a column each side.
-    let room = usize::from(
-        area.width
-            .saturating_sub(4)
-            .min(REPORT_WIDTH)
-            .saturating_sub(4),
-    );
     let usable = format!("{}{}", crate::doctor::VERDICT, tr!("usable", "utilisable"));
     // Each line of the report with its style, then wrapped: what goes on to a next row
     // keeps the style and stays under its value.
@@ -2716,17 +2910,114 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             rows.push(Line::styled(row, style));
         }
     }
+    scrollable_report(frame, area, title, rows, report.scroll, &app.keys)
+}
+
+fn card_payload_lines(app: &App, room: usize) -> Vec<Line<'static>> {
+    let payload = match app.card_payload() {
+        None => {
+            return vec![Line::styled(
+                tr!("asking the harness…", "interrogation du harness…"),
+                theme::on_surface(MUTED),
+            )]
+        }
+        Some(Err(error)) => {
+            return wrap(error, room)
+                .into_iter()
+                .map(|line| Line::styled(line, theme::on_surface(RED)))
+                .collect()
+        }
+        Some(Ok(payload)) => payload,
+    };
+    let mut rows = Vec::new();
+    if let Some(diff) = card_write_diff(app, Some(payload)) {
+        if let Some(card) = app.cards.front() {
+            rows.extend(card_destination(card, room));
+        }
+        rows.extend(super::diff::approval_rows(diff, room, usize::MAX));
+        rows.push(Line::default());
+    }
+    if payload["truncated"] == true {
+        rows.push(Line::styled(
+            tr!(
+                "Payload truncated by the harness.",
+                "Contenu tronqué par le harness."
+            ),
+            theme::on_surface(YELLOW),
+        ));
+    }
+    let raw = payload["payload"].as_str().unwrap_or_default();
+    let mut input = serde_json::from_str::<Value>(raw).ok();
+    if let Some(fields) = input.as_mut().and_then(Value::as_object_mut) {
+        for (field, default) in [("code", "python"), ("command", "sh")] {
+            if let Some(text) = fields.get(field).and_then(Value::as_str).map(str::to_owned) {
+                fields.remove(field);
+                let language = fields
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default);
+                let label = match field {
+                    "code" => tr!("Code", "Code"),
+                    _ => tr!("Command", "Commande"),
+                };
+                super::code::panel(
+                    label,
+                    language,
+                    &text.lines().collect::<Vec<_>>(),
+                    room,
+                    0,
+                    TEXT,
+                    &mut rows,
+                );
+            }
+        }
+    }
+    if let Some(input) =
+        input.filter(|input| !input.as_object().is_some_and(serde_json::Map::is_empty))
+    {
+        let formatted = serde_json::to_string_pretty(&input).unwrap_or_default();
+        super::code::panel(
+            tr!("Input", "Entrée"),
+            "json",
+            &formatted.lines().collect::<Vec<_>>(),
+            room,
+            0,
+            TEXT,
+            &mut rows,
+        );
+    } else if rows.is_empty() || payload["truncated"] == true {
+        super::code::panel(
+            tr!("Input", "Entrée"),
+            "json",
+            &raw.lines().collect::<Vec<_>>(),
+            room,
+            0,
+            TEXT,
+            &mut rows,
+        );
+    }
+    rows
+}
+
+fn scrollable_report(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    rows: Vec<Line<'static>>,
+    offset: usize,
+    keys: &Keys,
+) -> usize {
     // From a fifth of the way down to two rows above the footer, borders and keys aside.
     let most = area.height.saturating_sub(area.height / 5 + 2);
     let height = most.min(rows.len().min(usize::from(u16::MAX) - 4) as u16 + 4);
     let inner = overlay(frame, area, REPORT_WIDTH, height, title);
     let shown = usize::from(inner.height.saturating_sub(2));
-    let scroll = report.scroll.min(rows.len().saturating_sub(shown));
+    let scroll = offset.min(rows.len().saturating_sub(shown));
     let mut lines: Vec<Line> = rows.into_iter().skip(scroll).take(shown).collect();
     lines.resize(shown, Line::default());
     lines.push(Line::default());
-    let nav = vertical_keys(&app.keys);
-    let close = key_hints(&app.keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
+    let nav = vertical_keys(keys);
+    let close = key_hints(keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
     let hint = trf!("{nav} scroll · {close}", "{nav} défiler · {close}");
     lines.push(Line::styled(hint, theme::on_surface(FAINT)));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -2734,7 +3025,20 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
 }
 
 fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {
-    let mut help: Vec<_> = app.keys.help().collect();
+    let mut help: Vec<_> = app
+        .keys
+        .help(|action| {
+            let protocol = match action {
+                KeyAction::CardDetails => "cardPayloadProtocol",
+                KeyAction::CardDenyNote => "denialNoteProtocol",
+                KeyAction::CardAllowProject | KeyAction::Command("rules") => "projectRuleProtocol",
+                KeyAction::ShellMode => "userShellProtocol",
+                KeyAction::AgentInterrupt => "agentInterruptProtocol",
+                _ => return true,
+            };
+            app.supports(protocol)
+        })
+        .collect();
     help.extend(
         [
             (

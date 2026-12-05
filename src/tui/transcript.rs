@@ -44,6 +44,7 @@ pub struct AgentStep {
     /// The sub-agent's id: the steps of one agent share it.
     pub id: String,
     pub step: String,
+    pub turn: Option<u64>,
     /// Its title, or the declared agent's name.
     pub name: String,
     pub engine: String,
@@ -71,6 +72,7 @@ pub enum TodoState {
 
 /// Claude Code's call that sets its task list.
 const TODO_WRITE: &str = "TodoWrite";
+const USER_SHELL: &str = "user_shell";
 
 /// The task list a `TodoWrite` call sets, empty for any other call.
 fn todos_of(name: &str, input: &Value) -> Vec<Todo> {
@@ -333,6 +335,8 @@ pub struct Transcript {
     family: Family,
     /// Where the turn running started in `items`.
     turn_from: usize,
+    /// The first user entry of the active turn repeats the prompt the composer shows.
+    pub live_user_turn: Option<u64>,
     /// The items clicked open, or closed when all are expanded.
     toggled: HashSet<usize>,
     exploration_toggled: HashSet<usize>,
@@ -871,6 +875,7 @@ impl Transcript {
         }
         self.turn_from = from + later.turn_from;
         (self.head, self.family) = (later.head, later.family);
+        self.live_user_turn = later.live_user_turn;
     }
 
     /// A turn starts: its header comes before what the model does first.
@@ -878,6 +883,7 @@ impl Transcript {
         self.family = head.family;
         self.head = Some(head);
         self.turn_from = self.items.len();
+        self.live_user_turn = None;
     }
 
     pub fn turn_has_plan(&self) -> bool {
@@ -928,7 +934,8 @@ impl Transcript {
     /// Whether the item at `at` shows all it holds: clicked open, or all expanded and
     /// not clicked closed.
     fn open(&self, at: usize, expanded: bool) -> bool {
-        expanded != self.toggled.contains(&at)
+        let shell = matches!(self.items.get(at), Some(Item::Tool(tool)) if tool.name == USER_SHELL);
+        (expanded || shell) != self.toggled.contains(&at)
     }
 
     /// A click on the row of a reasoning or of a step: it opens, or closes.
@@ -1155,12 +1162,43 @@ impl Transcript {
 
     /// Entries the journal committed: a message replaces the text streamed for it, a
     /// tool result completes its call.
+    #[cfg(test)]
     pub fn entries(&mut self, entries: &Value) {
+        self.live_entries(entries, false, true);
+    }
+
+    pub fn live_entries(&mut self, entries: &Value, steering: bool, codex_checklist: bool) {
         let now = Instant::now();
         for entry in entries.as_array().into_iter().flatten() {
+            if steering {
+                self.live_user_entry(entry, now);
+            }
             let role = entry["role"].as_str().unwrap_or_default();
             for block in entry["content"].as_array().into_iter().flatten() {
-                self.block(role, block, entry["seq"].as_i64(), now);
+                let id = match block["type"].as_str() {
+                    Some("tool_use") if block["name"] == TODO_WRITE => block["id"].as_str(),
+                    Some("tool_result") => block["toolUseId"].as_str(),
+                    _ => None,
+                };
+                if codex_checklist || !id.is_some_and(|id| id.starts_with("codex-todo-")) {
+                    self.block(role, block, entry, now);
+                }
+            }
+        }
+    }
+
+    pub fn live_user_entry(&mut self, entry: &Value, now: Instant) {
+        if entry["role"] != "user" {
+            return;
+        }
+        let Some(turn) = entry["turn"].as_u64() else {
+            return;
+        };
+        for block in entry["content"].as_array().into_iter().flatten() {
+            if let Some(text) = block["text"].as_str().filter(|_| block["type"] == "text") {
+                if self.live_user_turn.replace(turn) == Some(turn) {
+                    self.add(Item::User(text.trim_end().to_owned()), now);
+                }
             }
         }
     }
@@ -1170,6 +1208,7 @@ impl Transcript {
     /// is headed by `head`, when it is known.
     pub fn history(&mut self, entries: &Value, head: Option<Head>) {
         let now = Instant::now();
+        let mut last_turn = None;
         for entry in entries.as_array().into_iter().flatten() {
             let role = entry["role"].as_str().unwrap_or_default();
             for block in entry["content"].as_array().into_iter().flatten() {
@@ -1178,18 +1217,22 @@ impl Transcript {
                         // The list of attached files is the harness's, not the user's words.
                         let said = text.split("\n\nFiles attached by the user").next();
                         self.push(Item::User(said.unwrap_or_default().trim_end().to_owned()));
-                        if let Some(head) = &head {
-                            self.begin_turn(head.clone());
+                        let turn = entry["turn"].as_u64();
+                        if turn.is_none() || turn != last_turn {
+                            if let Some(head) = &head {
+                                self.begin_turn(head.clone());
+                            }
                         }
+                        last_turn = turn;
                     }
-                    _ => self.block(role, block, entry["seq"].as_i64(), now),
+                    _ => self.block(role, block, entry, now),
                 }
             }
         }
         self.settle();
     }
 
-    fn block(&mut self, role: &str, block: &Value, seq: Option<i64>, now: Instant) {
+    fn block(&mut self, role: &str, block: &Value, entry: &Value, now: Instant) {
         let text = |key: &str| block[key].as_str().unwrap_or_default().to_owned();
         match (block["type"].as_str().unwrap_or_default(), role) {
             // The user's own message is on the screen since they sent it.
@@ -1252,8 +1295,13 @@ impl Transcript {
             ("tool_use", _) => {
                 let name = text("name");
                 let input = &block["input"];
+                let command = input["command"].as_str().filter(|_| name == USER_SHELL);
                 let web = self.family == Family::Grok && Kind::of(&name) == Kind::Web;
-                let language = input_language(&name, input);
+                let language = if command.is_some() {
+                    "sh"
+                } else {
+                    input_language(&name, input)
+                };
                 // Code that searches the web, fetches pages or calls one helper of the
                 // harness is a step named for it; any other code says its telling line.
                 let code = input["code"].as_str();
@@ -1272,7 +1320,7 @@ impl Transcript {
                         id: text("id"),
                         language,
                         target,
-                        input: input_text(input),
+                        input: command.map_or_else(|| input_text(input), str::to_owned),
                         name,
                         status: None,
                         output: String::new(),
@@ -1370,7 +1418,7 @@ impl Transcript {
                 };
                 self.add(
                     Item::Compacted {
-                        seq,
+                        seq: entry["seq"].as_i64(),
                         summary,
                         before: None,
                         after: None,
@@ -1396,6 +1444,7 @@ impl Transcript {
                 let step = AgentStep {
                     id: text("agentId"),
                     step: text("step"),
+                    turn: entry["turn"].as_u64(),
                     name,
                     engine: text("engine"),
                     text: said.trim().to_owned(),
@@ -2248,6 +2297,7 @@ fn tool_lines(
             let count = format!("{}/{}", done.count(), tool.todos.len());
             (tr!("tasks", "tâches"), count)
         }
+        false if tool.name == USER_SHELL => (tr!("Shell", "Shell"), tool.target.clone()),
         false => (tool.name.as_str(), tool.target.clone()),
     };
     let (icon_style, name_style) = match tool.web {

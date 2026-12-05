@@ -3023,6 +3023,410 @@ mod tests {
     }
 
     #[test]
+    fn full_card_details_are_capability_gated_and_keep_the_answer_selected() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        let input = "print(1)\n".repeat(8) + "print(9)";
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": { "code": input } }
+        }))));
+        assert!(!has(&screen(&mut app, 100, 30), "détails complets"));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "cardPayloadProtocol": 1 })),
+        ));
+        assert!(app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(method, params)| *method == "harness_card_payload" && params["cardId"] == "c1"));
+        let preview = screen(&mut app, 100, 30);
+        assert!(has(&preview, "ctrl+f détails complets"));
+        assert!(!has(&preview, "print(9)"));
+        press(&mut app, KeyCode::Right);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        ))));
+        app.update(Msg::Reply(
+            Call::CardPayload("c1".into()),
+            Ok(json!({
+                "payload": json!({ "code": input }).to_string(), "truncated": true
+            })),
+        ));
+        let details = screen(&mut app, 100, 30);
+        assert!(has(&details, "Contenu tronqué"));
+        assert!(has(&details, "print(9)"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.card_selected, 1);
+        assert_eq!(app.cards.len(), 1);
+    }
+
+    #[test]
+    fn a_write_card_shows_the_numbered_patch_with_the_rest_in_details() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({
+                "cardPayloadProtocol": 1, "cardWriteDiffProtocol": 1
+            })),
+        ));
+        let input = json!({ "path": "notes.txt", "text": "nouveau\n" });
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": input }
+        }))));
+        let diff = "--- before\n+++ after\n@@ -12,1 +12,8 @@\n-ancien\n+nouveau\n".to_owned()
+            + &"+autre\n".repeat(6)
+            + "+dernière ligne";
+        app.update(Msg::Reply(
+            Call::CardPayload("c1".into()),
+            Ok(json!({
+                "payload": input.to_string(), "truncated": false,
+                "writeDiff": { "status": "text", "diff": diff, "truncated": false }
+            })),
+        ));
+        let preview = screen(&mut app, 100, 30);
+        assert!(has(&preview, "Destination : notes.txt"));
+        assert!(has(&preview, "12       -ancien"), "{preview:?}");
+        assert!(has(&preview, "12 +nouveau"));
+        assert!(!has(&preview, "dernière ligne"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        ))));
+        assert!(has(&screen(&mut app, 100, 30), "19 +dernière ligne"));
+        press(&mut app, KeyCode::Esc);
+        for (status, label) in [
+            ("binary", "Fichier binaire"),
+            ("unavailable", "Diff indisponible"),
+        ] {
+            app.update(Msg::Reply(Call::CardPayload("c1".into()), Ok(json!({
+                "payload": input.to_string(), "truncated": false, "writeDiff": { "status": status }
+            }))));
+            assert!(has(&screen(&mut app, 100, 30), label));
+        }
+    }
+
+    #[test]
+    fn denial_note_can_be_cancelled_or_submitted_without_losing_a_refused_answer() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "denialNoteProtocol": 1 })),
+        ));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": {} }
+        }))));
+        let note_key = || {
+            Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL,
+            )))
+        };
+        assert!(has(
+            &screen(&mut app, 100, 30),
+            "ctrl+n refuser avec une note"
+        ));
+        app.update(note_key());
+        assert!(has(&screen(&mut app, 100, 30), "Dis au modèle pourquoi"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cards.len(), 1);
+        app.update(note_key());
+        type_text(&mut app, "Utilise un fichier temporaire.");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_answer",
+                json!({
+                    "cardId": "c1", "decision": "deny", "scope": "once", "note": "Utilise un fichier temporaire."
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::CardAnswer("c1".into()),
+            Err("Carte encore en attente".into()),
+        ));
+        assert!(has(&screen(&mut app, 100, 30), "Carte encore en attente"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_answer",
+                json!({
+                    "cardId": "c1", "decision": "deny", "scope": "once"
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn project_grants_name_the_tool_and_revocation_uses_the_canonical_project() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({
+                "cardPayloadProtocol": 1, "projectRuleProtocol": 1
+            })),
+        ));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": {} }
+        }))));
+        app.update(Msg::Reply(
+            Call::CardPayload("c1".into()),
+            Ok(json!({
+                "payload": "{}", "truncated": false,
+                "projectRule": { "tool": "read", "server": "docs", "endpointSha256": "digest" }
+            })),
+        ));
+        assert!(has(
+            &screen(&mut app, 100, 30),
+            "Toujours pour ce projet : read sur docs (p)"
+        ));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_answer",
+                json!({
+                    "cardId": "c1", "decision": "allow", "scope": "project"
+                })
+            )
+        );
+        app.update(Msg::Reply(Call::CardAnswer("c1".into()), Ok(json!(null))));
+        type_text(&mut app, "/regles");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_project_trust");
+        app.update(Msg::Reply(
+            Call::RulesProject(1),
+            Ok(json!({"project": "/canonical/project"})),
+        ));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_project_rules",
+                json!({
+                    "project": "/canonical/project"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::Rules(1, "/canonical/project".into()),
+            Ok(json!([
+                { "id": "r1", "tool": "read", "server": "docs", "endpointSha256": "digest" }
+            ])),
+        ));
+        press(&mut app, KeyCode::Enter);
+        assert!(has(
+            &screen(&mut app, 100, 30),
+            "Révoquer la règle du projet ?"
+        ));
+        assert!(has(&screen(&mut app, 100, 30), "read sur docs"));
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_project_rules");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_project_rule_revoke",
+                json!({
+                    "project": "/canonical/project", "ruleId": "r1"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::RuleRevoked(1, "r1".into()),
+            Ok(json!(true)),
+        ));
+        assert!(has(&screen(&mut app, 100, 30), "aucune règle de projet"));
+    }
+
+    #[test]
+    fn shell_mode_sends_literal_commands_and_displays_only_projected_output() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.task = Some("desk-test".to_owned());
+        press(&mut app, KeyCode::Char('!'));
+        assert_eq!(app.editor.text(), "!");
+        press(&mut app, KeyCode::Backspace);
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "userShellProtocol": 1 })),
+        ));
+        press(&mut app, KeyCode::Char('!'));
+        assert!(has(&screen(&mut app, 100, 30), "! Shell"));
+        press(&mut app, KeyCode::Backspace);
+        assert!(!app.shell_mode);
+        type_text(&mut app, "!printf $SHELL");
+        app.busy = true;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_user_shell",
+                json!({
+                    "taskId": "desk-test", "command": "printf $SHELL"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::UserShell("desk-test".into()),
+            Err("Attends la fin du tour.".into()),
+        ));
+        assert_eq!(app.flash_text(), Some("Attends la fin du tour."));
+        assert_eq!(app.editor.text(), "printf $SHELL");
+        app.busy = false;
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-test", "entries": [
+                { "role": "user", "content": [{ "type": "tool_use", "id": "user-shell-3",
+                  "name": "user_shell", "input": { "command": "printf $SHELL" }, "executor": "harness" }] },
+                { "role": "tool", "content": [{ "type": "tool_result", "toolUseId": "user-shell-3",
+                  "status": "ok", "output": "/bin/sh" }] }
+            ]
+        }))));
+        app.update(Msg::Reply(
+            Call::UserShell("desk-test".into()),
+            Ok(json!({
+                "status": "ok", "output": "/bin/sh", "error": null, "exitCode": 0
+            })),
+        ));
+        let view = screen(&mut app, 100, 30);
+        assert!(has(&view, "/bin/sh"), "{view:?}");
+        assert!(!app.shell_mode && app.editor.is_empty());
+        assert_eq!(
+            app.transcript
+                .items
+                .iter()
+                .filter(|item| matches!(item, Item::Tool(_)))
+                .count(),
+            1
+        );
+        assert_eq!(app.turns, 0);
+    }
+
+    #[test]
+    fn only_the_confirmed_running_subagent_receives_the_stop_request() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.task = Some("desk-test".to_owned());
+        app.busy = true;
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "agentInterruptProtocol": 1 })),
+        ));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-test", "seq": 25, "entries": [
+                { "role": "system", "turn": 7, "content": [{ "type": "agent", "step": "started",
+                  "agentId": "a1", "title": "Lecture", "engine": "codex" }] },
+                { "role": "system", "turn": 7, "content": [{ "type": "agent", "step": "started",
+                  "agentId": "a2", "title": "Analyse", "engine": "codex" }] }
+            ]
+        }))));
+        type_text(&mut app, "/agents");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        assert!(has(&screen(&mut app, 100, 30), "ctrl+x arrêter"));
+        let stop = || {
+            Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL,
+            )))
+        };
+        app.update(stop());
+        assert!(has(&screen(&mut app, 100, 30), "Arrêter Analyse"));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(method, _)| *method == "harness_interrupt_agent"));
+        app.update(stop());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_interrupt_agent",
+                json!({
+                    "taskId": "desk-test", "expectedTurn": 7, "agentId": "a2"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::AgentInterrupted("desk-test".into()),
+            Ok(json!({
+                "status": "interrupted", "reason": null
+            })),
+        ));
+        assert_eq!(app.flash_text(), Some("Arrêt demandé."));
+        assert!(app.agent_interrupt_target("a2").is_some());
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-test", "seq": 26, "entries": [
+                { "role": "system", "turn": 7, "content": [{ "type": "agent", "step": "finished",
+                  "agentId": "a2", "title": "Analyse", "engine": "codex", "ok": false }] }
+            ]
+        }))));
+        assert!(app.agent_interrupt_target("a2").is_none());
+        assert!(app.agent_interrupt_target("a1").is_some());
+        assert!(app.busy);
+    }
+
+    #[test]
+    fn codex_projected_checklists_fill_and_clear_the_shared_task_list() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.task = Some("desk-test".to_owned());
+        let update = |seq: u64, todos: serde_json::Value| {
+            let id = format!("codex-todo-{seq}");
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "entries", "taskId": "desk-test", "seq": seq, "entries": [
+                    { "role": "assistant", "turn": 4, "content": [{ "type": "tool_use", "id": id,
+                      "name": "TodoWrite", "input": { "todos": todos }, "executor": "engine" }] },
+                    { "role": "tool", "turn": 4, "content": [{ "type": "tool_result", "toolUseId": id, "status": "ok" }] }
+                ]
+            })))
+        };
+        let todos = json!([
+            { "content": "Lire", "activeForm": "Lecture", "status": "completed" },
+            { "content": "Vérifier", "activeForm": "Vérification en cours", "status": "in_progress" },
+            { "content": "Rendre", "activeForm": "Rendu", "status": "pending" }
+        ]);
+        app.update(update(30, todos.clone()));
+        assert!(app.transcript.todos.is_empty());
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "codexChecklistProtocol": 1 })),
+        ));
+        app.update(update(31, todos));
+        let view = screen(&mut app, 130, 32);
+        assert!(has(&view, "Tâches  1/3"), "{view:?}");
+        assert!(has(&view, "Vérification en cours"));
+        assert!(has(&view, "Rendre"));
+        app.update(update(32, json!([])));
+        assert!(app.transcript.todos.is_empty());
+        assert!(!has(&screen(&mut app, 130, 32), "Tâches  1/3"));
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
@@ -3725,6 +4129,263 @@ mod tests {
         assert_eq!(std::fs::read_to_string(file).unwrap().trim(), "bonjour");
         assert!(has_prompt(&app));
         assert!(has(&screen(&mut app, 130, 32), "1 tour rétabli"));
+    }
+
+    // The live approvals checks share only daemon startup, submission and message pumping.
+    // Run each with the data folder exclusively, as in the other ignored checks.
+    struct RealApprovals {
+        app: App,
+        rx: Receiver<Msg>,
+        _folder: tempfile::TempDir,
+        subscribed: bool,
+        prepared: bool,
+        model_spoke: bool,
+        shell: Option<Result<serde_json::Value, String>>,
+        steer: Option<Result<serde_json::Value, String>>,
+    }
+
+    impl RealApprovals {
+        fn start(mode: &str) -> Self {
+            let program =
+                PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+            let data =
+                PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+            let engine = std::env::var("TERMORCLI_E2E_ENGINE").expect("TERMORCLI_E2E_ENGINE");
+            let folder = tempfile::tempdir().unwrap();
+            let (tx, rx) = channel();
+            let events = tx.clone();
+            let daemon = Arc::new(
+                Daemon::start(&program, &data, move |incoming| {
+                    let _ = events.send(Msg::Daemon(incoming));
+                })
+                .unwrap(),
+            );
+            let app = App::new(
+                Some(daemon),
+                tx,
+                Settings {
+                    folder: folder.path().to_owned(),
+                    engine: Some(engine),
+                    placement: Some("folder".into()),
+                    mode: mode.into(),
+                    ..settings()
+                },
+            );
+            let mut run = Self {
+                app,
+                rx,
+                _folder: folder,
+                subscribed: false,
+                prepared: false,
+                model_spoke: false,
+                shell: None,
+                steer: None,
+            };
+            run.app.boot();
+            run.wait("startup and engine sign-in", |run| {
+                run.subscribed
+                    && !run.app.status.is_null()
+                    && (run.app.status["prepareProtocol"].as_u64().is_none() || run.prepared)
+            });
+            run
+        }
+
+        fn next(&mut self, stage: &str, deadline: Instant) {
+            let message = self
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{stage}: {error}; {:?}; {:?}",
+                        self.app.flash_text(),
+                        self.app.transcript.items
+                    )
+                });
+            match &message {
+                Msg::Reply(Call::Subscribe, Ok(_)) => self.subscribed = true,
+                Msg::Reply(Call::Prepare(_), _) => self.prepared = true,
+                Msg::Reply(Call::UserShell(_), reply) => self.shell = Some(reply.clone()),
+                Msg::Reply(Call::Steer(_), reply) => self.steer = Some(reply.clone()),
+                Msg::Reply(
+                    Call::Start | Call::Send | Call::CardPayload(_) | Call::CardAnswer(_),
+                    Err(error),
+                ) => {
+                    panic!("{stage}: {error}");
+                }
+                Msg::Daemon(Incoming::Event(event))
+                    if event["taskId"].as_str() == self.app.task.as_deref() =>
+                {
+                    if let Some(error) = event["error"].as_str() {
+                        panic!("{stage}: {error}");
+                    }
+                    self.model_spoke |= event["type"] == "delta"
+                        || event["entries"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|entry| entry["role"] == "assistant");
+                }
+                _ => {}
+            }
+            self.app.update(message);
+        }
+
+        fn wait(&mut self, stage: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while !done(self) {
+                self.next(stage, deadline);
+            }
+        }
+
+        fn submit(&mut self, prompt: &str) {
+            type_text(&mut self.app, prompt);
+            press(&mut self.app, KeyCode::Enter);
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while !self.app.busy {
+                self.next("starting a turn", deadline);
+                if !self.app.editor.is_empty() {
+                    press(&mut self.app, KeyCode::Enter);
+                }
+            }
+        }
+
+        fn ctrl(&mut self, key: char) {
+            self.app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::CONTROL,
+            ))));
+        }
+    }
+
+    /// One Ask-mode turn. Only the denial note contains the word the model must repeat.
+    #[test]
+    #[ignore]
+    fn a_real_approval_card_opens_full_details_and_delivers_a_denial_note() {
+        let mut run = RealApprovals::start("ask");
+        assert!(run.app.supports("cardPayloadProtocol") && run.app.supports("denialNoteProtocol"));
+        let code = (1..=12)
+            .map(|row| format!("print({row})\n"))
+            .collect::<String>()
+            + "print('PAYLOAD_VISIBLE_AT_THE_END')";
+        run.submit(&format!(
+            "Use the run_code tool to run this exact Python code in one call, keeping every newline. \
+             If refused, the user's refusal note contains one word. Reply with that exact word \
+             and do not call a tool again.\n\n```python\n{code}\n```"
+        ));
+        run.wait("permission card", |run| {
+            !run.app.cards.is_empty() || !run.app.busy
+        });
+        assert!(!run.app.cards.is_empty(), "{:?}", run.app.transcript.items);
+        let preview = screen(&mut run.app, 100, 38);
+        assert!(has(&preview, "ctrl+f détails complets"), "{preview:?}");
+        run.ctrl('f');
+        run.wait("full card payload", |run| run.app.card_payload().is_some());
+        let full = screen(&mut run.app, 100, 38);
+        assert!(
+            has(&full, "Détails complets") && has(&full, "PAYLOAD_VISIBLE_AT_THE_END"),
+            "{full:?}"
+        );
+        press(&mut run.app, KeyCode::Esc);
+        run.ctrl('n');
+        assert!(has(
+            &screen(&mut run.app, 100, 38),
+            "Dis au modèle pourquoi"
+        ));
+        let word = "Orchidometer";
+        type_text(&mut run.app, word);
+        press(&mut run.app, KeyCode::Enter);
+        run.wait("turn after refusal", |run| !run.app.busy);
+        assert!(
+            run.app.transcript.items.iter().any(
+                |item| matches!(item, Item::Assistant { text, live: false } if text.contains(word))
+            ),
+            "{:?}",
+            run.app.transcript.items
+        );
+    }
+
+    /// One short turn opens the kernel session, then the user's shell command runs.
+    #[test]
+    #[ignore]
+    fn a_real_approval_shell_projects_the_users_command_output() {
+        let mut run = RealApprovals::start("auto");
+        assert!(run.app.supports("userShellProtocol"));
+        run.submit("Reply exactly READY and do not use any tools.");
+        run.wait("session ready for shell", |run| !run.app.busy);
+        type_text(&mut run.app, "!printf 'TERMORCLI_LIVE_%s\\n' SHELL");
+        assert!(has(&screen(&mut run.app, 100, 30), "! Shell"));
+        press(&mut run.app, KeyCode::Enter);
+        run.wait("shell response", |run| {
+            run.shell.is_some() || !run.app.cards.is_empty()
+        });
+        if !run.app.cards.is_empty() {
+            press(&mut run.app, KeyCode::Enter);
+            run.wait("approved shell response", |run| run.shell.is_some());
+        }
+        let result = run.shell.as_ref().unwrap();
+        let answer = result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("harness_user_shell: {error}"));
+        assert_eq!(answer["status"], "ok", "harness_user_shell: {answer}");
+        assert_eq!(answer["exitCode"], 0, "harness_user_shell: {answer}");
+        assert_eq!(
+            answer["output"], "TERMORCLI_LIVE_SHELL\n",
+            "harness_user_shell: {answer}"
+        );
+        run.wait("projected shell output", |run| run.app.transcript.items.iter().any(|item|
+            matches!(item, Item::Tool(tool) if tool.name == "user_shell" && tool.output == "TERMORCLI_LIVE_SHELL\n")
+        ));
+        assert!(has(&screen(&mut run.app, 100, 30), "TERMORCLI_LIVE_SHELL"));
+        assert!(!run.app.shell_mode);
+    }
+
+    /// Send after the first live model activity, while the journaled turn is still active.
+    #[test]
+    #[ignore]
+    fn a_real_approval_follow_up_steers_the_running_turn() {
+        let mut run = RealApprovals::start("auto");
+        let engine = run.app.settings.engine.as_deref().unwrap();
+        assert!(
+            run.app.supports("steerProtocol")
+                && run.app.status["steeringEngines"]
+                    .as_array()
+                    .is_some_and(|engines| engines.iter().any(|listed| listed == engine)),
+            "steerProtocol = {}, steeringEngines = {}",
+            run.app.status["steerProtocol"],
+            run.app.status["steeringEngines"]
+        );
+        run.submit(
+            "Write a numbered list of 100 distinct short facts about arithmetic. \
+                    Write each fact on its own line. Do not use any tools. \
+                    If a follow-up asks you to stop, honour it and reply to it.",
+        );
+        run.wait("active turn with engine output", |run| {
+            !run.app.busy || (run.model_spoke && run.app.composer_steers())
+        });
+        assert!(
+            run.app.busy && run.app.composer_steers(),
+            "{:?}",
+            run.app.transcript.items
+        );
+        let message = "Stop the list now and reply exactly TERMORCLI_LIVE_STEERING.";
+        type_text(&mut run.app, message);
+        press(&mut run.app, KeyCode::Enter);
+        run.wait("steering response", |run| run.steer.is_some());
+        let result = run.steer.as_ref().unwrap();
+        let answer = result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("harness_steer: {error}"));
+        assert_eq!(answer["status"], "steered", "harness_steer: {answer}");
+        run.wait("projected steering message", |run| {
+            run.app
+                .transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::User(text) if text == message))
+        });
+        assert!(run.app.queued.is_empty());
+        run.wait("steered turn completes", |run| !run.app.busy);
+        assert_eq!(run.app.turns, 1);
     }
 
     /// A plan turn through the real daemon: the model's question is answered on screen, its

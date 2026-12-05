@@ -57,7 +57,12 @@ pub enum Action {
     DiffPreviousHunk,
     DiffNextHunk,
     ReportClose,
+    CardDetails,
+    CardDenyNote,
+    CardAllowProject,
     FileRange,
+    ShellMode,
+    AgentInterrupt,
 }
 
 use Action::*;
@@ -70,7 +75,10 @@ pub enum Scope {
     Question,
     Diff,
     Report,
+    Card,
     FileMention,
+    Composer,
+    Agent,
 }
 
 impl Action {
@@ -82,7 +90,10 @@ impl Action {
             QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
             DiffPreviousHunk | DiffNextHunk => Scope::Diff,
             ReportClose => Scope::Report,
+            CardDetails | CardDenyNote | CardAllowProject => Scope::Card,
             FileRange => Scope::FileMention,
+            ShellMode => Scope::Composer,
+            AgentInterrupt => Scope::Agent,
             _ => Scope::Shared,
         }
     }
@@ -164,6 +175,7 @@ bindings! {
     "delete" => Delete, ["delete"], "Delete the next character", "Effacer le caractère suivant";
     "complete" => Complete, ["tab"], "Complete a name / move to the next option", "Compléter un nom / passer à l’option suivante";
     "file_range" => FileRange, ["#", "shift+#"], "Append a line range to the selected file", "Ajouter des lignes au fichier sélectionné";
+    "shell_mode" => ShellMode, ["!", "shift+!"], "Enter shell mode on an empty draft", "Passer en mode shell sur une saisie vide";
     "session_sort" => SessionSort, ["ctrl+s"], "Change session sort order", "Changer le tri des sessions";
     "session_preview" => SessionPreview, ["ctrl+e"], "Preview the selected session", "Afficher l’aperçu de la session sélectionnée";
     "session_rename" => SessionRename, ["ctrl+r"], "Rename the selected session", "Renommer la session sélectionnée";
@@ -171,6 +183,9 @@ bindings! {
     "session_archive_filter" => SessionArchiveFilter, ["ctrl+t"], "Switch between active and archived sessions", "Alterner entre les sessions actives et archivées";
     "session_archive_toggle" => SessionArchiveToggle, ["ctrl+a"], "Archive or restore the selected session", "Archiver ou restaurer la session sélectionnée";
     "model_favorite" => ModelFavorite, ["ctrl+f"], "Toggle the selected model as a favorite", "Ajouter ou retirer le modèle des favoris";
+    "card_details" => CardDetails, ["ctrl+f"], "Open full permission details", "Afficher les détails complets de l’autorisation";
+    "card_deny_note" => CardDenyNote, ["ctrl+n"], "Deny with a note", "Refuser avec une note";
+    "card_allow_project" => CardAllowProject, ["p"], "Allow for this project", "Autoriser pour ce projet";
     "question_next" => QuestionNext, ["tab"], "Next question", "Question suivante";
     "question_previous" => QuestionPrevious, ["shift+tab"], "Previous question / edit from review", "Question précédente / modifier depuis la relecture";
     "question_check" => QuestionCheck, ["space"], "Check a question’s option", "Cocher une option de la question";
@@ -191,6 +206,7 @@ bindings! {
     "mode" => Command("mode"), [], "Choose a permission mode", "Choisir un mode de permissions";
     "skills" => Command("skills"), [], "Skills and agents", "Compétences et agents";
     "agents" => Command("agents"), [], "List the session’s sub-agents", "Lister les sous-agents de la session";
+    "agent_interrupt" => AgentInterrupt, ["ctrl+x"], "Interrupt the selected sub-agent", "Interrompre le sous-agent sélectionné";
     "init" => Command("init"), [], "Write project instructions", "Écrire les consignes du projet";
     "review" => Command("review"), [], "Review changes", "Examiner les changements";
     "apply" => Command("apply"), [], "Apply the changes", "Appliquer les changements";
@@ -202,6 +218,7 @@ bindings! {
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";
     "status" => Command("status"), [], "Show session status", "Afficher l’état de la session";
     "mcp" => Command("mcp"), [], "Show MCP servers", "Afficher les serveurs MCP";
+    "rules" => Command("rules"), [], "Show project approval rules", "Afficher les règles d’autorisation du projet";
     "ps" => Command("ps"), [], "Show background jobs", "Afficher les tâches en arrière-plan";
     "report_close" => ReportClose, ["q"], "Close the status or diagnosis report", "Fermer le rapport d’état ou de diagnostic";
     "help" => Command("help"), [], "Help and shortcuts", "Aide et raccourcis";
@@ -578,10 +595,15 @@ impl Keys {
         !self.legacy || key.legacy() == key
     }
 
-    pub fn help(&self) -> impl Iterator<Item = (String, String)> + '_ {
+    pub fn help<'a>(
+        &'a self,
+        available: impl Fn(Action) -> bool + 'a,
+    ) -> impl Iterator<Item = (String, String)> + 'a {
         self.entries
             .iter()
-            .filter(|entry| !entry.active.is_empty() || entry.custom)
+            .filter(move |entry| {
+                (!entry.active.is_empty() || entry.custom) && available(entry.binding.1)
+            })
             .map(|entry| {
                 let (id, _, _, description) = *entry.binding;
                 let keys = entry
@@ -634,7 +656,7 @@ mod tests {
         assert_eq!(keys.action_in(Scope::Question, space), None);
         assert!(!keys.removed_in(Scope::Question, space));
         assert!(keys
-            .help()
+            .help(|_| true)
             .any(|(key, what)| key == "F7" && what.contains("(session_preview)")));
     }
 
