@@ -229,6 +229,7 @@ pub enum Call {
     Send,
     Stop,
     Answer,
+    CardPayload(String),
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String),
     Diff(String),
@@ -602,6 +603,7 @@ pub struct App {
     pub turns: u32,
     pub cards: VecDeque<Value>,
     pub card_selected: usize,
+    card_payload: Option<(String, Option<Result<Value, String>>)>,
     /// What the model asks during a turn (`question` events), oldest first, and how far
     /// the first one is answered.
     pub questions: VecDeque<Value>,
@@ -862,6 +864,7 @@ impl App {
             turns: 0,
             cards: VecDeque::new(),
             card_selected: 0,
+            card_payload: None,
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
@@ -2702,6 +2705,7 @@ impl App {
                 self.prepare_ahead();
             }
         }
+        self.read_card_payload();
         if self.editor.revision != revision {
             if self.range_send.as_ref().is_some_and(|pending| {
                 pending
@@ -3321,8 +3325,14 @@ impl App {
                 }
             }
             "cardClosed" => {
+                if self
+                    .cards
+                    .front()
+                    .is_some_and(|card| card["id"] == event["cardId"])
+                {
+                    self.card_selected = 0;
+                }
                 self.cards.retain(|card| card["id"] != event["cardId"]);
-                self.card_selected = 0;
             }
             "question" => {
                 let asked = &event["question"];
@@ -3442,6 +3452,13 @@ impl App {
             (Call::Status, Ok(status)) => {
                 self.can_prepare = status["prepareProtocol"].as_u64().is_some();
                 self.status = status;
+            }
+            (Call::CardPayload(id), result) => {
+                if let Some((current, payload)) = &mut self.card_payload {
+                    if *current == id {
+                        *payload = Some(result);
+                    }
+                }
             }
             (Call::Folder, Ok(info)) => {
                 self.folder_error = None;
@@ -4283,6 +4300,7 @@ impl App {
             }
             Some(Dialog::Diff(_)) => keymap::Scope::Diff,
             Some(Dialog::Report(_)) => keymap::Scope::Report,
+            None if !self.cards.is_empty() => keymap::Scope::Card,
             None if self.cards.is_empty() && !self.questions.is_empty() => keymap::Scope::Question,
 
             None if self.cards.is_empty()
@@ -4347,6 +4365,13 @@ impl App {
             // plain answer mnemonic can authorize it.
             if action == Some(Details) {
                 self.expanded = !self.expanded;
+            } else if action == Some(CardDetails) && self.supports("cardPayloadProtocol") {
+                if let Some(card) = self.cards.front().and_then(|card| card["id"].as_str()) {
+                    self.dialog = Some(Dialog::Report(Report {
+                        card: Some(card.to_owned()),
+                        ..Default::default()
+                    }));
+                }
             } else if !dialog_key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -6877,6 +6902,39 @@ impl App {
                 self.key(raw);
             }
         }
+    }
+
+    pub fn supports(&self, protocol: &str) -> bool {
+        self.status[protocol].as_u64() == Some(1)
+    }
+
+    fn read_card_payload(&mut self) {
+        let current = self.cards.front().and_then(|card| card["id"].as_str());
+        if matches!(&self.dialog, Some(Dialog::Report(report))
+            if report.card.as_deref().is_some_and(|id| Some(id) != current))
+        {
+            self.dialog = None;
+        }
+        if !self.supports("cardPayloadProtocol") {
+            return;
+        }
+        if self.card_payload.as_ref().map(|(id, _)| id.as_str()) == current {
+            return;
+        }
+        self.card_payload = current.map(|id| (id.to_owned(), None));
+        if let Some(id) = current {
+            self.call(
+                Call::CardPayload(id.to_owned()),
+                "harness_card_payload",
+                json!({ "cardId": id }),
+            );
+        }
+    }
+
+    pub fn card_payload(&self) -> Option<&Result<Value, String>> {
+        self.card_payload
+            .as_ref()
+            .and_then(|(_, payload)| payload.as_ref())
     }
 
     fn card_key(&mut self, key: KeyEvent) {

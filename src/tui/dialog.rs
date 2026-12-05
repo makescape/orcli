@@ -272,6 +272,7 @@ pub struct Report {
     pub answers: Option<Value>,
     pub status: Option<StatusReport>,
     pub command: Option<CommandReport>,
+    pub card: Option<String>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
 }

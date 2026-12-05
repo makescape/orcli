@@ -474,6 +474,10 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   backticks.
 - **Permission card**: replaces the composer; a `SURFACE` panel with a thick `ACCENT` bar on its left; `Permission requested` in bold `ACCENT`, the tool and its
   summary, its code, then the answers as buttons, the chosen one in the selected style.
+  The input preview takes up to eight wrapped rows. When the harness offers the full payload,
+  a cut preview says `ctrl+f full details`. The details box scrolls like Diagnosis, highlights
+  code with the answer's palette and labels a payload the harness had to truncate. Esc returns
+  to the same selected answer.
 - **Selected row**: dark text on an `ACCENT` background, bold.
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
   blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in

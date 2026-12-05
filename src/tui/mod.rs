@@ -2697,6 +2697,49 @@ mod tests {
     }
 
     #[test]
+    fn full_card_details_are_capability_gated_and_keep_the_answer_selected() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        let input = "print(1)\n".repeat(8) + "print(9)";
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": { "code": input } }
+        }))));
+        assert!(!has(&screen(&mut app, 100, 30), "détails complets"));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "cardPayloadProtocol": 1 })),
+        ));
+        assert!(app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(method, params)| *method == "harness_card_payload" && params["cardId"] == "c1"));
+        let preview = screen(&mut app, 100, 30);
+        assert!(has(&preview, "ctrl+f détails complets"));
+        assert!(!has(&preview, "print(9)"));
+        press(&mut app, KeyCode::Right);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        ))));
+        app.update(Msg::Reply(
+            Call::CardPayload("c1".into()),
+            Ok(json!({
+                "payload": json!({ "code": input }).to_string(), "truncated": true
+            })),
+        ));
+        let details = screen(&mut app, 100, 30);
+        assert!(has(&details, "Contenu tronqué"));
+        assert!(has(&details, "print(9)"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.card_selected, 1);
+        assert_eq!(app.cards.len(), 1);
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

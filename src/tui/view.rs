@@ -549,9 +549,9 @@ fn input_row(
     Line::from(spans)
 }
 
-fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec<Line<'static>> {
+fn card_lines(card: &Value, room: usize, app: &App) -> Vec<Line<'static>> {
     let text = |key: &str| card[key].as_str().unwrap_or_default();
-    let more = match waiting {
+    let more = match app.cards.len() {
         0 | 1 => String::new(),
         count => trf!("  ({count} waiting)", "  ({count} en attente)"),
     };
@@ -574,7 +574,21 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
     for line in code.iter().take(8).filter(|_| !input.is_empty()) {
         lines.push(Line::styled(format!("│ {line}"), theme::on_surface(MUTED)));
     }
-    if code.len() > 8 {
+    let payload = app.card_payload().and_then(|result| result.as_ref().ok());
+    let daemon_cut = payload.is_some_and(|payload| {
+        payload["truncated"] == true
+            || payload["payload"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|full| full != card["input"])
+    });
+    let details = app.supports("cardPayloadProtocol") && (code.len() > 8 || daemon_cut);
+    if let Some(key) = app.keys.label(KeyAction::CardDetails).filter(|_| details) {
+        lines.push(Line::styled(
+            trf!("│ … {key} full details", "│ … {key} détails complets"),
+            theme::on_surface(FAINT),
+        ));
+    } else if code.len() > 8 {
         let left = code.len() - 8;
         lines.push(Line::styled(
             trf!("│ … {left} more line(s)", "│ … {left} ligne(s) de plus"),
@@ -587,7 +601,7 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
     lines.push(Line::default());
     let mut answers = Vec::new();
     for (at, (label, key, _, _)) in dialog::card_answers(card).into_iter().enumerate() {
-        let style = match at == selected {
+        let style = match at == app.card_selected {
             true => theme::selected(),
             false => theme::on_surface(MUTED),
         };
@@ -1163,7 +1177,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         app.questions.front(),
         app.plan_offer.filter(|_| !finding),
     ) {
-        (Some(card), _, _) => Some(card_lines(card, room, app.card_selected, app.cards.len())),
+        (Some(card), _, _) => Some(card_lines(card, room, app)),
         (None, Some(request), _) => Some(question_lines(
             request,
             &mut app.asking,
@@ -2578,6 +2592,23 @@ fn diff_box(frame: &mut Frame, area: Rect, viewer: &super::diff::Viewer, binding
 
 /// The diagnosis or session status, as tall as the terminal allows and scrollable.
 fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
+    // The width `overlay` leaves inside its box: its borders and a column each side.
+    let room = usize::from(
+        area.width
+            .saturating_sub(4)
+            .min(REPORT_WIDTH)
+            .saturating_sub(4),
+    );
+    if report.card.is_some() {
+        return scrollable_report(
+            frame,
+            area,
+            tr!("Full details", "Détails complets"),
+            card_payload_lines(app, room),
+            report.scroll,
+            &app.keys,
+        );
+    }
     let (title, text) = match (&report.command, &report.status, &report.answers) {
         (Some(command), _, _) => (command.kind.title(), command.lines()),
         (_, Some(status), _) => (
@@ -2599,13 +2630,6 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
         ),
     };
-    // The width `overlay` leaves inside its box: its borders and a column each side.
-    let room = usize::from(
-        area.width
-            .saturating_sub(4)
-            .min(REPORT_WIDTH)
-            .saturating_sub(4),
-    );
     let usable = format!("{}{}", crate::doctor::VERDICT, tr!("usable", "utilisable"));
     // Each line of the report with its style, then wrapped: what goes on to a next row
     // keeps the style and stays under its value.
@@ -2635,17 +2659,107 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             rows.push(Line::styled(row, style));
         }
     }
+    scrollable_report(frame, area, title, rows, report.scroll, &app.keys)
+}
+
+fn card_payload_lines(app: &App, room: usize) -> Vec<Line<'static>> {
+    let payload = match app.card_payload() {
+        None => {
+            return vec![Line::styled(
+                tr!("asking the harness…", "interrogation du harness…"),
+                theme::on_surface(MUTED),
+            )]
+        }
+        Some(Err(error)) => {
+            return wrap(error, room)
+                .into_iter()
+                .map(|line| Line::styled(line, theme::on_surface(RED)))
+                .collect()
+        }
+        Some(Ok(payload)) => payload,
+    };
+    let mut rows = Vec::new();
+    if payload["truncated"] == true {
+        rows.push(Line::styled(
+            tr!(
+                "Payload truncated by the harness.",
+                "Contenu tronqué par le harness."
+            ),
+            theme::on_surface(YELLOW),
+        ));
+    }
+    let raw = payload["payload"].as_str().unwrap_or_default();
+    let mut input = serde_json::from_str::<Value>(raw).ok();
+    if let Some(fields) = input.as_mut().and_then(Value::as_object_mut) {
+        for (field, default) in [("code", "python"), ("command", "sh")] {
+            if let Some(text) = fields.get(field).and_then(Value::as_str).map(str::to_owned) {
+                fields.remove(field);
+                let language = fields
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default);
+                let label = match field {
+                    "code" => tr!("Code", "Code"),
+                    _ => tr!("Command", "Commande"),
+                };
+                super::code::panel(
+                    label,
+                    language,
+                    &text.lines().collect::<Vec<_>>(),
+                    room,
+                    0,
+                    TEXT,
+                    &mut rows,
+                );
+            }
+        }
+    }
+    if let Some(input) =
+        input.filter(|input| !input.as_object().is_some_and(serde_json::Map::is_empty))
+    {
+        let formatted = serde_json::to_string_pretty(&input).unwrap_or_default();
+        super::code::panel(
+            tr!("Input", "Entrée"),
+            "json",
+            &formatted.lines().collect::<Vec<_>>(),
+            room,
+            0,
+            TEXT,
+            &mut rows,
+        );
+    } else if rows.is_empty() || payload["truncated"] == true {
+        super::code::panel(
+            tr!("Input", "Entrée"),
+            "json",
+            &raw.lines().collect::<Vec<_>>(),
+            room,
+            0,
+            TEXT,
+            &mut rows,
+        );
+    }
+    rows
+}
+
+fn scrollable_report(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    rows: Vec<Line<'static>>,
+    offset: usize,
+    keys: &Keys,
+) -> usize {
     // From a fifth of the way down to two rows above the footer, borders and keys aside.
     let most = area.height.saturating_sub(area.height / 5 + 2);
     let height = most.min(rows.len().min(usize::from(u16::MAX) - 4) as u16 + 4);
     let inner = overlay(frame, area, REPORT_WIDTH, height, title);
     let shown = usize::from(inner.height.saturating_sub(2));
-    let scroll = report.scroll.min(rows.len().saturating_sub(shown));
+    let scroll = offset.min(rows.len().saturating_sub(shown));
     let mut lines: Vec<Line> = rows.into_iter().skip(scroll).take(shown).collect();
     lines.resize(shown, Line::default());
     lines.push(Line::default());
-    let nav = vertical_keys(&app.keys);
-    let close = key_hints(&app.keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
+    let nav = vertical_keys(keys);
+    let close = key_hints(keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
     let hint = trf!("{nav} scroll · {close}", "{nav} défiler · {close}");
     lines.push(Line::styled(hint, theme::on_surface(FAINT)));
     frame.render_widget(Paragraph::new(lines), inner);

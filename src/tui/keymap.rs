@@ -55,6 +55,7 @@ pub enum Action {
     DiffPreviousHunk,
     DiffNextHunk,
     ReportClose,
+    CardDetails,
     FileRange,
 }
 
@@ -68,6 +69,7 @@ pub enum Scope {
     Question,
     Diff,
     Report,
+    Card,
     FileMention,
 }
 
@@ -79,6 +81,7 @@ impl Action {
             QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
             DiffPreviousHunk | DiffNextHunk => Scope::Diff,
             ReportClose => Scope::Report,
+            CardDetails => Scope::Card,
             FileRange => Scope::FileMention,
             _ => Scope::Shared,
         }
@@ -164,6 +167,7 @@ bindings! {
     "session_rename" => SessionRename, ["ctrl+r"], "Rename the selected session", "Renommer la session sélectionnée";
     "session_folders" => SessionFolders, ["tab", "shift+tab"], "Toggle the resume picker’s folders", "Alterner entre les dossiers dans la reprise";
     "model_favorite" => ModelFavorite, ["ctrl+f"], "Toggle the selected model as a favorite", "Ajouter ou retirer le modèle des favoris";
+    "card_details" => CardDetails, ["ctrl+f"], "Open full permission details", "Afficher les détails complets de l’autorisation";
     "question_next" => QuestionNext, ["tab"], "Next question", "Question suivante";
     "question_previous" => QuestionPrevious, ["shift+tab"], "Previous question / edit from review", "Question précédente / modifier depuis la relecture";
     "question_check" => QuestionCheck, ["space"], "Check a question’s option", "Cocher une option de la question";
