@@ -27,7 +27,7 @@ mod icon;
 mod markdown;
 mod orb;
 mod paste;
-mod sessions;
+pub(crate) mod sessions;
 mod shrink;
 mod theme;
 mod transcript;

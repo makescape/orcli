@@ -40,7 +40,8 @@ Session
   --effort <level>       Reasoning effort: low, medium, high, xhigh, max (default: the model's)
   --mode <mode>          Permissions: ask (default), auto, plan or full
   --yolo                 Full mode: kernel outside the sandbox, with your rights: at your own risk
-  --last                 resume: the most recent one, without a list
+  --last                 resume or -p: the most recent one of this folder, without a list
+  --resume <id>          -p: continue the named session
   --all                  resume: the sessions of every folder
   --placement <place>    worktree or folder (default: what the harness says of the folder)
 
@@ -70,7 +71,8 @@ Session
   --effort <niveau>      Effort de raisonnement : low, medium, high, xhigh, max (défaut : celui du modèle)
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
   --yolo                 Mode full : noyau hors sandbox, avec tes droits : à tes risques
-  --last                 resume : la plus récente, sans liste
+  --last                 resume ou -p : la plus récente de ce dossier, sans liste
+  --resume <id>          -p : continue la session désignée
   --all                  resume : les sessions de tous les dossiers
   --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)
 
@@ -97,6 +99,7 @@ struct Options {
     lang: Option<i18n::Lang>,
     yolo: bool,
     last: bool,
+    resume_id: Option<String>,
     all: bool,
     json: bool,
     print: bool,
@@ -163,6 +166,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             // As Codex names it, too.
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => options.yolo = true,
             "--last" => options.last = true,
+            "--resume" => options.resume_id = Some(value()?),
             "--all" => options.all = true,
             "--json" => options.json = true,
             "--debug" => options.debug = true,
@@ -177,6 +181,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         return Err(tr!(
             "--yolo is the full mode: it does not go with another --mode",
             "--yolo est le mode full : il ne va pas avec un autre --mode"
+        )
+        .to_owned());
+    }
+    if options.resume_id.is_some() && (!options.print || options.last) {
+        return Err(tr!(
+            "--resume needs -p and cannot be combined with --last",
+            "--resume demande -p et ne se combine pas avec --last"
         )
         .to_owned());
     }
@@ -431,6 +442,11 @@ fn print_turn(options: &Options) -> Result<bool, String> {
             },
             placement: options.placement.clone(),
             json: options.json,
+            resume: options
+                .resume_id
+                .clone()
+                .map(print::Resume::Id)
+                .or(options.last.then_some(print::Resume::Last)),
         },
     )
 }

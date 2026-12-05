@@ -30,12 +30,19 @@ OpenCode RPC methods removed) needs both updated together: a termorcli of protoc
 termorcli                      Opens an interactive session in the current folder
 termorcli resume [id]          Resumes a past session: a list of this folder's, the last one
                                (--last), all folders' (--all), or the one of this id
+termorcli -p <prompt>          Runs one turn, with the answer on stdout
+termorcli -p --last <prompt>   Continues the latest session of this folder
+termorcli -p --resume <id> <prompt>
+                               Continues the named session, wherever it ran
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
 termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
 ```
+
+Print mode's `--last` and `--resume` keep the past session's engine and account. A missing
+session reports an error on stderr and exits nonzero.
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
 line, the composer, and on a wide terminal a sidebar with the session (its values in colour), its

@@ -121,6 +121,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 
+## Command line
+
+- **Print** (`-p`): one turn outside the screen. `--last` sends the prompt to the latest
+  session of the current folder. `--resume <id>` sends it to the named session of any folder.
+  The session keeps its engine and account. A missing session is an error on standard error.
+
 ## Components
 
 - **Composer** (the input): a `SURFACE` panel in a rounded `FAINT` border. The text, its

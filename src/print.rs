@@ -7,9 +7,11 @@
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
 use crate::daemon::{Daemon, Incoming};
 use crate::tui::activity::{self, Activity};
+use crate::tui::sessions::{self, Past};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,12 @@ pub struct Request {
     pub mode: String,
     pub placement: Option<String>,
     pub json: bool,
+    pub resume: Option<Resume>,
+}
+
+pub enum Resume {
+    Last,
+    Id(String),
 }
 
 /// How the turn ended, as `--json` and the summary say it.
@@ -34,47 +42,16 @@ struct Outcome {
     denied: Vec<String>,
 }
 
-pub fn run(
-    program: &std::path::Path,
-    data: &std::path::Path,
-    request: Request,
-) -> Result<bool, String> {
+pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String> {
     let (tx, rx) = channel();
     let daemon = Daemon::start(program, data, move |incoming| {
         let _ = tx.send(incoming);
     })?;
     daemon.call("subscribe", Value::Null)?;
-    // Listed only when needed: to pick the engine, or a CLI's login below.
-    let engines = match &request.engine {
-        Some(_) => None,
-        None => Some(daemon.call("harness_engines", Value::Null)?),
-    };
-    let engine = match request.engine.clone() {
-        Some(engine) => engine,
-        None => first_engine(engines.as_ref().unwrap_or(&Value::Null)).ok_or_else(|| {
-            tr!(
-                "the harness announces no usable engine",
-                "le harness n’annonce aucun moteur utilisable"
-            )
-            .to_owned()
-        })?,
-    };
-    let placement = match request.placement.clone() {
-        Some(placement) => placement,
-        None => {
-            let info = daemon.call("harness_folder_kind", json!({ "folder": request.folder }))?;
-            info["kind"].as_str().unwrap_or("folder").to_owned()
-        }
-    };
-    let task = crate::tui::new_task_id();
     let mut params = json!({
-        "taskId": task,
         "consigne": request.prompt,
         "attachments": [],
         "permissionMode": request.mode,
-        "repo": request.folder,
-        "engine": engine,
-        "placement": placement,
     });
     if let Some(model) = &request.model {
         params["model"] = json!(model);
@@ -83,11 +60,67 @@ pub fn run(
         params["effort"] = json!(effort);
     }
     let call = |method: &str, params: Value| daemon.call(method, params);
-    if let Some(instance) = cli_instance(&call, &engine, engines)? {
-        params["instance"] = json!(instance);
-    }
+    let (method, task, engine) = match &request.resume {
+        Some(resume) => {
+            let past = past_session(&call, resume, &request.folder)?;
+            // Older journals name only the instance, which may have a different id.
+            let engine = if past.engine_named {
+                past.engine
+            } else {
+                let listed = call("harness_provider_instances", Value::Null)?;
+                listed
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|instance| instance["id"] == past.engine)
+                    .and_then(|instance| instance["driver"].as_str())
+                    .map_or(past.engine, str::to_owned)
+            };
+            if let Some(account) = past.account {
+                params["account"] = json!(account);
+            }
+            if let Some(instance) = past.instance {
+                params["instance"] = json!(instance);
+            }
+            ("harness_resume", past.id, engine)
+        }
+        None => {
+            // Listed only when needed: to pick the engine, or a CLI's login below.
+            let engines = match &request.engine {
+                Some(_) => None,
+                None => Some(call("harness_engines", Value::Null)?),
+            };
+            let engine = match request.engine {
+                Some(engine) => engine,
+                None => {
+                    first_engine(engines.as_ref().unwrap_or(&Value::Null)).ok_or_else(|| {
+                        tr!(
+                            "the harness announces no usable engine",
+                            "le harness n’annonce aucun moteur utilisable"
+                        )
+                        .to_owned()
+                    })?
+                }
+            };
+            let placement = match request.placement {
+                Some(placement) => placement,
+                None => {
+                    let info = call("harness_folder_kind", json!({ "folder": request.folder }))?;
+                    info["kind"].as_str().unwrap_or("folder").to_owned()
+                }
+            };
+            params["repo"] = json!(request.folder);
+            params["placement"] = json!(placement);
+            if let Some(instance) = cli_instance(&call, &engine, engines)? {
+                params["instance"] = json!(instance);
+            }
+            ("harness_start", crate::tui::new_task_id(), engine)
+        }
+    };
+    params["taskId"] = json!(task);
+    params["engine"] = json!(engine);
     let started = Instant::now();
-    daemon.call("harness_start", params)?;
+    daemon.call(method, params)?;
 
     let mut outcome = Outcome {
         text: String::new(),
@@ -215,6 +248,69 @@ pub fn run(
     Ok(outcome.error.is_none())
 }
 
+/// An exact id can be looked up directly. For the last session, creation and turn
+/// events share the same journal order. Read pages until one belongs to this folder.
+fn past_session(
+    call: &dyn Fn(&str, Value) -> Result<Value, String>,
+    resume: &Resume,
+    folder: &Path,
+) -> Result<Past, String> {
+    let by_id = |id: &str| {
+        let created = call(
+            "harness_journal",
+            json!({ "limit": 1, "taskId": id, "kind": "task.created" }),
+        )?;
+        Ok::<_, String>(sessions::read(&created, &Value::Null).pop())
+    };
+    if let Resume::Id(id) = resume {
+        return by_id(id)?.ok_or_else(|| {
+            trf!(
+                "no session {id} in the journal",
+                "aucune session {id} dans le journal"
+            )
+        });
+    }
+
+    let mut before = None;
+    let mut seen = HashSet::new();
+    loop {
+        let page = call(
+            "harness_journal",
+            json!({ "limit": sessions::JOURNAL_LIMIT, "beforeSeq": before }),
+        )?;
+        let Some(last) = page.as_array().and_then(|page| page.last()) else {
+            break;
+        };
+        for event in page.as_array().into_iter().flatten() {
+            let Some(id) = event["taskId"].as_str() else {
+                continue;
+            };
+            let past = match event["kind"].as_str() {
+                Some("task.created") if seen.insert(id.to_owned()) => {
+                    sessions::read(&json!([event]), &Value::Null).pop()
+                }
+                Some("turn.started") if seen.insert(id.to_owned()) => by_id(id)?,
+                _ => continue,
+            };
+            if let Some(past) = past.filter(|past| sessions::same_folder(&past.repo, folder)) {
+                return Ok(past);
+            }
+        }
+        before = Some(last["seq"].as_i64().ok_or_else(|| {
+            tr!(
+                "the journal page has no sequence number",
+                "la page du journal n’a pas de numéro de séquence"
+            )
+            .to_owned()
+        })?);
+    }
+    Err(tr!(
+        "no session to resume in this folder",
+        "aucune session à reprendre dans ce dossier"
+    )
+    .to_owned())
+}
+
 /// The first engine the harness announces that is not turned off, as the interface picks it.
 fn first_engine(engines: &Value) -> Option<String> {
     engines
@@ -310,6 +406,42 @@ fn summary(took: Duration, spent: &Activity, task: &str) -> String {
 mod tests {
     use super::*;
     use crate::i18n::{with, Lang};
+
+    #[test]
+    fn a_print_resume_finds_the_latest_session_here_or_an_exact_id_anywhere() {
+        let here = Path::new("here");
+        let created = |id: &str, repo: &str| {
+            json!({ "kind": "task.created", "taskId": id, "payload": {
+                "repo": repo, "engine": "claude", "instance": "claude-cli", "account": "default"
+            } })
+        };
+        let call = |method: &str, params: Value| {
+            assert_eq!(method, "harness_journal");
+            Ok(match params["taskId"].as_str() {
+                Some("old") => json!([created("old", "here")]),
+                Some("new") => json!([created("new", "elsewhere")]),
+                Some("unknown") => json!([]),
+                None if params["beforeSeq"].is_null() => json!([
+                    { "kind": "turn.started", "seq": 8, "taskId": "new" },
+                    { "kind": "turn.started", "seq": 7, "taskId": "new" },
+                ]),
+                None => {
+                    assert_eq!(params["beforeSeq"], 7);
+                    json!([{ "kind": "turn.started", "seq": 6, "taskId": "old" }])
+                }
+                _ => panic!("unexpected parameters: {params}"),
+            })
+        };
+        let last = past_session(&call, &Resume::Last, here).unwrap();
+        assert_eq!(last.id, "old");
+        assert_eq!(last.engine, "claude");
+        assert_eq!(last.instance.as_deref(), Some("claude-cli"));
+        assert_eq!(last.account.as_deref(), Some("default"));
+        let named = past_session(&call, &Resume::Id("new".into()), here).unwrap();
+        assert_eq!(named.id, "new");
+        let error = past_session(&call, &Resume::Id("unknown".into()), here).unwrap_err();
+        assert_eq!(error, "aucune session unknown dans le journal");
+    }
 
     #[test]
     fn the_first_engine_not_turned_off_answers() {
