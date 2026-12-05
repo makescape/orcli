@@ -246,3 +246,5 @@ an antenna with a dot, the terminal prompt `>_` as its mouth), then drawn as vec
   and draws it on the opening screen with `▀`/`▄`, two pixels a cell (`src/tui/icon.rs`). It is the one
   source of that drawing: change the SVG, not the code. Keep it to the palette, integer coordinates and
   no background rects.
+- `assets/bot-pixel-winter.svg`: the bot from December to February, by the date (UTC): a `RED`
+  bonnet with a white pompom and brim where the antenna was, and six white snowflakes around it.

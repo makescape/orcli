@@ -1,10 +1,12 @@
 //! termorcli's bot, drawn in the terminal from `assets/bot-pixel.svg`: a 16 × 16 pixel grid
 //! of `<rect>`s, two pixels a cell with `▀` (its top in the foreground, its bottom in the
-//! background). The SVG is the one source: change the drawing there.
+//! background). The SVG is the one source: change the drawing there. In winter (December
+//! to February) the bot of `assets/bot-pixel-winter.svg` takes its place: a bonnet, snow.
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 const SVG: &str = include_str!("../../assets/bot-pixel.svg");
+const WINTER: &str = include_str!("../../assets/bot-pixel-winter.svg");
 pub const SIZE: usize = 16;
 /// Terminal rows the icon takes: two pixels a row.
 pub const ROWS: u16 = (SIZE / 2) as u16;
@@ -68,9 +70,40 @@ pub fn grid(svg: &str) -> Grid {
     grid
 }
 
-/// The icon as [`ROWS`] lines of [`SIZE`] cells; an empty pixel shows the terminal.
+/// The month (1 to 12) of a time given in seconds since 1970, in UTC.
+fn month(unix: u64) -> u32 {
+    // Howard Hinnant's `civil_from_days`, for the month only.
+    let days = (unix / 86_400) as i64 + 719_468;
+    let of_era = days.rem_euclid(146_097);
+    let of_year_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * of_year_era + of_year_era / 4 - of_year_era / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    (if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    }) as u32
+}
+
+/// The bot of the month: in winter, with its bonnet and snow.
+fn svg_of(month: u32) -> &'static str {
+    match month {
+        12 | 1 | 2 => WINTER,
+        _ => SVG,
+    }
+}
+
+/// The icon of the season as [`ROWS`] lines of [`SIZE`] cells; an empty pixel shows the
+/// terminal.
 pub fn lines() -> Vec<Line<'static>> {
-    let grid = grid(SVG);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    lines_of(svg_of(month(now)))
+}
+
+fn lines_of(svg: &str) -> Vec<Line<'static>> {
+    let grid = grid(svg);
     (0..SIZE)
         .step_by(2)
         .map(|row| {
@@ -104,16 +137,37 @@ mod tests {
     }
 
     #[test]
-    fn the_bot_of_the_assets_is_drawn_whole() {
-        let grid = grid(SVG);
-        let pixels = grid
-            .iter()
-            .flatten()
-            .filter(|pixel| pixel.is_some())
-            .count();
-        assert!(pixels > 40, "only {pixels} pixels in assets/bot-pixel.svg");
-        let lines = lines();
-        assert_eq!(lines.len(), usize::from(ROWS));
-        assert!(lines.iter().all(|line| line.width() == SIZE));
+    fn the_bots_of_the_assets_are_drawn_whole() {
+        for svg in [SVG, WINTER] {
+            let grid = grid(svg);
+            let pixels = grid
+                .iter()
+                .flatten()
+                .filter(|pixel| pixel.is_some())
+                .count();
+            assert!(pixels > 40, "only {pixels} pixels in a bot of assets/");
+            let lines = lines_of(svg);
+            assert_eq!(lines.len(), usize::from(ROWS));
+            assert!(lines.iter().all(|line| line.width() == SIZE));
+        }
+    }
+
+    /// From December to February the bot wears its bonnet; the rest of the year, its
+    /// antenna.
+    #[test]
+    fn the_bot_dresses_for_winter() {
+        // 2026-12-05, 2026-03-01 and 2027-02-28 at noon, 2024-02-29 (a leap day).
+        assert_eq!(month(1_796_472_000), 12);
+        assert_eq!(month(1_772_366_400), 3);
+        assert_eq!(month(1_803_816_000), 2);
+        assert_eq!(month(1_709_208_000), 2);
+        assert_eq!(month(0), 1);
+        for (month, svg) in [(12, WINTER), (1, WINTER), (2, WINTER), (3, SVG), (11, SVG)] {
+            assert_eq!(svg_of(month), svg, "month {month}");
+        }
+        // The winter bot: a red bonnet where the antenna was.
+        let antenna = Some(Color::Rgb(232, 163, 61));
+        assert_eq!(grid(SVG)[1][7], antenna);
+        assert_eq!(grid(WINTER)[2][8], Some(Color::Rgb(224, 108, 108)));
     }
 }
