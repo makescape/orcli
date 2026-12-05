@@ -80,8 +80,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
   the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
-- **Footer**: one row. The folder (or a message that goes after 5 s) on the left, the main keys on
-  the right, `shift+tab plan` first when the row leaves 40 columns for the folder.
+- **Footer**: one row. The folder (or a message that goes after 5 s) on the left. When space runs
+  out, queued messages and the current mode have priority over shortcuts. Below 110 columns,
+  known context usage appears as `6% · 12,345` if it fits beside the shortcuts.
 - **Alerts**: while the terminal is unfocused, a finished or failed turn or a new answer request
   rings the bell and sends a desktop notification with the session title. Focus reporting is
   requested from the terminal. Until it reports focus, only a turn of at least five seconds can

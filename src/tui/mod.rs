@@ -2080,6 +2080,11 @@ mod tests {
         // Too narrow for the sidebar: the conversation keeps the whole width.
         let narrow = screen(&mut app, 80, 30);
         assert!(has(&narrow, "✓ ⌘ run_code") && !has(&narrow, "Changements"));
+        let with_context = screen(&mut app, 109, 30);
+        assert!(with_context.last().unwrap().contains("6 % · 12 345"));
+        let tight = screen(&mut app, 34, 30);
+        let footer = tight.last().unwrap();
+        assert!(footer.contains("mode ask") && !footer.contains("12 345"));
     }
 
     #[test]

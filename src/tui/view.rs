@@ -1377,46 +1377,72 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn footer(frame: &mut Frame, area: Rect, app: &App) {
-    let short = tr!(
-        "ctrl+p commands · ctrl+o tools · ctrl+c quit ",
-        "ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
-    );
-    // Shift+tab too when the row leaves room for the folder beside the keys.
-    let long = tr!(
-        "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit ",
-        "maj+tab plan · ctrl+p commandes · ctrl+o outils · ctrl+c quitter "
-    );
-    let keys = match usize::from(area.width) >= width(long) + 40 {
-        true => long,
-        false => short,
-    };
-    let room = usize::from(area.width).saturating_sub(width(keys) + 2);
+    let columns = usize::from(area.width);
+    let narrow = area.width < WIDE && !app.home();
     let hovered = app.drawn.borrow().hovered.clone();
-    let left = match (hovered, app.flash_text()) {
-        // Where the link under the mouse leads, and how to go there.
-        (Some(url), _) => Span::styled(
-            format!(
-                " {}",
-                truncate(
-                    &trf!("ctrl+click opens {url}", "ctrl+clic ouvre {url}"),
-                    room
-                )
-            ),
-            theme::fg(BLUE),
+    let (left, color) = match (hovered, app.flash_text()) {
+        (Some(url), _) => (
+            trf!("ctrl+click opens {url}", "ctrl+clic ouvre {url}"),
+            BLUE,
         ),
-        (None, Some(text)) => Span::styled(format!(" {}", truncate(text, room)), theme::fg(ACCENT)),
-        (None, None) => Span::styled(
-            format!(
-                " {}",
-                truncate(&app.settings.folder.display().to_string(), room)
-            ),
-            theme::fg(FAINT),
-        ),
+        (None, Some(text)) => (text.to_owned(), ACCENT),
+        (None, None) => (app.settings.folder.display().to_string(), FAINT),
     };
+    let minimum = width(&left).min(if color == FAINT {
+        columns.min(24) / 2
+    } else {
+        columns
+    });
+    let budget = columns.saturating_sub(minimum + 3);
+    let mut hints = String::new();
+    let mut add = |hint: &str| {
+        let separator = if hints.is_empty() { "" } else { " · " };
+        if width(&hints) + width(separator) + width(hint) > budget {
+            return false;
+        }
+        hints.push_str(separator);
+        hints.push_str(hint);
+        true
+    };
+    let queued = app.queued.len();
+    if queued > 0 {
+        add(&trf!("{queued} queued", "{queued} en file"));
+    }
+    if narrow {
+        let mode = if app.settings.mode == BYPASS {
+            "yolo"
+        } else {
+            &app.settings.mode
+        };
+        add(&format!("mode {mode}"));
+    }
+    if !narrow && columns >= 110 {
+        add(tr!("shift+tab plan", "maj+tab plan"));
+    }
+    let mut all_keys = true;
+    for hint in [
+        tr!("ctrl+p commands", "ctrl+p commandes"),
+        tr!("ctrl+o tools", "ctrl+o outils"),
+        tr!("ctrl+c quit", "ctrl+c quitter"),
+    ] {
+        all_keys &= add(hint);
+    }
+    if narrow && all_keys {
+        if let Some((percent, tokens)) = app.activity.percent().zip(app.activity.tokens) {
+            let tokens = activity::count(tokens);
+            add(&trf!("{percent}% · {tokens}", "{percent} % · {tokens}"));
+        }
+    }
+    let room = columns.saturating_sub(if hints.is_empty() {
+        1
+    } else {
+        width(&hints) + 3
+    });
+    let left = Span::styled(format!(" {}", truncate(&left, room)), theme::fg(color));
     frame.render_widget(Paragraph::new(Line::from(left)), area);
-    if usize::from(area.width) > width(keys) + 12 {
+    if !hints.is_empty() {
         frame.render_widget(
-            Paragraph::new(Line::styled(keys, theme::fg(MUTED)).right_aligned()),
+            Paragraph::new(Line::styled(format!("{hints} "), theme::fg(MUTED)).right_aligned()),
             area,
         );
     }
