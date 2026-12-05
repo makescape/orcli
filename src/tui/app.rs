@@ -221,6 +221,7 @@ pub enum Call {
     Turns(u32),
     /// The conversation of a past task, for that task only.
     Transcript(String),
+    Compactions(String),
     SessionPreview(String, u32),
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
@@ -831,6 +832,15 @@ impl App {
                 "harness_journal",
                 activity::params(task),
             );
+        }
+    }
+
+    fn read_compactions(&self) {
+        if let Some(task) = &self.task {
+            self.call(Call::Compactions(task.clone()), "harness_journal", json!({
+                "taskId": task, "limit": 2000,
+                "kinds": ["runtime.compacted", "engine.claude.compacted", "engine.codex.compacted"]
+            }));
         }
     }
 
@@ -2838,7 +2848,16 @@ impl App {
                 event["kind"].as_str().unwrap_or("text"),
                 event["text"].as_str().unwrap_or_default(),
             ),
-            "entries" if self.mine(event) => self.transcript.entries(&event["entries"]),
+            "entries" if self.mine(event) => {
+                let old = self.transcript.items.len();
+                self.transcript.entries(&event["entries"]);
+                if self.transcript.items[old..]
+                    .iter()
+                    .any(|item| matches!(item, Item::Compacted { .. }))
+                {
+                    self.read_compactions();
+                }
+            }
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
                     self.transcript.push(Item::Error(error.to_owned()));
@@ -3111,6 +3130,7 @@ impl App {
                 Call::Changes(task)
                 | Call::Diff(task)
                 | Call::Transcript(task)
+                | Call::Compactions(task)
                 | Call::Activity(task),
                 _,
             ) if self.task.as_ref() != Some(&task) => {}
@@ -3235,7 +3255,16 @@ impl App {
                 };
                 self.transcript.history(&entries, Some(head));
                 self.transcript.append(typed);
+                if self
+                    .transcript
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Compacted { .. }))
+                {
+                    self.read_compactions();
+                }
             }
+            (Call::Compactions(_), Ok(events)) => self.transcript.update_compactions(&events),
             (Call::Transcript(_), Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"

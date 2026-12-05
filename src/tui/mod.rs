@@ -1869,6 +1869,44 @@ mod tests {
     }
 
     #[test]
+    fn compactions_fold_the_journaled_summary_and_show_available_token_counts() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = App::new(None, channel().0, settings());
+        app.task = Some("desk-compact".into());
+        app.update(Msg::Daemon(crate::daemon::Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-compact", "entries": [
+                { "seq": 10, "role": "system", "content": [
+                    { "type": "notice", "kind": "runtime.compaction_started", "text": "Compaction du contexte en cours…" }
+                ] },
+                { "seq": 11, "role": "system", "content": [
+                    { "type": "notice", "kind": "runtime.compacted", "text": "Contexte résumé ; historique conservé." }
+                ] },
+                { "seq": 20, "role": "system", "content": [
+                    { "type": "notice", "kind": "engine.claude.compacted", "text": "Contexte compacté par Claude Code." }
+                ] }
+            ]
+        }))));
+        app.update(Msg::Reply(
+            Call::Compactions("desk-compact".into()),
+            Ok(json!([
+                { "seq": 20, "payload": { "preTokens": 18000, "postTokens": 6000 } },
+                { "seq": 11, "payload": { "summary": "Décisions et prochaines étapes" } }
+            ])),
+        ));
+        let rows = screen(&mut app, 100, 24);
+        assert!(has(&rows, "contexte compacté · 18000 → 6000 jetons"));
+        assert!(!has(&rows, "Décisions et prochaines étapes"));
+        assert!(!has(&rows, "historique conservé") && !has(&rows, "en cours"));
+        let (row, _) = app.drawn.borrow().opens[0];
+        click(&mut app, 5, row);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 5, row);
+        assert!(has(
+            &screen(&mut app, 100, 24),
+            "Décisions et prochaines étapes"
+        ));
+    }
+
+    #[test]
     fn task_diff_shows_numbered_changes_and_moves_to_the_binary_file() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
