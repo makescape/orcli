@@ -190,7 +190,9 @@ pub enum Call {
     /// its engine's `Login`.
     CliAccount(String, String, u32, u32),
     /// A task set up ahead of its first message (`harness_prepare`), or one removed.
-    Prepare,
+    Prepare(String),
+    DeletePrepared,
+    ReadRange(u64),
     /// The last events of the task's journal, while a turn has shown nothing yet.
     Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
@@ -502,8 +504,12 @@ pub struct App {
     review_reads: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
+    range_reads: u64,
+    range_send: Option<RangeSend>,
     pub transcript: Transcript,
     pub editor: Editor,
+    /// The position just after the space inserted by a file selection.
+    picked_file: Option<(u64, usize)>,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
     pub images: Vec<Image>,
     clipboard_read: Option<u64>,
@@ -665,6 +671,16 @@ pub struct Outgoing {
     pub images: Vec<Image>,
 }
 
+struct RangeSend {
+    task: String,
+    message: Outgoing,
+    /// An input stays in place during validation. A queued message has no draft revision.
+    revision: Option<u64>,
+    remaining: VecDeque<super::ranges::FileRange>,
+    blocks: Vec<String>,
+    reading: bool,
+}
+
 impl PartialEq<&str> for Outgoing {
     fn eq(&self, text: &&str) -> bool {
         self.text == *text
@@ -786,6 +802,9 @@ impl App {
             turn_sent_ms: 0,
             can_prepare: false,
             prepared: None,
+            range_reads: 0,
+            range_send: None,
+            picked_file: None,
             waiting: false,
             phase: None,
             phase_asked: Some(0),
@@ -994,6 +1013,7 @@ impl App {
     /// Continues a past session: its conversation on screen, its folder, its engine; the
     /// next message resumes its task.
     fn open_past(&mut self, past: Past) {
+        self.cancel_range_send();
         if let Some(task) = self.task.take() {
             self.call(Call::Close, "harness_close", json!({ "taskId": task }));
         }
@@ -2389,6 +2409,7 @@ impl App {
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
                 self.lost = true;
+                self.cancel_range_send();
                 self.restore_queue();
                 match std::mem::take(&mut self.busy) {
                     true => self.close_turn(Outcome::Failed),
@@ -2411,6 +2432,13 @@ impl App {
             }
         }
         if self.editor.revision != revision {
+            if self.range_send.as_ref().is_some_and(|pending| {
+                pending
+                    .revision
+                    .is_some_and(|revision| self.editor.revision != revision)
+            }) {
+                self.range_send = None;
+            }
             if let Some(before) = before {
                 self.remember_edit(before);
             }
@@ -2783,7 +2811,7 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
-        self.call(Call::Prepare, "harness_prepare", params);
+        self.call(Call::Prepare(task.clone()), "harness_prepare", params);
         self.prepared = Some(Prepared {
             task,
             engine,
@@ -2869,7 +2897,7 @@ impl App {
     fn drop_prepared(&mut self) {
         if let Some(prepared) = self.prepared.take() {
             let params = json!({ "taskId": prepared.task });
-            self.call(Call::Prepare, "harness_delete", params);
+            self.call(Call::DeletePrepared, "harness_delete", params);
         }
     }
 
@@ -2884,6 +2912,25 @@ impl App {
             event["state"].as_str(),
         ) {
             self.states.insert(task.to_owned(), state.to_owned());
+            if self
+                .range_send
+                .as_ref()
+                .is_some_and(|pending| pending.task == task)
+            {
+                match state {
+                    "idle" => self.read_next_range(),
+                    "failed" | "closed" => {
+                        self.cancel_range_send();
+                        self.flash(event["error"].as_str().unwrap_or_else(|| {
+                            tr!(
+                                "the session closed before its files could be read",
+                                "la session s’est fermée avant la lecture des fichiers"
+                            )
+                        }));
+                    }
+                    _ => {}
+                }
+            }
         }
         // A stopped turn's tail: its text, its entries, its error.
         let tail = matches!(event["type"].as_str(), Some("delta" | "entries"));
@@ -3055,6 +3102,34 @@ impl App {
 
     fn reply(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
+            (Call::Prepare(task), result)
+                if self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.task == task) =>
+            {
+                match result {
+                    Ok(view) if view["state"] == "idle" => {
+                        self.states.insert(task, "idle".into());
+                        self.read_next_range();
+                    }
+                    Err(error) => {
+                        self.states.insert(task.clone(), "failed".into());
+                        if self
+                            .range_send
+                            .as_ref()
+                            .is_some_and(|pending| pending.task == task)
+                        {
+                            self.cancel_range_send();
+                            self.flash(error);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (Call::ReadRange(read), result) if read == self.range_reads => {
+                self.read_range_result(result);
+            }
             (Call::Version, Ok(version)) => {
                 self.harness_version = version.as_str().map(str::to_owned)
             }
@@ -3921,6 +3996,7 @@ impl App {
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc if self.busy => self.stop(),
+            KeyCode::Esc if self.range_send.is_some() => self.cancel_range_send(),
             KeyCode::BackTab => self.toggle_plan(),
             KeyCode::Char('p') if ctrl => self.open_commands(String::new()),
             KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
@@ -3961,6 +4037,13 @@ impl App {
             KeyCode::Char('@') if !ctrl && self.word_starts() => {
                 self.editor.insert('@');
                 self.open_files();
+            }
+            KeyCode::Char('#')
+                if !ctrl
+                    && self.picked_file == Some((self.editor.revision, self.editor.cursor())) =>
+            {
+                self.editor.backspace();
+                self.editor.insert('#');
             }
             KeyCode::Char(ch) if !ctrl => self.editor.insert(ch),
             // Before Shift/Alt+Enter: Ctrl+Shift+Enter forces too.
@@ -4400,6 +4483,9 @@ impl App {
         if self.busy {
             return self.stop();
         }
+        if self.range_send.is_some() {
+            return self.cancel_range_send();
+        }
         if !self.editor.is_empty() {
             self.editor.take();
             return;
@@ -4607,8 +4693,9 @@ impl App {
                 "message en file : il part à la fin du tour"
             ));
         }
-        match self.send(message) {
-            Ok(()) => self.take_input(),
+        match self.send_with_ranges(message, Some(self.editor.revision)) {
+            Ok(true) => self.take_input(),
+            Ok(false) => {}
             Err(error) => self.flash(error),
         }
     }
@@ -4644,21 +4731,166 @@ impl App {
 
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
-        if self.busy || self.halting {
+        if self.busy || self.halting || self.range_send.is_some() {
             return;
         }
         let Some(message) = self.queued.pop_front() else {
             return;
         };
-        if let Err(error) = self.send(message.clone()) {
+        if let Err(error) = self.send_with_ranges(message.clone(), None) {
             self.queued.push_front(message);
             self.restore_queue();
             self.flash(error);
         }
     }
 
+    fn range_task(&self) -> Option<&str> {
+        self.task.as_deref().or_else(|| {
+            let engine = self.settings.engine.as_deref()?;
+            let prepared = self.prepared.as_ref()?;
+            prepared
+                .is_for(engine, &self.instance_for(engine), &self.settings.placement)
+                .then_some(prepared.task.as_str())
+        })
+    }
+
+    /// Reads file ranges before a message is committed. A first turn uses the worktree
+    /// made by harness_prepare, which the first harness_start will claim.
+    fn send_with_ranges(
+        &mut self,
+        message: Outgoing,
+        revision: Option<u64>,
+    ) -> Result<bool, String> {
+        if self.range_send.is_some() {
+            return Err(tr!("reading file lines…", "lecture des lignes de fichier…").into());
+        }
+        let ranges = super::ranges::mentions(&message.text)?;
+        if ranges.is_empty() {
+            return self.send(message).map(|()| true);
+        }
+        if self.task.is_none() {
+            if self.prepared.as_ref().is_some_and(|prepared| {
+                self.states
+                    .get(&prepared.task)
+                    .is_some_and(|state| state == "failed")
+            }) {
+                self.drop_prepared();
+            }
+            self.prepare_ahead();
+        }
+        let task = self
+            .range_task()
+            .ok_or_else(|| {
+                tr!(
+                    "file ranges need a session folder prepared by the harness",
+                    "les plages de lignes nécessitent un dossier de session préparé par le harness"
+                )
+            })?
+            .to_owned();
+        self.range_reads += 1;
+        self.range_send = Some(RangeSend {
+            task,
+            message,
+            revision,
+            remaining: ranges.into(),
+            blocks: Vec::new(),
+            reading: false,
+        });
+        self.flash(tr!("reading file lines…", "lecture des lignes de fichier…"));
+        self.read_next_range();
+        Ok(false)
+    }
+
+    fn read_next_range(&mut self) {
+        let Some(pending) = &mut self.range_send else {
+            return;
+        };
+        let ready = self.task.as_ref() == Some(&pending.task)
+            || self
+                .states
+                .get(&pending.task)
+                .is_some_and(|state| state == "idle");
+        if pending.reading || !ready {
+            return;
+        }
+        if let Some(range) = pending.remaining.front() {
+            let params = json!({ "taskId": pending.task, "path": range.path });
+            pending.reading = true;
+            self.call(
+                Call::ReadRange(self.range_reads),
+                "harness_read_file",
+                params,
+            );
+        }
+    }
+
+    fn read_range_result(&mut self, result: Result<Value, String>) {
+        let Some(pending) = &self.range_send else {
+            return;
+        };
+        if self.range_task() != Some(pending.task.as_str()) || self.settings.resume.is_some() {
+            self.cancel_range_send();
+            self.flash(tr!(
+                "the session changed while reading files",
+                "la session a changé pendant la lecture des fichiers"
+            ));
+            return;
+        }
+        let Some(range) = pending.remaining.front() else {
+            return;
+        };
+        let block = result.and_then(|file| range.block(file));
+        match block {
+            Ok(block) => {
+                let pending = self.range_send.as_mut().expect("a range is being read");
+                pending.remaining.pop_front();
+                pending.blocks.push(block);
+                pending.reading = false;
+                if !pending.remaining.is_empty() {
+                    self.read_next_range();
+                    return;
+                }
+            }
+            Err(error) => {
+                self.cancel_range_send();
+                self.flash(error);
+                return;
+            }
+        }
+        let pending = self
+            .range_send
+            .take()
+            .expect("a message holds the read ranges");
+        match self.send_with_context(pending.message.clone(), None, &pending.blocks) {
+            Ok(()) => {
+                self.flash = None;
+                if pending.revision.is_some() {
+                    self.take_input();
+                }
+            }
+            Err(error) => {
+                if pending.revision.is_none() {
+                    self.queued.push_front(pending.message);
+                    self.restore_queue();
+                }
+                self.flash(error);
+            }
+        }
+    }
+
+    fn cancel_range_send(&mut self) {
+        if let Some(pending) = self
+            .range_send
+            .take()
+            .filter(|pending| pending.revision.is_none())
+        {
+            self.queued.push_front(pending.message);
+            self.restore_queue();
+        }
+    }
+
     fn send_command_prompt(&mut self, text: String, mode: Option<&str>) {
-        if self.busy || self.halting {
+        if self.busy || self.halting || self.range_send.is_some() {
             return self.flash(busy());
         }
         if self.lost {
@@ -4674,7 +4906,7 @@ impl App {
             text,
             images: Vec::new(),
         };
-        if let Err(error) = self.send_with_mode(message, mode) {
+        if let Err(error) = self.send_with_context(message, mode, &[]) {
             self.flash(error);
         }
     }
@@ -4719,10 +4951,15 @@ impl App {
 
     /// Sends a message, or says why it cannot go yet, having sent nothing.
     fn send(&mut self, message: Outgoing) -> Result<(), String> {
-        self.send_with_mode(message, None)
+        self.send_with_context(message, None, &[])
     }
 
-    fn send_with_mode(&mut self, message: Outgoing, mode: Option<&str>) -> Result<(), String> {
+    fn send_with_context(
+        &mut self,
+        message: Outgoing,
+        mode: Option<&str>,
+        blocks: &[String],
+    ) -> Result<(), String> {
         let Some(engine) = self.settings.engine.clone() else {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -4768,6 +5005,9 @@ impl App {
             }
         }
         let mut params = self.message(&message)?;
+        if !blocks.is_empty() {
+            params["consigne"] = json!(format!("{}\n\n{}", message.text, blocks.join("\n\n")));
+        }
         if let Some(mode) = mode {
             params["permissionMode"] = json!(mode);
         }
@@ -5186,6 +5426,7 @@ impl App {
         match id {
             "new" if self.busy => self.flash(busy()),
             "new" => {
+                self.cancel_range_send();
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                 }
@@ -5545,7 +5786,19 @@ impl App {
                 if self.at_typed && self.editor.split().0.ends_with('@') {
                     self.editor.backspace();
                 }
-                self.editor.insert_str(&format!("@{} ", choice.id));
+                let path = choice.id;
+                if path.ends_with('/') {
+                    self.editor.insert_str(&format!("@{path} "));
+                } else {
+                    let name =
+                        if path.contains(|ch: char| ch.is_whitespace() || ch == '#' || ch == '"') {
+                            serde_json::to_string(&path).expect("a path serializes as JSON")
+                        } else {
+                            path
+                        };
+                    self.editor.insert_str(&format!("@{name} "));
+                    self.picked_file = Some((self.editor.revision, self.editor.cursor()));
+                }
             }
             PickerKind::Session => {
                 if let Some(past) = self.sessions.iter().find(|past| past.id == choice.id) {
@@ -5941,7 +6194,10 @@ mod tests {
             ("codex", "worktree")
         );
         // Nothing changed: the same task stays prepared, whatever answers come.
-        app.update(Msg::Reply(Call::Prepare, Err("refusé".into())));
+        app.update(Msg::Reply(
+            Call::Prepare(first.task.clone()),
+            Err("refusé".into()),
+        ));
         app.update(Msg::Reply(Call::Models(app.models_asked), Ok(json!([]))));
         assert_eq!(app.prepared.as_ref(), Some(&first));
         // Another engine: another task is prepared for it.
@@ -9106,6 +9362,69 @@ mod tests {
             if typed == "nouveau" {
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
+        }
+    }
+
+    #[test]
+    fn a_file_range_reads_the_prepared_task_before_sending_its_first_turn() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "prepareProtocol": 1 })),
+        ));
+        let task = app.prepared.as_ref().unwrap().task.clone();
+        type_text(&mut app, "Read @");
+        app.update(Msg::Reply(
+            Call::Files(app.settings.folder.clone()),
+            Ok(json!(["a b.rs"])),
+        ));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        type_text(&mut app, "#2-3");
+        assert_eq!(app.editor.text(), "Read @\"a b.rs\"#2-3");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.busy);
+        assert_eq!(app.editor.text(), "Read @\"a b.rs\"#2-3");
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        );
+        {
+            let calls = app.sent.borrow();
+            let (method, read) = calls.last().unwrap();
+            assert_eq!(*method, "harness_read_file");
+            assert_eq!(read, &json!({ "taskId": task, "path": "a b.rs" }));
+        }
+        app.update(Msg::Reply(
+            Call::ReadRange(app.range_reads),
+            Ok(json!({ "path": "a b.rs", "content": "first\nsecond\nthird\nfourth\n", "binary": false, "truncated": false })),
+        ));
+        assert!(app.busy && app.editor.is_empty());
+        let calls = app.sent.borrow();
+        let (method, turn) = calls.last().unwrap();
+        assert_eq!(*method, "harness_start");
+        assert_eq!(turn["taskId"], task);
+        assert_eq!(
+            turn["consigne"],
+            "Read @\"a b.rs\"#2-3\n\nFichier \"a b.rs\", lignes 2-3\n```\nsecond\nthird\n```"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_file_range_never_sends_or_clears_the_draft() {
+        let mut app = app();
+        app.task = Some("desk-existing".into());
+        for result in [
+            Err("missing file".into()),
+            Ok(json!({ "binary": true, "content": "" })),
+            Ok(json!({ "binary": false, "content": "one\ntwo\n" })),
+        ] {
+            app.editor.set("Read @file#3".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.sent.borrow().last().unwrap().0, "harness_read_file");
+            app.update(Msg::Reply(Call::ReadRange(app.range_reads), result));
+            assert_eq!(app.editor.text(), "Read @file#3");
+            assert!(!app.busy && app.range_send.is_none());
+            assert_eq!(app.sent.borrow().last().unwrap().0, "harness_read_file");
         }
     }
 

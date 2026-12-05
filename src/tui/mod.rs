@@ -30,6 +30,7 @@ mod icon;
 mod markdown;
 mod orb;
 mod paste;
+mod ranges;
 mod reports;
 pub(crate) mod sessions;
 mod shrink;

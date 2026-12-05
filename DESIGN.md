@@ -287,6 +287,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   comes back. Tab on a folder completes `@folder/` and keeps the list open inside it.
   Enter or Tab on a file inserts `@path `, as Claude Code and Codex name a file. Enter on a
   folder inserts its path and a space. Esc leaves what is typed.
+  Typing `#` after choosing a file replaces the inserted space, so `@path#10` names
+  one line and `@path#10-20` names an inclusive range. Paths that contain spaces or a
+  hash are quoted. On send, the daemon reads the file in the task's folder and the
+  message includes a titled block of the named lines. A range that is invalid or
+  unavailable, or a binary or missing file, keeps the draft for editing.
   Inside a word (an email), `@` is text.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
   `ctrl+v` or a terminal paste with no text reads an image from the local clipboard; ordinary
