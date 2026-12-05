@@ -170,7 +170,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `<question> → <answer>`, or `→ skipped`.
 - **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the
   composer's place (never over the conversation: the plan stays readable above) a list titled
-  `Plan ready` in `BLUE`: `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
+  `Plan ready` in `BLUE`. Claude Code and Codex must have produced a plan block in that turn.
+  Engines without plan blocks offer the choice after any successful plan turn. The choices are
+  `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
   stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep

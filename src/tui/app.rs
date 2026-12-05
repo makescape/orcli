@@ -2655,10 +2655,19 @@ impl App {
                 match event["state"].as_str() {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
-                    Some("idle") if self.ran => {
+                    Some("idle") if self.ran && self.busy => {
+                        let offer = std::mem::take(&mut self.plan_turn)
+                            && event["error"].is_null()
+                            && self.queued.is_empty()
+                            && (!matches!(
+                                self.settings.engine.as_deref(),
+                                Some("claude" | "codex")
+                            ) || self.transcript.turn_has_plan());
                         self.turn_ended(Outcome::Done);
                         self.drain();
-                        self.offer_plan();
+                        if offer {
+                            self.offer_plan();
+                        }
                     }
                     // A new task could not start: nothing of it is left to send to.
                     Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
@@ -3737,11 +3746,7 @@ impl App {
     /// planning. Once per turn, and only while the mode is still `plan`. The choice takes
     /// the place of the input, so the plan above it stays readable.
     fn offer_plan(&mut self) {
-        if !std::mem::take(&mut self.plan_turn)
-            || self.busy
-            || self.dialog.is_some()
-            || self.settings.mode != PLAN
-        {
+        if self.busy || self.dialog.is_some() || self.settings.mode != PLAN {
             return;
         }
         // The mode used before the plan comes first to hand.
@@ -8288,6 +8293,12 @@ mod tests {
             app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
         };
         let mut app = app();
+        let plan = |app: &mut App| {
+            let task = app.task.clone().unwrap();
+            app.event(&json!({ "type": "entries", "taskId": task, "entries": [
+                { "role": "assistant", "content": [{ "type": "plan", "text": "1. Lire" }] }
+            ] }));
+        };
         // A build turn asks nothing.
         send_text(&mut app, "corrige");
         idle(&mut app);
@@ -8297,6 +8308,7 @@ mod tests {
         app.pick(PickerKind::Mode, Choice::new("auto", "auto", ""));
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "propose");
+        plan(&mut app);
         idle(&mut app);
         assert_eq!(app.plan_offer, Some(1));
         assert!(app.dialog.is_none());
@@ -8306,6 +8318,7 @@ mod tests {
         assert_eq!(app.settings.mode, PLAN);
         // The refined plan asks again; yolo builds it, with a message of its own.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        plan(&mut app);
         idle(&mut app);
         assert_eq!(app.plan_offer, Some(1));
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -8321,10 +8334,45 @@ mod tests {
         assert_eq!(app.plan_offer, None);
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "encore");
+        plan(&mut app);
         idle(&mut app);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.plan_offer.is_none() && !app.busy);
         assert_eq!(app.settings.mode, PLAN);
+        // A failed turn returns to idle too, even if a plan arrived before the error.
+        send_text(&mut app, "dernière proposition");
+        plan(&mut app);
+        let task = app.task.clone().unwrap();
+        app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+        app.event(&json!({ "type": "status", "taskId": task, "state": "idle", "error": "failed after plan" }));
+        assert!(app.plan_offer.is_none());
+    }
+
+    #[test]
+    fn a_plain_reply_does_not_offer_to_build_an_earlier_plan() {
+        for (engine, offer_without_plan) in [
+            ("claude", false),
+            ("codex", false),
+            ("acp:opencode", true),
+            ("openrouter", true),
+        ] {
+            let mut app = app();
+            send_text(&mut app, "start");
+            let task = app.task.clone().unwrap();
+            app.settings.engine = Some(engine.into());
+            app.settings.mode = PLAN.into();
+            let finish = |app: &mut App, block: Value| {
+                app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+                app.event(&json!({ "type": "entries", "taskId": task, "entries": [
+                    { "role": "assistant", "content": [block] }
+                ] }));
+                app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
+            };
+            finish(&mut app, json!({ "type": "plan", "text": "1. Lire" }));
+            send_text(&mut app, "why?");
+            finish(&mut app, json!({ "type": "text", "text": "To compare." }));
+            assert_eq!(app.plan_offer.is_some(), offer_without_plan, "{engine}");
+        }
     }
 
     #[test]
