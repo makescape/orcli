@@ -2997,6 +2997,110 @@ mod tests {
     }
 
     #[test]
+    fn only_the_confirmed_running_subagent_receives_the_stop_request() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.task = Some("desk-test".to_owned());
+        app.busy = true;
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "agentInterruptProtocol": 1 })),
+        ));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-test", "seq": 25, "entries": [
+                { "role": "system", "turn": 7, "content": [{ "type": "agent", "step": "started",
+                  "agentId": "a1", "title": "Lecture", "engine": "codex" }] },
+                { "role": "system", "turn": 7, "content": [{ "type": "agent", "step": "started",
+                  "agentId": "a2", "title": "Analyse", "engine": "codex" }] }
+            ]
+        }))));
+        type_text(&mut app, "/agents");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        assert!(has(&screen(&mut app, 100, 30), "ctrl+x arrêter"));
+        let stop = || {
+            Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL,
+            )))
+        };
+        app.update(stop());
+        assert!(has(&screen(&mut app, 100, 30), "Arrêter Analyse"));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(method, _)| *method == "harness_interrupt_agent"));
+        app.update(stop());
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_interrupt_agent",
+                json!({
+                    "taskId": "desk-test", "expectedTurn": 7, "agentId": "a2"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::AgentInterrupted("desk-test".into()),
+            Ok(json!({
+                "status": "interrupted", "reason": null
+            })),
+        ));
+        assert_eq!(app.flash_text(), Some("Arrêt demandé."));
+        assert!(app.agent_interrupt_target("a2").is_some());
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-test", "seq": 26, "entries": [
+                { "role": "system", "turn": 7, "content": [{ "type": "agent", "step": "finished",
+                  "agentId": "a2", "title": "Analyse", "engine": "codex", "ok": false }] }
+            ]
+        }))));
+        assert!(app.agent_interrupt_target("a2").is_none());
+        assert!(app.agent_interrupt_target("a1").is_some());
+        assert!(app.busy);
+    }
+
+    #[test]
+    fn codex_projected_checklists_fill_and_clear_the_shared_task_list() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.task = Some("desk-test".to_owned());
+        let update = |seq: u64, todos: serde_json::Value| {
+            let id = format!("codex-todo-{seq}");
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "entries", "taskId": "desk-test", "seq": seq, "entries": [
+                    { "role": "assistant", "turn": 4, "content": [{ "type": "tool_use", "id": id,
+                      "name": "TodoWrite", "input": { "todos": todos }, "executor": "engine" }] },
+                    { "role": "tool", "turn": 4, "content": [{ "type": "tool_result", "toolUseId": id, "status": "ok" }] }
+                ]
+            })))
+        };
+        let todos = json!([
+            { "content": "Lire", "activeForm": "Lecture", "status": "completed" },
+            { "content": "Vérifier", "activeForm": "Vérification en cours", "status": "in_progress" },
+            { "content": "Rendre", "activeForm": "Rendu", "status": "pending" }
+        ]);
+        app.update(update(30, todos.clone()));
+        assert!(app.transcript.todos.is_empty());
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "codexChecklistProtocol": 1 })),
+        ));
+        app.update(update(31, todos));
+        let view = screen(&mut app, 130, 32);
+        assert!(has(&view, "Tâches  1/3"), "{view:?}");
+        assert!(has(&view, "Vérification en cours"));
+        assert!(has(&view, "Rendre"));
+        app.update(update(32, json!([])));
+        assert!(app.transcript.todos.is_empty());
+        assert!(!has(&screen(&mut app, 130, 32), "Tâches  1/3"));
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

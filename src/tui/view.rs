@@ -142,7 +142,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.dialog {
         // A menu the message opened is drawn with the input, above it.
         Some(Dialog::Picker(picker)) if picker.inline => {}
-        Some(Dialog::Picker(picker)) => picker_box(frame, area, picker, &app.keys),
+        Some(Dialog::Picker(picker)) => picker_box(frame, area, picker, app),
         Some(Dialog::SignIn(sign_in)) => sign_in_box(
             frame,
             area,
@@ -1901,7 +1901,8 @@ fn overlay(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) -
     }
 }
 
-fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
+fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
+    let keys = &app.keys;
     let visible = picker.visible();
     let rows = visible.len().clamp(1, 12);
     let inner = overlay(frame, area, 66, rows as u16 + 6, picker.title);
@@ -1985,6 +1986,13 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
     ];
     if picker.kind == PickerKind::Model {
         hints.insert(1, (KeyAction::ModelFavorite, tr!("favorite", "favori")));
+    }
+    if picker.kind == PickerKind::Agents
+        && picker
+            .chosen()
+            .is_some_and(|choice| app.agent_interrupt_target(&choice.id).is_some())
+    {
+        hints.insert(1, (KeyAction::AgentInterrupt, tr!("stop", "arrêter")));
     }
     let choices = key_hints(keys, &hints);
     let keys = [
@@ -2936,7 +2944,20 @@ fn scrollable_report(
 }
 
 fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {
-    let mut help: Vec<_> = app.keys.help().collect();
+    let mut help: Vec<_> = app
+        .keys
+        .help(|action| {
+            let protocol = match action {
+                KeyAction::CardDetails => "cardPayloadProtocol",
+                KeyAction::CardDenyNote => "denialNoteProtocol",
+                KeyAction::CardAllowProject | KeyAction::Command("rules") => "projectRuleProtocol",
+                KeyAction::ShellMode => "userShellProtocol",
+                KeyAction::AgentInterrupt => "agentInterruptProtocol",
+                _ => return true,
+            };
+            app.supports(protocol)
+        })
+        .collect();
     help.extend(
         [
             (

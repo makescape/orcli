@@ -72,7 +72,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   cache (`cache.miss`, which it writes in French) is said in the language of the interface:
   `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
   changed)`. Under the
-  context, once the engine keeps a task list (Claude Code's `TodoWrite`),
+  context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
 - **Sidebar visibility**: `ctrl+b`, `/sidebar` or `/panneau` toggles the docked sidebar and keeps
@@ -407,7 +407,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   (`Reasoning…`, `▸ Reasoned for 6s`, `Raisonnement`); the others think. A reasoning committed
   without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text
   behind the rule. An engine that sends no reasoning shows none.
-- **Task list** (Claude Code's `TodoWrite`): a step `tasks  1/3`, then one row a task under it,
+- **Task list** (Claude Code's `TodoWrite` and Codex's live checklist): a step `tasks  1/3`, then one row a task under it,
   shown open or not: `✓` `GREEN` and the text `FAINT` crossed out once done, `▸` `ACCENT` and what
   it says while under way in bold, `○` and the text `MUTED` still to do.
 - **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
@@ -438,6 +438,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   name, engine, state and last step. Enter opens only that agent's steps and follows new
   activity. Arrows and page keys read earlier steps, End returns to the live tail, and Esc
   returns to the list. The `$` catalog still lists the skills and declared agents a prompt can name.
+  When targeted interruptions are available, `ctrl+x` on a running agent in the list opens a
+  confirmation naming it. Enter asks the harness to stop that agent, and the footer gives the
+  harness's answer. The agent's existing finished step determines when its state changes.
 - **Exploration**: three or more consecutive successful reads, searches or listings in one turn
   share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
   2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step

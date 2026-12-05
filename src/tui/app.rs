@@ -236,6 +236,7 @@ pub enum Call {
     RulesProject(u64),
     Rules(u64, String),
     RuleRevoked(u64, String),
+    AgentInterrupted(String),
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String),
     Diff(String),
@@ -3296,8 +3297,11 @@ impl App {
             }
             "entries" if self.mine(event) => {
                 let old = self.transcript.items.len();
-                self.transcript
-                    .live_entries(&event["entries"], self.supports("steerProtocol"));
+                self.transcript.live_entries(
+                    &event["entries"],
+                    self.supports("steerProtocol"),
+                    self.supports("codexChecklistProtocol"),
+                );
                 if self.transcript.items[old..]
                     .iter()
                     .any(|item| matches!(item, Item::Compacted { .. }))
@@ -3585,6 +3589,32 @@ impl App {
                 }
                 Err(error) => self.flash(error),
             },
+            (Call::AgentInterrupted(task), result) if self.task.as_ref() == Some(&task) => {
+                match result {
+                    Ok(answer) => {
+                        let label = match answer["status"].as_str() {
+                            Some("interrupted") => tr!("Stop requested.", "Arrêt demandé."),
+                            Some("not_running") => tr!(
+                                "Sub-agent is no longer running.",
+                                "Le sous-agent ne travaille plus."
+                            ),
+                            Some("unsupported") => tr!(
+                                "This sub-agent cannot be interrupted.",
+                                "Ce sous-agent ne peut pas être interrompu."
+                            ),
+                            _ => tr!(
+                                "Unknown interruption result.",
+                                "Résultat d’interruption inconnu."
+                            ),
+                        };
+                        self.flash(answer["reason"].as_str().map_or_else(
+                            || label.to_owned(),
+                            |reason| format!("{label} {reason}"),
+                        ));
+                    }
+                    Err(error) => self.flash(error),
+                }
+            }
             (Call::Folder, Ok(info)) => {
                 self.folder_error = None;
                 if !self.placement_given {
@@ -4487,6 +4517,9 @@ impl App {
             }
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model => {
                 keymap::Scope::Model
+            }
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Agents => {
+                keymap::Scope::Agent
             }
             Some(Dialog::Diff(_)) => keymap::Scope::Diff,
             Some(Dialog::Report(_)) => keymap::Scope::Report,
@@ -6330,6 +6363,11 @@ impl App {
                     "harness_project_rule_revoke",
                     json!({ "project": project, "ruleId": rule }),
                 ),
+                Confirmation::InterruptAgent { task, turn, agent } => self.call(
+                    Call::AgentInterrupted(task.clone()),
+                    "harness_interrupt_agent",
+                    json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
+                ),
             }
         }
     }
@@ -6346,6 +6384,55 @@ impl App {
         ));
         self.dialog = Some(Dialog::Picker(picker));
         self.refresh_agents_picker();
+    }
+
+    pub fn agent_interrupt_target(&self, id: &str) -> Option<(&str, u64)> {
+        let task = self.task.as_deref()?;
+        if !self.supports("agentInterruptProtocol")
+            || self.halting
+            || !(self.busy
+                || self
+                    .states
+                    .get(task)
+                    .is_some_and(|state| state == "running"))
+        {
+            return None;
+        }
+        let mut turn = None;
+        for step in self.transcript.agent_steps().filter(|step| step.id == id) {
+            match step.step.as_str() {
+                "started" => turn = step.turn,
+                "finished" if step.turn == turn => turn = None,
+                _ => {}
+            }
+        }
+        Some((task, turn?))
+    }
+
+    fn confirm_interrupt_agent(&mut self) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        let Some(choice) = picker.chosen() else {
+            return;
+        };
+        let Some((task, turn)) = self.agent_interrupt_target(&choice.id) else {
+            return;
+        };
+        let task = task.to_owned();
+        let label = choice.label;
+        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+            self.dialog = Some(Dialog::Confirm {
+                title: tr!("Interrupt sub-agent?", "Interrompre le sous-agent ?"),
+                message: trf!("Stop {label}?", "Arrêter {label} ?"),
+                picker,
+                action: Confirmation::InterruptAgent {
+                    task,
+                    turn,
+                    agent: choice.id,
+                },
+            });
+        }
     }
 
     fn refresh_agents_picker(&mut self) {
@@ -6879,6 +6966,9 @@ impl App {
         }
         if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
             return self.confirm_key(action);
+        }
+        if action == Some(KeyAction::AgentInterrupt) {
+            return self.confirm_interrupt_agent();
         }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
             return self.menu_key(key, raw);

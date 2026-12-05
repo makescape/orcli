@@ -44,6 +44,7 @@ pub struct AgentStep {
     /// The sub-agent's id: the steps of one agent share it.
     pub id: String,
     pub step: String,
+    pub turn: Option<u64>,
     /// Its title, or the declared agent's name.
     pub name: String,
     pub engine: String,
@@ -1163,10 +1164,10 @@ impl Transcript {
     /// tool result completes its call.
     #[cfg(test)]
     pub fn entries(&mut self, entries: &Value) {
-        self.live_entries(entries, false);
+        self.live_entries(entries, false, true);
     }
 
-    pub fn live_entries(&mut self, entries: &Value, steering: bool) {
+    pub fn live_entries(&mut self, entries: &Value, steering: bool, codex_checklist: bool) {
         let now = Instant::now();
         for entry in entries.as_array().into_iter().flatten() {
             if steering {
@@ -1174,7 +1175,14 @@ impl Transcript {
             }
             let role = entry["role"].as_str().unwrap_or_default();
             for block in entry["content"].as_array().into_iter().flatten() {
-                self.block(role, block, entry["seq"].as_i64(), now);
+                let id = match block["type"].as_str() {
+                    Some("tool_use") if block["name"] == TODO_WRITE => block["id"].as_str(),
+                    Some("tool_result") => block["toolUseId"].as_str(),
+                    _ => None,
+                };
+                if codex_checklist || !id.is_some_and(|id| id.starts_with("codex-todo-")) {
+                    self.block(role, block, entry, now);
+                }
             }
         }
     }
@@ -1217,14 +1225,14 @@ impl Transcript {
                         }
                         last_turn = turn;
                     }
-                    _ => self.block(role, block, entry["seq"].as_i64(), now),
+                    _ => self.block(role, block, entry, now),
                 }
             }
         }
         self.settle();
     }
 
-    fn block(&mut self, role: &str, block: &Value, seq: Option<i64>, now: Instant) {
+    fn block(&mut self, role: &str, block: &Value, entry: &Value, now: Instant) {
         let text = |key: &str| block[key].as_str().unwrap_or_default().to_owned();
         match (block["type"].as_str().unwrap_or_default(), role) {
             // The user's own message is on the screen since they sent it.
@@ -1410,7 +1418,7 @@ impl Transcript {
                 };
                 self.add(
                     Item::Compacted {
-                        seq,
+                        seq: entry["seq"].as_i64(),
                         summary,
                         before: None,
                         after: None,
@@ -1436,6 +1444,7 @@ impl Transcript {
                 let step = AgentStep {
                     id: text("agentId"),
                     step: text("step"),
+                    turn: entry["turn"].as_u64(),
                     name,
                     engine: text("engine"),
                     text: said.trim().to_owned(),

@@ -278,7 +278,15 @@ pub enum Dialog {
 }
 
 pub enum Confirmation {
-    RevokeRule { project: String, rule: String },
+    RevokeRule {
+        project: String,
+        rule: String,
+    },
+    InterruptAgent {
+        task: String,
+        turn: u64,
+        agent: String,
+    },
 }
 
 /// A report opened by `/doctor` or `/status`, with its current scroll position.

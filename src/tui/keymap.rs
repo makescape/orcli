@@ -60,6 +60,7 @@ pub enum Action {
     CardAllowProject,
     FileRange,
     ShellMode,
+    AgentInterrupt,
 }
 
 use Action::*;
@@ -75,6 +76,7 @@ pub enum Scope {
     Card,
     FileMention,
     Composer,
+    Agent,
 }
 
 impl Action {
@@ -88,6 +90,7 @@ impl Action {
             CardDetails | CardDenyNote | CardAllowProject => Scope::Card,
             FileRange => Scope::FileMention,
             ShellMode => Scope::Composer,
+            AgentInterrupt => Scope::Agent,
             _ => Scope::Shared,
         }
     }
@@ -193,6 +196,7 @@ bindings! {
     "mode" => Command("mode"), [], "Choose a permission mode", "Choisir un mode de permissions";
     "skills" => Command("skills"), [], "Skills and agents", "Compétences et agents";
     "agents" => Command("agents"), [], "List the session’s sub-agents", "Lister les sous-agents de la session";
+    "agent_interrupt" => AgentInterrupt, ["ctrl+x"], "Interrupt the selected sub-agent", "Interrompre le sous-agent sélectionné";
     "init" => Command("init"), [], "Write project instructions", "Écrire les consignes du projet";
     "review" => Command("review"), [], "Review changes", "Examiner les changements";
     "apply" => Command("apply"), [], "Apply the changes", "Appliquer les changements";
@@ -577,10 +581,15 @@ impl Keys {
         !self.legacy || key.legacy() == key
     }
 
-    pub fn help(&self) -> impl Iterator<Item = (String, String)> + '_ {
+    pub fn help<'a>(
+        &'a self,
+        available: impl Fn(Action) -> bool + 'a,
+    ) -> impl Iterator<Item = (String, String)> + 'a {
         self.entries
             .iter()
-            .filter(|entry| !entry.active.is_empty() || entry.custom)
+            .filter(move |entry| {
+                (!entry.active.is_empty() || entry.custom) && available(entry.binding.1)
+            })
             .map(|entry| {
                 let (id, _, _, description) = *entry.binding;
                 let keys = entry
@@ -633,7 +642,7 @@ mod tests {
         assert_eq!(keys.action_in(Scope::Question, space), None);
         assert!(!keys.removed_in(Scope::Question, space));
         assert!(keys
-            .help()
+            .help(|_| true)
             .any(|(key, what)| key == "F7" && what.contains("(session_preview)")));
     }
 
