@@ -1169,16 +1169,83 @@ mod tests {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
+        for at in 0..30 {
+            app.transcript.push(Item::Info(format!("ligne {at}")));
+        }
+        screen(&mut app, 80, 20);
+        let expected = {
+            let drawn = app.drawn.borrow();
+            let (rows, height) = drawn.viewport.as_ref().unwrap();
+            rows.anchor(rows.total - height - 3)
+        };
         app.update(wheel(MouseEventKind::ScrollUp));
         app.update(wheel(MouseEventKind::ScrollUp));
         app.update(wheel(MouseEventKind::ScrollDown));
-        assert_eq!(app.scroll, 3);
+        assert_eq!(app.reading.anchor, expected);
         press(&mut app, KeyCode::Char('/'));
         app.update(wheel(MouseEventKind::ScrollDown));
         let Some(dialog::Dialog::Picker(picker)) = &app.dialog else {
             panic!("the palette closed");
         };
         assert_eq!(picker.selected, 1);
+    }
+
+    #[test]
+    fn reading_stays_anchored_and_each_way_back_resumes_following() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.transcript.entries(&json!([
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "name": "Read", "id": "r", "input": {} }
+            ] },
+            { "role": "tool", "content": [
+                { "type": "tool_result", "toolUseId": "r", "status": "ok",
+                  "output": "une ligne\ndeux lignes\ntrois lignes" }
+            ] }
+        ]));
+        for at in 0..25 {
+            app.transcript.push(Item::Info(format!("ligne {at:02}")));
+        }
+        screen(&mut app, 80, 20);
+        press(&mut app, KeyCode::PageUp);
+        let before = screen(&mut app, 80, 20);
+        let anchor = app.reading.anchor;
+        assert!(anchor.is_some());
+        let top = &before[1..3];
+        assert!(top.iter().any(|row| row.contains("ligne")));
+
+        app.transcript.delta("text", "nouveau texte du modèle");
+        app.transcript
+            .advance(Instant::now() + Duration::from_secs(1));
+        let buffer = frame(&mut app, 80, 20);
+        let notice = "nouvelle activité · ↓ retour en bas";
+        assert!(locate(&buffer, notice).is_some());
+        let held = screen(&mut app, 60, 18);
+        assert_eq!(&held[1..3], top);
+        let control = |app: &mut App, code| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                code,
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        for _ in 0..2 {
+            control(&mut app, KeyCode::Char('o'));
+            assert_eq!(&screen(&mut app, 60, 18)[1..3], top);
+            assert_eq!(app.reading.anchor, anchor);
+        }
+        let (x, y) = locate(&frame(&mut app, 60, 18), notice).unwrap();
+        tap(&mut app, x, y);
+        assert!(has(&screen(&mut app, 60, 18), "nouveau texte du modèle"));
+        assert_eq!(app.reading.anchor, None);
+
+        press(&mut app, KeyCode::PageUp);
+        control(&mut app, KeyCode::End);
+        assert_eq!(app.reading.anchor, None);
+        press(&mut app, KeyCode::PageUp);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.reading.anchor, None);
+        app.transcript.push(Item::Info("fin du flux".into()));
+        assert!(has(&screen(&mut app, 60, 18), "fin du flux"));
     }
 
     #[test]
@@ -2043,7 +2110,8 @@ mod tests {
         for at in 0..40 {
             app.transcript.push(Item::Info(format!("ligne {at}")));
         }
-        app.scroll = 2;
+        screen(&mut app, 100, 30);
+        press(&mut app, KeyCode::PageUp);
         let narrow = screen(&mut app, 100, 30);
         assert!(has(&narrow, "plus bas"), "{narrow:#?}");
         assert!(has(&narrow, "limite seven_day: allowed_warning"));

@@ -20,6 +20,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Lines of a reasoning shown below its row while the model reasons.
@@ -191,6 +192,13 @@ impl Item {
     }
 }
 
+fn separated(previous: Option<&Item>, item: &Item) -> bool {
+    match previous {
+        None | Some(Item::Head(_)) => false,
+        Some(before) => !(before.is_step() && item.is_step()),
+    }
+}
+
 /// The pace of the frames while text is being revealed (about 60 a second).
 pub const FRAME: Duration = Duration::from_millis(16);
 /// Text received is shown within this time, however it came.
@@ -228,6 +236,34 @@ struct Key {
 /// An item's lines, what in them leads to a page, and what they were drawn from.
 type Drawn = Option<(Key, Vec<Line<'static>>, Vec<Link>)>;
 
+/// A row within an item, including the blank row that may precede it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Anchor {
+    item: usize,
+    row: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Rows {
+    items: Vec<Range<usize>>,
+    pub total: usize,
+}
+
+impl Rows {
+    pub fn anchor(&self, row: usize) -> Option<Anchor> {
+        let item = self.items.partition_point(|range| range.end <= row);
+        Some(Anchor {
+            item,
+            row: row - self.items.get(item)?.start,
+        })
+    }
+
+    pub fn row(&self, anchor: Anchor) -> Option<usize> {
+        let range = self.items.get(anchor.item)?;
+        Some(range.start + anchor.row.min(range.len().saturating_sub(1)))
+    }
+}
+
 #[derive(Default)]
 pub struct Transcript {
     pub items: Vec<Item>,
@@ -236,6 +272,9 @@ pub struct Transcript {
     stepped: Option<Instant>,
     /// Each item's lines, as last drawn.
     cache: RefCell<Vec<Drawn>>,
+    /// Content revisions, independent of wrapping, expansion and spinner frames.
+    revisions: Vec<usize>,
+    pub revision: usize,
     /// The skills and agents a `$name` of a message names, drawn in blue.
     mentions: Vec<String>,
     /// The header of the turn that started, drawn before its first item.
@@ -672,6 +711,7 @@ impl Transcript {
             }
         }
         self.items.push(item);
+        self.mark_activity(self.items.len() - 1);
     }
 
     /// A reasoning still timed ends now: something else came after it.
@@ -696,6 +736,9 @@ impl Transcript {
     pub fn append(&mut self, later: Transcript) {
         let from = self.items.len();
         self.items.extend(later.items);
+        for at in from..self.items.len() {
+            self.mark_activity(at);
+        }
         self.turn_from = from + later.turn_from;
         (self.head, self.family) = (later.head, later.family);
     }
@@ -727,6 +770,7 @@ impl Transcript {
             tokens,
             usd,
         }));
+        self.mark_activity(self.items.len() - 1);
         self.turn_from = self.items.len();
     }
 
@@ -879,6 +923,7 @@ impl Transcript {
                 .map_or(text.len(), |(at, _)| reveal.shown + at);
             moved |= shown != reveal.shown;
             reveal.shown = shown;
+            self.mark_activity(reveal.at);
         }
         self.reveals = reveals;
         self.stepped = self.pending().then_some(now);
@@ -898,6 +943,21 @@ impl Transcript {
         if let Some(slot) = self.cache.get_mut().get_mut(at) {
             *slot = None;
         }
+        self.mark_activity(at);
+    }
+
+    fn mark_activity(&mut self, at: usize) {
+        self.revision += 1;
+        self.revisions.resize(self.items.len(), 0);
+        self.revisions[at] = self.revision;
+    }
+
+    pub fn activity_below(&self, rows: &Rows, bottom: usize, since: usize) -> bool {
+        let first = rows.items.partition_point(|range| range.end <= bottom);
+        self.revisions
+            .iter()
+            .skip(first)
+            .any(|&revision| revision > since)
     }
 
     /// The item at `at` changed in place: its text shows whole, its lines are drawn again.
@@ -1325,16 +1385,12 @@ impl Transcript {
         let mut total = 0;
         let mut previous: Option<&Item> = None;
         for (at, (item, slot)) in self.items.iter().zip(cache.iter()).enumerate() {
-            let between = match previous {
-                None | Some(Item::Head(_)) => None,
-                Some(before) if before.is_step() && item.is_step() => None,
-                Some(_) => Some(&blank),
-            };
+            let between = separated(previous, item);
             let last = !self.items.get(at + 1).is_some_and(Item::is_step);
             previous = Some(item);
-            if let Some(line) = between {
+            if between {
                 if wanted.contains(&total) {
-                    each(line, None, &[], 0, 0);
+                    each(&blank, None, &[], 0, 0);
                 }
                 total += 1;
             }
@@ -1345,32 +1401,43 @@ impl Transcript {
             };
             let lines = slot.as_ref().map(|(_, lines, _)| lines.as_slice());
             let links = slot.as_ref().map(|(_, _, links)| links.as_slice());
-            for (row, line) in lines.unwrap_or_default().iter().enumerate() {
-                if wanted.contains(&total) {
-                    let item = (opens && row == 0).then_some(at);
-                    let links = links.unwrap_or_default();
-                    match self.items[at].is_step() {
-                        true => {
-                            let guide = match (row == 0, last) {
-                                (true, false) => "├─ ",
-                                (true, true) => "└─ ",
-                                (false, false) => "│  ",
-                                (false, true) => "   ",
-                            };
-                            each(&guided(line, guide), item, links, row, GUIDE);
-                        }
-                        false => each(line, item, links, row, 0),
+            let lines = lines.unwrap_or_default();
+            let first = wanted.start.saturating_sub(total).min(lines.len());
+            let end = wanted.end.saturating_sub(total).min(lines.len());
+            for (row, line) in lines.iter().enumerate().take(end).skip(first) {
+                let item = (opens && row == 0).then_some(at);
+                let links = links.unwrap_or_default();
+                match self.items[at].is_step() {
+                    true => {
+                        let guide = match (row == 0, last) {
+                            (true, false) => "├─ ",
+                            (true, true) => "└─ ",
+                            (false, false) => "│  ",
+                            (false, true) => "   ",
+                        };
+                        each(&guided(line, guide), item, links, row, GUIDE);
                     }
+                    false => each(line, item, links, row, 0),
                 }
-                total += 1;
             }
+            total += lines.len();
         }
         total
     }
 
-    /// Lines of the whole conversation, `width` columns wide.
-    pub fn line_count(&self, width: usize, expanded: bool) -> usize {
-        self.walk(width, expanded, 0, 0, |_, _, _, _, _| {})
+    /// Each item's extent in the conversation, including its leading blank row.
+    pub fn rows(&self, width: usize, expanded: bool) -> Rows {
+        self.draw_items(width, expanded);
+        let mut rows = Rows::default();
+        let mut previous = None;
+        for (item, slot) in self.items.iter().zip(self.cache.borrow().iter()) {
+            let start = rows.total;
+            rows.total += usize::from(separated(previous, item));
+            rows.total += slot.as_ref().map_or(0, |(_, lines, _)| lines.len());
+            rows.items.push(start..rows.total);
+            previous = Some(item);
+        }
+        rows
     }
 
     /// `take` lines of the conversation from `skip` on: only what the screen shows is
@@ -2202,7 +2269,7 @@ mod tests {
         for n in 0..50 {
             transcript.push(Item::Info(format!("ligne {n}")));
         }
-        assert_eq!(transcript.line_count(40, false), 99);
+        assert_eq!(transcript.rows(40, false).total, 99);
         assert_eq!(
             plain(&transcript.window(40, false, 96, 10).0),
             ["  · ligne 48", "", "  · ligne 49"]

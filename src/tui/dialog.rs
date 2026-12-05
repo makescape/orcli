@@ -515,6 +515,10 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
             tr!("scroll the conversation", "défiler la conversation"),
         ),
         (
+            tr!("ctrl+end", "ctrl+fin"),
+            tr!("follow the conversation", "suivre la conversation"),
+        ),
+        (
             tr!("up, down", "haut, bas"),
             tr!("previous messages", "messages précédents"),
         ),

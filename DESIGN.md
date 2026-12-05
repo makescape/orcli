@@ -215,6 +215,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
   stays at hand with shift held.
+- **Reading position**: the conversation follows its end while the reader is at the bottom.
+  Scrolling up keeps the first visible item's row in place as text streams, the terminal resizes,
+  or a step opens or closes. When new activity arrives below, the row above the composer says
+  `new activity · ↓ back to bottom` in `ACCENT` (`nouvelle activité · ↓ retour en bas`).
+  Click it, press `ctrl+end`, or scroll down to the end to follow again.
 - **User message**: on the left, as the thread always read: an `ACCENT` `▌` then the message on
   `SURFACE` across the reading column, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
   Right-aligned bubbles were tried and left out: the user prefers one reading column.

@@ -12,7 +12,7 @@ use super::paste;
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::theme::Family;
-use super::transcript::{Head, Item, Outcome, Transcript};
+use super::transcript::{Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -339,6 +339,8 @@ fn open_page(url: &str) -> std::io::Result<()> {
 pub struct Drawn {
     pub input: Option<InputArea>,
     pub conversation: Option<Area>,
+    pub viewport: Option<(Rows, usize)>,
+    pub back_to_bottom: Option<Area>,
     /// The parts of the composer's toolbar, each with the command a click on it runs.
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
@@ -350,6 +352,13 @@ pub struct Drawn {
     pub hovered: Option<String>,
     /// Read from the frame's own cells when a selection of the conversation ends.
     pub copy: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadingPosition {
+    pub anchor: Option<Anchor>,
+    pub new_activity: bool,
+    pub revision: usize,
 }
 
 /// Rows of the conversation one turn of the mouse wheel scrolls.
@@ -502,8 +511,8 @@ pub struct App {
     pub plan_offer: Option<usize>,
     pub dialog: Option<Dialog>,
     pub changes: Vec<Change>,
-    /// Lines scrolled up from the end of the conversation; 0 follows it.
-    pub scroll: usize,
+    /// With no anchor, the conversation follows its end.
+    pub reading: ReadingPosition,
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
@@ -702,7 +711,7 @@ impl App {
             plan_offer: None,
             dialog: None,
             changes: Vec::new(),
-            scroll: 0,
+            reading: ReadingPosition::default(),
             expanded: false,
             tick: 0,
             flash: None,
@@ -907,7 +916,7 @@ impl App {
         // The input keeps its text and its images together: a draft goes to this session.
         self.activity = Activity::default();
         self.activity_events.clear();
-        self.scroll = 0;
+        self.reading = ReadingPosition::default();
         self.task = Some(past.id.clone());
         self.task_instance = Some(past.instance.clone());
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
@@ -2913,13 +2922,20 @@ impl App {
                     }
                     Some(Dialog::Report(report)) => report.scroll += WHEEL_ROWS,
                     Some(_) => {}
-                    None if up => self.scroll += WHEEL_ROWS,
-                    None => self.scroll = self.scroll.saturating_sub(WHEEL_ROWS),
+                    None => self.scroll_conversation(up, WHEEL_ROWS),
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
                 self.screen_selection = None;
                 self.drag = None;
+                let back = self
+                    .drawn
+                    .borrow()
+                    .back_to_bottom
+                    .is_some_and(|area| area.contains(column, row));
+                if back {
+                    return self.follow_conversation();
+                }
                 let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
                     let tool = drawn
@@ -3061,6 +3077,38 @@ impl App {
         self.flash(tr!("copied", "copié"));
     }
 
+    fn follow_conversation(&mut self) {
+        self.reading = ReadingPosition {
+            revision: self.transcript.revision,
+            ..ReadingPosition::default()
+        };
+    }
+
+    fn scroll_conversation(&mut self, up: bool, count: usize) {
+        let drawn = self.drawn.borrow();
+        let Some((rows, height)) = &drawn.viewport else {
+            return;
+        };
+        let last = rows.total.saturating_sub(*height);
+        let first = self
+            .reading
+            .anchor
+            .and_then(|anchor| rows.row(anchor))
+            .unwrap_or(last)
+            .min(last);
+        let next = if up {
+            first.saturating_sub(count)
+        } else {
+            (first + count).min(last)
+        };
+        if next == last {
+            drop(drawn);
+            self.follow_conversation();
+        } else {
+            self.reading.anchor = rows.anchor(next);
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) {
         self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
@@ -3071,6 +3119,9 @@ impl App {
         self.quit_armed = None;
         if self.dialog.is_some() {
             return self.dialog_key(key);
+        }
+        if ctrl && key.code == KeyCode::End {
+            return self.follow_conversation();
         }
         if !self.cards.is_empty() {
             // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
@@ -3186,8 +3237,8 @@ impl App {
             KeyCode::Right => self.editor.right(),
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
-            KeyCode::Up if ctrl => self.scroll += 1,
-            KeyCode::Down if ctrl => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Up if ctrl => self.scroll_conversation(true, 1),
+            KeyCode::Down if ctrl => self.scroll_conversation(false, 1),
             // The last message in line comes back to be edited.
             KeyCode::Up if self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
@@ -3205,8 +3256,8 @@ impl App {
                     self.recall(true);
                 }
             }
-            KeyCode::PageUp => self.scroll += 10,
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::PageUp => self.scroll_conversation(true, 10),
+            KeyCode::PageDown => self.scroll_conversation(false, 10),
             _ => {}
         }
     }
@@ -3829,7 +3880,7 @@ impl App {
         self.draft = None;
         self.transcript.push(Item::User(text.clone()));
         self.transcript.begin_turn(self.head());
-        (self.scroll, self.busy, self.ran, self.stop_asked) = (0, true, false, false);
+        (self.busy, self.ran, self.stop_asked) = (true, false, false);
         self.turn_started = Some(Instant::now());
         self.turn_sent_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3968,7 +4019,8 @@ impl App {
                 self.forget_asked();
                 // The input keeps its text and its images together for the new session.
                 (self.past, self.closed) = (None, false);
-                (self.turns, self.scroll) = (0, 0);
+                self.turns = 0;
+                self.reading = ReadingPosition::default();
                 // A new session: where it goes is read again, its model list follows.
                 if let Some(engine) = self.settings.engine.clone() {
                     self.refresh_login(&engine);

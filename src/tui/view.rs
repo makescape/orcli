@@ -523,21 +523,30 @@ fn plan_lines(selected: usize, room: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
+fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     let width = usize::from(area.width);
     app.transcript.set_tick(app.tick);
     // Only the rows on screen are copied out of the transcript's lines.
-    let total = app.transcript.line_count(width, app.expanded);
+    let rows = app.transcript.rows(width, app.expanded);
     let shown = usize::from(area.height);
-    let most = total.saturating_sub(shown);
-    app.scroll = app.scroll.min(most);
-    let (visible, opens) = app
-        .transcript
-        .window(width, app.expanded, most - app.scroll, shown);
+    let most = rows.total.saturating_sub(shown);
+    let first = app
+        .reading
+        .anchor
+        .and_then(|anchor| rows.row(anchor))
+        .unwrap_or(most)
+        .min(most);
+    if first < most {
+        app.reading.new_activity |=
+            app.transcript
+                .activity_below(&rows, first + shown, app.reading.revision);
+    }
+    app.reading.revision = app.transcript.revision;
+    let (visible, opens) = app.transcript.window(width, app.expanded, first, shown);
     frame.render_widget(Paragraph::new(visible), area);
     let links: Vec<LinkArea> = app
         .transcript
-        .links(width, app.expanded, most - app.scroll, shown)
+        .links(width, app.expanded, first, shown)
         .into_iter()
         .map(|link| LinkArea {
             row: area.y + link.row as u16,
@@ -575,6 +584,8 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
         width: area.width,
         height: area.height,
     });
+    drawn.viewport = Some((rows, shown));
+    most - first
 }
 
 /// The conversation's cells selected with the mouse, on the selection's background; when the
@@ -687,7 +698,7 @@ fn phase_bar(phase: Phase, tick: usize) -> Vec<Span<'static>> {
 
 /// `sidebar`: the side panel is shown, and says the engine's rate limit; without it, the
 /// status line says it while nothing else is said there.
-fn status_line(app: &App, sidebar: bool) -> Line<'static> {
+fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
     if !app.cards.is_empty() || !app.questions.is_empty() {
         return Line::styled(
             tr!("  waiting for your answer", "  en attente de ta réponse"),
@@ -748,8 +759,7 @@ fn status_line(app: &App, sidebar: bool) -> Line<'static> {
             theme::fg(color),
         ));
     }
-    if app.scroll > 0 {
-        let below = app.scroll;
+    if below > 0 {
         spans.push(Span::styled(
             trf!(
                 "  ↑ {below} line(s) below · pgdn to go back",
@@ -788,7 +798,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     };
     let queue = queue_lines(app, usize::from(area.width));
     // A blank row between the status line and the composer, so that neither touches.
-    let [talk, waiting, status, _, bottom] = Layout::vertical([
+    let [talk, waiting, status, activity, bottom] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(queue.len() as u16),
         Constraint::Length(1),
@@ -796,9 +806,25 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         Constraint::Length(low),
     ])
     .areas(area);
-    conversation(frame, talk, app);
+    let below = conversation(frame, talk, app);
     frame.render_widget(Paragraph::new(queue), waiting);
-    frame.render_widget(Paragraph::new(status_line(app, sidebar)), status);
+    frame.render_widget(Paragraph::new(status_line(app, sidebar, below)), status);
+    if below > 0 && app.reading.new_activity && activity.height > 0 {
+        let label = tr!(
+            "new activity · ↓ back to bottom",
+            "nouvelle activité · ↓ retour en bas"
+        );
+        frame.render_widget(
+            Paragraph::new(Line::styled(label, theme::fg(ACCENT))),
+            activity,
+        );
+        app.drawn.borrow_mut().back_to_bottom = Some(Area {
+            x: activity.x,
+            y: activity.y,
+            width: activity.width.min(width(label) as u16),
+            height: 1,
+        });
+    }
     match card {
         Some(lines) => {
             let inner = panel(frame, bottom);
