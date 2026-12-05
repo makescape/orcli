@@ -4,9 +4,11 @@ use super::paste::placeholders;
 use std::ops::Range;
 use unicode_width::UnicodeWidthChar;
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Editor {
     text: String,
+    /// Collapsed text, in display order, bound to its exact occurrence in the draft.
+    pastes: Vec<(Range<usize>, String)>,
     /// Byte index in `text`, always on a character boundary.
     cursor: usize,
     /// A placeholder selected with a click: the next Backspace, Delete or typed text
@@ -27,11 +29,13 @@ impl Editor {
         self.cursor = text.len();
         self.text = text;
         self.selection = None;
+        self.pastes.clear();
     }
 
     pub fn take(&mut self) -> String {
         self.cursor = 0;
         self.selection = None;
+        self.pastes.clear();
         std::mem::take(&mut self.text)
     }
 
@@ -45,7 +49,7 @@ impl Editor {
     /// the cursor at `head`. An empty one selects nothing.
     pub fn select_between(&mut self, anchor: usize, head: usize) {
         let (mut start, mut end) = (anchor.min(head), anchor.max(head));
-        for (range, _) in placeholders(&self.text) {
+        for range in self.blocks() {
             if range.start < end && start < range.end {
                 start = start.min(range.start);
                 end = end.max(range.end);
@@ -73,7 +77,7 @@ impl Editor {
             return false;
         };
         self.cursor = range.start;
-        self.text.replace_range(range, "");
+        self.edit(range, "");
         true
     }
 
@@ -92,31 +96,111 @@ impl Editor {
         self.text.split_at(self.cursor)
     }
 
-    /// Replaces the text on each side of the cursor, which stays between them.
-    pub fn replace(&mut self, before: String, after: &str) {
+    /// Rewrites ordinary text without touching collapsed pastes or moving the cursor
+    /// relative to the text on either side of it.
+    pub fn rewrite(&mut self, mut rewrite: impl FnMut(&str) -> String) {
+        let mut text = String::new();
+        let mut at = 0;
+        let mut cursor = None;
+        for range in self
+            .pastes
+            .iter_mut()
+            .map(|(range, _)| range)
+            .chain(std::iter::once(&mut (self.text.len()..self.text.len())))
+        {
+            if cursor.is_none() && self.cursor <= range.start {
+                text.push_str(&rewrite(&self.text[at..self.cursor]));
+                cursor = Some(text.len());
+                at = self.cursor;
+            }
+            text.push_str(&rewrite(&self.text[at..range.start]));
+            let start = text.len();
+            text.push_str(&self.text[range.clone()]);
+            at = range.end;
+            *range = start..text.len();
+        }
+        if text != self.text {
+            self.selection = None;
+        }
+        self.cursor = cursor.unwrap_or(text.len());
+        self.text = text;
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        placeholders(&self.text)
+            .into_iter()
+            .map(|(range, _)| range)
+            .chain(self.pastes.iter().map(|(range, _)| range.clone()))
+    }
+
+    pub fn collapse_paste(&mut self, text: &str) {
+        let count = text.chars().count();
+        let label = trf!(
+            "[Pasted Content {count} chars]",
+            "[Texte collé {count} caractères]"
+        );
+        let start = self.cursor;
+        self.insert_str(&label);
+        let at = self
+            .pastes
+            .partition_point(|(range, _)| range.start < start);
+        self.pastes
+            .insert(at, (start..self.cursor, text.to_owned()));
+    }
+
+    pub fn expand_paste_at(&mut self, at: usize) -> bool {
+        let Some(index) = self
+            .pastes
+            .iter()
+            .position(|(range, _)| range.contains(&at))
+        else {
+            return false;
+        };
+        let (range, text) = self.pastes.remove(index);
+        self.cursor = range.start + text.len();
         self.selection = None;
-        self.cursor = before.len();
-        self.text = before + after;
+        self.edit(range, &text);
+        true
+    }
+
+    pub fn expanded(&self) -> String {
+        let mut text = self.text.clone();
+        for (range, pasted) in self.pastes.iter().rev() {
+            text.replace_range(range.clone(), pasted);
+        }
+        text
+    }
+
+    fn edit(&mut self, range: Range<usize>, text: &str) {
+        self.pastes.retain_mut(|(block, _)| {
+            if block.end <= range.start {
+                true
+            } else if block.start >= range.end {
+                block.start = block.start - range.len() + text.len();
+                block.end = block.end - range.len() + text.len();
+                true
+            } else {
+                false
+            }
+        });
+        self.text.replace_range(range, text);
     }
 
     pub fn insert(&mut self, ch: char) {
-        self.text.insert(self.cursor, ch);
+        self.edit(self.cursor..self.cursor, ch.encode_utf8(&mut [0; 4]));
         self.cursor += ch.len_utf8();
     }
 
     /// Pasted text, its line ends made `\n`.
     pub fn insert_str(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.text.insert_str(self.cursor, &text);
+        self.edit(self.cursor..self.cursor, &text);
         self.cursor += text.len();
     }
 
     /// The placeholder that `inside` says of the cursor, if any.
     fn block(&self, inside: impl Fn(&Range<usize>, usize) -> bool) -> Option<Range<usize>> {
-        placeholders(&self.text)
-            .into_iter()
-            .map(|(range, _)| range)
-            .find(|range| inside(range, self.cursor))
+        self.blocks().find(|range| inside(range, self.cursor))
     }
 
     /// A cursor left inside a placeholder goes to its start, or to its end.
@@ -153,19 +237,19 @@ impl Editor {
     pub fn backspace(&mut self) {
         if let Some(range) = self.block(|range, at| range.start < at && at <= range.end) {
             self.cursor = range.start;
-            self.text.replace_range(range, "");
+            self.edit(range, "");
         } else if let Some(ch) = self.before() {
             self.cursor -= ch.len_utf8();
-            self.text.remove(self.cursor);
+            self.edit(self.cursor..self.cursor + ch.len_utf8(), "");
         }
     }
 
     pub fn delete(&mut self) {
         if let Some(range) = self.block(|range, at| range.start <= at && at < range.end) {
             self.cursor = range.start;
-            self.text.replace_range(range, "");
-        } else if self.after().is_some() {
-            self.text.remove(self.cursor);
+            self.edit(range, "");
+        } else if let Some(ch) = self.after() {
+            self.edit(self.cursor..self.cursor + ch.len_utf8(), "");
         }
     }
 
@@ -192,7 +276,7 @@ impl Editor {
     pub fn delete_word(&mut self) {
         let end = self.cursor;
         self.word_left();
-        self.text.replace_range(self.cursor..end, "");
+        self.edit(self.cursor..end, "");
     }
 
     fn line_start(&self) -> usize {

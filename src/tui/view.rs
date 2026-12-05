@@ -126,13 +126,14 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
             let starts = app.editor.row_starts(columns);
             let selected = app.editor.selection();
             let names = app.mention_names();
+            let blocks = app.editor.blocks().collect::<Vec<_>>();
             rows.iter()
                 .enumerate()
                 .skip(first)
                 .take(shown)
                 .map(|(at, row)| {
                     let start = starts.get(at).copied().unwrap_or_default();
-                    input_row(row, start, selected.as_ref(), &names)
+                    input_row(row, start, selected.as_ref(), &names, &blocks)
                 })
                 .collect()
         }
@@ -309,17 +310,13 @@ fn input_row(
     start: usize,
     selected: Option<&std::ops::Range<usize>>,
     names: &[String],
+    blocks: &[std::ops::Range<usize>],
 ) -> Line<'static> {
-    let placeholders = paste::placeholders(row);
     let mentions = paste::mentions(row, names);
-    let only_one = selected.is_some_and(|range| {
-        placeholders
-            .iter()
-            .any(|(found, _)| start + found.start == range.start && start + found.end == range.end)
-    });
+    let only_one = selected.is_some_and(|range| blocks.contains(range));
     let style_at = |at: usize| {
         // A placeholder or a `$name` of a skill or an agent: drawn in blue.
-        let image = placeholders.iter().any(|(range, _)| range.contains(&at))
+        let image = blocks.iter().any(|range| range.contains(&(start + at)))
             || mentions.iter().any(|range| range.contains(&at));
         let chosen = selected.is_some_and(|range| range.contains(&(start + at)));
         match (image, chosen) {

@@ -208,6 +208,10 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts
   the cursor there. No underline and no link: Windows Terminal underlines every OSC 8 link. Thumbnails
   were tried (Kitty, Sixel) and left out: they did not render reliably in Windows Terminal.
+- **Large paste**: more than 1,000 characters are shown at the cursor as `[Pasted Content N chars]`
+  in `BLUE` (`[Texte collé N caractères]` in French). The cursor crosses it in one move,
+  Backspace or Delete removes it whole, and a click opens its text for editing. Sending,
+  queuing or recalling the message keeps the full text, including its spaces and newlines.
 - **Mouse**, as in OpenCode: termorcli captures it and selects text itself. A drag highlights text on
   `SELECTION` (`#3A4A66`), in the input or in the conversation, from the cell pressed to the cell
   released, and the release copies it to the clipboard (OSC 52), with `copied` in the footer. In the

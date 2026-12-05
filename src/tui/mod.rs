@@ -1861,6 +1861,23 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_large_paste_expands_only_the_clicked_occurrence() {
+        let mut app = App::new(None, channel().0, settings());
+        let first = "a".repeat(1001);
+        let second = "é".repeat(1001);
+        app.update(Msg::Term(Event::Paste(first.clone())));
+        app.update(Msg::Term(Event::Paste(second.clone())));
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "[Texte collé").unwrap();
+        tap(&mut app, x + 2, y);
+        assert!(app.editor.text().starts_with(&first));
+        assert_eq!(app.editor.expanded(), first + &second);
+        app.editor.end();
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.editor.expanded(), "a".repeat(1001));
+    }
+
+    #[test]
     fn the_composer_shows_its_images_once_and_its_toolbar_opens_the_lists() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("a.png");

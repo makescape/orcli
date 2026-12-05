@@ -468,7 +468,7 @@ pub struct App {
     history_at: Option<usize>,
     /// What was being typed when the arrows went up the history, with its images: down
     /// past the newest message brings it back. A message recalled has no image of its own.
-    draft: Option<(String, Vec<PathBuf>)>,
+    draft: Option<(Editor, Vec<PathBuf>)>,
     /// The task of this session, from the moment its first turn is sent.
     pub task: Option<String>,
     /// The first line of the first message.
@@ -2044,24 +2044,26 @@ impl App {
     /// pasted in pieces (Windows Terminal hands a paste over in chunks). Each side of the
     /// cursor is read apart, so a path being typed is taken once the cursor leaves its end.
     fn absorb_images(&mut self) {
-        let (before, after) = self.editor.split();
-        if !paste::may_name_image(before) && !paste::may_name_image(after) {
+        if !paste::may_name_image(self.editor.text()) {
             return;
         }
-        let (before, mut found) = paste::resolve_images(before, self.images.len());
-        let (after, more) = paste::resolve_images(after, self.images.len() + found.len());
-        if found.is_empty() && more.is_empty() {
-            return;
-        }
-        found.extend(more);
-        self.images.extend(found);
-        let mut before = before;
+        let count = self.images.len();
+        self.editor.rewrite(|text| {
+            let (rewritten, found) = paste::resolve_images(text, self.images.len());
+            if found.is_empty() {
+                return text.to_owned();
+            }
+            self.images.extend(found);
+            rewritten
+        });
         // A space after the new placeholder, as Codex leaves one: the next paste is its own word.
-        let ends_with_one = placeholders_end(&before);
-        if ends_with_one && !after.starts_with(char::is_whitespace) {
-            before.push(' ');
+        let (before, after) = self.editor.split();
+        if self.images.len() > count
+            && placeholders_end(before)
+            && !after.starts_with(char::is_whitespace)
+        {
+            self.editor.insert(' ');
         }
-        self.editor.replace(before, &after);
     }
 
     /// The images follow the placeholders the message still holds: a deleted one goes, and
@@ -2092,7 +2094,7 @@ impl App {
             })
             .collect();
         let mut next = renumbered.into_iter();
-        let mut rewrite = |side: &str| {
+        self.editor.rewrite(|side| {
             let mut out = String::with_capacity(side.len());
             let mut at = 0;
             for (range, _) in paste::placeholders(side) {
@@ -2103,14 +2105,16 @@ impl App {
             }
             out.push_str(&side[at..]);
             out
-        };
-        let (before, after) = (rewrite(before), rewrite(after));
+        });
         self.images = images;
-        self.editor.replace(before, &after);
     }
 
     /// A paste goes into the message, its images as `[Image #N]`.
     fn paste(&mut self, text: &str) {
+        if text.chars().count() > 1000 {
+            self.editor.collapse_paste(text);
+            return;
+        }
         if paste::names_absent_image(text) {
             self.flash(tr!(
                 "this image is not on this machine (pasted through SSH?): copy it here, then paste its path",
@@ -2937,6 +2941,9 @@ impl App {
                     if !self.cards.is_empty() {
                         return;
                     }
+                    if self.editor.expand_paste_at(at) {
+                        return;
+                    }
                     let text = self.editor.text();
                     let found = paste::placeholders(text)
                         .into_iter()
@@ -3584,15 +3591,15 @@ impl App {
                 // What is being typed waits for the way back down, its images with it: they
                 // never go with a recalled message's `[Image #N]`.
                 let images = std::mem::take(&mut self.images);
-                self.draft = Some((self.editor.text().to_owned(), images));
+                self.draft = Some((std::mem::take(&mut self.editor), images));
                 Some(entries.len() - 1)
             }
             (Some(at), false) => Some(at.saturating_sub(1)),
             (Some(at), true) if at + 1 < entries.len() => Some(at + 1),
             (Some(_), true) => {
                 self.history_at = None;
-                let (text, images) = self.draft.take().unwrap_or_default();
-                self.editor.set(text);
+                let (editor, images) = self.draft.take().unwrap_or_default();
+                self.editor = editor;
                 self.images = images;
                 return;
             }
@@ -3651,12 +3658,12 @@ impl App {
     }
 
     fn submit(&mut self) {
-        let text = self.editor.text().trim().to_owned();
-        if text.is_empty() {
+        let typed = self.editor.text().trim();
+        if typed.is_empty() {
             return;
         }
-        if !text.contains('\n') && text.starts_with('/') {
-            if let Some(command) = dialog::command_of(&text) {
+        if !typed.contains('\n') && typed.starts_with('/') {
+            if let Some(command) = dialog::command_of(typed) {
                 self.editor.take();
                 return self.command(command);
             }
@@ -3674,7 +3681,7 @@ impl App {
             return self.flash(tr!("loading the session…", "session en chargement…"));
         }
         let message = Outgoing {
-            text,
+            text: self.editor.expanded(),
             images: self.images.clone(),
         };
         // It waits in line with its images.
@@ -3706,8 +3713,8 @@ impl App {
         if !self.busy && !self.halting {
             return self.submit();
         }
-        let text = self.editor.text().trim().to_owned();
-        if !text.is_empty() {
+        if !self.editor.text().trim().is_empty() {
+            let text = self.editor.expanded();
             let images = self.images.clone();
             self.take_input();
             self.history_at = None;
@@ -3757,12 +3764,12 @@ impl App {
             return;
         }
         let typed = Outgoing {
-            text: self.editor.take(),
+            text: std::mem::take(&mut self.editor).expanded(),
             images: std::mem::take(&mut self.images),
         };
         let mut parts = Vec::new();
         for message in messages.into_iter().chain([typed]) {
-            if message.text.trim().is_empty() {
+            if message.text.is_empty() {
                 continue;
             }
             let offset = self.images.len();
@@ -6197,6 +6204,26 @@ mod tests {
         // Ctrl alone keeps its shortcuts.
         press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn a_large_paste_keeps_its_text_through_queue_history_and_refusal() {
+        let mut app = app();
+        let text = format!("  {}\n\tfin  ", "é".repeat(1000));
+        app.update(Msg::Term(Event::Paste(text.clone())));
+        assert_eq!(app.editor.text(), "[Texte collé 1009 caractères]");
+        app.editor.left();
+        assert_eq!(app.editor.cursor(), 0);
+        app.editor.right();
+        assert_eq!(app.editor.cursor(), app.editor.text().len());
+        app.busy = true;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.queued[0].text, text);
+        app.busy = false;
+        app.drain();
+        assert_eq!(app.history.entries.last(), Some(&text));
+        app.restore_sent();
+        assert_eq!(app.editor.text(), text);
     }
 
     #[test]
