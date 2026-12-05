@@ -229,6 +229,13 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   recents are kept per engine, and a model becomes recent when a turn is sent with it.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
+  During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
+  into that turn and the conversation displays the harness's projected message. The toolbar
+  says `steer turn` or `queue` during the turn. Attachments and file ranges wait in the queue.
+  If the harness reports busy, unsupported, unavailable or rejected, the follow-up waits in
+  the queue and the footer says so. Uncertain delivery is reported without retrying the message.
+  Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
+  turn to send a new one.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
   (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
   and titled `Plan`, the last `FAINT`.

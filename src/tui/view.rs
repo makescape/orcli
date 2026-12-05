@@ -514,7 +514,15 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
         } else {
             &key
         };
-        let hint = trf!("{key} send", "{key} envoyer");
+        let hint = if app.supports("steerProtocol") && (app.busy || app.halting) {
+            if app.composer_steers() {
+                trf!("{key} steer turn", "{key} orienter le tour")
+            } else {
+                trf!("{key} queue", "{key} mettre en file")
+            }
+        } else {
+            trf!("{key} send", "{key} envoyer")
+        };
         if left + width(&hint) + 4 > usize::from(bar.width) {
             return;
         }

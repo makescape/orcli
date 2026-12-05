@@ -333,6 +333,8 @@ pub struct Transcript {
     family: Family,
     /// Where the turn running started in `items`.
     turn_from: usize,
+    /// The first user entry of the active turn repeats the prompt the composer shows.
+    pub live_user_turn: Option<u64>,
     /// The items clicked open, or closed when all are expanded.
     toggled: HashSet<usize>,
     exploration_toggled: HashSet<usize>,
@@ -871,6 +873,7 @@ impl Transcript {
         }
         self.turn_from = from + later.turn_from;
         (self.head, self.family) = (later.head, later.family);
+        self.live_user_turn = later.live_user_turn;
     }
 
     /// A turn starts: its header comes before what the model does first.
@@ -878,6 +881,7 @@ impl Transcript {
         self.family = head.family;
         self.head = Some(head);
         self.turn_from = self.items.len();
+        self.live_user_turn = None;
     }
 
     pub fn turn_has_plan(&self) -> bool {
@@ -1155,12 +1159,36 @@ impl Transcript {
 
     /// Entries the journal committed: a message replaces the text streamed for it, a
     /// tool result completes its call.
+    #[cfg(test)]
     pub fn entries(&mut self, entries: &Value) {
+        self.live_entries(entries, false);
+    }
+
+    pub fn live_entries(&mut self, entries: &Value, steering: bool) {
         let now = Instant::now();
         for entry in entries.as_array().into_iter().flatten() {
+            if steering {
+                self.live_user_entry(entry, now);
+            }
             let role = entry["role"].as_str().unwrap_or_default();
             for block in entry["content"].as_array().into_iter().flatten() {
                 self.block(role, block, entry["seq"].as_i64(), now);
+            }
+        }
+    }
+
+    pub fn live_user_entry(&mut self, entry: &Value, now: Instant) {
+        if entry["role"] != "user" {
+            return;
+        }
+        let Some(turn) = entry["turn"].as_u64() else {
+            return;
+        };
+        for block in entry["content"].as_array().into_iter().flatten() {
+            if let Some(text) = block["text"].as_str().filter(|_| block["type"] == "text") {
+                if self.live_user_turn.replace(turn) == Some(turn) {
+                    self.add(Item::User(text.trim_end().to_owned()), now);
+                }
             }
         }
     }
@@ -1170,6 +1198,7 @@ impl Transcript {
     /// is headed by `head`, when it is known.
     pub fn history(&mut self, entries: &Value, head: Option<Head>) {
         let now = Instant::now();
+        let mut last_turn = None;
         for entry in entries.as_array().into_iter().flatten() {
             let role = entry["role"].as_str().unwrap_or_default();
             for block in entry["content"].as_array().into_iter().flatten() {
@@ -1178,9 +1207,13 @@ impl Transcript {
                         // The list of attached files is the harness's, not the user's words.
                         let said = text.split("\n\nFiles attached by the user").next();
                         self.push(Item::User(said.unwrap_or_default().trim_end().to_owned()));
-                        if let Some(head) = &head {
-                            self.begin_turn(head.clone());
+                        let turn = entry["turn"].as_u64();
+                        if turn.is_none() || turn != last_turn {
+                            if let Some(head) = &head {
+                                self.begin_turn(head.clone());
+                            }
                         }
+                        last_turn = turn;
                     }
                     _ => self.block(role, block, entry["seq"].as_i64(), now),
                 }

@@ -227,6 +227,7 @@ pub enum Call {
     Models(u32),
     Start,
     Send,
+    Steer(String),
     Stop,
     Answer,
     CardPayload(String),
@@ -656,10 +657,11 @@ pub struct App {
     activity_events: Vec<Value>,
     /// A turn stopped on screen whose end the harness has not said yet: what it still
     /// sends is left out.
-    halting: bool,
+    pub(super) halting: bool,
     /// Messages sent while a turn runs or is still stopping, one per turn once it is over,
     /// each with its own images.
     pub queued: VecDeque<Outgoing>,
+    steering: Option<Steering>,
     /// Ctrl+Enter is stopping the turn: the messages in line stay to go first.
     forcing: bool,
     /// The skills and agents `$` offers.
@@ -717,6 +719,11 @@ struct RangeSend {
     remaining: VecDeque<super::ranges::FileRange>,
     blocks: Vec<String>,
     reading: bool,
+}
+
+struct Steering {
+    message: Outgoing,
+    force_first: bool,
 }
 
 impl PartialEq<&str> for Outgoing {
@@ -855,6 +862,7 @@ impl App {
             activity_events: Vec::new(),
             halting: false,
             queued: VecDeque::new(),
+            steering: None,
             forcing: false,
             turn_started: None,
             turn_sent_ms: 0,
@@ -3229,6 +3237,11 @@ impl App {
         // A stopped turn's tail: its text, its entries, its error.
         let tail = matches!(event["type"].as_str(), Some("delta" | "entries"));
         if self.halting && self.mine(event) && tail {
+            if self.supports("steerProtocol") {
+                for entry in event["entries"].as_array().into_iter().flatten() {
+                    self.transcript.live_user_entry(entry, Instant::now());
+                }
+            }
             return;
         }
         // The turn shows something: it no longer waits.
@@ -3273,7 +3286,8 @@ impl App {
             }
             "entries" if self.mine(event) => {
                 let old = self.transcript.items.len();
-                self.transcript.entries(&event["entries"]);
+                self.transcript
+                    .live_entries(&event["entries"], self.supports("steerProtocol"));
                 if self.transcript.items[old..]
                     .iter()
                     .any(|item| matches!(item, Item::Compacted { .. }))
@@ -3296,6 +3310,7 @@ impl App {
                         let offer = std::mem::take(&mut self.plan_turn)
                             && event["error"].is_null()
                             && self.queued.is_empty()
+                            && self.steering.is_none()
                             && (!matches!(
                                 self.settings.engine.as_deref(),
                                 Some("claude" | "codex")
@@ -3971,6 +3986,44 @@ impl App {
                 self.transcript.push(Item::Error(error));
                 self.start_failed();
                 self.restore_sent();
+            }
+            (Call::Steer(task), result) => {
+                if let Some(Steering {
+                    message,
+                    force_first,
+                }) = self.steering.take()
+                {
+                    match result
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value["status"].as_str())
+                    {
+                        Some("steered") => self.history.push(&message.text, &self.settings.folder),
+                        Some("busy" | "unsupported" | "unavailable" | "rejected") => {
+                            let at = usize::from(force_first && !self.queued.is_empty());
+                            self.queued.insert(at, message);
+                            self.flash(tr!(
+                                "The turn could not take the message. Message queued.",
+                                "Le tour n’a pas pu recevoir le message. Message mis en file."
+                            ));
+                        }
+                        _ => {
+                            let notice = tr!(
+                                "Delivery uncertain. The message was not queued.",
+                                "Envoi incertain. Le message n’a pas été mis en file."
+                            );
+                            self.flash(match result {
+                                Ok(_) => notice.to_owned(),
+                                Err(reason) => format!("{notice} {reason}"),
+                            });
+                        }
+                    }
+                    if self.task.as_ref() == Some(&task) {
+                        self.drain();
+                    } else {
+                        self.restore_queue();
+                    }
+                }
             }
             (Call::Send, Err(error)) => {
                 self.transcript.push(Item::Error(error));
@@ -5277,8 +5330,24 @@ impl App {
             text: self.editor.expanded(),
             images: self.images.clone(),
         };
+        if let Some((task, turn)) = self
+            .steering_target()
+            .filter(|_| Self::steerable(&message.text, &message.images))
+        {
+            let task = task.to_owned();
+            let params = json!({ "taskId": task, "expectedTurn": turn, "text": message.text });
+            self.steering = Some(Steering {
+                message,
+                force_first: false,
+            });
+            self.take_input();
+            self.history_at = None;
+            self.draft = None;
+            self.call(Call::Steer(task), "harness_steer", params);
+            return;
+        }
         // It waits in line with its images.
-        if self.busy || self.halting {
+        if self.busy || self.halting || self.steering.is_some() {
             self.take_input();
             self.history_at = None;
             self.draft = None;
@@ -5293,6 +5362,36 @@ impl App {
             Ok(false) => {}
             Err(error) => self.flash(error),
         }
+    }
+
+    fn steering_target(&self) -> Option<(&str, u64)> {
+        if !self.busy
+            || self.halting
+            || self.steering.is_some()
+            || !self.queued.is_empty()
+            || self.settings.chrome.queue_during_turn == Some(true)
+            || !self.supports("steerProtocol")
+        {
+            return None;
+        }
+        let engine = self.settings.engine.as_deref()?;
+        self.status["steeringEngines"]
+            .as_array()?
+            .iter()
+            .any(|id| id == engine)
+            .then_some((self.task.as_deref()?, self.transcript.live_user_turn?))
+    }
+
+    fn steerable(text: &str, images: &[Image]) -> bool {
+        images.is_empty()
+            && text.len() <= 16_384
+            && !text.contains('\0')
+            && paste::placeholders(text).is_empty()
+            && matches!(super::ranges::mentions(text), Ok(ranges) if ranges.is_empty())
+    }
+
+    pub fn composer_steers(&self) -> bool {
+        self.steering_target().is_some() && Self::steerable(&self.editor.expanded(), &self.images)
     }
 
     /// The input is empty again: what it held went, or waits in line, with its images.
@@ -5319,6 +5418,9 @@ impl App {
         } else if self.queued.is_empty() {
             return;
         }
+        if let Some(steering) = &mut self.steering {
+            steering.force_first = true;
+        }
         self.forcing = true;
         self.stop();
         self.forcing = false;
@@ -5326,7 +5428,7 @@ impl App {
 
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
-        if self.busy || self.halting || self.range_send.is_some() {
+        if self.busy || self.halting || self.range_send.is_some() || self.steering.is_some() {
             return;
         }
         let Some(message) = self.queued.pop_front() else {
@@ -6463,6 +6565,10 @@ impl App {
     fn command(&mut self, id: &str) {
         self.dialog = None;
         match id {
+            "new" | "resume" | "fork" if self.steering.is_some() => self.flash(tr!(
+                "Waiting for the turn to receive the follow-up…",
+                "En attente de la réponse du tour au message…"
+            )),
             "new" if self.busy => self.flash(busy()),
             "new" => {
                 self.cancel_range_send();
@@ -10050,6 +10156,90 @@ mod tests {
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "trois");
         assert_eq!(app.queued, ["deux"]);
+    }
+
+    #[test]
+    fn steering_uses_the_journal_turn_and_queues_only_known_refusals() {
+        let mut app = app();
+        app.settings.engine = Some("codex".into());
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({
+                "steerProtocol": 1, "steeringEngines": ["codex"]
+            })),
+        ));
+        send_text(&mut app, "premier");
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+            { "seq": 91, "role": "user", "turn": 42, "content": [{ "type": "text", "text": "premier" }] }
+        ] }),
+        );
+        assert!(app.composer_steers());
+        send_text(&mut app, "plus précis");
+        assert_eq!(
+            calls_of(&app, "harness_steer"),
+            [json!({
+                "taskId": task, "expectedTurn": 42, "text": "plus précis"
+            })]
+        );
+        assert!(!app
+            .transcript
+            .items
+            .contains(&Item::User("plus précis".into())));
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+            { "seq": 93, "role": "user", "turn": 42, "content": [{ "type": "text", "text": "texte projeté" }] }
+        ] }),
+        );
+        app.update(Msg::Reply(
+            Call::Steer(task.clone()),
+            Ok(json!({ "status": "steered" })),
+        ));
+        assert!(app
+            .transcript
+            .items
+            .contains(&Item::User("texte projeté".into())));
+        assert_eq!(
+            app.transcript
+                .items
+                .iter()
+                .filter(|item| **item == Item::User("premier".into()))
+                .count(),
+            1
+        );
+        assert!(app.queued.is_empty());
+        for status in [
+            "busy",
+            "unsupported",
+            "unavailable",
+            "rejected",
+            "uncertain",
+        ] {
+            send_text(&mut app, status);
+            app.update(Msg::Reply(
+                Call::Steer(task.clone()),
+                Ok(json!({ "status": status })),
+            ));
+            if status == "uncertain" {
+                assert!(app.queued.is_empty());
+                assert!(app.flash_text().unwrap().contains("Envoi incertain"));
+            } else {
+                assert_eq!(app.queued.pop_front().unwrap(), status);
+                assert!(app.flash_text().unwrap().contains("Message mis en file"));
+            }
+        }
+        app.settings.chrome.queue_during_turn = Some(true);
+        assert!(!app.composer_steers());
+        send_text(&mut app, "file");
+        assert_eq!(app.queued.pop_front().unwrap(), "file");
+        assert_eq!(calls_of(&app, "harness_steer").len(), 6);
     }
 
     #[test]

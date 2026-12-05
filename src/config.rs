@@ -64,6 +64,10 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
                     .reduced_motion
                     .or(defaults.chrome.reduced_motion),
                 mouse: layer.chrome.mouse.or(defaults.chrome.mouse),
+                queue_during_turn: layer
+                    .chrome
+                    .queue_during_turn
+                    .or(defaults.chrome.queue_during_turn),
                 keys: defaults
                     .chrome
                     .keys
@@ -140,6 +144,9 @@ fn read_layer(
             }
             "reduced_motion" => defaults.chrome.reduced_motion = Some(boolean(value, path, &key)?),
             "mouse" => defaults.chrome.mouse = Some(boolean(value, path, &key)?),
+            "queue_during_turn" => {
+                defaults.chrome.queue_during_turn = Some(boolean(value, path, &key)?)
+            }
             "keys" => {
                 for (action, value) in object(value, path, &key)? {
                     let name = format!("{key}.{action}");
