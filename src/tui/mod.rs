@@ -22,6 +22,7 @@ mod code;
 mod dialog;
 mod editor;
 mod files;
+mod find;
 mod history;
 mod icon;
 mod markdown;
@@ -1169,16 +1170,327 @@ mod tests {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
+        for at in 0..30 {
+            app.transcript.push(Item::Info(format!("ligne {at}")));
+        }
+        screen(&mut app, 80, 20);
+        let expected = {
+            let drawn = app.drawn.borrow();
+            let (rows, height) = drawn.viewport.as_ref().unwrap();
+            rows.anchor(rows.total - height - 3)
+        };
         app.update(wheel(MouseEventKind::ScrollUp));
         app.update(wheel(MouseEventKind::ScrollUp));
         app.update(wheel(MouseEventKind::ScrollDown));
-        assert_eq!(app.scroll, 3);
+        assert_eq!(app.reading.anchor, expected);
         press(&mut app, KeyCode::Char('/'));
         app.update(wheel(MouseEventKind::ScrollDown));
         let Some(dialog::Dialog::Picker(picker)) = &app.dialog else {
             panic!("the palette closed");
         };
         assert_eq!(picker.selected, 1);
+    }
+
+    #[test]
+    fn reading_stays_anchored_and_each_way_back_resumes_following() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.transcript.entries(&json!([
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "name": "Read", "id": "r", "input": {} }
+            ] },
+            { "role": "tool", "content": [
+                { "type": "tool_result", "toolUseId": "r", "status": "ok",
+                  "output": "une ligne\ndeux lignes\ntrois lignes" }
+            ] }
+        ]));
+        for at in 0..25 {
+            app.transcript.push(Item::Info(format!("ligne {at:02}")));
+        }
+        screen(&mut app, 80, 20);
+        press(&mut app, KeyCode::PageUp);
+        let before = screen(&mut app, 80, 20);
+        let anchor = app.reading.anchor;
+        assert!(anchor.is_some());
+        let top = &before[1..3];
+        assert!(top.iter().any(|row| row.contains("ligne")));
+
+        app.transcript.delta("text", "nouveau texte du modèle");
+        app.transcript
+            .advance(Instant::now() + Duration::from_secs(1));
+        let buffer = frame(&mut app, 80, 20);
+        let notice = "nouvelle activité · ↓ retour en bas";
+        assert!(locate(&buffer, notice).is_some());
+        let held = screen(&mut app, 60, 18);
+        assert_eq!(&held[1..3], top);
+        let control = |app: &mut App, code| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                code,
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        for _ in 0..2 {
+            control(&mut app, KeyCode::Char('o'));
+            assert_eq!(&screen(&mut app, 60, 18)[1..3], top);
+            assert_eq!(app.reading.anchor, anchor);
+        }
+        let (x, y) = locate(&frame(&mut app, 60, 18), notice).unwrap();
+        tap(&mut app, x, y);
+        assert!(has(&screen(&mut app, 60, 18), "nouveau texte du modèle"));
+        assert_eq!(app.reading.anchor, None);
+
+        press(&mut app, KeyCode::PageUp);
+        control(&mut app, KeyCode::End);
+        assert_eq!(app.reading.anchor, None);
+        press(&mut app, KeyCode::PageUp);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.reading.anchor, None);
+        app.transcript.push(Item::Info("fin du flux".into()));
+        assert!(has(&screen(&mut app, 60, 18), "fin du flux"));
+    }
+
+    #[test]
+    fn a_long_output_previews_both_ends_and_can_be_read_in_full() {
+        for click in [true, false] {
+            let (tx, _rx) = channel();
+            let mut app = App::new(None, tx, settings());
+            let output = (1..=230)
+                .map(|row| format!("sortie {row:03}\n"))
+                .collect::<String>();
+            app.transcript.entries(&json!([
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "name": "Read", "id": "r" }
+                ] },
+                { "role": "tool", "content": [
+                    { "type": "tool_result", "toolUseId": "r", "status": "error",
+                      "output": output, "error": "échec de lecture" }
+                ] }
+            ]));
+            let (x, y) = locate(&frame(&mut app, 80, 36), "Read").unwrap();
+            tap(&mut app, x, y);
+            let preview = screen(&mut app, 80, 36);
+            for label in [
+                "sortie 001",
+                "… 210 lignes masquées",
+                "sortie 230",
+                "échec de lecture",
+            ] {
+                assert!(has(&preview, label), "{preview:#?}");
+            }
+            assert!(!has(&preview, "sortie 110"));
+            if click {
+                let (x, y) = locate(&frame(&mut app, 80, 36), "… 210 lignes masquées").unwrap();
+                tap(&mut app, x, y);
+            } else {
+                app.update(Msg::Term(Event::Key(KeyEvent::new(
+                    KeyCode::Char('O'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ))));
+            }
+            let full = screen(&mut app, 80, 36);
+            assert!(has(&full, "sortie 230") && has(&full, "échec de lecture"));
+            for _ in 0..10 {
+                press(&mut app, KeyCode::PageUp);
+            }
+            let middle = screen(&mut app, 80, 36);
+            assert!(has(&middle, "sortie 120"));
+            assert!(!has(&middle, "lignes masquées"));
+        }
+    }
+
+    #[test]
+    fn exploration_groups_only_consecutive_successes_and_opens_by_click_or_key() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.transcript.push(Item::User("explore".into()));
+        for (id, name, status) in [
+            ("a", "Read", Some("ok")),
+            ("b", "Grep", Some("ok")),
+            ("c", "List", Some("ok")),
+            ("d", "Read", Some("ok")),
+            ("e", "Read", Some("error")),
+            ("f", "Grep", Some("ok")),
+            ("g", "List", Some("ok")),
+            ("h", "Read", None),
+        ] {
+            app.transcript.entries(&json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "name": name, "id": id, "input": { "path": format!("fichier-{id}") } }
+            ] }]));
+            if let Some(status) = status {
+                app.transcript
+                    .entries(&json!([{ "role": "tool", "content": [
+                    { "type": "tool_result", "toolUseId": id, "status": status }
+                ] }]));
+            }
+        }
+        let label = "exploration · 2 lectures, 1 recherche, 1 listage";
+        let closed = screen(&mut app, 90, 40);
+        assert!(has(&closed, label));
+        for target in ["fichier-e", "fichier-f", "fichier-g", "fichier-h"] {
+            assert!(has(&closed, target), "{closed:#?}");
+        }
+        assert!(!has(&closed, "fichier-b"));
+
+        let (x, y) = locate(&frame(&mut app, 90, 40), label).unwrap();
+        tap(&mut app, x, y);
+        assert!(has(&screen(&mut app, 90, 40), "fichier-b"));
+        tap(&mut app, x, y);
+        assert!(!has(&screen(&mut app, 90, 40), "fichier-b"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        ))));
+        assert!(has(&screen(&mut app, 90, 40), "fichier-b"));
+    }
+
+    #[test]
+    fn find_highlights_wrapped_matches_and_restores_the_draft_and_reading() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.transcript
+            .push(Item::User("une phrase de recherche ÉCHO Scénario".into()));
+        for at in 0..25 {
+            app.transcript.push(Item::Info(format!("ligne {at:02}")));
+        }
+        app.transcript.push(Item::Assistant {
+            text: "**Écho** scénario, puis `écho scénario`.\n\n```text\nÉCHO Scénario\n```".into(),
+            live: false,
+        });
+        app.editor.set("brouillon".into());
+        press(&mut app, KeyCode::Left);
+        screen(&mut app, 35, 18);
+        press(&mut app, KeyCode::PageUp);
+        let before = screen(&mut app, 35, 18);
+        let reading = app.reading.anchor;
+
+        press(&mut app, KeyCode::F(3));
+        assert!(has(&screen(&mut app, 65, 18), "chercher dans la session…"));
+        type_text(&mut app, "écho scénario");
+        let first = frame(&mut app, 35, 18);
+        let (x, y) = locate(&first, "ÉCHO").unwrap();
+        assert_eq!(first[(x, y)].bg, theme::ACCENT);
+        let (x, y) = locate(&first, "Scénario").unwrap();
+        assert_eq!(first[(x, y)].bg, theme::ACCENT);
+        assert!(has(&screen(&mut app, 35, 18), "1 sur 4"));
+        press(&mut app, KeyCode::Enter);
+        let second = frame(&mut app, 88, 18);
+        let (x, y) = locate(&second, "Écho scénario").unwrap();
+        assert_eq!(second[(x, y)].bg, theme::ACCENT);
+        let (x, y) = locate(&second, "écho scénario").unwrap();
+        assert_eq!(second[(x, y)].bg, theme::SELECTION);
+        assert!(has(&screen(&mut app, 88, 18), "2 sur 4"));
+
+        for count in ["1 sur 4", "4 sur 4"] {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT,
+            ))));
+            assert!(has(&screen(&mut app, 35, 18), count));
+        }
+        press(&mut app, KeyCode::Char('z'));
+        assert!(has(&screen(&mut app, 35, 18), "aucun résultat"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.reading.anchor, reading);
+        assert_eq!(app.editor.split(), ("brouillo", "n"));
+        assert_eq!(screen(&mut app, 35, 18), before);
+
+        app.editor.take();
+        for command in ["/find", "/chercher"] {
+            type_text(&mut app, command);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.find.is_some(), "{command}");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.editor.is_empty());
+        }
+    }
+
+    #[test]
+    fn copy_uses_the_last_finished_answer_and_flashes_when_there_is_none() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        type_text(&mut app, "/copy");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 80, 20), "aucune réponse à copier"));
+        assert!(app.copy.borrow().is_none());
+
+        app.transcript.push(Item::Assistant {
+            text: "**Réponse achevée**\n\n- premier point".into(),
+            live: false,
+        });
+        app.transcript.push(Item::User("continue".into()));
+        app.transcript.begin_turn(Default::default());
+        app.transcript.push(Item::Assistant {
+            text: "Texte intermédiaire".into(),
+            live: false,
+        });
+        app.transcript.delta("text", "Encore en cours");
+        app.busy = true;
+        type_text(&mut app, "/copier");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.copy.borrow_mut().take().as_deref(),
+            Some("**Réponse achevée**\n\n- premier point")
+        );
+
+        app.transcript.end_turn(
+            super::transcript::Outcome::Stopped,
+            Duration::from_secs(1),
+            None,
+            None,
+        );
+        app.busy = false;
+        type_text(&mut app, "/copy");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.copy.borrow_mut().take().as_deref(),
+            Some("**Réponse achevée**\n\n- premier point")
+        );
+    }
+
+    #[test]
+    fn copy_offers_the_original_markdown_and_each_bare_fenced_block() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        let answer = "**Exemples**\n\n````markdown\n- exemple\n```sh\nprintf test\n```\n````\n\n~~~rust\nfn main() {\n    println!(\"salut\");\n}\n~~~";
+        app.transcript.push(Item::Assistant {
+            text: answer.into(),
+            live: false,
+        });
+        for (down, expected) in [
+            (0, answer),
+            (1, "- exemple\n```sh\nprintf test\n```"),
+            (2, "fn main() {\n    println!(\"salut\");\n}"),
+        ] {
+            type_text(&mut app, "/copier");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.copy.borrow().is_none());
+            let shown = screen(&mut app, 90, 30);
+            for label in [
+                "Copier dans le presse-papiers",
+                "réponse entière",
+                "markdown",
+                "- exemple",
+                "rust",
+                "fn main() {",
+            ] {
+                assert!(has(&shown, label), "{shown:#?}");
+            }
+            for _ in 0..down {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.copy.borrow_mut().take().as_deref(), Some(expected));
+        }
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            type_text(&mut app, "/copy");
+            press(&mut app, KeyCode::Enter);
+            let shown = screen(&mut app, 90, 30);
+            assert!(has(&shown, "Copy to clipboard") && has(&shown, "whole answer"));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none());
+            assert!(app.copy.borrow().is_none());
+        });
     }
 
     #[test]
@@ -2043,7 +2355,8 @@ mod tests {
         for at in 0..40 {
             app.transcript.push(Item::Info(format!("ligne {at}")));
         }
-        app.scroll = 2;
+        screen(&mut app, 100, 30);
+        press(&mut app, KeyCode::PageUp);
         let narrow = screen(&mut app, 100, 30);
         assert!(has(&narrow, "plus bas"), "{narrow:#?}");
         assert!(has(&narrow, "limite seven_day: allowed_warning"));

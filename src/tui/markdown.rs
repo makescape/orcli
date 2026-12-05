@@ -3,6 +3,7 @@
 //!
 //! It is read leniently, as the text comes while it is written: a mark without its pair
 //! stays as it is, and a line that is none of the above is prose.
+use super::find::{self, Matcher};
 use super::theme::{self, BLUE, FAINT, MUTED, SURFACE, TEXT};
 use super::wrap::{truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
@@ -204,8 +205,10 @@ fn prose(
     rest: Spans,
     room: usize,
     lines: &mut Vec<Line<'static>>,
+    search: Option<&mut Matcher<'_>>,
 ) {
     let lead = spans_width(&first);
+    let start = lines.len();
     for (at, row) in wrap_spans(spans, room.saturating_sub(lead).max(1))
         .into_iter()
         .enumerate()
@@ -216,6 +219,20 @@ fn prose(
         };
         out.extend(row);
         lines.push(Line::from(out));
+    }
+    if let Some(search) = search {
+        let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+        search.record(
+            &text.replace('\t', "    "),
+            lines[start..].iter().enumerate().flat_map(|(row, line)| {
+                let prefix = if row == 0 { &first } else { &rest };
+                find::pieces(
+                    &line.spans[prefix.len()..],
+                    start + row,
+                    spans_width(prefix),
+                )
+            }),
+        );
     }
 }
 
@@ -292,7 +309,13 @@ fn alignments(rows: &[&str], columns: usize) -> Vec<Align> {
 /// `MUTED`, a rule under it and between two rows, no bar between columns (two spaces part
 /// them), numbers on the right. Its columns are as wide as their widest cell, narrowed
 /// and their cells wrapped when the table is wider than `room`.
-fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'static>>) {
+fn table(
+    rows: &[&str],
+    room: usize,
+    links: &mut Links,
+    lines: &mut Vec<Line<'static>>,
+    mut search: Option<&mut Matcher<'_>>,
+) {
     let parsed: Vec<Vec<Spans>> = rows
         .iter()
         .enumerate()
@@ -353,6 +376,8 @@ fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'st
             })
             .collect();
         let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        let first = lines.len();
+        let mut positions = search.as_ref().map(|_| vec![Vec::new(); columns]);
         for line in 0..height {
             let mut out = vec![Span::raw(indent.clone()), bar("│ ")];
             for (column, cell) in wrapped.iter().enumerate() {
@@ -367,11 +392,27 @@ fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'st
                     Align::Right => free,
                 };
                 out.push(Span::raw(" ".repeat(before)));
+                if let Some(positions) = &mut positions {
+                    if let Some(spans) = cell.get(line) {
+                        positions[column].push((line, spans_width(&out), spans));
+                    }
+                }
                 out.extend(part);
                 out.push(Span::raw(" ".repeat(free - before)));
             }
             out.push(bar(" │"));
             lines.push(Line::from(out));
+        }
+        if let (Some(search), Some(positions)) = (search.as_deref_mut(), positions) {
+            for (cell, positions) in row.iter().zip(positions) {
+                let text: String = cell.iter().map(|span| span.content.as_ref()).collect();
+                search.record(
+                    &text.replace('\t', "    "),
+                    positions.into_iter().flat_map(|(line, column, spans)| {
+                        find::pieces(spans, first + line, column)
+                    }),
+                );
+            }
         }
     }
     lines.push(rule("╰", "╯"));
@@ -478,10 +519,67 @@ fn body_links(body: &[Line<'static>], urls: &[String]) -> Vec<Link> {
     found
 }
 
+struct Fence<'a> {
+    marker: u8,
+    count: usize,
+    info: &'a str,
+}
+
+impl<'a> Fence<'a> {
+    fn opening(line: &'a str) -> Option<Self> {
+        let line = line.trim_start();
+        let marker = *line.as_bytes().first()?;
+        if !matches!(marker, b'`' | b'~') {
+            return None;
+        }
+        let count = line.bytes().take_while(|&ch| ch == marker).count();
+        let info = line[count..].trim();
+        (count >= 3 && (marker != b'`' || !info.contains('`'))).then_some(Self {
+            marker,
+            count,
+            info,
+        })
+    }
+
+    fn end(&self, rows: &[&str]) -> usize {
+        rows.iter()
+            .position(|row| {
+                let row = row.trim();
+                row.len() >= self.count && row.bytes().all(|ch| ch == self.marker)
+            })
+            .unwrap_or(rows.len())
+    }
+}
+
+pub fn fenced_blocks(markdown: &str) -> Vec<(&str, String)> {
+    let rows: Vec<_> = markdown.lines().collect();
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    while let Some(row) = rows.get(at) {
+        at += 1;
+        if let Some(fence) = Fence::opening(row) {
+            let end = at + fence.end(&rows[at..]);
+            let language = fence.info.split_whitespace().next().unwrap_or_default();
+            blocks.push((language, rows[at..end].join("\n")));
+            at = end + 1;
+        }
+    }
+    blocks
+}
+
 /// The model's answer `width` columns wide: its prose within the reading column, its code
 /// on panels, then the addresses of its links. What leads to a page is returned, its rows
 /// counted from the first line added.
 pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<Link> {
+    answer_with_find(text, width, lines, None)
+}
+
+pub fn answer_with_find(
+    text: &str,
+    width: usize,
+    lines: &mut Vec<Line<'static>>,
+    mut search: Option<&mut Matcher<'_>>,
+) -> Vec<Link> {
     let start = lines.len();
     let room = width.min(MEASURE + INDENT);
     let indent = || vec![Span::raw(" ".repeat(INDENT))];
@@ -494,13 +592,16 @@ pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<L
         let trimmed = raw.trim_start();
         // A fenced block, its language after the fence; one still being written (no
         // closing fence yet) is drawn as far as it goes.
-        if let Some(language) = trimmed.strip_prefix("```") {
-            let start = at;
-            while at < rows.len() && !rows[at].trim_start().starts_with("```") {
-                at += 1;
-            }
-            super::code::block(language, &rows[start..at], width, lines);
-            at += 1;
+        if let Some(fence) = Fence::opening(trimmed) {
+            let end = at + fence.end(&rows[at..]);
+            super::code::block(
+                fence.info,
+                &rows[at..end],
+                width,
+                lines,
+                search.as_deref_mut(),
+            );
+            at = end + 1;
             continue;
         }
         if trimmed.starts_with('|') && rows.get(at).is_some_and(|next| is_rule_row(next)) {
@@ -508,7 +609,13 @@ pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<L
             while at < rows.len() && rows[at].trim_start().starts_with('|') {
                 at += 1;
             }
-            table(&rows[start..at], room, &mut links, lines);
+            table(
+                &rows[start..at],
+                room,
+                &mut links,
+                lines,
+                search.as_deref_mut(),
+            );
             continue;
         }
         let rule = trimmed.len() >= 3
@@ -530,7 +637,14 @@ pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<L
         if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim_start();
             inline(title, theme::bold(TEXT), &mut links, &mut spans);
-            prose(&spans, indent(), indent(), room, lines);
+            prose(
+                &spans,
+                indent(),
+                indent(),
+                room,
+                lines,
+                search.as_deref_mut(),
+            );
         } else if let Some(quoted) = trimmed.strip_prefix('>') {
             inline(
                 quoted.trim_start(),
@@ -542,7 +656,7 @@ pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<L
                 Span::raw(" ".repeat(INDENT)),
                 Span::styled("│ ", theme::fg(FAINT)),
             ];
-            prose(&spans, bar.clone(), bar, room, lines);
+            prose(&spans, bar.clone(), bar, room, lines, search.as_deref_mut());
         } else if let Some((mark, rest)) = list_item(trimmed) {
             // A nested item keeps its depth; what wraps hangs under the item's text.
             let depth = INDENT + text_width(raw) - text_width(trimmed);
@@ -552,10 +666,17 @@ pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<L
                 Span::styled(format!("{mark} "), theme::fg(MUTED)),
             ];
             let rest = vec![Span::raw(" ".repeat(depth + text_width(&mark) + 1))];
-            prose(&spans, first, rest, room, lines);
+            prose(&spans, first, rest, room, lines, search.as_deref_mut());
         } else {
             inline(raw, theme::fg(TEXT), &mut links, &mut spans);
-            prose(&spans, indent(), indent(), room, lines);
+            prose(
+                &spans,
+                indent(),
+                indent(),
+                room,
+                lines,
+                search.as_deref_mut(),
+            );
         }
     }
     let mut found = body_links(&lines[start..], &links.0);

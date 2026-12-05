@@ -19,6 +19,8 @@ pub enum PickerKind {
     Skill,
     /// A file or a folder of the session's folder to name in the message (`@`).
     File,
+    /// What to copy from the last answer (`/copy`).
+    Copy,
     /// The provider to sign in to (`/login`).
     Login,
 }
@@ -313,6 +315,16 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "ctrl+o",
         ),
         (
+            "find",
+            tr!("Find in session", "Chercher dans la session"),
+            tr!("/find", "/chercher"),
+        ),
+        (
+            "copy",
+            tr!("Copy the last answer", "Copier la dernière réponse"),
+            tr!("/copy", "/copier"),
+        ),
+        (
             "login",
             tr!("Sign in to a provider", "Se connecter à un fournisseur"),
             tr!("/login", "/connexion"),
@@ -364,6 +376,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
+    ("find", &["find", "chercher"]),
+    ("copy", &["copy", "copier"]),
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("help", &["help", "aide"]),
@@ -511,8 +525,23 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
             tr!("expand or collapse tools", "déplier ou replier les outils"),
         ),
         (
+            tr!("ctrl+shift+o", "ctrl+maj+o"),
+            tr!(
+                "show the full tool output",
+                "afficher toute la sortie de l’outil"
+            ),
+        ),
+        (
             tr!("pgup, pgdn", "pg préc, pg suiv"),
             tr!("scroll the conversation", "défiler la conversation"),
+        ),
+        (
+            tr!("ctrl+end", "ctrl+fin"),
+            tr!("follow the conversation", "suivre la conversation"),
+        ),
+        (
+            tr!("F3, /find", "F3, /chercher"),
+            tr!("find in session", "chercher dans la session"),
         ),
         (
             tr!("up, down", "haut, bas"),
@@ -660,7 +689,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "login", "lang", "doctor", "help", "quit"
+                "details", "find", "copy", "login", "lang", "doctor", "help", "quit"
             ]
         );
         let hint = |lang, id| {
