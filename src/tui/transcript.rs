@@ -1191,6 +1191,9 @@ impl Transcript {
     }
 }
 
+/// The columns of the thinking orb.
+const ORB_COLUMNS: usize = 4;
+
 /// The columns a step's guide adds: `├─ ` in place of the step's own two-column indent.
 const GUIDE: usize = 3;
 
@@ -1342,24 +1345,33 @@ fn reasoning_lines(reasoning: &Reasoning, text: &str, look: &Look, lines: &mut V
         let seconds = reasoning
             .since
             .map_or(Duration::ZERO, |since| since.elapsed());
+        // The orb turns at the left of the label and of the first line of what it thinks;
+        // the other lines keep its indent.
+        let orb = super::orb::rows(look.tick, ORB_COLUMNS, 2);
+        let color = theme::fg(reasoning.family.color());
+        let beside = |at: usize| match orb.get(at) {
+            Some(row) => Span::styled(format!("  {row}  "), color),
+            None => Span::raw(" ".repeat(ORB_COLUMNS + 4)),
+        };
         lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {} ", look.spinner()),
-                theme::fg(reasoning.family.color()),
-            ),
+            beside(0),
             Span::styled(
                 format!("{label} {}", duration(seconds, false)),
                 theme::fg(MUTED),
             ),
         ]));
-        let wrapped = wrap(text.trim_end(), look.width.saturating_sub(4));
+        let wrapped = wrap(text.trim_end(), look.width.saturating_sub(ORB_COLUMNS + 6));
         let wrapped: Vec<&String> = wrapped.iter().filter(|line| !line.is_empty()).collect();
         let from = wrapped.len().saturating_sub(THINKING_LINES);
-        for line in &wrapped[from..] {
+        for (at, line) in wrapped[from..].iter().enumerate() {
             lines.push(Line::from(vec![
-                Span::styled("  │ ", theme::fg(FAINT)),
+                beside(at + 1),
+                Span::styled("│ ", theme::fg(FAINT)),
                 Span::styled((*line).clone(), style),
             ]));
+        }
+        if wrapped.len() == from {
+            lines.push(Line::from(beside(1)));
         }
         return;
     }
@@ -2115,14 +2127,30 @@ mod tests {
         transcript.delta_at("reasoning", "un\ndeux\ntrois\nquatre", start);
         // All of it shown, as the frames would.
         while transcript.advance(start + Duration::from_secs(1)) {}
-        // While it reasons: the spinner, the seconds, its last three lines behind a rule.
+        // While it reasons: the orb turning beside the seconds and the first of its last
+        // three lines, behind a rule.
+        let orb = crate::tui::orb::rows(0, ORB_COLUMNS, 2);
         let live = rows(&transcript, 40, false);
         assert_eq!(live[0], "  ◆ Claude Code · GPT-6.2-Sol · high");
-        assert!(live[1].starts_with("  ⣾ Réflexion… "), "{live:#?}");
-        assert_eq!(live[2..], ["  │ deux", "  │ trois", "  │ quatre"]);
+        assert!(
+            live[1].starts_with(&format!("  {}  Réflexion… ", orb[0])),
+            "{live:#?}"
+        );
+        assert_eq!(
+            live[2..],
+            [
+                format!("  {}  │ deux", orb[1]),
+                "        │ trois".into(),
+                "        │ quatre".into()
+            ]
+        );
         let lines = transcript.lines(40, false);
-        assert_eq!(colour_of(&lines[1], "⣾"), Some(ACCENT));
-        let italic = lines[2].spans[1].style;
+        assert_eq!(colour_of(&lines[1], &orb[0]), Some(ACCENT));
+        // A frame later the orb turned.
+        transcript.set_tick(3);
+        assert_ne!(rows(&transcript, 40, false)[1], live[1]);
+        transcript.set_tick(0);
+        let italic = lines[2].spans[2].style;
         assert_eq!(italic.fg, Some(MUTED));
         assert!(italic.add_modifier.contains(Modifier::ITALIC));
         // Its row is not one a click opens while it runs.
@@ -2160,9 +2188,9 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.begin_turn(head(Family::Codex, "Codex"));
         transcript.delta_at("reasoning", "plan", start);
-        assert!(rows(&transcript, 40, false)[1].starts_with("  ⣾ Raisonnement… "));
+        assert!(rows(&transcript, 40, false)[1].contains("  Raisonnement… "));
         with(Lang::En, || {
-            assert!(rows(&transcript, 40, false)[1].starts_with("  ⣾ Reasoning… 0s"));
+            assert!(rows(&transcript, 40, false)[1].contains("  Reasoning… 0s"));
         });
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "t", "name": "run_code", "input": { "code": "1" } },

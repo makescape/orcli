@@ -170,9 +170,10 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Turn header**: before what the model does first in a turn, `◆ Codex · GPT-6.2-Sol · high`: `◆`
   and the engine bold in the engine's colour, the model and the effort in `MUTED`. The answer, its
   reasoning and its steps follow it with no blank row. A past session's turns name the engine only.
-- **Reasoning**, as Grok shows it: while the model reasons, `⣾ Thinking… 4s` (the spinner in the
-  engine's colour, the label and the seconds `MUTED`), then its last three lines in `MUTED` italic
-  behind a `│` in `FAINT`. Once anything else comes, one row: `▸ Thought for 6s` (French
+- **Reasoning**, as Grok shows it: while the model reasons, the thinking orb then `Thinking… 4s`
+  (the label and the seconds `MUTED`), then its last three lines in `MUTED` italic behind a `│` in
+  `FAINT`. The orb (`src/tui/orb.rs`) is a sphere of 26 dots turning about every six seconds, in
+  braille, 4 columns by 2 rows, in the engine's colour, beside the label and the first line. Once anything else comes, one row: `▸ Thought for 6s` (French
   `▸ Réflexion : 6 s`), timed from its first delta to the first item after it. Codex reasons
   (`Reasoning…`, `▸ Reasoned for 6s`, `Raisonnement`); the others think. A reasoning committed
   without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text

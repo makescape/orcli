@@ -24,6 +24,7 @@ mod editor;
 mod history;
 mod icon;
 mod markdown;
+mod orb;
 mod paste;
 mod sessions;
 mod shrink;
