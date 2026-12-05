@@ -24,8 +24,9 @@ package, and its own update. It is a consumer of `makescape/termorcharness`, nev
   that arrives as keys on Windows) stays behind `cfg!(windows)` with its reason in a comment, and the
   code builds and passes clippy for every target below.
 - The interface follows `DESIGN.md`: its colours, its layout and its icon. Change it there first.
-- Work on a branch, in a worktree when another session may use the checkout. Do not commit or push
-  unless requested. Keep unrelated changes intact.
+- Work on a branch, in a worktree when another session may use the checkout. Once the validation below
+  passes, commit, push and merge each finished change without asking (owner's standing request,
+  05/12/2026: they test right after). Keep unrelated changes intact.
 
 Validation:
 
