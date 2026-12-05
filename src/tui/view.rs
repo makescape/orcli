@@ -177,6 +177,9 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             tr!("Tell the model why", "Dis au modèle pourquoi"),
             tr!("send", "envoyer"),
         ),
+        Some(Dialog::Confirm { title, message, .. }) => {
+            confirm_box(frame, area, title, message, &app.keys);
+        }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
@@ -634,7 +637,8 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
     }
     lines.push(Line::default());
     let mut answers = Vec::new();
-    for (at, (label, key, _, _)) in dialog::card_answers(card).into_iter().enumerate() {
+    let choices = dialog::card_answers(card);
+    for (at, (label, key, _, _)) in choices.iter().enumerate() {
         let style = match at == app.card_selected {
             true => theme::selected(),
             false => theme::on_surface(MUTED),
@@ -658,6 +662,26 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
         }
     } else {
         lines.push(Line::from(answers));
+    }
+    if let Some((tool, server)) = app.card_project_rule() {
+        let label = trf!(
+            "Always for this project: {tool} on {server}",
+            "Toujours pour ce projet : {tool} sur {server}"
+        );
+        let label = app
+            .keys
+            .label(KeyAction::CardAllowProject)
+            .map_or_else(|| label.clone(), |key| format!("{label} ({key})"));
+        let style = if app.card_selected == choices.len() {
+            theme::selected()
+        } else {
+            theme::on_surface(MUTED)
+        };
+        lines.extend(
+            wrap(&label, room)
+                .into_iter()
+                .map(|line| Line::styled(line, style)),
+        );
     }
     lines
 }
@@ -2148,6 +2172,32 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 
 /// A sign-in to a provider: its page in the browser and the code it may give, or the
 /// API key to paste, never shown.
+fn confirm_box(frame: &mut Frame, area: Rect, title: &str, message: &str, keys: &Keys) {
+    let room = usize::from(area.width.saturating_sub(4).min(66).saturating_sub(4));
+    let mut lines: Vec<_> = wrap(message, room)
+        .into_iter()
+        .map(|line| Line::styled(line, theme::on_surface(TEXT)))
+        .collect();
+    let inner = overlay(
+        frame,
+        area,
+        66,
+        (lines.len() + 4).min(usize::from(area.height)) as u16,
+        title,
+    );
+    let hint = key_hints(
+        keys,
+        &[
+            (KeyAction::Submit, tr!("confirm", "confirmer")),
+            (KeyAction::Cancel, tr!("cancel", "annuler")),
+        ],
+    );
+    lines.truncate(usize::from(inner.height.saturating_sub(2)));
+    lines.push(Line::default());
+    lines.push(Line::styled(hint, theme::on_surface(FAINT)));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn line_input_box(
     frame: &mut Frame,
     area: Rect,

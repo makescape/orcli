@@ -5,7 +5,7 @@ use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
 use super::chrome::{self, Alert};
 use super::dialog::{
-    self, Choice, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
+    self, Choice, Confirmation, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
 };
 use super::editor::Editor;
 use super::files;
@@ -231,6 +231,9 @@ pub enum Call {
     Answer,
     CardPayload(String),
     CardAnswer(String),
+    RulesProject(u64),
+    Rules(u64, String),
+    RuleRevoked(u64, String),
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String),
     Diff(String),
@@ -606,6 +609,8 @@ pub struct App {
     pub card_selected: usize,
     card_payload: Option<(String, Option<Result<Value, String>>)>,
     answering_card: Option<String>,
+    rules_read: u64,
+    rules_project: Option<String>,
     /// What the model asks during a turn (`question` events), oldest first, and how far
     /// the first one is answered.
     pub questions: VecDeque<Value>,
@@ -868,6 +873,8 @@ impl App {
             card_selected: 0,
             card_payload: None,
             answering_card: None,
+            rules_read: 0,
+            rules_project: None,
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
@@ -3492,6 +3499,67 @@ impl App {
                     _ => {}
                 }
             }
+            (Call::RulesProject(read), result) if read == self.rules_read => {
+                if self.rules_picker().is_some() {
+                    match result {
+                        Ok(trust) => match trust["project"].as_str() {
+                            Some(project) => self.call(
+                                Call::Rules(read, project.to_owned()),
+                                "harness_project_rules",
+                                json!({ "project": project }),
+                            ),
+                            None => self.rules_failed(
+                                tr!(
+                                    "The harness did not identify this project.",
+                                    "Le harness n’a pas identifié ce projet.",
+                                )
+                                .to_owned(),
+                            ),
+                        },
+                        Err(error) => self.rules_failed(error),
+                    }
+                }
+            }
+            (Call::Rules(read, project), result) if read == self.rules_read => match result {
+                Ok(rules) => {
+                    if let Some(picker) = self.rules_picker() {
+                        picker.empty = Some(tr!("no project rules", "aucune règle de projet"));
+                        picker.choices = rules
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|rule| {
+                                Some(Choice::new(
+                                    rule["id"].as_str()?,
+                                    rule["tool"].as_str()?,
+                                    rule["server"].as_str()?,
+                                ))
+                            })
+                            .collect();
+                        self.rules_project = Some(project);
+                    }
+                }
+                Err(error) => self.rules_failed(error),
+            },
+            (Call::RuleRevoked(read, id), result) if read == self.rules_read => match result {
+                Ok(removed) => {
+                    if let Some(picker) = self.rules_picker() {
+                        picker.choices.retain(|rule| rule.id != id);
+                        picker.selected = picker
+                            .selected
+                            .min(picker.visible().len().saturating_sub(1));
+                    }
+                    self.flash(if removed == true {
+                        tr!("Project rule revoked.", "Règle de projet révoquée.")
+                    } else {
+                        tr!(
+                            "Project rule already gone.",
+                            "La règle de projet a déjà disparu."
+                        )
+                    });
+                }
+                Err(error) => self.flash(error),
+            },
             (Call::Folder, Ok(info)) => {
                 self.folder_error = None;
                 if !self.placement_given {
@@ -4412,6 +4480,8 @@ impl App {
                         error: None,
                     });
                 }
+            } else if action == Some(CardAllowProject) {
+                self.allow_project();
             } else if !dialog_key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -4973,6 +5043,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::SignIn(_))) {
             return self.sign_in_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         }
+        if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
+            return self.confirm_key(Some(KeyAction::Cancel));
+        }
         if self.dialog.take().is_some() {
             return;
         }
@@ -5049,6 +5122,7 @@ impl App {
             | PickerKind::ReviewCustom => "review",
             PickerKind::Fork => "fork",
             PickerKind::Agents => "agents",
+            PickerKind::Rules => "rules",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -5702,6 +5776,7 @@ impl App {
     fn open_slash(&mut self, filter: String) {
         let mut choices: Vec<_> = dialog::slash_commands()
             .into_iter()
+            .filter(|(id, _, _)| *id != "rules" || self.supports("projectRuleProtocol"))
             .map(|(id, name, what)| Choice::new(id, &name, what))
             .collect();
         choices.extend(
@@ -5970,6 +6045,97 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
     }
 
+    fn open_rules(&mut self) {
+        if !self.supports("projectRuleProtocol") {
+            return self.flash(tr!(
+                "Project rules are unavailable with this harness.",
+                "Les règles de projet sont indisponibles avec ce harness."
+            ));
+        }
+        self.rules_read += 1;
+        self.rules_project = None;
+        let mut picker = Picker::new(
+            PickerKind::Rules,
+            tr!("Project approval rules", "Règles d’autorisation du projet"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("asking the harness…", "interrogation du harness…"));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.call(
+            Call::RulesProject(self.rules_read),
+            "harness_project_trust",
+            json!({
+                "folder": self.settings.folder
+            }),
+        );
+    }
+
+    fn rules_picker(&mut self) -> Option<&mut Picker> {
+        match &mut self.dialog {
+            Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. })
+                if picker.kind == PickerKind::Rules =>
+            {
+                Some(picker)
+            }
+            _ => None,
+        }
+    }
+
+    fn rules_failed(&mut self, reason: String) {
+        if let Some(picker) = self.rules_picker() {
+            picker.empty = Some(tr!(
+                "could not read project rules",
+                "lecture des règles impossible"
+            ));
+            self.flash(reason);
+        }
+    }
+
+    fn confirm_revoke_rule(&mut self) {
+        let Some(project) = self.rules_project.clone() else {
+            return;
+        };
+        let Some(choice) = self.rules_picker().and_then(|picker| picker.chosen()) else {
+            return;
+        };
+        let (tool, server) = (choice.label, choice.hint);
+        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+            self.dialog = Some(Dialog::Confirm {
+                title: tr!("Revoke project rule?", "Révoquer la règle du projet ?"),
+                message: trf!("{tool} on {server}", "{tool} sur {server}"),
+                picker,
+                action: Confirmation::RevokeRule {
+                    project,
+                    rule: choice.id,
+                },
+            });
+        }
+    }
+
+    fn confirm_key(&mut self, action: Option<KeyAction>) {
+        if !matches!(action, Some(KeyAction::Submit | KeyAction::Cancel)) {
+            return;
+        }
+        let Some(Dialog::Confirm {
+            picker,
+            action: pending,
+            ..
+        }) = self.dialog.take()
+        else {
+            return;
+        };
+        self.dialog = Some(Dialog::Picker(picker));
+        if action == Some(KeyAction::Submit) {
+            match pending {
+                Confirmation::RevokeRule { project, rule } => self.call(
+                    Call::RuleRevoked(self.rules_read, rule.clone()),
+                    "harness_project_rule_revoke",
+                    json!({ "project": project, "ruleId": rule }),
+                ),
+            }
+        }
+    }
+
     fn open_agents(&mut self) {
         let mut picker = Picker::new(
             PickerKind::Agents,
@@ -6069,6 +6235,7 @@ impl App {
     fn open_commands(&mut self, filter: String) {
         let mut choices: Vec<_> = dialog::commands()
             .into_iter()
+            .filter(|(id, _, _)| *id != "rules" || self.supports("projectRuleProtocol"))
             .map(|(id, label, hint)| Choice::new(id, label, &self.keys.command_hint(id, hint)))
             .collect();
         choices.extend(
@@ -6408,6 +6575,7 @@ impl App {
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),
+            "rules" => self.open_rules(),
             "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
             "review" => self.open_review(),
             "lang" => self.open_languages(),
@@ -6503,6 +6671,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::DenialNote { .. })) {
             return self.denial_note_key(action, key);
         }
+        if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
+            return self.confirm_key(action);
+        }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
             return self.menu_key(key, raw);
         }
@@ -6583,6 +6754,9 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                if picker.kind == PickerKind::Rules {
+                    return self.confirm_revoke_rule();
+                }
                 if picker.kind == PickerKind::Agents {
                     if let Some(choice) = picker.chosen() {
                         if let Some(Dialog::Picker(picker)) = self.dialog.take() {
@@ -6633,7 +6807,7 @@ impl App {
             }
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
-            PickerKind::Agents => {}
+            PickerKind::Agents | PickerKind::Rules => {}
             PickerKind::Review => match choice.id.as_str() {
                 "working" => {
                     self.run_review("Uncommitted changes: staged, unstaged and untracked files.")
@@ -6972,6 +7146,23 @@ impl App {
             .and_then(|(_, payload)| payload.as_ref())
     }
 
+    pub fn card_project_rule(&self) -> Option<(&str, &str)> {
+        if !self.supports("projectRuleProtocol") {
+            return None;
+        }
+        let payload = self.card_payload()?.as_ref().ok()?;
+        let proposal = &payload["projectRule"];
+        Some((proposal["tool"].as_str()?, proposal["server"].as_str()?))
+    }
+
+    fn allow_project(&mut self) {
+        if self.card_project_rule().is_some() && self.answering_card.is_none() {
+            if let Some(id) = self.cards.front().and_then(|card| card["id"].as_str()) {
+                self.answer_card(id.to_owned(), "allow", "project", None);
+            }
+        }
+    }
+
     fn card_key(&mut self, key: KeyEvent) {
         let Some(card) = self.cards.front() else {
             return;
@@ -6981,14 +7172,18 @@ impl App {
         }
         let answers = dialog::card_answers(card);
         let refuse = answers.len() - 1;
+        let count = answers.len() + usize::from(self.card_project_rule().is_some());
         let chosen = match key.code {
             KeyCode::Left | KeyCode::Up => {
-                self.card_selected = (self.card_selected + answers.len() - 1) % answers.len();
+                self.card_selected = (self.card_selected + count - 1) % count;
                 return;
             }
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
-                self.card_selected = (self.card_selected + 1) % answers.len();
+                self.card_selected = (self.card_selected + 1) % count;
                 return;
+            }
+            KeyCode::Enter if self.card_selected == answers.len() && count > answers.len() => {
+                return self.allow_project();
             }
             KeyCode::Enter => self.card_selected.min(refuse),
             KeyCode::Esc => refuse,

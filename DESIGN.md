@@ -169,6 +169,10 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 - **MCP servers** (`/mcp`): a scrollable report of the folder's MCP declarations and the
   session's journaled servers. Each server has its state and source, and the known tool
   names from the daemon. Opening the report does not start or probe servers.
+- **Project approval rules** (`/rules`, `/regles`): a list of the current project's saved
+  approvals, available when the harness supports them. Each row names the tool and server.
+  Enter opens a confirmation naming that rule. Enter again revokes it, and Esc returns to
+  the list.
 - **Background jobs** (`/ps`, `/taches`): a scrollable report of the session's kernel jobs,
   with each command, state and last output line when the daemon includes it.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
@@ -485,6 +489,8 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   When denial notes are available, `ctrl+n` beside Deny opens a single line titled
   `Tell the model why`. Enter sends the refusal with that note, Esc returns to the card,
   and `n` still refuses immediately without a note.
+  A rule proposed by the harness adds `Always for this project` with the exact tool and server.
+  Select it or press `p` to approve the request and save that rule.
 - **Selected row**: dark text on an `ACCENT` background, bold.
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
   blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in

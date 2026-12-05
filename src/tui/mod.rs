@@ -2846,6 +2846,92 @@ mod tests {
     }
 
     #[test]
+    fn project_grants_name_the_tool_and_revocation_uses_the_canonical_project() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({
+                "cardPayloadProtocol": 1, "projectRuleProtocol": 1
+            })),
+        ));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": {} }
+        }))));
+        app.update(Msg::Reply(
+            Call::CardPayload("c1".into()),
+            Ok(json!({
+                "payload": "{}", "truncated": false,
+                "projectRule": { "tool": "read", "server": "docs", "endpointSha256": "digest" }
+            })),
+        ));
+        assert!(has(
+            &screen(&mut app, 100, 30),
+            "Toujours pour ce projet : read sur docs (p)"
+        ));
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_answer",
+                json!({
+                    "cardId": "c1", "decision": "allow", "scope": "project"
+                })
+            )
+        );
+        app.update(Msg::Reply(Call::CardAnswer("c1".into()), Ok(json!(null))));
+        type_text(&mut app, "/regles");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_project_trust");
+        app.update(Msg::Reply(
+            Call::RulesProject(1),
+            Ok(json!({"project": "/canonical/project"})),
+        ));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_project_rules",
+                json!({
+                    "project": "/canonical/project"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::Rules(1, "/canonical/project".into()),
+            Ok(json!([
+                { "id": "r1", "tool": "read", "server": "docs", "endpointSha256": "digest" }
+            ])),
+        ));
+        press(&mut app, KeyCode::Enter);
+        assert!(has(
+            &screen(&mut app, 100, 30),
+            "Révoquer la règle du projet ?"
+        ));
+        assert!(has(&screen(&mut app, 100, 30), "read sur docs"));
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_project_rules");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_project_rule_revoke",
+                json!({
+                    "project": "/canonical/project", "ruleId": "r1"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::RuleRevoked(1, "r1".into()),
+            Ok(json!(true)),
+        ));
+        assert!(has(&screen(&mut app, 100, 30), "aucune règle de projet"));
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

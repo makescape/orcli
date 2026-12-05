@@ -57,6 +57,7 @@ pub enum Action {
     ReportClose,
     CardDetails,
     CardDenyNote,
+    CardAllowProject,
     FileRange,
 }
 
@@ -82,7 +83,7 @@ impl Action {
             QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
             DiffPreviousHunk | DiffNextHunk => Scope::Diff,
             ReportClose => Scope::Report,
-            CardDetails | CardDenyNote => Scope::Card,
+            CardDetails | CardDenyNote | CardAllowProject => Scope::Card,
             FileRange => Scope::FileMention,
             _ => Scope::Shared,
         }
@@ -170,6 +171,7 @@ bindings! {
     "model_favorite" => ModelFavorite, ["ctrl+f"], "Toggle the selected model as a favorite", "Ajouter ou retirer le modèle des favoris";
     "card_details" => CardDetails, ["ctrl+f"], "Open full permission details", "Afficher les détails complets de l’autorisation";
     "card_deny_note" => CardDenyNote, ["ctrl+n"], "Deny with a note", "Refuser avec une note";
+    "card_allow_project" => CardAllowProject, ["p"], "Allow for this project", "Autoriser pour ce projet";
     "question_next" => QuestionNext, ["tab"], "Next question", "Question suivante";
     "question_previous" => QuestionPrevious, ["shift+tab"], "Previous question / edit from review", "Question précédente / modifier depuis la relecture";
     "question_check" => QuestionCheck, ["space"], "Check a question’s option", "Cocher une option de la question";
@@ -198,6 +200,7 @@ bindings! {
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";
     "status" => Command("status"), [], "Show session status", "Afficher l’état de la session";
     "mcp" => Command("mcp"), [], "Show MCP servers", "Afficher les serveurs MCP";
+    "rules" => Command("rules"), [], "Show project approval rules", "Afficher les règles d’autorisation du projet";
     "ps" => Command("ps"), [], "Show background jobs", "Afficher les tâches en arrière-plan";
     "report_close" => ReportClose, ["q"], "Close the status or diagnosis report", "Fermer le rapport d’état ou de diagnostic";
     "help" => Command("help"), [], "Help and shortcuts", "Aide et raccourcis";

@@ -19,6 +19,7 @@ pub enum PickerKind {
     Session,
     Fork,
     Agents,
+    Rules,
     /// The language of the interface.
     Lang,
     Theme,
@@ -267,7 +268,17 @@ pub enum Dialog {
         input: super::editor::Editor,
         error: Option<String>,
     },
+    Confirm {
+        title: &'static str,
+        message: String,
+        picker: Picker,
+        action: Confirmation,
+    },
     Help,
+}
+
+pub enum Confirmation {
+    RevokeRule { project: String, rule: String },
 }
 
 /// A report opened by `/doctor` or `/status`, with its current scroll position.
@@ -493,6 +504,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("mcp", tr!("MCP servers", "Serveurs MCP"), "/mcp"),
         (
+            "rules",
+            tr!("Project approval rules", "Règles d’autorisation du projet"),
+            tr!("/rules", "/regles"),
+        ),
+        (
             "ps",
             tr!("Background jobs", "Tâches en arrière-plan"),
             tr!("/ps", "/taches"),
@@ -553,6 +569,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
     ("mcp", &["mcp"]),
+    ("rules", &["rules", "regles", "règles"]),
     ("ps", &["ps", "taches", "tâches"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
@@ -793,7 +810,7 @@ mod tests {
                 "new", "resume", "fork", "rename", "diff", "engine", "model", "effort", "speed",
                 "mode", "plan", "skills", "agents", "init", "review", "apply", "details",
                 "sidebar", "find", "copy", "export", "login", "lang", "theme", "doctor", "status",
-                "mcp", "ps", "editor", "help", "quit"
+                "mcp", "rules", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {
