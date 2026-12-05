@@ -204,8 +204,8 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   between `<stdin>` and `</stdin>`. With no argument, the pipe supplies the whole prompt.
 - **Completions** (`termorcli completions <shell>`): writes a script for Bash, Zsh, Fish or
   PowerShell to standard output. Its commands and options come from a single table.
-- **Configuration**: help and diagnosis show the path to `config.json` in termorcli's own
-  folder. Its engine, model, effort, mode and language are defaults. `--profile <name>`
+- **Configuration**: help and diagnosis show the path to `config.json` in the user's
+  `~/.termorcli` folder. A session that names no mode opens in `auto`. Its engine, model, effort, mode and language are defaults. `--profile <name>`
   (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
   file and options give no value, the last engine, model and effort are recalled before
   the built-in defaults. A configuration error says which file and key caused it.
@@ -238,7 +238,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   The model list puts favorites first, then recent models, then the remaining choices in catalog
   order. `ctrl+f` toggles `◆` on the highlighted model and keeps it selected. Favorites and
   recents are kept per engine, and a model becomes recent when a turn is sent with it.
-  `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
+  `/plan` switches plan and build (the last other mode, `auto` at first) and the footer says which;
   no key does.
   During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
   into that turn and the conversation displays the harness's projected message. The toolbar
@@ -333,7 +333,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
   the valid values in the footer.
-- **Custom commands**: `commands/*.md` in termorcli's user folder and
+- **Custom commands**: `commands/*.md` in the user's `~/.termorcli` folder and
   `.termorcli/commands/*.md` in the session folder appear after built-in commands.
   The filename names the command. Its hint is the front matter's `description:` or
   the body's first line, with the origin of a project command. The project copy wins

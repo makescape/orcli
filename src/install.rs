@@ -28,6 +28,25 @@ struct Launch {
     program: String,
 }
 
+/// What the user edits by hand (`config.json`, `commands/`): `~/.termorcli` on every system, as
+/// Claude Code has `~/.claude` and Codex `~/.codex`. `TERMORCLI_HOME` replaces it too, so that
+/// one variable moves a whole installation.
+pub fn user() -> Result<PathBuf, String> {
+    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(home) = var("TERMORCLI_HOME") {
+        return Ok(home.into());
+    }
+    var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(|home| PathBuf::from(home).join(".termorcli"))
+        .ok_or_else(|| {
+            tr!(
+                "termorcli folder not found: set TERMORCLI_HOME",
+                "dossier de termorcli introuvable : définis TERMORCLI_HOME"
+            )
+            .to_owned()
+        })
+}
+
 /// termorcli's own folder: `TERMORCLI_HOME`, else the user's application data.
 pub fn home() -> Result<PathBuf, String> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());

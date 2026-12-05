@@ -48,6 +48,8 @@ pub struct Settings {
     /// Where the engine last used is kept: the next termorcli opens on it, and prepares its
     /// session at once. `None`: every session opens on the first engine announced.
     pub last: Option<PathBuf>,
+    /// The folder of what the user edits by hand: its `commands/` hold the custom commands.
+    pub user: Option<PathBuf>,
 }
 
 /// The permission mode without cards nor sandbox (`--yolo`).
@@ -816,7 +818,7 @@ impl App {
         let reduced_motion = settings.chrome.motion_reduced();
         let keys = keymap::Keys::new(&settings.chrome.keys);
         let build_mode = match settings.mode.as_str() {
-            PLAN => "ask".to_owned(),
+            PLAN => crate::DEFAULT_MODE.to_owned(),
             other => other.to_owned(),
         };
         Self {
@@ -6234,12 +6236,7 @@ impl App {
     }
 
     fn custom_commands(&self) -> std::collections::BTreeMap<String, super::custom::Custom> {
-        let user = self
-            .settings
-            .last
-            .as_deref()
-            .and_then(std::path::Path::parent);
-        super::custom::commands(user, &self.settings.folder)
+        super::custom::commands(self.settings.user.as_deref(), &self.settings.folder)
     }
 
     fn run_custom(&mut self, name: &str, args: &str) -> bool {
@@ -8192,6 +8189,7 @@ mod tests {
                 effort: None,
                 history: None,
                 last: None,
+                user: None,
                 chrome: Default::default(),
             },
         );
@@ -11763,7 +11761,7 @@ mod tests {
         )
         .unwrap();
         let mut app = app();
-        app.settings.last = Some(user.path().join("last.json"));
+        app.settings.user = Some(user.path().to_owned());
         app.settings.folder = project.path().to_owned();
         type_text(&mut app, "/");
         let Some(Dialog::Picker(picker)) = &app.dialog else {
@@ -12307,11 +12305,12 @@ mod tests {
                 effort: None,
                 history: None,
                 last: None,
+                user: None,
                 chrome: Default::default(),
             },
         );
         back_tab(&mut planned);
-        assert_eq!(planned.settings.mode, "ask");
+        assert_eq!(planned.settings.mode, "auto");
     }
 
     fn with_catalog(app: &mut App) {
