@@ -17,6 +17,8 @@ pub enum PickerKind {
     Mode,
     /// A past session to resume (`termorcli resume`).
     Session,
+    Fork,
+    Agents,
     /// The language of the interface.
     Lang,
     /// A skill or an agent to name in the message (`$`).
@@ -247,6 +249,18 @@ pub enum Dialog {
     Picker(Picker),
     SignIn(SignIn),
     Report(Report),
+    Diff(super::diff::Viewer),
+    Agent {
+        id: String,
+        picker: Picker,
+        offset: Option<usize>,
+    },
+    Rename {
+        task: String,
+        input: super::editor::Editor,
+        picker: Option<Picker>,
+        error: Option<String>,
+    },
     Help,
 }
 
@@ -354,6 +368,21 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/resume", "/reprendre"),
         ),
         (
+            "fork",
+            tr!("Fork session", "Bifurquer la session"),
+            tr!("/fork", "/bifurquer"),
+        ),
+        (
+            "rename",
+            tr!("Rename session", "Renommer la session"),
+            tr!("/rename", "/renommer"),
+        ),
+        (
+            "diff",
+            tr!("Show task changes", "Voir les changements de la tâche"),
+            "/diff",
+        ),
+        (
             "engine",
             tr!("Change engine", "Changer de moteur"),
             tr!("/engine", "/moteur"),
@@ -383,6 +412,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "skills",
             tr!("Skills & agents", "Compétences et agents"),
             "$",
+        ),
+        (
+            "agents",
+            tr!("Session sub-agents", "Sous-agents de la session"),
+            "/agents",
         ),
         (
             "init",
@@ -481,6 +515,9 @@ pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
 const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("resume", &["resume", "reprendre"]),
+    ("fork", &["fork", "bifurquer"]),
+    ("rename", &["rename", "renommer"]),
+    ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
     ("model", &["model", "modele", "modèle"]),
@@ -488,10 +525,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("speed", &["speed", "vitesse"]),
     ("mode", &["mode"]),
     ("plan", &["plan", "build", "construction"]),
-    (
-        "skills",
-        &["skills", "agents", "competences", "compétences"],
-    ),
+    ("skills", &["skills", "competences", "compétences"]),
+    ("agents", &["agents"]),
     ("init", &["init"]),
     ("review", &["review", "revue"]),
     ("apply", &["apply", "appliquer"]),
@@ -824,6 +859,11 @@ mod tests {
                     ("/nouveau", "new"),
                     ("/resume", "resume"),
                     ("/reprendre", "resume"),
+                    ("/fork", "fork"),
+                    ("/bifurquer", "fork"),
+                    ("/rename", "rename"),
+                    ("/renommer", "rename"),
+                    ("/diff", "diff"),
                     ("/apply", "apply"),
                     ("/appliquer", "apply"),
                     ("/model", "model"),
@@ -835,15 +875,30 @@ mod tests {
                     ("/quit", "quit"),
                     ("/quitter", "quit"),
                     ("/mode", "mode"),
+                    ("/speed", "speed"),
+                    ("/vitesse", "speed"),
                     ("/details", "details"),
                     ("/lang", "lang"),
                     ("/doctor", "doctor"),
                     ("/diagnostic", "doctor"),
+                    ("/status", "status"),
+                    ("/etat", "status"),
+                    ("/état", "status"),
                     ("/langue", "lang"),
                     ("/plan", "plan"),
                     ("/skills", "skills"),
+                    ("/agents", "agents"),
                     ("/competences", "skills"),
                     ("/compétences", "skills"),
+                    ("/init", "init"),
+                    ("/review", "review"),
+                    ("/revue", "review"),
+                    ("/export", "export"),
+                    ("/exporter", "export"),
+                    ("/mcp", "mcp"),
+                    ("/ps", "ps"),
+                    ("/taches", "ps"),
+                    ("/tâches", "ps"),
                 ] {
                     assert_eq!(command_of(alias), Some(id), "{alias}");
                 }
@@ -860,9 +915,10 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "engine", "model", "effort", "speed", "mode", "plan", "skills",
-                "init", "review", "apply", "details", "find", "copy", "export", "login", "lang",
-                "doctor", "status", "mcp", "ps", "editor", "help", "quit"
+                "new", "resume", "fork", "rename", "diff", "engine", "model", "effort", "speed",
+                "mode", "plan", "skills", "agents", "init", "review", "apply", "details", "find",
+                "copy", "export", "login", "lang", "doctor", "status", "mcp", "ps", "editor",
+                "help", "quit"
             ]
         );
         let hint = |lang, id| {

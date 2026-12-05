@@ -47,7 +47,7 @@ impl History {
         };
         let bytes = std::fs::read(&path).unwrap_or_default();
         if bytes.len() as u64 > TRIM_BYTES {
-            let _ = with_lock(&path, || trim(&path));
+            let _ = with_lock(&path.with_extension("jsonl.lock"), || trim(&path));
         }
         let entries = messages(&bytes);
         let skip = entries.len().saturating_sub(KEPT);
@@ -70,7 +70,7 @@ impl History {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
         let line = json!({ "ts": ts, "folder": folder, "text": text }).to_string();
-        let _ = with_lock(&path, || {
+        let _ = with_lock(&path.with_extension("jsonl.lock"), || {
             let size = append(&path, text, &line)?;
             if size > TRIM_BYTES {
                 trim(&path)?;
@@ -82,8 +82,10 @@ impl History {
 
 /// `work` while this session holds the file's lock. A lock older than [`LOCK_STALE`] is a
 /// dead session's and is taken back; one still held after [`LOCK_WAIT`] gives up.
-fn with_lock(path: &Path, work: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
-    let lock = path.with_extension("jsonl.lock");
+pub(super) fn with_lock(
+    lock: &Path,
+    work: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(parent) = lock.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -92,16 +94,16 @@ fn with_lock(path: &Path, work: impl FnOnce() -> std::io::Result<()>) -> std::io
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&lock)
+            .open(lock)
         {
             Ok(_) => break,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let age = std::fs::metadata(&lock)
+                let age = std::fs::metadata(lock)
                     .and_then(|meta| meta.modified())
                     .ok()
                     .and_then(|modified| modified.elapsed().ok());
                 if age.is_some_and(|age| age > LOCK_STALE) {
-                    let _ = std::fs::remove_file(&lock);
+                    let _ = std::fs::remove_file(lock);
                     continue;
                 }
                 if started.elapsed() > LOCK_WAIT {
@@ -113,7 +115,7 @@ fn with_lock(path: &Path, work: impl FnOnce() -> std::io::Result<()>) -> std::io
         }
     }
     let result = work();
-    let _ = std::fs::remove_file(&lock);
+    let _ = std::fs::remove_file(lock);
     result
 }
 
