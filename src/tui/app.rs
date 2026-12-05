@@ -218,6 +218,7 @@ pub enum Call {
     TurnEdit(String, bool),
     EditedTranscript(String, i64, bool),
     EditedChanges(String, i64, bool, Value),
+    Compact(String),
     Apply,
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
@@ -561,6 +562,8 @@ pub struct App {
     edit_revision: Option<i64>,
     edit_reloading: bool,
     change_files: Option<Vec<Value>>,
+    compact_requested: bool,
+    pub compacting_since: Option<Instant>,
     /// A turn was sent and has not ended.
     pub busy: bool,
     /// The harness said the turn runs: its next `idle` is the end of this turn.
@@ -811,6 +814,8 @@ impl App {
             edit_revision: None,
             edit_reloading: false,
             change_files: None,
+            compact_requested: false,
+            compacting_since: None,
             busy: false,
             ran: false,
             stop_asked: false,
@@ -1197,6 +1202,8 @@ impl App {
         }
         // As for `/new`: a turn stopped on the task left behind no longer holds messages.
         self.halting = false;
+        self.compact_requested = false;
+        self.compacting_since = None;
         self.transcript = Transcript::default();
         self.reset_turn_edits();
         self.cards.clear();
@@ -1266,7 +1273,7 @@ impl App {
     /// Something on screen moves with time: the spinner and the seconds of a turn, or a
     /// footer message that will go. Otherwise time alone redraws nothing.
     pub fn animated(&self) -> bool {
-        self.busy || self.flash.is_some() || self.revealing()
+        self.busy || self.compacting_since.is_some() || self.flash.is_some() || self.revealing()
     }
 
     /// Text received is still being revealed: frames follow each other (about 60 a second)
@@ -2555,6 +2562,8 @@ impl App {
                 self.lost = true;
                 self.turn_edit = None;
                 self.edit_reloading = false;
+                self.compact_requested = false;
+                self.compacting_since = None;
                 self.restore_queue();
                 match std::mem::take(&mut self.busy) {
                     true => self.close_turn(Outcome::Failed),
@@ -3133,6 +3142,12 @@ impl App {
                     self.restore_sent();
                 }
                 match event["state"].as_str() {
+                    Some("running") if self.compact_requested && !self.busy => {
+                        self.compacting_since.get_or_insert_with(Instant::now);
+                    }
+                    Some("idle") if self.compacting_since.take().is_some() => {
+                        self.read_activity();
+                    }
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran && self.busy => {
@@ -3505,6 +3520,14 @@ impl App {
                 if self.task.as_ref() == Some(&task) && self.edit_revision == Some(seq) =>
             {
                 self.show_edited_transcript(&entries, reverted, answer);
+            }
+            (Call::Compact(task), answer) if self.task.as_ref() == Some(&task) => {
+                self.compact_requested = false;
+                self.compacting_since = None;
+                if let Err(error) = answer {
+                    self.flash(error);
+                }
+                self.drain();
             }
             (Call::Apply, Ok(_)) => {
                 self.transcript.push(Item::Info(
@@ -4863,7 +4886,7 @@ impl App {
 
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
-        if self.busy || self.halting || self.editing_turn() {
+        if self.busy || self.halting || self.editing_turn() || self.compact_requested {
             return;
         }
         let Some(message) = self.queued.pop_front() else {
@@ -4918,6 +4941,13 @@ impl App {
     fn send(&mut self, message: Outgoing) -> Result<(), String> {
         if self.editing_turn() {
             return Err(turn_edit_wait().to_owned());
+        }
+        if self.compact_requested {
+            return Err(tr!(
+                "context compaction is in progress",
+                "la compaction du contexte est en cours"
+            )
+            .to_owned());
         }
         let Some(engine) = self.settings.engine.clone() else {
             return Err(tr!(
@@ -5129,6 +5159,33 @@ impl App {
 
     fn editing_turn(&self) -> bool {
         self.turn_edit.is_some() || self.edit_reloading
+    }
+
+    fn compact(&mut self) {
+        if !self.supports("compactionProtocol") {
+            return self.flash(tr!(
+                "the harness is too old to compact context",
+                "le harness est trop ancien pour compacter le contexte"
+            ));
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "no task in this session",
+                "aucune tâche dans cette session"
+            ));
+        };
+        if self.compact_requested {
+            return self.flash(tr!(
+                "context compaction is in progress",
+                "la compaction du contexte est en cours"
+            ));
+        }
+        self.compact_requested = true;
+        self.call(
+            Call::Compact(task.clone()),
+            "harness_compact",
+            json!({ "taskId": task }),
+        );
     }
 
     fn reset_turn_edits(&mut self) {
@@ -5689,6 +5746,8 @@ impl App {
                 // A turn stopped on the task left behind ends there: its idle no longer
                 // concerns this session, whose messages go at once.
                 self.halting = false;
+                self.compact_requested = false;
+                self.compacting_since = None;
                 self.task_instance = None;
                 self.transcript = Transcript::default();
                 self.title = None;
@@ -5816,6 +5875,7 @@ impl App {
             "fork" => self.open_fork(),
             "undo" => self.edit_turn(false, false),
             "redo" => self.edit_turn(true, false),
+            "compact" => self.compact(),
             "rename" => match self.task.clone() {
                 Some(task) => self.open_rename(task, self.title.clone().unwrap_or_default(), None),
                 None => self.flash(tr!(

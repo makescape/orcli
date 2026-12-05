@@ -204,6 +204,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Context compaction**: one muted row, `context compacted`, with the before and after
   token counts when the journal has them. Click the row or use `ctrl+o` to show the journaled
   summary. If the harness cut the journal payload, the opened row says the summary is unavailable.
+  `/compact` or `/compacter` asks the harness to compact an open idle session. The status line
+  spins while the harness reports it running. The same folded row appears when the summary is
+  committed. The footer shows the harness's refusal or says when the harness is too old.
 - **Question** (the model asks during a turn): in the composer's place, as a permission card is,
   and after any card. A title in `ACCENT` (`Question 2/3 · <header>`), the question, its options
   one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be

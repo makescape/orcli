@@ -378,6 +378,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/redo", "/retablir"),
         ),
         (
+            "compact",
+            tr!("Compact context", "Compacter le contexte"),
+            tr!("/compact", "/compacter"),
+        ),
+        (
             "rename",
             tr!("Rename session", "Renommer la session"),
             tr!("/rename", "/renommer"),
@@ -499,6 +504,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("fork", &["fork", "bifurquer"]),
     ("undo", &["undo", "annuler"]),
     ("redo", &["redo", "retablir", "rétablir"]),
+    ("compact", &["compact", "compacter"]),
     ("rename", &["rename", "renommer"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
@@ -866,9 +872,9 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "fork", "undo", "redo", "rename", "diff", "engine", "model",
-                "effort", "speed", "mode", "plan", "skills", "agents", "apply", "details", "find",
-                "copy", "login", "lang", "doctor", "status", "editor", "help", "quit"
+                "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
+                "model", "effort", "speed", "mode", "plan", "skills", "agents", "apply", "details",
+                "find", "copy", "login", "lang", "doctor", "status", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

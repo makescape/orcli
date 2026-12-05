@@ -917,6 +917,22 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
             theme::fg(ACCENT),
         );
     }
+    if let Some(since) = app.compacting_since {
+        let seconds = since.elapsed().as_secs();
+        return Line::from(vec![
+            Span::styled(
+                format!("  {} ", SPINNER[app.tick % SPINNER.len()]),
+                theme::fg(ACCENT),
+            ),
+            Span::styled(
+                trf!(
+                    "compacting context · {seconds} s",
+                    "compaction du contexte · {seconds} s"
+                ),
+                theme::fg(MUTED),
+            ),
+        ]);
+    }
     if app.busy {
         let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
         let queued = match app.queued.len() {
@@ -1272,7 +1288,8 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         |name| name.to_string_lossy().into_owned(),
     );
     let asked = !app.cards.is_empty() || !app.questions.is_empty();
-    let (state, state_color) = match (app.lost, asked, app.busy) {
+    let running = app.busy || app.compacting_since.is_some();
+    let (state, state_color) = match (app.lost, asked, running) {
         (true, _, _) => (tr!("stopped", "arrêté"), RED),
         (_, true, _) => (tr!("waiting for you", "attend ta réponse"), YELLOW),
         (_, _, true) => (tr!("running", "en cours"), ACCENT),

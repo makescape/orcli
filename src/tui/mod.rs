@@ -2145,6 +2145,68 @@ mod tests {
     }
 
     #[test]
+    fn manual_compaction_follows_daemon_status_and_shows_its_folded_notice() {
+        let mut app = App::new(None, channel().0, settings());
+        let task = "desk-manual";
+        app.task = Some(task.into());
+        let submit = |app: &mut App, command| {
+            type_text(app, command);
+            press(app, KeyCode::Enter);
+        };
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "compactionProtocol": 0 })),
+        ));
+        submit(&mut app, "/compacter");
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("harness est trop ancien"));
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(name, _)| *name == "harness_compact"));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "compactionProtocol": 1 })),
+        ));
+        app.busy = true;
+        submit(&mut app, "/compact");
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_compact");
+        let reason = "la compaction exige une session inactive";
+        app.update(Msg::Reply(Call::Compact(task.into()), Err(reason.into())));
+        assert_eq!(app.flash_text(), Some(reason));
+        assert!(app.busy);
+        app.busy = false;
+        submit(&mut app, "/compacter");
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("harness_compact", json!({ "taskId": task }))
+        );
+        let status = |state| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "status", "taskId": task, "state": state, "error": null
+            })))
+        };
+        app.update(status("running"));
+        assert!(has(&screen(&mut app, 120, 26), "compaction du contexte ·"));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": task, "entries": [
+                { "seq": 25, "role": "system", "content": [
+                    { "type": "notice", "kind": "runtime.compacted", "text": "Résumé enregistré." }
+                ] }
+            ]
+        }))));
+        app.update(status("idle"));
+        app.update(Msg::Reply(Call::Compact(task.into()), Ok(json!(null))));
+        let rows = screen(&mut app, 120, 26);
+        assert!(has(&rows, "contexte compacté"));
+        assert!(!has(&rows, "compaction du contexte ·"));
+        assert_eq!(app.turns, 0);
+    }
+
+    #[test]
     fn compactions_fold_the_journaled_summary_and_show_available_token_counts() {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let mut app = App::new(None, channel().0, settings());
