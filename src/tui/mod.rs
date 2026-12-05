@@ -2015,6 +2015,136 @@ mod tests {
     }
 
     #[test]
+    fn turn_undo_and_redo_reload_the_conversation_and_restore_the_draft() {
+        let mut app = App::new(None, channel().0, settings());
+        let task = "desk-edit";
+        app.task = Some(task.into());
+        let command = |app: &mut App, name: &str| {
+            type_text(app, name);
+            press(app, KeyCode::Enter);
+        };
+        command(&mut app, "/annuler");
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("harness est trop ancien"));
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(name, _)| *name == "harness_undo_turn"));
+
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "turnEditProtocol": 1 })),
+        ));
+        let prompt = "Écris le fichier essai.txt";
+        let entries = json!([
+            { "role": "user", "content": [{ "type": "text", "text": prompt }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "Fichier créé." }] }
+        ]);
+        let before = json!({ "state": "ready", "truncated": false,
+            "files": [{ "path": "essai.txt", "status": "A", "add": 1, "del": 0 }] });
+        app.update(Msg::Reply(
+            Call::Transcript(task.into()),
+            Ok(entries.clone()),
+        ));
+        app.update(Msg::Reply(
+            Call::Changes(task.into(), None),
+            Ok(before.clone()),
+        ));
+        command(&mut app, "/annuler");
+        let rows = screen(&mut app, 110, 24);
+        assert!(has(&rows, "état d’avant ce tour") && has(&rows, "noyau redémarre"));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(name, _)| *name == "harness_undo_turn"));
+        command(&mut app, "/undo");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("harness_undo_turn", json!({ "taskId": task }))
+        );
+
+        let changed = |seq, reverted| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "transcriptChanged", "taskId": task, "turn": 1, "seq": seq, "reverted": reverted
+            })))
+        };
+        app.update(changed(40, true));
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_transcript");
+        app.update(Msg::Reply(
+            Call::EditedTranscript(task.into(), 40, true),
+            Ok(json!([])),
+        ));
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_changes");
+        app.update(Msg::Reply(
+            Call::EditedChanges(task.into(), 40, true, json!([])),
+            Ok(json!({ "state": "ready", "truncated": false, "files": [] })),
+        ));
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), false),
+            Ok(json!({"turn": 1, "prompt": prompt})),
+        ));
+        assert_eq!(app.editor.text(), prompt);
+        let rows = screen(&mut app, 130, 24);
+        assert!(
+            has(&rows, "1 tour annulé") && has(&rows, "fichiers restaurés : essai.txt"),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(!has(&rows, "Fichier créé."));
+        assert!(app.changes.is_empty());
+
+        // Run redo from the palette with the returned prompt still in the composer.
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ))));
+        type_text(&mut app, "rétablir");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_redo_turn");
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), true),
+            Ok(json!({"turn": 1, "prompt": prompt})),
+        ));
+        app.update(changed(42, false));
+        app.update(Msg::Reply(
+            Call::EditedTranscript(task.into(), 42, false),
+            Ok(entries.clone()),
+        ));
+        app.update(Msg::Reply(
+            Call::EditedChanges(task.into(), 42, false, entries),
+            Ok(before),
+        ));
+        assert!(app.editor.is_empty());
+        let rows = screen(&mut app, 110, 24);
+        assert!(has(&rows, prompt) && has(&rows, "Fichier créé.") && has(&rows, "1 tour rétabli"));
+
+        app.busy = true;
+        command(&mut app, "/undo");
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_undo_turn");
+        let reason = "l’agent travaille encore : attends la fin du tour pour modifier un tour";
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), false),
+            Err(reason.into()),
+        ));
+        assert_eq!(app.flash_text(), Some(reason));
+        assert!(app.busy);
+        command(&mut app, "/retablir");
+        assert_eq!(app.sent.borrow().last().unwrap().0, "harness_redo_turn");
+        let reason = "aucun tour à rétablir";
+        app.update(Msg::Reply(
+            Call::TurnEdit(task.into(), true),
+            Err(reason.into()),
+        ));
+        assert_eq!(app.flash_text(), Some(reason));
+    }
+
+    #[test]
     fn compactions_fold_the_journaled_summary_and_show_available_token_counts() {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let mut app = App::new(None, channel().0, settings());

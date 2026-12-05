@@ -245,6 +245,7 @@ pub enum Dialog {
     SignIn(SignIn),
     Report(Report),
     Diff(super::diff::Viewer),
+    ConfirmUndo,
     Agent {
         id: String,
         picker: Picker,
@@ -367,6 +368,16 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/fork", "/bifurquer"),
         ),
         (
+            "undo",
+            tr!("Undo last turn", "Annuler le dernier tour"),
+            tr!("/undo", "/annuler"),
+        ),
+        (
+            "redo",
+            tr!("Restore an undone turn", "Rétablir un tour annulé"),
+            tr!("/redo", "/retablir"),
+        ),
+        (
             "rename",
             tr!("Rename session", "Renommer la session"),
             tr!("/rename", "/renommer"),
@@ -486,6 +497,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("resume", &["resume", "reprendre"]),
     ("fork", &["fork", "bifurquer"]),
+    ("undo", &["undo", "annuler"]),
+    ("redo", &["redo", "retablir", "rétablir"]),
     ("rename", &["rename", "renommer"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
@@ -853,9 +866,9 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "fork", "rename", "diff", "engine", "model", "effort", "speed",
-                "mode", "plan", "skills", "agents", "apply", "details", "find", "copy", "login",
-                "lang", "doctor", "status", "editor", "help", "quit"
+                "new", "resume", "fork", "undo", "redo", "rename", "diff", "engine", "model",
+                "effort", "speed", "mode", "plan", "skills", "agents", "apply", "details", "find",
+                "copy", "login", "lang", "doctor", "status", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

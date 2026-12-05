@@ -102,6 +102,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   checkpoints newest first, with the start of each prompt. Enter opens a new session there.
   An earlier checkpoint puts its turn's prompt in the composer for editing. A running or
   stopping turn prevents a fork, and the footer gives the reason.
+- **Turn undo and redo** (`/undo`, `/annuler`; `/redo`, `/retablir`): before the first
+  undo of the session, a box warns that the task's files go back to their state before the
+  turn and the kernel restarts. Enter confirms and Esc cancels. Undo reloads the conversation
+  and task changes, puts the returned prompt in the composer, and adds a muted row
+  `1 turn undone · /redo to restore it`, with the paths reported changed back when known.
+  Redo restores the conversation and files and clears an untouched restored prompt.
+  The harness gives the reason if a turn is running or a new message has consumed redo.
+  An older harness reports that it cannot edit turns.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
   `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than

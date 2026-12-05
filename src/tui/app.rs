@@ -22,7 +22,7 @@ use ratatui::crossterm::event::{
 };
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -210,11 +210,14 @@ pub enum Call {
     Stop,
     Answer,
     /// The files the task changed: an answer for another task than the one open drops.
-    Changes(String),
+    Changes(String, Option<i64>),
     Diff(String),
     ForkPoints(String),
     ForkPrompts(String),
     Forked(String, Box<Past>, Option<String>),
+    TurnEdit(String, bool),
+    EditedTranscript(String, i64, bool),
+    EditedChanges(String, i64, bool, Value),
     Apply,
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
@@ -407,6 +410,13 @@ pub struct Change {
     pub del: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnEditProgress {
+    Requested,
+    Notified,
+    Answered,
+}
+
 /// Ticks a footer message stays on screen (a tick is about 250 ms).
 const FLASH_TICKS: usize = 20;
 const UNDO_STEPS: usize = 64;
@@ -546,6 +556,11 @@ pub struct App {
     pub task: Option<String>,
     /// The first line of the first message.
     pub title: Option<String>,
+    undo_confirmed: HashSet<String>,
+    turn_edit: Option<TurnEditProgress>,
+    edit_revision: Option<i64>,
+    edit_reloading: bool,
+    change_files: Option<Vec<Value>>,
     /// A turn was sent and has not ended.
     pub busy: bool,
     /// The harness said the turn runs: its next `idle` is the end of this turn.
@@ -654,6 +669,13 @@ fn busy() -> &'static str {
     tr!(
         "a turn is running: esc to interrupt it",
         "un tour est en cours : échap pour l’interrompre"
+    )
+}
+
+fn turn_edit_wait() -> &'static str {
+    tr!(
+        "updating the conversation…",
+        "mise à jour de la conversation…"
     )
 }
 
@@ -784,6 +806,11 @@ impl App {
             history_search: None,
             task: None,
             title: None,
+            undo_confirmed: HashSet::new(),
+            turn_edit: None,
+            edit_revision: None,
+            edit_reloading: false,
+            change_files: None,
             busy: false,
             ran: false,
             stop_asked: false,
@@ -846,6 +873,22 @@ impl App {
         self.check_folder();
         if self.settings.resume.is_some() {
             self.list_sessions();
+        }
+    }
+
+    fn supports(&self, protocol: &str) -> bool {
+        self.status[protocol]
+            .as_u64()
+            .is_some_and(|version| version > 0)
+    }
+
+    fn read_changes(&self) {
+        if let Some(task) = &self.task {
+            self.call(
+                Call::Changes(task.clone(), self.edit_revision),
+                "harness_changes",
+                json!({ "taskId": task }),
+            );
         }
     }
 
@@ -1155,7 +1198,7 @@ impl App {
         // As for `/new`: a turn stopped on the task left behind no longer holds messages.
         self.halting = false;
         self.transcript = Transcript::default();
-        self.changes.clear();
+        self.reset_turn_edits();
         self.cards.clear();
         self.forget_asked();
         // The input keeps its text and its images together: a draft goes to this session.
@@ -1188,11 +1231,7 @@ impl App {
             "harness_transcript",
             json!({ "taskId": past.id }),
         );
-        self.call(
-            Call::Changes(past.id.clone()),
-            "harness_changes",
-            json!({ "taskId": past.id }),
-        );
+        self.read_changes();
         self.past = Some(past);
         self.read_activity();
         self.load_catalog();
@@ -2514,6 +2553,8 @@ impl App {
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
                 self.lost = true;
+                self.turn_edit = None;
+                self.edit_reloading = false;
                 self.restore_queue();
                 match std::mem::take(&mut self.busy) {
                     true => self.close_turn(Outcome::Failed),
@@ -3054,6 +3095,7 @@ impl App {
             }
         }
         match event["type"].as_str().unwrap_or_default() {
+            "transcriptChanged" if self.mine(event) => self.transcript_changed(event),
             // What the task uses and the tools it calls, live (harness 0.2.4+).
             "activity" if self.mine(event) => {
                 let seq = event["seq"].as_i64();
@@ -3177,13 +3219,7 @@ impl App {
         self.in_flight = None;
         self.turns += u32::from(self.ran);
         self.close_turn(outcome);
-        if let Some(task) = &self.task {
-            self.call(
-                Call::Changes(task.clone()),
-                "harness_changes",
-                json!({ "taskId": task }),
-            );
-        }
+        self.read_changes();
         self.read_activity();
         // On a harness without `harness_catalog`, the journal holds the list from now on.
         if self.catalog_from_journal {
@@ -3381,7 +3417,7 @@ impl App {
             // An answer about a task left meanwhile (another session opened, `/new`): it
             // tells nothing of the one on screen.
             (
-                Call::Changes(task)
+                Call::Changes(task, _)
                 | Call::Diff(task)
                 | Call::Transcript(task)
                 | Call::Compactions(task)
@@ -3446,18 +3482,29 @@ impl App {
                     }
                 }
             }
-            (Call::Changes(_), Ok(changes)) => {
-                self.changes = changes["files"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|file| Change {
-                        status: file["status"].as_str().unwrap_or("M").to_owned(),
-                        path: file["path"].as_str().unwrap_or_default().to_owned(),
-                        add: file["add"].as_u64().unwrap_or(0),
-                        del: file["del"].as_u64().unwrap_or(0),
-                    })
-                    .collect();
+            (Call::Changes(_, revision), Ok(changes)) if revision == self.edit_revision => {
+                self.update_changes(&changes);
+            }
+            (Call::TurnEdit(task, redo), answer) if self.task.as_ref() == Some(&task) => {
+                self.turn_edited(task, redo, answer);
+            }
+            (Call::EditedTranscript(task, seq, reverted), answer)
+                if self.task.as_ref() == Some(&task) && self.edit_revision == Some(seq) =>
+            {
+                let entries = answer.unwrap_or_else(|error| {
+                    self.flash(error);
+                    Value::Null
+                });
+                self.call(
+                    Call::EditedChanges(task.clone(), seq, reverted, entries),
+                    "harness_changes",
+                    json!({ "taskId": task }),
+                );
+            }
+            (Call::EditedChanges(task, seq, reverted, entries), answer)
+                if self.task.as_ref() == Some(&task) && self.edit_revision == Some(seq) =>
+            {
+                self.show_edited_transcript(&entries, reverted, answer);
             }
             (Call::Apply, Ok(_)) => {
                 self.transcript.push(Item::Info(
@@ -3467,13 +3514,7 @@ impl App {
                     )
                     .to_owned(),
                 ));
-                if let Some(task) = &self.task {
-                    self.call(
-                        Call::Changes(task.clone()),
-                        "harness_changes",
-                        json!({ "taskId": task }),
-                    );
-                }
+                self.read_changes();
             }
             // An older reading of the sessions: a newer one was asked since.
             (Call::Created(asked) | Call::Turns(asked), _)
@@ -3498,6 +3539,7 @@ impl App {
                     "sessions illisibles : {error}"
                 ));
             }
+            (Call::Transcript(_), _) if self.edit_revision.is_some() => {}
             (Call::Transcript(_), Ok(entries)) => {
                 // What was sent meanwhile stays after the past conversation.
                 let typed = std::mem::take(&mut self.transcript);
@@ -4722,13 +4764,7 @@ impl App {
             return;
         }
         self.halting = false;
-        if let Some(task) = &self.task {
-            self.call(
-                Call::Changes(task.clone()),
-                "harness_changes",
-                json!({ "taskId": task }),
-            );
-        }
+        self.read_changes();
         self.read_activity();
         self.drain();
     }
@@ -4827,7 +4863,7 @@ impl App {
 
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
-        if self.busy || self.halting {
+        if self.busy || self.halting || self.editing_turn() {
             return;
         }
         let Some(message) = self.queued.pop_front() else {
@@ -4880,6 +4916,9 @@ impl App {
 
     /// Sends a message, or says why it cannot go yet, having sent nothing.
     fn send(&mut self, message: Outgoing) -> Result<(), String> {
+        if self.editing_turn() {
+            return Err(turn_edit_wait().to_owned());
+        }
         let Some(engine) = self.settings.engine.clone() else {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -5086,6 +5125,204 @@ impl App {
             }));
         }
         self.dialog = Some(Dialog::Diff(viewer));
+    }
+
+    fn editing_turn(&self) -> bool {
+        self.turn_edit.is_some() || self.edit_reloading
+    }
+
+    fn reset_turn_edits(&mut self) {
+        self.turn_edit = None;
+        self.edit_revision = None;
+        self.edit_reloading = false;
+        self.changes.clear();
+        self.change_files = None;
+    }
+
+    fn edit_turn(&mut self, redo: bool, confirmed: bool) {
+        if !self.supports("turnEditProtocol") {
+            return self.flash(tr!(
+                "the harness is too old to undo or redo a turn",
+                "le harness est trop ancien pour annuler ou rétablir un tour"
+            ));
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "no task in this session",
+                "aucune tâche dans cette session"
+            ));
+        };
+        if self.editing_turn() {
+            return self.flash(turn_edit_wait());
+        }
+        if !redo && !confirmed && !self.undo_confirmed.contains(&task) {
+            self.dialog = Some(Dialog::ConfirmUndo);
+            return;
+        }
+        self.turn_edit = Some(TurnEditProgress::Requested);
+        self.call(
+            Call::TurnEdit(task.clone(), redo),
+            if redo {
+                "harness_redo_turn"
+            } else {
+                "harness_undo_turn"
+            },
+            json!({ "taskId": task }),
+        );
+    }
+
+    fn turn_edited(&mut self, task: String, redo: bool, answer: Result<Value, String>) {
+        let result = match answer {
+            Ok(result) => result,
+            Err(error) => {
+                self.turn_edit = None;
+                self.flash(error);
+                self.drain();
+                return;
+            }
+        };
+        self.turn_edit = match self.turn_edit {
+            Some(TurnEditProgress::Requested) => Some(TurnEditProgress::Answered),
+            _ => None,
+        };
+        if !redo {
+            self.undo_confirmed.insert(task);
+        }
+        if let Some(prompt) = result["prompt"].as_str() {
+            if !redo || (self.images.is_empty() && self.editor.expanded() == prompt) {
+                self.finish_history_search(false);
+                let before = self.snapshot();
+                self.editor.set(if redo {
+                    String::new()
+                } else {
+                    prompt.to_owned()
+                });
+                self.images.clear();
+                self.clipboard_read = None;
+                self.history_at = None;
+                self.draft = None;
+                self.remember_edit(before);
+            }
+        }
+        self.drain();
+    }
+
+    fn transcript_changed(&mut self, event: &Value) {
+        let (Some(task), Some(seq), Some(reverted)) = (
+            self.task.clone(),
+            event["seq"].as_i64(),
+            event["reverted"].as_bool(),
+        ) else {
+            return;
+        };
+        if self.edit_revision.is_some_and(|known| known >= seq) {
+            return;
+        }
+        self.turn_edit = match self.turn_edit {
+            Some(TurnEditProgress::Requested) => Some(TurnEditProgress::Notified),
+            Some(TurnEditProgress::Answered) => None,
+            other => other,
+        };
+        self.edit_revision = Some(seq);
+        self.edit_reloading = true;
+        self.call(
+            Call::EditedTranscript(task.clone(), seq, reverted),
+            "harness_transcript",
+            json!({ "taskId": task }),
+        );
+    }
+
+    fn update_changes(&mut self, changes: &Value) {
+        self.change_files = changes["files"].as_array().cloned();
+        self.changes = self
+            .change_files
+            .iter()
+            .flatten()
+            .map(|file| Change {
+                status: file["status"].as_str().unwrap_or("M").to_owned(),
+                path: file["path"].as_str().unwrap_or_default().to_owned(),
+                add: file["add"].as_u64().unwrap_or(0),
+                del: file["del"].as_u64().unwrap_or(0),
+            })
+            .collect();
+    }
+
+    fn show_edited_transcript(
+        &mut self,
+        entries: &Value,
+        reverted: bool,
+        answer: Result<Value, String>,
+    ) {
+        let mut paths = Vec::new();
+        match answer {
+            Ok(changes) => {
+                if reverted && changes["state"] == "ready" && changes["truncated"] == false {
+                    if let (Some(before), Some(after)) =
+                        (&self.change_files, changes["files"].as_array())
+                    {
+                        paths = before
+                            .iter()
+                            .filter(|file| !after.contains(file))
+                            .chain(after.iter().filter(|file| !before.contains(file)))
+                            .filter_map(|file| file["path"].as_str())
+                            .map(str::to_owned)
+                            .collect();
+                        paths.sort_unstable();
+                        paths.dedup();
+                    }
+                }
+                self.update_changes(&changes);
+            }
+            Err(error) => self.flash(error),
+        }
+        if entries.is_array() {
+            let head = Head {
+                model: String::new(),
+                effort: None,
+                ..self.head()
+            };
+            self.transcript = Transcript::default();
+            self.transcript.set_mentions(self.mention_names());
+            self.transcript.history(entries, Some(head));
+            self.turns = self
+                .transcript
+                .items
+                .iter()
+                .filter(|item| matches!(item, Item::User(_)))
+                .count() as u32;
+            self.footer_open = false;
+            self.find = None;
+            self.follow_conversation();
+            self.refresh_agents_picker();
+            if self
+                .transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Compacted { .. }))
+            {
+                self.read_compactions();
+            }
+        }
+        let mut notice = if reverted {
+            tr!(
+                "1 turn undone · /redo to restore it",
+                "1 tour annulé · /retablir pour le restaurer"
+            )
+        } else {
+            tr!("1 turn restored", "1 tour rétabli")
+        }
+        .to_owned();
+        if !paths.is_empty() {
+            let paths = paths.join(", ");
+            notice.push_str(&trf!(
+                " · files restored: {paths}",
+                " · fichiers restaurés : {paths}"
+            ));
+        }
+        self.transcript.push(Item::Info(notice));
+        self.edit_reloading = false;
+        self.read_activity();
+        self.drain();
     }
 
     fn open_fork(&mut self) {
@@ -5457,7 +5694,7 @@ impl App {
                 self.title = None;
                 self.activity = Activity::default();
                 self.activity_events.clear();
-                self.changes.clear();
+                self.reset_turn_edits();
                 self.cards.clear();
                 self.forget_asked();
                 // The input keeps its text and its images together for the new session.
@@ -5577,6 +5814,8 @@ impl App {
             "find" => self.open_find(),
             "diff" => self.open_diff(None),
             "fork" => self.open_fork(),
+            "undo" => self.edit_turn(false, false),
+            "redo" => self.edit_turn(true, false),
             "rename" => match self.task.clone() {
                 Some(task) => self.open_rename(task, self.title.clone().unwrap_or_default(), None),
                 None => self.flash(tr!(
@@ -5600,6 +5839,17 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent) {
+        if matches!(self.dialog, Some(Dialog::ConfirmUndo)) {
+            match key.code {
+                KeyCode::Esc => self.dialog = None,
+                KeyCode::Enter => {
+                    self.dialog = None;
+                    self.edit_turn(false, true);
+                }
+                _ => {}
+            }
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::Agent { .. })) {
             return self.agent_key(key.code);
         }
@@ -9855,7 +10105,7 @@ mod tests {
             Ok(json!([{ "role": "user", "content": [{ "type": "text", "text": "de A" }] }])),
         ));
         app.update(Msg::Reply(
-            Call::Changes("desk-a".into()),
+            Call::Changes("desk-a".into(), None),
             Ok(json!({ "files": [{ "status": "M", "path": "a.rs", "add": 1, "del": 0 }] })),
         ));
         app.update(Msg::Reply(
@@ -9867,7 +10117,7 @@ mod tests {
         assert_eq!(app.activity, Activity::default());
         // B's own answers are shown.
         app.update(Msg::Reply(
-            Call::Changes("desk-b".into()),
+            Call::Changes("desk-b".into(), None),
             Ok(json!({ "files": [{ "status": "A", "path": "b.rs", "add": 2, "del": 0 }] })),
         ));
         assert_eq!(app.changes.len(), 1);

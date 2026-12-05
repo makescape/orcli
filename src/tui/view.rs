@@ -81,6 +81,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         }
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer),
+        Some(Dialog::ConfirmUndo) => confirm_undo_box(frame, area),
         Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
         Some(Dialog::Rename { input, error, .. }) => {
             rename_box(frame, area, input, error.as_deref())
@@ -1542,6 +1543,34 @@ fn overlay(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) -
         width: inner.width.saturating_sub(2),
         ..inner
     }
+}
+
+fn confirm_undo_box(frame: &mut Frame, area: Rect) {
+    let inner = overlay(
+        frame,
+        area,
+        66,
+        8,
+        tr!("Undo last turn", "Annuler le dernier tour"),
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                tr!(
+                    "The task’s files go back to their state before this turn and the kernel restarts.",
+                    "Les fichiers de la tâche retrouvent leur état d’avant ce tour et le noyau redémarre."
+                ),
+                theme::on_surface(TEXT),
+            ),
+            Line::default(),
+            Line::styled(
+                tr!("enter undo · esc cancel", "entrée annuler le tour · échap fermer"),
+                theme::on_surface(FAINT),
+            ),
+        ])
+        .wrap(ratatui::widgets::Wrap { trim: true }),
+        inner,
+    );
 }
 
 fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
