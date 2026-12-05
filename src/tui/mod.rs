@@ -2788,6 +2788,64 @@ mod tests {
     }
 
     #[test]
+    fn denial_note_can_be_cancelled_or_submitted_without_losing_a_refused_answer() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "denialNoteProtocol": 1 })),
+        ));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": {} }
+        }))));
+        let note_key = || {
+            Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL,
+            )))
+        };
+        assert!(has(
+            &screen(&mut app, 100, 30),
+            "ctrl+n refuser avec une note"
+        ));
+        app.update(note_key());
+        assert!(has(&screen(&mut app, 100, 30), "Dis au modèle pourquoi"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cards.len(), 1);
+        app.update(note_key());
+        type_text(&mut app, "Utilise un fichier temporaire.");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_answer",
+                json!({
+                    "cardId": "c1", "decision": "deny", "scope": "once", "note": "Utilise un fichier temporaire."
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::CardAnswer("c1".into()),
+            Err("Carte encore en attente".into()),
+        ));
+        assert!(has(&screen(&mut app, 100, 30), "Carte encore en attente"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_answer",
+                json!({
+                    "cardId": "c1", "decision": "deny", "scope": "once"
+                })
+            )
+        );
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

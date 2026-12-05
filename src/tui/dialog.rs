@@ -262,6 +262,11 @@ pub enum Dialog {
         picker: Option<Picker>,
         error: Option<String>,
     },
+    DenialNote {
+        card: String,
+        input: super::editor::Editor,
+        error: Option<String>,
+    },
     Help,
 }
 

@@ -90,7 +90,15 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     }) = &app.dialog
     {
         sessions_screen(frame, area, app, picker);
-        rename_box(frame, area, input, error.as_deref(), &app.keys);
+        line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!("Rename session", "Renommer la session"),
+            tr!("save", "enregistrer"),
+        );
         return;
     }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
@@ -151,9 +159,24 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer, &app.keys),
         Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
-        Some(Dialog::Rename { input, error, .. }) => {
-            rename_box(frame, area, input, error.as_deref(), &app.keys)
-        }
+        Some(Dialog::Rename { input, error, .. }) => line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!("Rename session", "Renommer la session"),
+            tr!("save", "enregistrer"),
+        ),
+        Some(Dialog::DenialNote { input, error, .. }) => line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!("Tell the model why", "Dis au modèle pourquoi"),
+            tr!("send", "envoyer"),
+        ),
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
@@ -619,7 +642,23 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
         answers.push(Span::styled(format!(" {label} ({key}) "), style));
         answers.push(Span::styled(" ", theme::on_surface(MUTED)));
     }
-    lines.push(Line::from(answers));
+    if let Some(key) = app
+        .keys
+        .label(KeyAction::CardDenyNote)
+        .filter(|_| app.supports("denialNoteProtocol"))
+    {
+        let label = trf!("{key} deny with a note", "{key} refuser avec une note");
+        let hint = Span::styled(label, theme::on_surface(FAINT));
+        if answers.iter().map(Span::width).sum::<usize>() + hint.width() <= room {
+            answers.push(hint);
+            lines.push(Line::from(answers));
+        } else {
+            lines.push(Line::from(answers));
+            lines.push(Line::from(hint));
+        }
+    } else {
+        lines.push(Line::from(answers));
+    }
     lines
 }
 
@@ -2109,20 +2148,16 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 
 /// A sign-in to a provider: its page in the browser and the code it may give, or the
 /// API key to paste, never shown.
-fn rename_box(
+fn line_input_box(
     frame: &mut Frame,
     area: Rect,
     input: &super::editor::Editor,
     error: Option<&str>,
     keys: &Keys,
+    title: &str,
+    submit: &str,
 ) {
-    let inner = overlay(
-        frame,
-        area,
-        66,
-        6,
-        tr!("Rename session", "Renommer la session"),
-    );
+    let inner = overlay(frame, area, 66, 6, title);
     let room = usize::from(inner.width.saturating_sub(2));
     let before = input.split().0;
     let skip = width(before).saturating_sub(room.saturating_sub(1));
@@ -2154,7 +2189,7 @@ fn rename_box(
                 &key_hints(
                     keys,
                     &[
-                        (KeyAction::Submit, tr!("save", "enregistrer")),
+                        (KeyAction::Submit, submit),
                         (KeyAction::Cancel, tr!("cancel", "annuler")),
                     ],
                 ),

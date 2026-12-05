@@ -482,6 +482,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   input's place above the answers. Added and removed rows use the diff colours, and hunk
   ranges supply old and new line numbers. Binary files and unavailable diffs have their
   own labels. The details box holds the complete available diff and the original input.
+  When denial notes are available, `ctrl+n` beside Deny opens a single line titled
+  `Tell the model why`. Enter sends the refusal with that note, Esc returns to the card,
+  and `n` still refuses immediately without a note.
 - **Selected row**: dark text on an `ACCENT` background, bold.
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
   blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in

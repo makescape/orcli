@@ -230,6 +230,7 @@ pub enum Call {
     Stop,
     Answer,
     CardPayload(String),
+    CardAnswer(String),
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String),
     Diff(String),
@@ -604,6 +605,7 @@ pub struct App {
     pub cards: VecDeque<Value>,
     pub card_selected: usize,
     card_payload: Option<(String, Option<Result<Value, String>>)>,
+    answering_card: Option<String>,
     /// What the model asks during a turn (`question` events), oldest first, and how far
     /// the first one is answered.
     pub questions: VecDeque<Value>,
@@ -865,6 +867,7 @@ impl App {
             cards: VecDeque::new(),
             card_selected: 0,
             card_payload: None,
+            answering_card: None,
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
@@ -2611,6 +2614,16 @@ impl App {
                     input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
                 }
             }
+            Msg::Term(Event::Paste(text))
+                if matches!(self.dialog, Some(Dialog::DenialNote { .. })) =>
+            {
+                if let Some(Dialog::DenialNote { card, input, error }) = &mut self.dialog {
+                    if self.answering_card.as_ref() != Some(card) {
+                        input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                        *error = None;
+                    }
+                }
+            }
             // Pasted over a question, the text is its free answer.
             Msg::Term(Event::Paste(text))
                 if self.dialog.is_none() && self.cards.is_empty() && !self.questions.is_empty() =>
@@ -3458,6 +3471,25 @@ impl App {
                     if *current == id {
                         *payload = Some(result);
                     }
+                }
+            }
+            (Call::CardAnswer(id), result) if self.answering_card.as_ref() == Some(&id) => {
+                self.answering_card = None;
+                match result {
+                    Ok(_) if self.cards.front().is_some_and(|card| card["id"] == id) => {
+                        self.cards.pop_front();
+                        self.card_selected = 0;
+                    }
+                    Err(reason) => {
+                        if let Some(Dialog::DenialNote { card, error, .. }) = &mut self.dialog {
+                            if *card == id {
+                                *error = Some(reason);
+                                return;
+                            }
+                        }
+                        self.flash(reason);
+                    }
+                    _ => {}
                 }
             }
             (Call::Folder, Ok(info)) => {
@@ -4371,6 +4403,14 @@ impl App {
                         card: Some(card.to_owned()),
                         ..Default::default()
                     }));
+                }
+            } else if action == Some(CardDenyNote) && self.supports("denialNoteProtocol") {
+                if let Some(card) = self.cards.front().and_then(|card| card["id"].as_str()) {
+                    self.dialog = Some(Dialog::DenialNote {
+                        card: card.to_owned(),
+                        input: super::editor::Editor::default(),
+                        error: None,
+                    });
                 }
             } else if !dialog_key
                 .modifiers
@@ -6249,20 +6289,7 @@ impl App {
                     }
                 }
             }
-            Some(Backspace) => input.backspace(),
-            Some(Delete) => input.delete(),
-            Some(Home) => input.home(),
-            Some(End) => input.end(),
-            Some(Left) => input.left(),
-            Some(Right) => input.right(),
-            Some(ClearDraft) => input.set(String::new()),
-            None if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) => {
-                if let KeyCode::Char(ch) = key.code {
-                    input.insert(ch);
-                    *error = None;
-                }
-            }
-            _ => {}
+            _ => edit_line(input, error, action, key),
         }
     }
 
@@ -6472,6 +6499,9 @@ impl App {
         }
         if matches!(self.dialog, Some(Dialog::Report(_))) {
             return self.report_key(action);
+        }
+        if matches!(self.dialog, Some(Dialog::DenialNote { .. })) {
+            return self.denial_note_key(action, key);
         }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
             return self.menu_key(key, raw);
@@ -6912,8 +6942,13 @@ impl App {
         let current = self.cards.front().and_then(|card| card["id"].as_str());
         if matches!(&self.dialog, Some(Dialog::Report(report))
             if report.card.as_deref().is_some_and(|id| Some(id) != current))
+            || matches!(&self.dialog, Some(Dialog::DenialNote { card, .. })
+                if Some(card.as_str()) != current)
         {
             self.dialog = None;
+        }
+        if self.answering_card.as_deref() != current {
+            self.answering_card = None;
         }
         if !self.supports("cardPayloadProtocol") {
             return;
@@ -6941,6 +6976,9 @@ impl App {
         let Some(card) = self.cards.front() else {
             return;
         };
+        if self.answering_card.is_some() {
+            return;
+        }
         let answers = dialog::card_answers(card);
         let refuse = answers.len() - 1;
         let chosen = match key.code {
@@ -6965,6 +7003,72 @@ impl App {
         self.cards.pop_front();
         self.card_selected = 0;
         self.call(Call::Answer, "harness_answer", params);
+    }
+
+    fn denial_note_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
+        let Some(Dialog::DenialNote { card, input, error }) = &mut self.dialog else {
+            return;
+        };
+        if action == Some(Cancel) {
+            self.dialog = None;
+            return;
+        }
+        if self.answering_card.as_ref() == Some(card) {
+            return;
+        }
+        match action {
+            Some(Submit) => {
+                let note = input.text();
+                if note.trim().is_empty() || note.chars().count() > 2_000 {
+                    *error = Some(
+                        tr!(
+                            "Enter a note of 1 to 2,000 characters.",
+                            "Saisis une note de 1 à 2 000 caractères."
+                        )
+                        .into(),
+                    );
+                    return;
+                }
+                let (card, note) = (card.clone(), note.to_owned());
+                self.answer_card(card, "deny", "once", Some(&note));
+            }
+            _ => edit_line(input, error, action, key),
+        }
+    }
+
+    fn answer_card(&mut self, card: String, decision: &str, scope: &str, note: Option<&str>) {
+        let mut params = json!({ "cardId": card, "decision": decision, "scope": scope });
+        if let Some(note) = note {
+            params["note"] = json!(note);
+        }
+        self.answering_card = Some(card.clone());
+        self.call(Call::CardAnswer(card), "harness_answer", params);
+    }
+}
+
+fn edit_line(
+    input: &mut Editor,
+    error: &mut Option<String>,
+    action: Option<KeyAction>,
+    key: KeyEvent,
+) {
+    use KeyAction::*;
+    match action {
+        Some(Backspace) => input.backspace(),
+        Some(Delete) => input.delete(),
+        Some(Home) => input.home(),
+        Some(End) => input.end(),
+        Some(Left) => input.left(),
+        Some(Right) => input.right(),
+        Some(ClearDraft) => input.set(String::new()),
+        None if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) => {
+            if let KeyCode::Char(ch) = key.code {
+                input.insert(ch);
+                *error = None;
+            }
+        }
+        _ => {}
     }
 }
 
