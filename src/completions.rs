@@ -32,6 +32,7 @@ const WORDS: &[(&str, Kind)] = &[
     ("--harness", Path),
     ("--data", Path),
     ("--lang", Value),
+    ("--profile", Value),
     ("-p", Flag),
     ("--print", Flag),
     ("--json", Flag),
@@ -45,6 +46,12 @@ const WORDS: &[(&str, Kind)] = &[
 ];
 
 const SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell"];
+
+pub fn takes_value(flag: &str) -> bool {
+    WORDS
+        .iter()
+        .any(|(word, kind)| *word == flag && matches!(kind, Path | Value))
+}
 
 pub fn script(shell: &str) -> Result<String, String> {
     let words = WORDS.iter().map(|(word, _)| *word).collect::<Vec<_>>();

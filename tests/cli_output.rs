@@ -5,7 +5,7 @@
 use std::process::{Command, Stdio};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
-fn print_cli(dir: &Path) -> Command {
+fn cli_with_daemon(dir: &Path) -> Command {
     let daemon = dir.join("harness");
     let protocol = termorcharness_rpc::PROTOCOL_VERSION;
     let script = format!("#!/bin/sh\nprotocol={protocol}\n")
@@ -15,10 +15,11 @@ while IFS= read -r line; do
     id=${id%%,*}
     case "$line" in
         *'"method":"harness_status"'*) result="{\"rpcProtocol\":$protocol}" ;;
+        *'"method":"server_version"'*) result='"test"' ;;
         *'"method":"subscribe"'*) result='{}' ;;
-        *'"method":"harness_engines"'*) result='[{"id":"test","accounts":false}]' ;;
+        *'"method":"harness_engines"'*) result='[{"id":"first","accounts":false},{"id":"test","accounts":false}]' ;;
         *'"method":"harness_folder_kind"'*) result='{"kind":"folder"}' ;;
-        *'"method":"harness_provider_instances"'*) result='[]' ;;
+        *'"method":"harness_provider_instances"'*|*'"method":"harness_models"'*) result='[]' ;;
         *'"method":"harness_journal"'*) result='[]' ;;
         *'"method":"harness_start"'*)
             task=${line#*'"taskId":"'}
@@ -55,9 +56,144 @@ done
         .env("TERMORCLI_HOME", dir)
         .env("TERMORCLI_LANG", "en")
         .env_remove("TERMORCLI_PROFILE")
-        .args(["-p", "--harness"])
+        .arg("--harness")
         .arg(daemon);
     cli
+}
+
+fn print_cli(dir: &Path) -> Command {
+    let mut cli = cli_with_daemon(dir);
+    cli.arg("-p");
+    cli
+}
+
+#[test]
+fn profile_defaults_are_layered_before_the_turn_and_choose_the_language() {
+    use serde_json::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    let saved = dir.path().join("last.json");
+    std::fs::write(
+        &saved,
+        r#"{
+        "engine": "test",
+        "engines": {
+            "file-engine": { "model": "kept-for-file", "effort": "minimal" },
+            "test": { "model": "saved-model", "effort": "low" }
+        }
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &config,
+        r#"{
+        "engine": "file-engine", "model": "file-model", "mode": "auto", "lang": "en",
+        "profiles": { "planning": { "mode": "plan", "model": "profile-model", "lang": "fr" } }
+    }"#,
+    )
+    .unwrap();
+    let turn = |args: &[&str], env_profile: Option<&str>, summary: &str| {
+        let mut cli = print_cli(dir.path());
+        if let Some(profile) = env_profile {
+            cli.env("TERMORCLI_PROFILE", profile);
+        }
+        let output = cli.args(args).arg("Salut").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.starts_with(summary), "{stderr}");
+        let start = std::fs::read(dir.path().join("start.json")).unwrap();
+        serde_json::from_slice::<Value>(&start).unwrap()["params"].clone()
+    };
+
+    let params = turn(&["--profile", "planning"], Some("ignored"), "fini en");
+    assert_eq!(params["engine"], "file-engine");
+    assert_eq!(params["model"], "profile-model");
+    assert_eq!(params["permissionMode"], "plan");
+    assert_eq!(params["effort"], "minimal");
+    let params = turn(
+        &["--engine", "test", "--model", "explicit", "--lang", "en"],
+        Some("planning"),
+        "done in",
+    );
+    assert_eq!(params["engine"], "test");
+    assert_eq!(params["model"], "explicit");
+    assert_eq!(params["permissionMode"], "plan");
+    assert_eq!(params["effort"], "low");
+    let params = turn(&[], None, "done in");
+    assert_eq!(params["engine"], "file-engine");
+    assert_eq!(params["model"], "file-model");
+    assert_eq!(params["permissionMode"], "auto");
+
+    std::fs::remove_file(config).unwrap();
+    let params = turn(&[], None, "done in");
+    assert_eq!(params["engine"], "test");
+    assert_eq!(params["model"], "saved-model");
+    assert_eq!(params["permissionMode"], "ask");
+    std::fs::remove_file(saved).unwrap();
+    let params = turn(&[], None, "done in");
+    assert_eq!(params["engine"], "first");
+    assert!(params.get("model").is_none());
+}
+
+#[test]
+fn configuration_errors_name_the_path_and_key_shown_by_help_and_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    for (file, profile, expected) in [
+        (r#"{"unknown": true}"#, "planning", "unknown: unknown key"),
+        (r#"{"mode": 1}"#, "planning", "mode: expected a string"),
+        (
+            r#"{"profiles":{"planning":{"effort":true}}}"#,
+            "planning",
+            "profiles.planning.effort: expected a string",
+        ),
+        (
+            r#"{"profiles":null}"#,
+            "planning",
+            "profiles: expected an object",
+        ),
+        (
+            r#"{"mode":"invalid"}"#,
+            "planning",
+            "mode: expected one of ask, auto, plan, full",
+        ),
+        (
+            r#"{"profiles":{}}"#,
+            "missing",
+            "profiles.missing: unknown profile",
+        ),
+    ] {
+        std::fs::write(&path, file).unwrap();
+        let output = print_cli(dir.path())
+            .args(["--profile", profile, "Salut"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("{}: {expected}", path.display())),
+            "{stderr}"
+        );
+    }
+
+    std::fs::write(&path, r#"{"lang":"fr"}"#).unwrap();
+    let help = cli_with_daemon(dir.path()).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout)
+        .contains(&format!("Fichier de configuration : {}", path.display())));
+    let doctor = cli_with_daemon(dir.path()).arg("doctor").output().unwrap();
+    assert!(doctor.status.success(), "{:?}", doctor.stderr);
+    assert!(String::from_utf8_lossy(&doctor.stdout)
+        .contains(&format!("configuration  {}", path.display())));
+    let offline_doctor = cli_with_daemon(dir.path())
+        .args(["doctor", "--harness"])
+        .arg(dir.path().join("missing"))
+        .output()
+        .unwrap();
+    assert!(!offline_doctor.status.success());
+    assert!(String::from_utf8_lossy(&offline_doctor.stderr)
+        .contains(&format!("Fichier de configuration : {}", path.display())));
 }
 
 #[test]
@@ -164,8 +300,11 @@ fn json_stream_writes_only_live_json_lines_and_the_same_result_as_json() {
 /// termorcli ends quietly rather than with a panic.
 #[test]
 fn a_pipe_closed_early_ends_termorcli_quietly() {
+    let dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_termorcli"))
         .arg("--help")
+        .env("TERMORCLI_HOME", dir.path())
+        .env_remove("TERMORCLI_PROFILE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

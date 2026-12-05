@@ -5,6 +5,7 @@
 //!
 //! The daemon keeps its guarantees: a permission card is refused (no one is there to
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
+use crate::choices;
 use crate::daemon::{Daemon, Incoming};
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
@@ -56,17 +57,12 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         let _ = tx.send(incoming);
     })?;
     daemon.call("subscribe", Value::Null)?;
+    let kept = choices::read(choices::path().as_deref());
     let mut params = json!({
         "consigne": request.prompt,
         "attachments": [],
         "permissionMode": request.mode,
     });
-    if let Some(model) = &request.model {
-        params["model"] = json!(model);
-    }
-    if let Some(effort) = &request.effort {
-        params["effort"] = json!(effort);
-    }
     let call = |method: &str, params: Value| daemon.call(method, params);
     let (method, task, engine) = match &request.resume {
         Some(resume) => {
@@ -98,18 +94,22 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
                 Some(_) => None,
                 None => Some(call("harness_engines", Value::Null)?),
             };
-            let engine = match request.engine {
-                Some(engine) => engine,
-                None => {
-                    first_engine(engines.as_ref().unwrap_or(&Value::Null)).ok_or_else(|| {
-                        tr!(
-                            "the harness announces no usable engine",
-                            "le harness n’annonce aucun moteur utilisable"
-                        )
-                        .to_owned()
-                    })?
-                }
-            };
+            let engine = request
+                .engine
+                .or_else(|| {
+                    let listed = engines.as_ref().and_then(Value::as_array);
+                    choices::engine(
+                        listed.map(Vec::as_slice).unwrap_or_default(),
+                        kept["engine"].as_str(),
+                    )
+                })
+                .ok_or_else(|| {
+                    tr!(
+                        "the harness announces no usable engine",
+                        "le harness n’annonce aucun moteur utilisable"
+                    )
+                    .to_owned()
+                })?;
             let placement = match request.placement {
                 Some(placement) => placement,
                 None => {
@@ -125,6 +125,21 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
             ("harness_start", crate::tui::new_task_id(), engine)
         }
     };
+    let previous = &kept["engines"][&engine];
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .or_else(|| previous["model"].as_str())
+    {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = request
+        .effort
+        .as_deref()
+        .or_else(|| previous["effort"].as_str())
+    {
+        params["effort"] = json!(effort);
+    }
     params["taskId"] = json!(task);
     params["engine"] = json!(engine);
     let started = Instant::now();
@@ -409,16 +424,6 @@ fn past_session(
     .to_owned())
 }
 
-/// The first engine the harness announces that is not turned off, as the interface picks it.
-fn first_engine(engines: &Value) -> Option<String> {
-    engines
-        .as_array()?
-        .iter()
-        .find(|engine| engine["enabled"] != false)
-        .and_then(|engine| engine["id"].as_str())
-        .map(str::to_owned)
-}
-
 /// The instance of the engine's own CLI the turn runs on, its own account reading signed
 /// out (`doctor::cli_login`), as the interface picks it. Only the listing of instances is
 /// asked when none of them borrows a ready CLI's login of `engine`; then the engines (for
@@ -552,12 +557,15 @@ mod tests {
 
     #[test]
     fn the_first_engine_not_turned_off_answers() {
-        let engines = json!([
-            { "id": "opencode", "enabled": false },
-            { "id": "codex" },
-        ]);
-        assert_eq!(first_engine(&engines), Some("codex".into()));
-        assert_eq!(first_engine(&json!([])), None);
+        let engines = [
+            json!({ "id": "opencode", "enabled": false }),
+            json!({ "id": "codex" }),
+        ];
+        assert_eq!(
+            choices::engine(&engines, Some("opencode")),
+            Some("codex".into())
+        );
+        assert_eq!(choices::engine(&[], None), None);
     }
 
     /// A harness with Claude's CLI listed ready: its own account and its CLI's as given.

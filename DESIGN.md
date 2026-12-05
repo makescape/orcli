@@ -136,6 +136,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   between `<stdin>` and `</stdin>`. With no argument, the pipe supplies the whole prompt.
 - **Completions** (`termorcli completions <shell>`): writes a script for Bash, Zsh, Fish or
   PowerShell to standard output. Its commands and options come from a single table.
+- **Configuration**: help and diagnosis show the path to `config.json` in termorcli's own
+  folder. Its engine, model, effort, mode and language are defaults. `--profile <name>`
+  (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
+  file and options give no value, the last engine, model and effort are recalled before
+  the built-in defaults. A configuration error says which file and key caused it.
 
 ## Components
 

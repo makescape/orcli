@@ -115,6 +115,28 @@ Linux, ChatGPT signs in by device code: the box shows the page to open on any de
 to type there (`ctrl+y` copies it); a harness without `harness_login_device_code` keeps the browser
 sign-in.
 
+### Defaults and profiles
+
+The optional `config.json` lives in the [termorcli folder](#layout-on-a-machine). Help and
+`termorcli doctor` display its path.
+
+```json
+{
+  "engine": "codex",
+  "mode": "ask",
+  "profiles": {
+    "planning": { "mode": "plan", "effort": "high", "lang": "fr" }
+  }
+}
+```
+
+The file and each profile can set `engine`, `model`, `effort`, `mode` and `lang`.
+Select a profile with `--profile <name>` or `TERMORCLI_PROFILE`. For each setting, an
+explicit option takes precedence, followed by the chosen profile, the file defaults,
+the saved engine, model or effort, and the built-in default. `TERMORCLI_LANG` sets the
+fallback language when neither the options nor the file supply one. A resumed session
+keeps its engine and account. Invalid settings and unknown profiles report the file and key.
+
 ### When an engine cannot be used
 
 `termorcli doctor` reads, in one go, the harness (version, sandbox, RPC protocol) and each engine it

@@ -7,8 +7,10 @@
 //! - [`print`]: one turn without the interface (`-p`)
 #[macro_use]
 mod i18n;
+mod choices;
 mod client;
 mod completions;
+mod config;
 mod daemon;
 mod doctor;
 mod install;
@@ -21,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// The usage, in the language of the interface.
-fn usage() -> &'static str {
-    tr!(
+fn usage() -> String {
+    let help = tr!(
         "\
 termorcli [options]            Open an interactive session in the current folder
 termorcli resume [id]          Resume a past session: this folder's list, or this one
@@ -38,8 +40,8 @@ termorcli <command> [options]
 
 Session
   --engine <id>          Engine (default: the one last used, else the first announced)
-  --model <id>           Model (default: the engine's own)
-  --effort <level>       Reasoning effort: low, medium, high, xhigh, max (default: the model's)
+  --model <id>           Model (default: last choice for the engine, else its own default)
+  --effort <level>       Reasoning effort: minimal, low, medium, high, xhigh, max
   --mode <mode>          Permissions: ask (default), auto, plan or full
   --yolo                 Full mode: kernel outside the sandbox, with your rights: at your own risk
   --last                 resume or -p: the most recent one of this folder, without a list
@@ -51,6 +53,7 @@ Options
   --harness <path>       termorcharnessd to run instead of the installed package (also TERMORCLI_HARNESS)
   --data <folder>        Data folder (default: <termorcli folder>/data)
   --lang <en|fr>         Language of the interface (default: en; also TERMORCLI_LANG)
+  --profile <name>       Defaults from a named profile (also TERMORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
   --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
   --json-stream          -p: live JSON events, one object per line, then the result
@@ -72,8 +75,8 @@ termorcli <commande> [options]
 
 Session
   --engine <id>          Moteur (défaut : le dernier utilisé, sinon le premier annoncé)
-  --model <id>           Modèle (défaut : celui du moteur)
-  --effort <niveau>      Effort de raisonnement : low, medium, high, xhigh, max (défaut : celui du modèle)
+  --model <id>           Modèle (défaut : dernier choix pour le moteur, sinon son modèle par défaut)
+  --effort <niveau>      Effort de raisonnement : minimal, low, medium, high, xhigh, max
   --mode <mode>          Permissions : ask (défaut), auto, plan ou full
   --yolo                 Mode full : noyau hors sandbox, avec tes droits : à tes risques
   --last                 resume ou -p : la plus récente de ce dossier, sans liste
@@ -85,14 +88,37 @@ Options
   --harness <chemin>     termorcharnessd à lancer au lieu du paquet installé (aussi TERMORCLI_HARNESS)
   --data <dossier>       Dossier de données (défaut : <dossier de termorcli>/data)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi TERMORCLI_LANG)
+  --profile <nom>        Valeurs d’un profil nommé (aussi TERMORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
   --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
   -o, --output <fichier> -p : écrit aussi la dernière réponse dans un fichier
   --debug                Garde chaque ligne RPC dans <dossier de termorcli>/debug.log (aussi TERMORCLI_DEBUG=1)
   --version              Version de termorcli"
+    );
+    let config = configuration_location();
+    format!("{help}\n\n{config}")
+}
+
+fn configuration_location() -> String {
+    let path = config::path().map_or_else(
+        |_| {
+            tr!(
+                "<termorcli folder>/config.json",
+                "<dossier de termorcli>/config.json"
+            )
+            .to_owned()
+        },
+        |path| path.display().to_string(),
+    );
+    trf!(
+        "Configuration file: {path}",
+        "Fichier de configuration : {path}"
     )
 }
+
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const MODES: [&str; 4] = ["ask", "auto", "plan", "full"];
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -139,14 +165,25 @@ fn lang_of(option: &str, value: &str) -> Result<i18n::Lang, String> {
 /// The language the command line asks for, read before anything else so that even the
 /// usage and the errors of the other options speak it.
 fn lang_option(args: &[String]) -> Result<Option<i18n::Lang>, String> {
+    early_value(args, "--lang")?
+        .map(|value| lang_of("--lang", value))
+        .transpose()
+}
+
+/// Read a value before parsing localized help, errors and the rest of the options.
+fn early_value<'a>(args: &'a [String], option: &str) -> Result<Option<&'a str>, String> {
     let mut chosen = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--lang" {
-            let value = args
-                .next()
-                .ok_or_else(|| trf!("{arg} expects a value", "{arg} attend une valeur"))?;
-            chosen = Some(lang_of(arg, value)?);
+        if completions::takes_value(arg) {
+            let value = args.next();
+            if arg == option {
+                chosen = Some(
+                    value
+                        .ok_or_else(|| trf!("{arg} expects a value", "{arg} attend une valeur"))?
+                        .as_str(),
+                );
+            }
         }
     }
     Ok(chosen)
@@ -165,13 +202,12 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--data" => options.data = Some(value()?.into()),
             "--engine" => options.engine = Some(value()?),
             "--model" => options.model = Some(value()?),
-            "--effort" => {
-                let efforts = ["minimal", "low", "medium", "high", "xhigh", "max"];
-                options.effort = one_of(&arg, value()?, &efforts)?
-            }
-            "--mode" => options.mode = one_of(&arg, value()?, &["ask", "auto", "plan", "full"])?,
+            "--effort" => options.effort = one_of(&arg, value()?, &EFFORTS)?,
+            "--mode" => options.mode = one_of(&arg, value()?, &MODES)?,
             "--placement" => options.placement = one_of(&arg, value()?, &["worktree", "folder"])?,
             "--lang" => options.lang = Some(lang_of(&arg, &value()?)?),
+            // Read before parsing so the profile can supply the language of errors and help.
+            "--profile" => drop(value()?),
             // As Codex names it, too.
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => options.yolo = true,
             "--last" => options.last = true,
@@ -378,6 +414,12 @@ fn doctor(options: &Options) -> Result<(), String> {
     if let Some(path) = trace::path() {
         head.push(("trace".to_owned(), path.display().to_string()));
     }
+    if let Ok(path) = config::path() {
+        head.push((
+            tr!("configuration", "configuration").to_owned(),
+            path.display().to_string(),
+        ));
+    }
     for line in doctor::render(&report, &head) {
         say(line);
     }
@@ -426,7 +468,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
             resume,
             // Kept in termorcli's own folder, as Codex keeps `~/.codex/history.jsonl`.
             history: install::home().ok().map(|home| home.join("history.jsonl")),
-            last: install::home().ok().map(|home| home.join("last.json")),
+            last: choices::path(),
         },
     )
 }
@@ -529,12 +571,33 @@ fn main() -> ExitCode {
     };
     // The language first: everything termorcli says follows it, the usage included.
     let env = std::env::var("TERMORCLI_LANG").ok();
-    let option = lang_option(&args);
-    i18n::set(i18n::chosen(option.clone().ok().flatten(), env.as_deref()));
-    if let Err(error) = option {
-        eprintln!("{error}\n\n{}", usage());
-        return ExitCode::from(2);
-    }
+    i18n::set(i18n::chosen(None, env.as_deref()));
+    let lang = match lang_option(&args) {
+        Ok(lang) => lang,
+        Err(error) => {
+            eprintln!("{error}\n\n{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+    i18n::set(i18n::chosen(lang, env.as_deref()));
+    let defaults = early_value(&args, "--profile").and_then(|profile| {
+        let profile = profile
+            .map(str::to_owned)
+            .or_else(|| std::env::var("TERMORCLI_PROFILE").ok());
+        match config::path() {
+            Ok(path) => config::load(&path, profile.as_deref()),
+            Err(error) if profile.is_some() => Err(error),
+            Err(_) => Ok(config::Defaults::default()),
+        }
+    });
+    let defaults = match defaults {
+        Ok(defaults) => defaults,
+        Err(error) => {
+            eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
+            return ExitCode::from(2);
+        }
+    };
+    i18n::set(i18n::chosen(lang.or(defaults.lang), env.as_deref()));
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         say(usage());
         return ExitCode::SUCCESS;
@@ -543,13 +606,17 @@ fn main() -> ExitCode {
         say(format_args!("termorcli {}", env!("CARGO_PKG_VERSION")));
         return ExitCode::SUCCESS;
     }
-    let options = match parse(args) {
+    let mut options = match parse(args) {
         Ok(options) => options,
         Err(error) => {
             eprintln!("{error}\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
+    options.engine = options.engine.or(defaults.engine);
+    options.model = options.model.or(defaults.model);
+    options.effort = options.effort.or(defaults.effort);
+    options.mode = options.mode.or(defaults.mode);
     if debug_asked(&options, std::env::var("TERMORCLI_DEBUG").ok().as_deref()) {
         start_trace(&options);
     }
@@ -575,7 +642,9 @@ fn main() -> ExitCode {
         ),
         ["resume", id] => interactive(&options, Some(tui::Resume::Id((*id).to_owned()))),
         ["status"] => status(&options),
-        ["doctor"] => doctor(&options),
+        ["doctor"] => {
+            doctor(&options).map_err(|error| format!("{error}\n{}", configuration_location()))
+        }
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
         ["completions", shell] => completions::script(shell).map(say),
