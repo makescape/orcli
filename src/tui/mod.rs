@@ -1985,6 +1985,14 @@ mod tests {
         let narrow = screen(&mut app, 100, 30);
         assert!(has(&narrow, "plus bas"), "{narrow:#?}");
         assert!(has(&narrow, "limite seven_day: allowed_warning"));
+        // Narrower, the scroll hint is cut, never the limit.
+        for columns in [60, 80] {
+            let narrow = screen(&mut app, columns, 30);
+            assert!(
+                has(&narrow, "limite seven_day: allowed_warning"),
+                "{narrow:#?}"
+            );
+        }
         assert!(locate(&buffer, "État").is_some_and(|(_, state)| state + 1 == y));
         // The engine's task list, kept in view under the context.
         app.transcript

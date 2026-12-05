@@ -548,17 +548,8 @@ fn status_line(app: &App, sidebar: bool) -> Line<'static> {
         ]);
         return Line::from(spans);
     }
+    // The limit first: on a narrow line, the scroll hint is what gets cut.
     let mut spans = Vec::new();
-    if app.scroll > 0 {
-        let below = app.scroll;
-        spans.push(Span::styled(
-            trf!(
-                "  ↑ {below} line(s) below · pgdn to go back",
-                "  ↑ {below} ligne(s) plus bas · pg suiv pour y revenir"
-            ),
-            theme::fg(FAINT),
-        ));
-    }
     if let (Some(limit), false) = (&app.transcript.limit, sidebar) {
         let color = match limit.contains("rejected") {
             true => RED,
@@ -567,6 +558,16 @@ fn status_line(app: &App, sidebar: bool) -> Line<'static> {
         spans.push(Span::styled(
             trf!("  limit {limit}", "  limite {limit}"),
             theme::fg(color),
+        ));
+    }
+    if app.scroll > 0 {
+        let below = app.scroll;
+        spans.push(Span::styled(
+            trf!(
+                "  ↑ {below} line(s) below · pgdn to go back",
+                "  ↑ {below} ligne(s) plus bas · pg suiv pour y revenir"
+            ),
+            theme::fg(FAINT),
         ));
     }
     Line::from(spans)
