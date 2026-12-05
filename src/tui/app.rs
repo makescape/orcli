@@ -209,6 +209,7 @@ pub enum Call {
     Answer,
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String),
+    Diff(String),
     Apply,
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
@@ -342,6 +343,7 @@ pub struct Drawn {
     pub conversation: Option<Area>,
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
+    pub changed_files: Vec<(Area, String)>,
     /// The parts of the composer's toolbar, each with the command a click on it runs.
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
@@ -2913,8 +2915,20 @@ impl App {
             }
             // An answer about a task left meanwhile (another session opened, `/new`): it
             // tells nothing of the one on screen.
-            (Call::Changes(task) | Call::Transcript(task) | Call::Activity(task), _)
-                if self.task.as_ref() != Some(&task) => {}
+            (
+                Call::Changes(task)
+                | Call::Diff(task)
+                | Call::Transcript(task)
+                | Call::Activity(task),
+                _,
+            ) if self.task.as_ref() != Some(&task) => {}
+            (Call::Diff(_), answer) => {
+                if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
+                    viewer.receive(answer.and_then(|value| {
+                        serde_json::from_value(value).map_err(|error| error.to_string())
+                    }));
+                }
+            }
             (Call::Changes(_), Ok(changes)) => {
                 self.changes = changes["files"]
                     .as_array()
@@ -3152,6 +3166,16 @@ impl App {
                     .is_some_and(|area| area.contains(column, row));
                 if back {
                     return self.follow_conversation();
+                }
+                let path = self
+                    .drawn
+                    .borrow()
+                    .changed_files
+                    .iter()
+                    .find(|(area, _)| area.contains(column, row))
+                    .map(|(_, path)| path.clone());
+                if path.is_some() {
+                    return self.open_diff(path);
                 }
                 let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
@@ -4437,6 +4461,27 @@ impl App {
         }
     }
 
+    fn open_diff(&mut self, path: Option<String>) {
+        let mut viewer = super::diff::Viewer {
+            requested_path: path,
+            ..Default::default()
+        };
+        if let Some(task) = &self.task {
+            self.call(
+                Call::Diff(task.clone()),
+                "harness_changes",
+                json!({ "taskId": task }),
+            );
+        } else {
+            viewer.receive(Ok(super::diff::Changes {
+                state: "ready".into(),
+                files: Vec::new(),
+                truncated: false,
+            }));
+        }
+        self.dialog = Some(Dialog::Diff(viewer));
+    }
+
     fn open_commands(&mut self, filter: String) {
         let choices = dialog::commands()
             .into_iter()
@@ -4568,6 +4613,7 @@ impl App {
             "doctor" => self.open_doctor(),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
+            "diff" => self.open_diff(None),
             "copy" => self.copy_answer(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
@@ -4584,6 +4630,14 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent) {
+        if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
+            if key.code == KeyCode::Esc {
+                self.dialog = None;
+            } else {
+                viewer.key(key.code);
+            }
+            return;
+        }
         if self.sessions_key(key) {
             return;
         }

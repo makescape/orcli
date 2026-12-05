@@ -120,6 +120,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
   usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
   the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
+- **Task changes** (`/diff` or a click on a changed file in the sidebar): a list of files
+  and their added and removed line counts beside the selected patch, with old and new line
+  numbers. Additions and removals use green and red markers and tinted backgrounds. Known languages use the
+  answer's code highlighting. The heading explains that it shows changes since the task
+  started, separate from the folder's uncommitted work. Binary files and empty patches have
+  their own labels. A truncated patch reports the omitted changed lines the harness counts.
+  `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
+  and `esc` closes the viewer.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 

@@ -20,6 +20,7 @@ pub(crate) use app::new_task_id;
 mod catalog;
 mod code;
 mod dialog;
+mod diff;
 mod editor;
 mod files;
 mod find;
@@ -1716,6 +1717,35 @@ mod tests {
             ready.last().unwrap().contains("prêt : appuie sur entrée"),
             "{ready:#?}"
         );
+    }
+
+    #[test]
+    fn task_diff_shows_numbered_changes_and_moves_to_the_binary_file() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-diff".into());
+        type_text(&mut app, "/diff");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Reply(
+            app::Call::Diff("desk-diff".into()),
+            Ok(json!({
+                "state": "ready", "truncated": true, "files": [
+                    { "path": "main.rs", "add": 3, "del": 1, "binary": false, "lines": [
+                        { "a": 32, "b": null, "kind": "-", "text": "old()" },
+                        { "a": null, "b": 32, "kind": "+", "text": "new()" }
+                    ]},
+                    { "path": "image.png", "add": 0, "del": 0, "binary": true, "lines": [] }
+                ]
+            })),
+        ));
+        let rows = screen(&mut app, 120, 24);
+        assert!(has(&rows, "2 lignes modifiées omises"));
+        assert!(has(&rows, "main.rs  +3 −1"));
+        assert!(has(&rows, "32 + new()"));
+        press(&mut app, KeyCode::Down);
+        assert!(has(&screen(&mut app, 120, 24), "fichier binaire"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
     }
 
     #[test]

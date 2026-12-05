@@ -188,6 +188,7 @@ pub enum Dialog {
     Picker(Picker),
     SignIn(SignIn),
     Report(Report),
+    Diff(super::diff::Viewer),
     Help,
 }
 
@@ -294,6 +295,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/resume", "/reprendre"),
         ),
         (
+            "diff",
+            tr!("Show task changes", "Voir les changements de la tâche"),
+            "/diff",
+        ),
+        (
             "engine",
             tr!("Change engine", "Changer de moteur"),
             tr!("/engine", "/moteur"),
@@ -391,6 +397,7 @@ pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
 const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("resume", &["resume", "reprendre"]),
+    ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
     ("model", &["model", "modele", "modèle"]),

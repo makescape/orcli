@@ -64,11 +64,15 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             sign_in_box(frame, area, sign_in, app.hover.as_ref(), &app.drawn)
         }
         Some(Dialog::Report(report)) => report_box(frame, area, report),
+        Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer),
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
     if matches!(app.dialog, Some(Dialog::Help)) {
         help_box(frame, area, app);
+    }
+    if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
+        viewer.page = usize::from(area.height.saturating_sub(area.height / 5 + 9)).max(1);
     }
 }
 
@@ -1334,6 +1338,15 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         false => rows.saturating_sub(1),
     };
     for change in app.changes.iter().take(shown) {
+        app.drawn.borrow_mut().changed_files.push((
+            Area {
+                x: inner.x,
+                y: inner.y + lines.len() as u16,
+                width: inner.width,
+                height: 1,
+            },
+            change.path.clone(),
+        ));
         let counts = format!(" +{} −{}", change.add, change.del);
         let color = match change.status.as_str() {
             "A" => GREEN,
@@ -1854,6 +1867,140 @@ fn sign_in_box(
 
 /// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
 /// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
+fn diff_box(frame: &mut Frame, area: Rect, viewer: &super::diff::Viewer) {
+    let height = area.height.saturating_sub(area.height / 5 + 2);
+    let inner = overlay(
+        frame,
+        area,
+        140,
+        height,
+        tr!("Task changes", "Changements de la tâche"),
+    );
+    let [scope, status, body, keys] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .areas(inner);
+    let label = tr!(
+        "Changes since the task started, excluding the folder’s uncommitted work.",
+        "Changements depuis le début de la tâche, hors modifications non validées du dossier."
+    );
+    frame.render_widget(
+        Paragraph::new(label)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme::on_surface(MUTED)),
+        scope,
+    );
+    let hint = tr!(
+        "↑↓ file · [ ] hunks · pgup/pgdn scroll · esc close",
+        "↑↓ fichier · [ ] blocs · page ↑↓ défiler · échap fermer"
+    );
+    frame.render_widget(
+        Paragraph::new(hint)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme::on_surface(FAINT)),
+        keys,
+    );
+    let changes = match &viewer.answer {
+        Some(Ok(changes)) if changes.state == "folderMissing" => Err((
+            tr!(
+                "the task folder is missing",
+                "le dossier de la tâche a disparu"
+            ),
+            RED,
+        )),
+        Some(Ok(changes)) if changes.state == "starting" => {
+            Err((tr!("the task is starting…", "la tâche démarre…"), FAINT))
+        }
+        Some(Ok(changes)) if changes.files.is_empty() => Err((
+            tr!("no changes to show", "aucun changement à afficher"),
+            FAINT,
+        )),
+        Some(Ok(changes)) => Ok(changes),
+        Some(Err(error)) => Err((error.as_str(), RED)),
+        None => Err((tr!("reading changes…", "lecture des changements…"), FAINT)),
+    };
+    let changes = match changes {
+        Ok(changes) => changes,
+        Err((message, color)) => {
+            frame.render_widget(
+                Paragraph::new(message).style(theme::on_surface(color)),
+                body,
+            );
+            return;
+        }
+    };
+    if changes.truncated {
+        let omitted = changes.omitted_changes();
+        let message = if omitted == 0 {
+            tr!(
+                "truncated: context lines omitted",
+                "diff tronqué : lignes de contexte omises"
+            )
+            .to_owned()
+        } else {
+            trf!(
+                "truncated: {omitted} changed lines omitted",
+                "diff tronqué : {omitted} lignes modifiées omises"
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(theme::on_surface(YELLOW)),
+            status,
+        );
+    }
+    let [files, _, patch] = Layout::horizontal([
+        Constraint::Length((body.width / 3).min(42)),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(body);
+    let start = viewer
+        .selected
+        .saturating_sub(usize::from(files.height.saturating_sub(1)));
+    let rows = changes
+        .files
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(usize::from(files.height))
+        .map(|(index, file)| {
+            let counts = format!("+{} −{}", file.add, file.del);
+            let room = usize::from(files.width);
+            let label = truncate(&file.path, room.saturating_sub(width(&counts) + 2));
+            choice_row("", &label, &counts, index == viewer.selected, room)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(rows), files);
+    let Some(file) = changes.files.get(viewer.selected) else {
+        return;
+    };
+    let rows = if file.binary {
+        vec![Line::styled(
+            tr!("binary file", "fichier binaire"),
+            theme::on_surface(MUTED),
+        )]
+    } else if viewer.patch.is_empty() {
+        vec![Line::styled(
+            tr!("no patch lines", "aucune ligne de diff"),
+            theme::on_surface(MUTED),
+        )]
+    } else {
+        let shown = usize::from(patch.height);
+        let start = viewer.scroll.min(viewer.patch.len().saturating_sub(shown));
+        viewer
+            .patch
+            .iter()
+            .skip(start)
+            .take(shown)
+            .cloned()
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(rows), patch);
+}
+
 fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
     let title = tr!("Diagnosis", "Diagnostic");
     let text: Vec<String> = match &report.answers {
