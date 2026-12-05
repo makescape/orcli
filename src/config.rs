@@ -50,6 +50,10 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
             lang: layer.lang.or(defaults.lang),
             chrome: chrome::Settings {
                 alerts: layer.chrome.alerts.or(defaults.chrome.alerts),
+                terminal_title: layer
+                    .chrome
+                    .terminal_title
+                    .or(defaults.chrome.terminal_title),
             },
         }),
         (Some(name), None) => Err(invalid(
@@ -106,6 +110,7 @@ fn read_layer(
                     _ => Some(chrome::Alerts::Off),
                 };
             }
+            "terminal_title" => defaults.chrome.terminal_title = Some(boolean(value, path, &key)?),
             "lang" => {
                 defaults.lang = Some(i18n::parse(text()?).ok_or_else(|| {
                     invalid(
@@ -119,6 +124,12 @@ fn read_layer(
         }
     }
     Ok(defaults)
+}
+
+fn boolean(value: &Value, path: &Path, key: &str) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| invalid(path, key, tr!("expected a boolean", "booléen attendu")))
 }
 
 fn invalid(path: &Path, key: &str, why: &str) -> String {

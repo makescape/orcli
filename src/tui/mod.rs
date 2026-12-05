@@ -333,12 +333,19 @@ fn pump(
 ) -> Result<(), String> {
     let mut redraw = true;
     let mut drawn_at = Instant::now();
+    let mut tab = chrome::TabTitle::default();
     while !app.quit {
         if let Some(command) = app.external_editor.take() {
+            tab.restore();
             edit_draft(terminal, app, &command, pause, enhanced)?;
             redraw = true;
         }
         if redraw {
+            if app.settings.chrome.terminal_title != Some(false) {
+                let waiting =
+                    !app.cards.is_empty() || !app.questions.is_empty() || app.plan_offer.is_some();
+                tab.update(app.title.as_deref(), waiting);
+            }
             drawn_at = Instant::now();
             // One frame shown at once: without it the terminal shows its cursor going to
             // the spinner and back to the input, a flicker beside the spinner. Terminals that
