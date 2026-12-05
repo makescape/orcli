@@ -22,16 +22,14 @@ fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-/// A dark theme whose colours read on [`SURFACE`]; its own background is not used.
+/// A syntax theme whose colours read on the current surface.
 fn highlighting() -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-    THEME.get_or_init(|| {
-        let mut themes = ThemeSet::load_defaults().themes;
-        themes
-            .remove("base16-ocean.dark")
-            .or_else(|| themes.into_values().next())
-            .unwrap_or_default()
-    })
+    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+    let name = match theme::current() {
+        theme::Palette::Dark => "base16-ocean.dark",
+        theme::Palette::Light => "InspiredGitHub",
+    };
+    &THEMES.get_or_init(ThemeSet::load_defaults).themes[name]
 }
 
 /// The grammar of a fence's language, by its name or its usual extension; TypeScript and
@@ -58,7 +56,7 @@ pub fn highlight(code: &[&str], language: &str, plain: Color) -> Vec<Vec<(String
     let Some(syntax) = syntax(language) else {
         return code
             .iter()
-            .map(|line| vec![((*line).to_owned(), plain)])
+            .map(|line| vec![((*line).to_owned(), theme::color(plain))])
             .collect();
     };
     let mut highlighter = HighlightLines::new(syntax, highlighting());
@@ -77,7 +75,7 @@ pub fn highlight(code: &[&str], language: &str, plain: Color) -> Vec<Vec<(String
                     })
                     .filter(|(text, _)| !text.is_empty())
                     .collect(),
-                Err(_) => vec![((*line).to_owned(), plain)],
+                Err(_) => vec![((*line).to_owned(), theme::color(plain))],
             }
         })
         .collect()
@@ -195,7 +193,9 @@ fn render_panel(
         for row in wrap_pieces(&pieces, inner) {
             let content = row
                 .into_iter()
-                .map(|(text, colour)| Span::styled(text, Style::new().fg(colour).bg(SURFACE)))
+                .map(|(text, colour)| {
+                    Span::styled(text, Style::new().fg(colour).bg(theme::color(SURFACE)))
+                })
                 .collect();
             lines.push(panel_row(content, inner, indent));
         }

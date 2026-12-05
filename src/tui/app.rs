@@ -3,17 +3,19 @@
 //! message, so the screen never waits for the harness.
 use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
+use super::chrome::{self, Alert};
 use super::dialog::{
     self, Choice, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
 };
 use super::editor::Editor;
 use super::files;
+use super::keymap::{self, Action as KeyAction};
 use super::markdown;
 use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::status::{self, StatusRead, StatusReport};
-use super::theme::Family;
+use super::theme::{self, Family};
 use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
@@ -29,6 +31,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Settings {
+    pub chrome: chrome::Settings,
     pub folder: PathBuf,
     pub engine: Option<String>,
     pub model: Option<String>,
@@ -365,6 +368,7 @@ fn open_page(url: &str) -> std::io::Result<()> {
 /// conversation are, what a click there does, and text to copy to the clipboard.
 #[derive(Debug, Default)]
 pub struct Drawn {
+    pub columns: u16,
     pub input: Option<InputArea>,
     pub conversation: Option<Area>,
     pub viewport: Option<(Rows, usize)>,
@@ -453,6 +457,7 @@ pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
     pub settings: Settings,
+    pub keys: keymap::Keys,
     /// The user chose the placement: what the harness says of the folder does not replace it.
     placement_given: bool,
     /// Why the harness would refuse a task in the folder, as it said it.
@@ -570,6 +575,12 @@ pub struct App {
     pub task: Option<String>,
     /// The first line of the first message.
     pub title: Option<String>,
+    pub focus: Option<bool>,
+    pub alerts: Vec<(String, Alert)>,
+    pub sidebar_hidden: bool,
+    pub sidebar_overlay: bool,
+    pub detected_background: Option<theme::Palette>,
+    pub reduced_motion: bool,
     /// A turn was sent and has not ended.
     pub busy: bool,
     /// The harness said the turn runs: its next `idle` is the end of this turn.
@@ -749,6 +760,9 @@ impl App {
             .map(|path| path.with_file_name("session-titles.json"));
         let kept = crate::choices::read(settings.last.as_deref());
         let model_order = serde_json::from_value(kept["modelOrder"].clone()).unwrap_or_default();
+        let sidebar_hidden = kept["sidebar"] == false;
+        let reduced_motion = settings.chrome.motion_reduced();
+        let keys = keymap::Keys::new(&settings.chrome.keys);
         let build_mode = match settings.mode.as_str() {
             PLAN => "ask".to_owned(),
             other => other.to_owned(),
@@ -759,6 +773,7 @@ impl App {
             placement_given: settings.placement.is_some(),
             folder_error: None,
             settings,
+            keys,
             engines: Vec::new(),
             logins: HashMap::new(),
             listing: None,
@@ -819,6 +834,12 @@ impl App {
             history_search: None,
             task: None,
             title: None,
+            focus: None,
+            alerts: Vec::new(),
+            sidebar_hidden,
+            sidebar_overlay: false,
+            detected_background: None,
+            reduced_motion,
             busy: false,
             ran: false,
             stop_asked: false,
@@ -1141,22 +1162,21 @@ impl App {
     }
 
     /// The keys of the session screen that the other lists do not have.
-    fn sessions_key(&mut self, key: KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+    fn sessions_key(&mut self, action: Option<KeyAction>) -> bool {
         let filter = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
                 picker.filter.clone()
             }
             _ => return false,
         };
-        match key.code {
-            KeyCode::Tab | KeyCode::BackTab => self.sessions_all = !self.sessions_all,
-            KeyCode::Char('s') if ctrl => self.sessions_by_created = !self.sessions_by_created,
-            KeyCode::Char('e') if ctrl => {
+        match action {
+            Some(KeyAction::SessionFolders) => self.sessions_all = !self.sessions_all,
+            Some(KeyAction::SessionSort) => self.sessions_by_created = !self.sessions_by_created,
+            Some(KeyAction::SessionPreview) => {
                 self.toggle_session_preview();
                 return true;
             }
-            KeyCode::Char('r') if ctrl => {
+            Some(KeyAction::SessionRename) => {
                 let Some(Dialog::Picker(picker)) = &self.dialog else {
                     return true;
                 };
@@ -1175,7 +1195,7 @@ impl App {
                 return true;
             }
             // An empty filter stays: the screen closes on `échap` only.
-            KeyCode::Backspace if filter.is_empty() => return true,
+            Some(KeyAction::Backspace) if filter.is_empty() => return true,
             _ => return false,
         }
         self.sort_sessions();
@@ -1278,6 +1298,27 @@ impl App {
     /// One frame of the text being revealed; whether the screen changed.
     pub fn reveal(&mut self, now: Instant) -> bool {
         self.revealing() && self.transcript.advance(now)
+    }
+
+    pub fn palette(&self) -> theme::Palette {
+        match self
+            .settings
+            .chrome
+            .theme
+            .unwrap_or(theme::Preference::Auto)
+        {
+            theme::Preference::Auto => self.detected_background.unwrap_or_default(),
+            theme::Preference::Dark => theme::Palette::Dark,
+            theme::Preference::Light => theme::Palette::Light,
+        }
+    }
+
+    pub fn motion_tick(&self) -> usize {
+        if self.reduced_motion {
+            0
+        } else {
+            self.tick
+        }
     }
 
     /// No message yet and no task: the opening screen.
@@ -1910,17 +1951,18 @@ impl App {
 
     /// The keys of the diagnosis: the arrows and the page keys scroll it, Esc, Enter or
     /// `q` close it.
-    fn report_key(&mut self, key: KeyEvent) {
+    fn report_key(&mut self, action: Option<KeyAction>) {
+        use KeyAction::*;
         let Some(Dialog::Report(report)) = &mut self.dialog else {
             return;
         };
-        match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.dialog = None,
-            KeyCode::Up => report.scroll = report.scroll.saturating_sub(1),
-            KeyCode::Down => report.scroll += 1,
-            KeyCode::PageUp => report.scroll = report.scroll.saturating_sub(10),
-            KeyCode::PageDown => report.scroll += 10,
-            KeyCode::Home => report.scroll = 0,
+        match action {
+            Some(Cancel | Submit | ReportClose) => self.dialog = None,
+            Some(Up) => report.scroll = report.scroll.saturating_sub(1),
+            Some(Down) => report.scroll += 1,
+            Some(PageUp) => report.scroll = report.scroll.saturating_sub(10),
+            Some(PageDown) => report.scroll += 10,
+            Some(Home) => report.scroll = 0,
             _ => {}
         }
     }
@@ -2266,12 +2308,27 @@ impl App {
 
     /// The turn is over on screen: its footer says how it ended.
     fn close_turn(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Done => self.alert(Alert::Done),
+            Outcome::Failed => self.alert(Alert::Failed),
+            Outcome::Stopped => {}
+        }
         let took = self
             .turn_started
             .map_or(std::time::Duration::ZERO, |at| at.elapsed());
         let (tokens, usd) = self.turn_spent();
         self.transcript.end_turn(outcome, took, tokens, usd);
         self.footer_open = outcome == Outcome::Done;
+    }
+
+    fn alert(&mut self, alert: Alert) {
+        if self.settings.chrome.alerts == Some(chrome::Alerts::Off)
+            || !chrome::unfocused(self.focus, self.turn_started.map(|at| at.elapsed()))
+        {
+            return;
+        }
+        let title = chrome::safe_text(self.title.as_deref().unwrap_or_default());
+        self.alerts.push((title, alert));
     }
 
     /// What the harness says of the model in use. Without a model chosen, the engine's
@@ -2473,6 +2530,9 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) {
+        if self.sidebar_overlay && matches!(msg, Msg::Term(Event::Mouse(_) | Event::Paste(_))) {
+            return;
+        }
         let pending = self.clipboard_read.map(|id| (id, self.draft_position()));
         let revision = self.editor.revision;
         let editing = self.draft_edit(&msg);
@@ -2529,6 +2589,11 @@ impl App {
                 }
             }
             Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
+            Msg::Term(Event::FocusGained) => {
+                self.focus = Some(true);
+                self.alerts.clear();
+            }
+            Msg::Term(Event::FocusLost) => self.focus = Some(false),
             // A code or a key pasted in a sign-in: one line, its spaces around dropped.
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::SignIn(_))) => {
                 if let Some(Dialog::SignIn(sign_in)) = &mut self.dialog {
@@ -2684,23 +2749,22 @@ impl App {
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(key);
-                match key.code {
-                    KeyCode::Char('z') if key.modifiers == KeyModifiers::ALT => None,
-                    KeyCode::Char(_) if !ctrl => Some(true),
-                    KeyCode::Char('c') if !self.busy && self.dialog.is_none() => Some(false),
-                    KeyCode::Char('j' | 'k' | 'u' | 'w' | 'y')
-                    | KeyCode::Backspace
-                    | KeyCode::Delete
-                    | KeyCode::Tab => Some(false),
-                    KeyCode::Enter
-                        if !ctrl
-                            && (self.dialog.is_some()
-                                || key
-                                    .modifiers
-                                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)) =>
-                    {
+                match self.keys.action(*key) {
+                    None if matches!(key.code, KeyCode::Char(_)) && !ctrl => Some(true),
+                    Some(KeyAction::Interrupt) if !self.busy && self.dialog.is_none() => {
                         Some(false)
                     }
+                    Some(
+                        KeyAction::Newline
+                        | KeyAction::Kill
+                        | KeyAction::ClearDraft
+                        | KeyAction::DeleteWord
+                        | KeyAction::Yank
+                        | KeyAction::Backspace
+                        | KeyAction::Delete
+                        | KeyAction::Complete,
+                    ) => Some(false),
+                    Some(KeyAction::Submit) if self.dialog.is_some() => Some(false),
                     _ => None,
                 }
             }
@@ -3174,10 +3238,15 @@ impl App {
                 }
             }
             "status" if self.mine(event) && self.halting => self.halted(event),
-            "delta" if self.mine(event) => self.transcript.delta(
-                event["kind"].as_str().unwrap_or("text"),
-                event["text"].as_str().unwrap_or_default(),
-            ),
+            "delta" if self.mine(event) => {
+                self.transcript.delta(
+                    event["kind"].as_str().unwrap_or("text"),
+                    event["text"].as_str().unwrap_or_default(),
+                );
+                if self.reduced_motion {
+                    self.transcript.show_pending();
+                }
+            }
             "entries" if self.mine(event) => {
                 let old = self.transcript.items.len();
                 self.transcript.entries(&event["entries"]);
@@ -3207,10 +3276,18 @@ impl App {
                                 self.settings.engine.as_deref(),
                                 Some("claude" | "codex")
                             ) || self.transcript.turn_has_plan());
+                        let before = self.alerts.len();
                         self.turn_ended(Outcome::Done);
                         self.drain();
                         if offer {
                             self.offer_plan();
+                        }
+                        if let Some((_, alert)) = self.alerts.get_mut(before) {
+                            if self.plan_offer.is_some() {
+                                *alert = Alert::Plan;
+                            } else if self.busy {
+                                self.alerts.truncate(before);
+                            }
                         }
                     }
                     // A new task could not start: nothing of it is left to send to.
@@ -3240,6 +3317,7 @@ impl App {
                 let card = &event["card"];
                 if !self.cards.iter().any(|known| known["id"] == card["id"]) {
                     self.cards.push_back(card.clone());
+                    self.alert(Alert::Permission);
                 }
             }
             "cardClosed" => {
@@ -3256,6 +3334,7 @@ impl App {
                         .any(|known| known["id"] == asked["id"])
                 {
                     self.questions.push_back(asked.clone());
+                    self.alert(Alert::Question);
                 }
             }
             // Answered here, timed out, or its turn stopped.
@@ -3304,12 +3383,12 @@ impl App {
         self.task_instance = None;
         // No task: no stopped turn of it to wait for, the queue moves on.
         self.halting = false;
-        self.title = None;
         self.restore_queue();
         match std::mem::take(&mut self.busy) {
             true => self.close_turn(Outcome::Failed),
             false => self.transcript.settle(),
         }
+        self.title = None;
         if !self.placement_given {
             self.settings.placement = None;
         }
@@ -4191,88 +4270,118 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        use KeyAction::*;
         self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
-        if self.history_search.is_some() && self.cards.is_empty() && self.questions.is_empty() {
-            return self.history_key(key, ctrl);
+        let scope = match &self.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
+                keymap::Scope::Session
+            }
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model => {
+                keymap::Scope::Model
+            }
+            Some(Dialog::Diff(_)) => keymap::Scope::Diff,
+            Some(Dialog::Report(_)) => keymap::Scope::Report,
+            None if self.cards.is_empty() && !self.questions.is_empty() => keymap::Scope::Question,
+
+            None if self.cards.is_empty()
+                && self.find.is_none()
+                && self.history_search.is_none()
+                && self.picked_file == Some((self.editor.revision, self.editor.cursor())) =>
+            {
+                keymap::Scope::FileMention
+            }
+            _ => keymap::Scope::Shared,
+        };
+        let action = self.keys.action_in(scope, key);
+        if action != Some(Interrupt) {
+            self.quit_armed = None;
         }
-        if ctrl && key.code == KeyCode::Char('c') {
+        if action.is_none() && self.keys.removed_in(scope, key) {
+            return;
+        }
+        let dialog_key = self.keys.dialog(action, key);
+        if self.sidebar_overlay {
+            if matches!(action, Some(Cancel | Sidebar)) {
+                self.sidebar_overlay = false;
+            }
+            return;
+        }
+        if self.dialog.is_none() && action == Some(Sidebar) {
+            return self.toggle_sidebar();
+        }
+        if self.history_search.is_some() && self.cards.is_empty() && self.questions.is_empty() {
+            let ctrl =
+                dialog_key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&dialog_key);
+            return self.history_key(dialog_key, ctrl);
+        }
+        if action == Some(Interrupt) {
             if self.finding() {
                 return self.close_find();
             }
             return self.interrupt_or_quit();
         }
-        self.quit_armed = None;
         if self.typing()
             && self.cards.is_empty()
             && self.questions.is_empty()
-            && (matches!(key.code, KeyCode::Char('z' | 'Z')) && ctrl
-                || key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::ALT)
+            && matches!(action, Some(Undo | Redo))
         {
             self.dialog = None;
-            let redo = key
-                .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
-            return self.undo_edit(redo);
+            return self.undo_edit(action == Some(Redo));
         }
         if self.dialog.is_some() {
-            return self.dialog_key(key);
+            return self.dialog_key(dialog_key, key, action);
         }
-        if ctrl && key.code == KeyCode::End {
+        if action == Some(Follow) {
             return self.follow_conversation();
         }
-        if ctrl
-            && key.modifiers.contains(KeyModifiers::SHIFT)
-            && matches!(key.code, KeyCode::Char('o' | 'O'))
-        {
+        if action == Some(MoreOutput) {
             if let Some(at) = self.drawn.borrow().more_output {
-                self.transcript.act(Action::Output(at));
+                self.transcript.act(super::transcript::Action::Output(at));
             }
             return;
         }
         if !self.cards.is_empty() {
-            // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
-            // the steps, and no key held with Ctrl or Alt answers the card (Ctrl+Enter,
-            // AltGr's Ctrl+Alt on Windows): the answers are plain keys.
-            let held = key
+            // Commands can unfold the tool, but only the confirm binding or a card's
+            // plain answer mnemonic can authorize it.
+            if action == Some(Details) {
+                self.expanded = !self.expanded;
+            } else if !dialog_key
                 .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            match (held, key.code) {
-                (true, KeyCode::Char('o')) if key.modifiers == KeyModifiers::CONTROL => {
-                    self.expanded = !self.expanded
-                }
-                (true, _) => {}
-                (false, _) => self.card_key(key),
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && (dialog_key.code != KeyCode::Enter || action == Some(Submit))
+            {
+                self.card_key(dialog_key);
             }
             return;
         }
         if !self.questions.is_empty() {
-            // As for a card: Ctrl+O still unfolds the steps, and text typed with AltGr
-            // (Ctrl+Alt on Windows) is text of the free answer.
-            match (ctrl, key.code) {
-                (true, KeyCode::Char('o')) => self.expanded = !self.expanded,
-                (true, _) => {}
-                (false, _) => self.question_key(key),
+            if action == Some(Details) {
+                self.expanded = !self.expanded;
+            } else {
+                self.question_key(action, key);
             }
             return;
         }
         if self.find.is_some() {
-            return self.find_key(key, ctrl);
+            let ctrl =
+                dialog_key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&dialog_key);
+            return self.find_key(dialog_key, ctrl);
         }
-        if key.code == KeyCode::F(3) {
+        if action == Some(Find) {
             return self.open_find();
         }
-        if ctrl && key.code == KeyCode::Char('v') {
+        if action == Some(Clipboard) {
             return self.read_clipboard();
         }
-        if ctrl && key.code == KeyCode::Char('g') {
+        if action == Some(Editor) {
             return self.open_editor();
         }
-        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('t') {
+        if action == Some(CycleEffort) {
             return self.cycle_effort();
         }
-        if ctrl && key.code == KeyCode::Char('r') {
+        if action == Some(History) {
             self.plan_offer = None;
             self.clipboard_read = None;
             self.history_search = Some(HistorySearch {
@@ -4283,50 +4392,52 @@ impl App {
         }
         if let Some(selected) = self.plan_offer {
             let rows = dialog::plan_choices();
-            match key.code {
-                KeyCode::Up => {
+            match action {
+                Some(Up) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
                 }
-                KeyCode::Down | KeyCode::Tab => {
+                Some(Down | Complete) => {
                     return self.plan_offer = Some((selected + 1) % rows.len())
                 }
-                KeyCode::Enter => {
+                Some(Submit) => {
                     self.plan_offer = None;
                     return self.take_plan(rows[selected].0);
                 }
-                KeyCode::Esc => return self.plan_offer = None,
+                Some(Cancel) => return self.plan_offer = None,
                 // Text typed refines the plan: the choice closes and the key goes to the
                 // input, still in plan mode. Any other key keeps the choice and does its work.
-                KeyCode::Char(_) if !ctrl => self.plan_offer = None,
+                None if matches!(key.code, KeyCode::Char(_)) && !ctrl => self.plan_offer = None,
                 _ => {}
             }
         }
         // Text or a placeholder selected with the mouse: Backspace and Delete remove it,
         // typed text takes its place, any other key forgets the selection.
         if self.editor.selection().is_some() {
-            match key.code {
-                KeyCode::Backspace | KeyCode::Delete => {
+            match (action, key.code) {
+                (Some(Backspace | Delete), _) | (Some(DeleteWord), KeyCode::Backspace) => {
                     self.editor.delete_selection();
                     return;
                 }
-                KeyCode::Char(_) if !ctrl => {
+                (None, KeyCode::Char(_)) if !ctrl => {
                     self.editor.delete_selection();
                 }
                 _ => self.editor.forget_selection(),
             }
         }
-        let newline = key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc if self.busy => self.stop(),
-            KeyCode::Esc if self.range_send.is_some() => self.cancel_range_send(),
-            KeyCode::BackTab => self.toggle_plan(),
-            KeyCode::Char('p') if ctrl => self.open_commands(String::new()),
-            KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
-            KeyCode::Char('d') if ctrl && self.editor.is_empty() => self.quit = true,
-            KeyCode::Char('j') if ctrl => self.editor.insert('\n'),
-            KeyCode::Char('k') if ctrl => {
+        match action {
+            Some(Cancel) if self.busy => self.stop(),
+            Some(Cancel) if self.range_send.is_some() => self.cancel_range_send(),
+            Some(FileRange) => {
+                self.editor.backspace();
+                self.editor.insert('#');
+            }
+            Some(Plan) => self.toggle_plan(),
+            Some(Commands) => self.open_commands(String::new()),
+            Some(Details) => self.expanded = !self.expanded,
+            Some(Command(id)) => self.command(id),
+            Some(QuitEmpty) if self.editor.is_empty() => self.quit = true,
+            Some(Newline) => self.editor.insert('\n'),
+            Some(Kill) => {
                 if let Some(editor) = self.editor.kill_to_end() {
                     self.killed = Some(Draft {
                         editor,
@@ -4334,75 +4445,65 @@ impl App {
                     });
                 }
             }
-            KeyCode::Char('y') if ctrl => {
+            Some(Yank) => {
                 if let Some(Draft { mut editor, images }) = self.killed.clone() {
                     editor.rewrite(|text| shift_images(text, images.len(), self.images.len()));
                     self.editor.insert_fragment(editor);
                     self.images.extend(images);
                 }
             }
-            KeyCode::Char('u') if ctrl => {
+            Some(ClearDraft) => {
                 self.editor.take();
             }
-            KeyCode::Char('w') if ctrl => self.editor.delete_word(),
-            KeyCode::Char('a') if ctrl => self.editor.home(),
-            KeyCode::Char('e') if ctrl => self.editor.end(),
-            // At the start of the message: the commands, in a menu above the input.
-            KeyCode::Char('/') if self.editor.is_empty() => {
-                self.editor.insert('/');
-                self.open_slash(String::new());
-            }
-            // At the start of the message or of a word: the skills and agents to name.
-            KeyCode::Char('$') if !ctrl && self.word_starts() => {
-                self.editor.insert('$');
-                self.open_skills(true);
-            }
-            // At the start of a word: the files and folders of the session's folder.
-            KeyCode::Char('@') if !ctrl && self.word_starts() => {
-                self.editor.insert('@');
-                self.open_files();
-            }
-            KeyCode::Char('#')
-                if !ctrl
-                    && self.picked_file == Some((self.editor.revision, self.editor.cursor())) =>
-            {
-                self.editor.backspace();
-                self.editor.insert('#');
-            }
-            KeyCode::Char(ch) if !ctrl => self.editor.insert(ch),
-            // Before Shift/Alt+Enter: Ctrl+Shift+Enter forces too.
-            KeyCode::Enter if ctrl => self.force(),
-            KeyCode::Enter if newline => self.editor.insert('\n'),
-            KeyCode::Enter => self.submit(),
-            KeyCode::Backspace if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
-                self.editor.delete_word()
-            }
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Left if ctrl => self.editor.word_left(),
-            KeyCode::Right if ctrl => self.editor.word_right(),
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Up if ctrl => self.scroll_conversation(true, 1),
-            KeyCode::Down if ctrl => self.scroll_conversation(false, 1),
+            Some(DeleteWord) => self.editor.delete_word(),
+            Some(Force) => self.force(),
+            Some(Submit) => self.submit(),
+            Some(Backspace) => self.editor.backspace(),
+            Some(Delete) => self.editor.delete(),
+            Some(WordLeft) => self.editor.word_left(),
+            Some(WordRight) => self.editor.word_right(),
+            Some(Left) => self.editor.left(),
+            Some(Right) => self.editor.right(),
+            Some(Home) => self.editor.home(),
+            Some(End) => self.editor.end(),
+            Some(ScrollUp) => self.scroll_conversation(true, 1),
+            Some(ScrollDown) => self.scroll_conversation(false, 1),
             // The last message in line comes back to be edited.
-            KeyCode::Up if self.editor.is_empty() && !self.queued.is_empty() => {
+            Some(Up) if self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
                     self.editor.set(message.text);
                     self.images = message.images;
                 }
             }
-            KeyCode::Up => {
-                self.move_in_draft(false);
+            Some(Up) => self.move_in_draft(false),
+            Some(Down) => self.move_in_draft(true),
+            Some(PageUp) => self.scroll_conversation(true, 10),
+            Some(PageDown) => self.scroll_conversation(false, 10),
+            None if !ctrl => {
+                if let KeyCode::Char(ch) = key.code {
+                    self.type_character(ch);
+                }
             }
-            KeyCode::Down => {
-                self.move_in_draft(true);
-            }
-            KeyCode::PageUp => self.scroll_conversation(true, 10),
-            KeyCode::PageDown => self.scroll_conversation(false, 10),
             _ => {}
+        }
+    }
+
+    fn type_character(&mut self, ch: char) {
+        // The markup stays in the message while it opens a menu.
+        match ch {
+            '/' if self.editor.is_empty() => {
+                self.editor.insert('/');
+                self.open_slash(String::new());
+            }
+            '$' if self.word_starts() => {
+                self.editor.insert('$');
+                self.open_skills(true);
+            }
+            '@' if self.word_starts() => {
+                self.editor.insert('@');
+                self.open_files();
+            }
+            _ => self.editor.insert(ch),
         }
     }
 
@@ -4553,28 +4654,27 @@ impl App {
     }
 
     /// The question card keeps every draft until the whole request is sent or skipped.
-    fn question_key(&mut self, key: KeyEvent) {
+    fn question_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
         let Some(request) = self.questions.front().cloned() else {
             return;
         };
         let list = dialog::question_list(&request);
-        if key.code == KeyCode::Esc || list.is_empty() {
+        if action == Some(Cancel) || list.is_empty() {
             return self.answer_question(&request, None);
         }
         let asking = &mut self.asking;
-        if key.code == KeyCode::BackTab
-            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
-        {
+        if action == Some(QuestionPrevious) {
             asking.at = asking.at.saturating_sub(1);
             asking.confirm_blanks = false;
             asking.review_scroll = 0;
             return;
         }
         if asking.at == list.len() {
-            match key.code {
-                KeyCode::Up => asking.review_scroll = asking.review_scroll.saturating_sub(1),
-                KeyCode::Down => asking.review_scroll = asking.review_scroll.saturating_add(1),
-                KeyCode::Enter => {
+            match action {
+                Some(Up) => asking.review_scroll = asking.review_scroll.saturating_sub(1),
+                Some(Down) => asking.review_scroll = asking.review_scroll.saturating_add(1),
+                Some(Submit) => {
                     let answers: serde_json::Map<String, Value> = list
                         .iter()
                         .enumerate()
@@ -4595,7 +4695,7 @@ impl App {
         }
         let at = asking.at;
         let question = &list[at];
-        if key.code == KeyCode::Tab && list.len() > 1 {
+        if action == Some(QuestionNext) && list.len() > 1 {
             asking.at += 1;
             return;
         }
@@ -4604,13 +4704,13 @@ impl App {
         let multi = question["multiSelect"] == true;
         let draft = asking.draft_mut();
         let selected = draft.selected.unwrap_or_default().min(free);
-        match key.code {
-            KeyCode::Up => draft.selected = Some((selected + rows - 1) % rows),
-            KeyCode::Down | KeyCode::Tab => draft.selected = Some((selected + 1) % rows),
-            KeyCode::Backspace if selected == free => {
+        match action {
+            Some(Up) => draft.selected = Some((selected + rows - 1) % rows),
+            Some(Down | QuestionNext) => draft.selected = Some((selected + 1) % rows),
+            Some(Backspace) if selected == free => {
                 draft.other.pop();
             }
-            KeyCode::Char(' ') if multi && selected < free => {
+            Some(QuestionCheck) if multi && selected < free => {
                 match draft
                     .checked
                     .iter()
@@ -4620,11 +4720,7 @@ impl App {
                     None => draft.checked.push(selected),
                 }
             }
-            KeyCode::Char(ch) => {
-                draft.selected = Some(free);
-                draft.other.push(ch);
-            }
-            KeyCode::Enter => {
+            Some(Submit) => {
                 draft.selected = Some(selected);
                 if multi && selected < free && draft.answer(question).is_empty() {
                     draft.checked.push(selected);
@@ -4642,7 +4738,18 @@ impl App {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // Space also types a space when there is no box to check. AltGr is text.
+                let space = action == Some(QuestionCheck) && key.code == KeyCode::Char(' ');
+                if (action.is_none() || space)
+                    && (!key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key))
+                {
+                    if let KeyCode::Char(ch) = key.code {
+                        draft.selected = Some(free);
+                        draft.other.push(ch);
+                    }
+                }
+            }
         }
     }
 
@@ -4821,10 +4928,12 @@ impl App {
             return;
         }
         self.quit_armed = Some(self.tick + FLASH_TICKS);
-        self.flash(tr!(
-            "ctrl+c again to quit",
-            "ctrl+c encore une fois pour quitter"
-        ));
+        if let Some(key) = self.keys.label(KeyAction::Interrupt) {
+            self.flash(trf!(
+                "{key} again to quit",
+                "{key} encore une fois pour quitter"
+            ));
+        }
     }
 
     /// Leaves a list: one opened from the palette goes back to it, on the row it came
@@ -4865,6 +4974,7 @@ impl App {
             PickerKind::Speed => "speed",
             PickerKind::Mode => "mode",
             PickerKind::Lang => "lang",
+            PickerKind::Theme => "theme",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
@@ -5656,6 +5766,7 @@ impl App {
     fn open_diff(&mut self, path: Option<String>) {
         let mut viewer = super::diff::Viewer {
             requested_path: path,
+            palette: self.palette(),
             ..Default::default()
         };
         if let Some(task) = &self.task {
@@ -5866,8 +5977,8 @@ impl App {
         }
     }
 
-    fn agent_key(&mut self, key: KeyCode) {
-        if key == KeyCode::Esc {
+    fn agent_key(&mut self, action: Option<KeyAction>) {
+        if action == Some(KeyAction::Cancel) {
             if let Some(Dialog::Agent { picker, .. }) = self.dialog.take() {
                 self.dialog = Some(Dialog::Picker(picker));
                 self.refresh_agents_picker();
@@ -5878,13 +5989,13 @@ impl App {
             return;
         };
         let (first, last, page) = self.drawn.borrow().agent_scroll;
-        let next = match key {
-            KeyCode::Up => first.saturating_sub(1),
-            KeyCode::Down => first.saturating_add(1),
-            KeyCode::PageUp => first.saturating_sub(page),
-            KeyCode::PageDown => first.saturating_add(page),
-            KeyCode::Home => 0,
-            KeyCode::End => last,
+        let next = match action {
+            Some(KeyAction::Up) => first.saturating_sub(1),
+            Some(KeyAction::Down) => first.saturating_add(1),
+            Some(KeyAction::PageUp) => first.saturating_sub(page),
+            Some(KeyAction::PageDown) => first.saturating_add(page),
+            Some(KeyAction::Home) => 0,
+            Some(KeyAction::End) => last,
             _ => return,
         };
         *offset = (next < last).then_some(next);
@@ -5893,7 +6004,7 @@ impl App {
     fn open_commands(&mut self, filter: String) {
         let mut choices: Vec<_> = dialog::commands()
             .into_iter()
-            .map(|(id, label, hint)| Choice::new(id, label, hint))
+            .map(|(id, label, hint)| Choice::new(id, label, &self.keys.command_hint(id, hint)))
             .collect();
         choices.extend(
             self.custom_commands()
@@ -6070,7 +6181,8 @@ impl App {
         Ok(())
     }
 
-    fn rename_key(&mut self, key: KeyEvent) {
+    fn rename_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
         let Some(Dialog::Rename {
             task,
             input,
@@ -6080,11 +6192,11 @@ impl App {
         else {
             return;
         };
-        match key.code {
-            KeyCode::Esc => {
+        match action {
+            Some(Cancel) => {
                 self.dialog = picker.take().map(Dialog::Picker);
             }
-            KeyCode::Enter => {
+            Some(Submit) => {
                 let (task, title, previous) =
                     (task.clone(), input.text().to_owned(), picker.take());
                 match self.save_title(&task, &title) {
@@ -6112,20 +6224,18 @@ impl App {
                     }
                 }
             }
-            KeyCode::Backspace => input.backspace(),
-            KeyCode::Delete => input.delete(),
-            KeyCode::Home => input.home(),
-            KeyCode::End => input.end(),
-            KeyCode::Left => input.left(),
-            KeyCode::Right => input.right(),
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                input.set(String::new())
-            }
-            KeyCode::Char(ch)
-                if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) =>
-            {
-                input.insert(ch);
-                *error = None;
+            Some(Backspace) => input.backspace(),
+            Some(Delete) => input.delete(),
+            Some(Home) => input.home(),
+            Some(End) => input.end(),
+            Some(Left) => input.left(),
+            Some(Right) => input.right(),
+            Some(ClearDraft) => input.set(String::new()),
+            None if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) => {
+                if let KeyCode::Char(ch) = key.code {
+                    input.insert(ch);
+                    *error = None;
+                }
             }
             _ => {}
         }
@@ -6242,12 +6352,32 @@ impl App {
                 self.list_sessions();
             }
             "details" => self.expanded = !self.expanded,
+            "sidebar" => self.toggle_sidebar(),
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),
             "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
             "review" => self.open_review(),
             "lang" => self.open_languages(),
+            "theme" => {
+                let choices = vec![
+                    Choice::new("auto", tr!("Automatic", "Automatique"), ""),
+                    Choice::new("dark", tr!("Dark", "Sombre"), ""),
+                    Choice::new("light", tr!("Light", "Clair"), ""),
+                ];
+                let mut picker = Picker::new(PickerKind::Theme, tr!("Theme", "Thème"), choices);
+                picker.selected = match self
+                    .settings
+                    .chrome
+                    .theme
+                    .unwrap_or(theme::Preference::Auto)
+                {
+                    theme::Preference::Auto => 0,
+                    theme::Preference::Dark => 1,
+                    theme::Preference::Light => 2,
+                };
+                self.dialog = Some(Dialog::Picker(picker));
+            }
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "status" => self.open_status(),
@@ -6274,6 +6404,18 @@ impl App {
         }
     }
 
+    fn toggle_sidebar(&mut self) {
+        if self.drawn.borrow().columns < super::view::WIDE {
+            self.sidebar_overlay = !self.sidebar_overlay;
+            self.hover = None;
+            self.screen_selection = None;
+            self.drag = None;
+        } else {
+            self.sidebar_hidden = !self.sidebar_hidden;
+            self.keep(|kept| kept["sidebar"] = json!(!self.sidebar_hidden));
+        }
+    }
+
     /// The names of the skills and agents known: a `$name` of them is drawn in blue.
     pub fn mention_names(&self) -> Vec<String> {
         match &self.catalog {
@@ -6282,35 +6424,34 @@ impl App {
         }
     }
 
-    fn dialog_key(&mut self, key: KeyEvent) {
+    fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent, action: Option<KeyAction>) {
         if matches!(self.dialog, Some(Dialog::Agent { .. })) {
-            return self.agent_key(key.code);
+            return self.agent_key(action);
         }
         if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
-            if key.code == KeyCode::Esc {
+            if action == Some(KeyAction::Cancel) {
                 self.dialog = None;
-            } else {
-                viewer.key(key.code);
+            } else if let Some(action) = action {
+                viewer.key(action);
             }
             return;
         }
         if matches!(self.dialog, Some(Dialog::Rename { .. })) {
-            return self.rename_key(key);
+            return self.rename_key(action, raw);
         }
-        if self.sessions_key(key) {
+        if self.sessions_key(action) {
             return;
         }
         if matches!(self.dialog, Some(Dialog::SignIn(_))) {
             return self.sign_in_key(key);
         }
         if matches!(self.dialog, Some(Dialog::Report(_))) {
-            return self.report_key(key);
+            return self.report_key(action);
         }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
-            return self.menu_key(key);
+            return self.menu_key(key, raw);
         }
-        if key.code == KeyCode::Char('f')
-            && key.modifiers == KeyModifiers::CONTROL
+        if action == Some(KeyAction::ModelFavorite)
             && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
         {
             if let Some(Dialog::Picker(mut picker)) = self.dialog.take() {
@@ -6533,6 +6674,13 @@ impl App {
                 });
                 self.flash(tr!("Language: English", "Langue : français"));
             }
+            PickerKind::Theme => {
+                self.settings.chrome.theme = Some(match choice.id.as_str() {
+                    "dark" => theme::Preference::Dark,
+                    "light" => theme::Preference::Light,
+                    _ => theme::Preference::Auto,
+                });
+            }
             // The `$` typed is replaced by the name, a space after it.
             PickerKind::Skill => {
                 if self.dollar_typed && self.editor.split().0.ends_with('$') {
@@ -6570,7 +6718,8 @@ impl App {
 
     /// Whether the input takes what is typed: no dialog, or a menu the message opened.
     pub fn typing(&self) -> bool {
-        self.history_search.is_none()
+        !self.sidebar_overlay
+            && self.history_search.is_none()
             && match &self.dialog {
                 None => true,
                 Some(Dialog::Picker(picker)) => picker.inline,
@@ -6608,7 +6757,7 @@ impl App {
     /// A key while a menu the message opened (`/`, `$`, `@`) shows: what is typed goes to
     /// the input and filters the menu, the arrows choose, Tab completes, Enter takes the
     /// choice, Esc closes and leaves the text. A space ends the name: the menu closes.
-    fn menu_key(&mut self, key: KeyEvent) {
+    fn menu_key(&mut self, key: KeyEvent, raw: KeyEvent) {
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             return;
         };
@@ -6725,7 +6874,7 @@ impl App {
             // Any other key leaves the menu and does its work on the input.
             _ => {
                 self.dialog = None;
-                self.key(key);
+                self.key(raw);
             }
         }
     }
@@ -6815,6 +6964,7 @@ mod tests {
                 effort: None,
                 history: None,
                 last: None,
+                chrome: Default::default(),
             },
         );
         app.update(Msg::Reply(
@@ -10326,7 +10476,7 @@ mod tests {
     }
 
     #[test]
-    fn session_command_names_and_aliases_are_reserved_in_the_custom_menu() {
+    fn merged_builtin_names_and_aliases_are_reserved_in_the_custom_menu() {
         let project = tempfile::tempdir().unwrap();
         let commands = project.path().join(".termorcli/commands");
         std::fs::create_dir_all(&commands).unwrap();
@@ -10339,6 +10489,10 @@ mod tests {
             "renommer",
             "resume",
             "reprendre",
+            "sidebar",
+            "panneau",
+            "theme",
+            "thème",
         ];
         for name in reserved {
             std::fs::write(commands.join(format!("{name}.md")), "Custom prompt").unwrap();
@@ -10792,6 +10946,7 @@ mod tests {
                 effort: None,
                 history: None,
                 last: None,
+                chrome: Default::default(),
             },
         );
         back_tab(&mut planned);

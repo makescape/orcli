@@ -237,6 +237,7 @@ struct Key {
     full_output: bool,
     search_revision: usize,
     english: bool,
+    palette: theme::Palette,
     shown: Option<usize>,
     len: u64,
     more: u64,
@@ -1026,6 +1027,13 @@ impl Transcript {
         })
     }
 
+    pub fn show_pending(&mut self) {
+        for reveal in std::mem::take(&mut self.reveals) {
+            self.mark_activity(reveal.at);
+        }
+        self.stepped = None;
+    }
+
     /// One frame of the reveal at `now`. Each live item shows a share of what waits (so
     /// that a steady stream shows [`SMOOTHING`] seconds after it came), at least
     /// [`LEAST_RATE`] characters a second, and fast enough that no text is shown more
@@ -1585,6 +1593,7 @@ impl Transcript {
                 _ => 0,
             },
             english: i18n::lang() == Lang::En,
+            palette: theme::current(),
             shown: self.shown(at),
             len,
             more,

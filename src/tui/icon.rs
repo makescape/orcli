@@ -2,7 +2,8 @@
 //! of `<rect>`s, two pixels a cell with `▀` (its top in the foreground, its bottom in the
 //! background). The SVG is the one source: change the drawing there. In winter (December
 //! to February) the bot of `assets/bot-pixel-winter.svg` takes its place: a bonnet, snow.
-use ratatui::style::{Color, Style};
+use super::theme;
+use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 
 const SVG: &str = include_str!("../../assets/bot-pixel.svg");
@@ -111,9 +112,11 @@ fn lines_of(svg: &str) -> Vec<Line<'static>> {
                 let (top, bottom) = (grid[row][column], grid[row + 1][column]);
                 match (top, bottom) {
                     (None, None) => Span::raw(" "),
-                    (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
-                    (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
-                    (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
+                    (Some(top), None) => Span::styled("▀", theme::fg(top)),
+                    (None, Some(bottom)) => Span::styled("▄", theme::fg(bottom)),
+                    (Some(top), Some(bottom)) => {
+                        Span::styled("▀", theme::fg(top).bg(theme::color(bottom)))
+                    }
                 }
             });
             Line::from(spans.collect::<Vec<_>>())
@@ -130,9 +133,9 @@ mod tests {
         let svg = r##"<svg viewBox="0 0 16 16"><rect x="1" y="0" width="1" height="1" fill="#E8A33D"/>
             <rect y="1" x="1" width="2" height="1" fill="#fff"/><rect x="20" y="0" fill="#000"/></svg>"##;
         let grid = grid(svg);
-        assert_eq!(grid[0][1], Some(Color::Rgb(232, 163, 61)));
-        assert_eq!(grid[1][1], Some(Color::Rgb(255, 255, 255)));
-        assert_eq!(grid[1][2], Some(Color::Rgb(255, 255, 255)));
+        assert_eq!(grid[0][1], Some(theme::ACCENT));
+        assert_eq!(grid[1][1], Some(theme::SNOW));
+        assert_eq!(grid[1][2], Some(theme::SNOW));
         assert_eq!(grid[0][0], None);
     }
 
@@ -166,8 +169,8 @@ mod tests {
             assert_eq!(svg_of(month), svg, "month {month}");
         }
         // The winter bot: a red bonnet where the antenna was.
-        let antenna = Some(Color::Rgb(232, 163, 61));
+        let antenna = Some(theme::ACCENT);
         assert_eq!(grid(SVG)[1][7], antenna);
-        assert_eq!(grid(WINTER)[2][8], Some(Color::Rgb(224, 108, 108)));
+        assert_eq!(grid(WINTER)[2][8], Some(theme::RED));
     }
 }

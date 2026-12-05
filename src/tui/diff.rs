@@ -1,6 +1,5 @@
-use super::{code, theme};
-use ratatui::crossterm::event::KeyCode;
-use ratatui::style::Color;
+use super::{code, keymap::Action, theme};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
 use std::path::Path;
@@ -51,9 +50,19 @@ pub struct Viewer {
     pub page: usize,
     pub patch: Vec<Line<'static>>,
     pub(super) hunks: Vec<usize>,
+    pub(super) palette: theme::Palette,
 }
 
 impl Viewer {
+    pub fn set_palette(&mut self, palette: theme::Palette) {
+        if self.palette != palette {
+            self.palette = palette;
+            let scroll = self.scroll;
+            self.prepare_patch();
+            self.scroll = scroll;
+        }
+    }
+
     pub fn receive(&mut self, answer: Result<Changes, String>) {
         if let (Ok(changes), Some(path)) = (&answer, self.requested_path.take()) {
             self.selected = changes
@@ -66,31 +75,31 @@ impl Viewer {
         self.prepare_patch();
     }
 
-    pub fn key(&mut self, key: KeyCode) {
+    pub fn key(&mut self, action: Action) {
         let Some(Ok(changes)) = &self.answer else {
             return;
         };
         let last = changes.files.len().saturating_sub(1);
-        let selected = match key {
-            KeyCode::Up => self.selected.saturating_sub(1),
-            KeyCode::Down => (self.selected + 1).min(last),
+        let selected = match action {
+            Action::Up => self.selected.saturating_sub(1),
+            Action::Down => (self.selected + 1).min(last),
             _ => self.selected,
         };
         if selected != self.selected {
             self.selected = selected;
             self.prepare_patch();
         }
-        self.scroll = match key {
-            KeyCode::PageUp => self.scroll.saturating_sub(self.page),
-            KeyCode::PageDown => self.scroll.saturating_add(self.page),
-            KeyCode::Char('[') => self
+        self.scroll = match action {
+            Action::PageUp => self.scroll.saturating_sub(self.page),
+            Action::PageDown => self.scroll.saturating_add(self.page),
+            Action::DiffPreviousHunk => self
                 .hunks
                 .iter()
                 .rev()
                 .copied()
                 .find(|&at| at < self.scroll)
                 .unwrap_or(0),
-            KeyCode::Char(']') => self
+            Action::DiffNextHunk => self
                 .hunks
                 .iter()
                 .copied()
@@ -102,6 +111,10 @@ impl Viewer {
     }
 
     fn prepare_patch(&mut self) {
+        theme::with(self.palette, || self.render_patch());
+    }
+
+    fn render_patch(&mut self) {
         self.patch.clear();
         self.hunks.clear();
         self.scroll = 0;
@@ -153,10 +166,11 @@ impl Viewer {
                 let after = row.b.and_then(|_| new.next());
                 let number = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
                 let (color, surface) = match row.kind.as_str() {
-                    "+" => (theme::GREEN, Color::Rgb(38, 51, 42)),
-                    "-" => (theme::RED, Color::Rgb(59, 41, 46)),
+                    "+" => (theme::GREEN, theme::DIFF_ADDED),
+                    "-" => (theme::RED, theme::DIFF_REMOVED),
                     _ => (theme::FAINT, theme::SURFACE),
                 };
+                let surface = theme::color(surface);
                 let mut spans = vec![
                     Span::styled(
                         format!("{:>5} {:>5} ", number(row.a), number(row.b)),
@@ -170,7 +184,10 @@ impl Viewer {
                         .unwrap_or_default()
                         .into_iter()
                         .map(|(text, fg)| {
-                            Span::styled(text.replace('\t', "    "), theme::fg(fg).bg(surface))
+                            Span::styled(
+                                text.replace('\t', "    "),
+                                Style::new().fg(fg).bg(surface),
+                            )
                         }),
                 );
                 self.patch.push(Line::from(spans));

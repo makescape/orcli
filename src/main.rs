@@ -130,6 +130,7 @@ struct Options {
     mode: Option<String>,
     placement: Option<String>,
     lang: Option<i18n::Lang>,
+    chrome: tui::chrome::Settings,
     yolo: bool,
     last: bool,
     resume_id: Option<String>,
@@ -469,6 +470,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
             // Kept in termorcli's own folder, as Codex keeps `~/.codex/history.jsonl`.
             history: install::home().ok().map(|home| home.join("history.jsonl")),
             last: choices::path(),
+            chrome: options.chrome.clone(),
         },
     )
 }
@@ -617,6 +619,7 @@ fn main() -> ExitCode {
     options.model = options.model.or(defaults.model);
     options.effort = options.effort.or(defaults.effort);
     options.mode = options.mode.or(defaults.mode);
+    options.chrome = defaults.chrome;
     if debug_asked(&options, std::env::var("TERMORCLI_DEBUG").ok().as_deref()) {
         start_trace(&options);
     }
