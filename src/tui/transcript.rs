@@ -418,6 +418,84 @@ fn web_call(code: &str) -> Option<(&'static str, String)> {
     (!hosts.is_empty()).then(|| ("fetch", hosts.join(", ")))
 }
 
+/// What a call that runs code is for, when its code calls a helper of the harness that
+/// says it: the web ([`web_call`]), a skill loaded, a file written, a search of the files.
+/// The step is named for it, with what it acts on.
+fn code_call(code: &str) -> Option<(&'static str, String)> {
+    if let Some(web) = web_call(code) {
+        return Some(web);
+    }
+    let helpers = [
+        ("termorcharness.write_file(", "write_file"),
+        ("termorcharness.skill(", "skill"),
+        ("termorcharness.grep(", "grep"),
+    ];
+    helpers.into_iter().find_map(|(call, name)| {
+        let (_, after) = code.split_once(call)?;
+        literal(after.trim_start()).map(|argument| (name, argument))
+    })
+}
+
+/// The line that says most of what a cell does: the comment it opens with, else its first
+/// statement, past its imports and past the text of a long string. A command it runs is
+/// shown as typed in a shell.
+fn code_line(code: &str) -> String {
+    let mut first = None;
+    // The quotes that close the long string being skipped.
+    let mut text: Option<&str> = None;
+    for line in code.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(closing) = text {
+            if line.contains(closing) {
+                text = None;
+            }
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            match comment.trim() {
+                "" => continue,
+                comment => return comment.to_owned(),
+            }
+        }
+        first.get_or_insert(line);
+        if line.starts_with("import ") || line.starts_with("from ") {
+            continue;
+        }
+        text = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|quotes| line.matches(quotes).count() == 1);
+        if text.is_none() {
+            return command(line).unwrap_or_else(|| line.to_owned());
+        }
+    }
+    first.unwrap_or_default().to_owned()
+}
+
+/// `$ git log -3` for a line that runs a command given as words or as one text.
+fn command(line: &str) -> Option<String> {
+    let calls = [
+        "subprocess.run(",
+        "subprocess.check_output(",
+        "subprocess.check_call(",
+        "os.system(",
+    ];
+    let (_, after) = calls.into_iter().find_map(|call| line.split_once(call))?;
+    let after = after.trim_start();
+    let words = match after.strip_prefix('[') {
+        None => literal(after)?,
+        // A word that is not a text (a variable) is shown as written.
+        Some(list) => list
+            .split(']')
+            .next()?
+            .split(',')
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .map(|word| literal(word).unwrap_or_else(|| word.to_owned()))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    (!words.is_empty()).then(|| format!("$ {words}"))
+}
+
 /// What a web step brought back, in a few words beside its time: `6 results`, `2 pages`.
 fn web_note(tool: &Tool) -> String {
     let count = |n: usize, one: &str, many: &str| match n {
@@ -885,10 +963,12 @@ impl Transcript {
                 let input = &block["input"];
                 let web = self.family == Family::Grok && Kind::of(&name) == Kind::Web;
                 let language = input_language(&name, input);
-                // Code that searches the web or fetches pages is a web step.
-                let (name, target) = match input["code"].as_str().and_then(web_call) {
+                // Code that searches the web, fetches pages or calls one helper of the
+                // harness is a step named for it; any other code says its telling line.
+                let code = input["code"].as_str();
+                let (name, target) = match code.and_then(code_call) {
                     Some((name, target)) => (name.to_owned(), target),
-                    None => (name, target_of(input)),
+                    None => (name, code.map_or_else(|| target_of(input), code_line)),
                 };
                 let todos = todos_of(&name, input);
                 self.add(
@@ -2236,6 +2316,52 @@ mod tests {
             "Revue"
         );
         assert_eq!(target_of(&json!({ "other": "valeur" })), "valeur");
+        // A cell says what it does: its comment, else its first statement past the imports
+        // and a long text, a command as in a shell; a helper of the harness names the step.
+        let lines = [
+            (
+                "import os, subprocess\nprint(os.listdir('.'))",
+                "print(os.listdir('.'))",
+            ),
+            ("# Lire la config\nimport os\nprint(1)", "Lire la config"),
+            ("d = r\"\"\"\n.--.\n'--'\n\"\"\"\ncheck(d)", "check(d)"),
+            (
+                "import subprocess\nr = subprocess.run(['git', 'log', '--oneline', n], text=True)",
+                "$ git log --oneline n",
+            ),
+            ("os.system('cargo test')", "$ cargo test"),
+            ("import os", "import os"),
+            ("", ""),
+        ];
+        for (code, line) in lines {
+            assert_eq!(code_line(code), line, "{code}");
+        }
+        let calls = [
+            (
+                "s = termorcharness.skill(\"operator-diagrams\"); print(s)",
+                "skill",
+                "operator-diagrams",
+            ),
+            (
+                "termorcharness.write_file('src/main.rs', text)",
+                "write_file",
+                "src/main.rs",
+            ),
+            (
+                "print(termorcharness.grep('fn main', 'src'))",
+                "grep",
+                "fn main",
+            ),
+            (
+                "termorcharness.web_search('rust tui')",
+                "web_search",
+                "rust tui",
+            ),
+        ];
+        for (code, name, target) in calls {
+            assert_eq!(code_call(code), Some((name, target.to_owned())), "{code}");
+        }
+        assert_eq!(code_call("termorcharness.skill(name)"), None);
         assert_eq!(input_language("shell", &json!({ "code": "ls" })), "sh");
         assert_eq!(input_language("Read", &json!({ "file_path": "a" })), "json");
     }
