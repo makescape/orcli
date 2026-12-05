@@ -4131,6 +4131,263 @@ mod tests {
         assert!(has(&screen(&mut app, 130, 32), "1 tour rétabli"));
     }
 
+    // The live approvals checks share only daemon startup, submission and message pumping.
+    // Run each with the data folder exclusively, as in the other ignored checks.
+    struct RealApprovals {
+        app: App,
+        rx: Receiver<Msg>,
+        _folder: tempfile::TempDir,
+        subscribed: bool,
+        prepared: bool,
+        model_spoke: bool,
+        shell: Option<Result<serde_json::Value, String>>,
+        steer: Option<Result<serde_json::Value, String>>,
+    }
+
+    impl RealApprovals {
+        fn start(mode: &str) -> Self {
+            let program =
+                PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+            let data =
+                PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+            let engine = std::env::var("TERMORCLI_E2E_ENGINE").expect("TERMORCLI_E2E_ENGINE");
+            let folder = tempfile::tempdir().unwrap();
+            let (tx, rx) = channel();
+            let events = tx.clone();
+            let daemon = Arc::new(
+                Daemon::start(&program, &data, move |incoming| {
+                    let _ = events.send(Msg::Daemon(incoming));
+                })
+                .unwrap(),
+            );
+            let app = App::new(
+                Some(daemon),
+                tx,
+                Settings {
+                    folder: folder.path().to_owned(),
+                    engine: Some(engine),
+                    placement: Some("folder".into()),
+                    mode: mode.into(),
+                    ..settings()
+                },
+            );
+            let mut run = Self {
+                app,
+                rx,
+                _folder: folder,
+                subscribed: false,
+                prepared: false,
+                model_spoke: false,
+                shell: None,
+                steer: None,
+            };
+            run.app.boot();
+            run.wait("startup and engine sign-in", |run| {
+                run.subscribed
+                    && !run.app.status.is_null()
+                    && (run.app.status["prepareProtocol"].as_u64().is_none() || run.prepared)
+            });
+            run
+        }
+
+        fn next(&mut self, stage: &str, deadline: Instant) {
+            let message = self
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{stage}: {error}; {:?}; {:?}",
+                        self.app.flash_text(),
+                        self.app.transcript.items
+                    )
+                });
+            match &message {
+                Msg::Reply(Call::Subscribe, Ok(_)) => self.subscribed = true,
+                Msg::Reply(Call::Prepare(_), _) => self.prepared = true,
+                Msg::Reply(Call::UserShell(_), reply) => self.shell = Some(reply.clone()),
+                Msg::Reply(Call::Steer(_), reply) => self.steer = Some(reply.clone()),
+                Msg::Reply(
+                    Call::Start | Call::Send | Call::CardPayload(_) | Call::CardAnswer(_),
+                    Err(error),
+                ) => {
+                    panic!("{stage}: {error}");
+                }
+                Msg::Daemon(Incoming::Event(event))
+                    if event["taskId"].as_str() == self.app.task.as_deref() =>
+                {
+                    if let Some(error) = event["error"].as_str() {
+                        panic!("{stage}: {error}");
+                    }
+                    self.model_spoke |= event["type"] == "delta"
+                        || event["entries"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|entry| entry["role"] == "assistant");
+                }
+                _ => {}
+            }
+            self.app.update(message);
+        }
+
+        fn wait(&mut self, stage: &str, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while !done(self) {
+                self.next(stage, deadline);
+            }
+        }
+
+        fn submit(&mut self, prompt: &str) {
+            type_text(&mut self.app, prompt);
+            press(&mut self.app, KeyCode::Enter);
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while !self.app.busy {
+                self.next("starting a turn", deadline);
+                if !self.app.editor.is_empty() {
+                    press(&mut self.app, KeyCode::Enter);
+                }
+            }
+        }
+
+        fn ctrl(&mut self, key: char) {
+            self.app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::CONTROL,
+            ))));
+        }
+    }
+
+    /// One Ask-mode turn. Only the denial note contains the word the model must repeat.
+    #[test]
+    #[ignore]
+    fn a_real_approval_card_opens_full_details_and_delivers_a_denial_note() {
+        let mut run = RealApprovals::start("ask");
+        assert!(run.app.supports("cardPayloadProtocol") && run.app.supports("denialNoteProtocol"));
+        let code = (1..=12)
+            .map(|row| format!("print({row})\n"))
+            .collect::<String>()
+            + "print('PAYLOAD_VISIBLE_AT_THE_END')";
+        run.submit(&format!(
+            "Use the run_code tool to run this exact Python code in one call, keeping every newline. \
+             If refused, the user's refusal note contains one word. Reply with that exact word \
+             and do not call a tool again.\n\n```python\n{code}\n```"
+        ));
+        run.wait("permission card", |run| {
+            !run.app.cards.is_empty() || !run.app.busy
+        });
+        assert!(!run.app.cards.is_empty(), "{:?}", run.app.transcript.items);
+        let preview = screen(&mut run.app, 100, 38);
+        assert!(has(&preview, "ctrl+f détails complets"), "{preview:?}");
+        run.ctrl('f');
+        run.wait("full card payload", |run| run.app.card_payload().is_some());
+        let full = screen(&mut run.app, 100, 38);
+        assert!(
+            has(&full, "Détails complets") && has(&full, "PAYLOAD_VISIBLE_AT_THE_END"),
+            "{full:?}"
+        );
+        press(&mut run.app, KeyCode::Esc);
+        run.ctrl('n');
+        assert!(has(
+            &screen(&mut run.app, 100, 38),
+            "Dis au modèle pourquoi"
+        ));
+        let word = "Orchidometer";
+        type_text(&mut run.app, word);
+        press(&mut run.app, KeyCode::Enter);
+        run.wait("turn after refusal", |run| !run.app.busy);
+        assert!(
+            run.app.transcript.items.iter().any(
+                |item| matches!(item, Item::Assistant { text, live: false } if text.contains(word))
+            ),
+            "{:?}",
+            run.app.transcript.items
+        );
+    }
+
+    /// One short turn opens the kernel session, then the user's shell command runs.
+    #[test]
+    #[ignore]
+    fn a_real_approval_shell_projects_the_users_command_output() {
+        let mut run = RealApprovals::start("auto");
+        assert!(run.app.supports("userShellProtocol"));
+        run.submit("Reply exactly READY and do not use any tools.");
+        run.wait("session ready for shell", |run| !run.app.busy);
+        type_text(&mut run.app, "!printf 'TERMORCLI_LIVE_%s\\n' SHELL");
+        assert!(has(&screen(&mut run.app, 100, 30), "! Shell"));
+        press(&mut run.app, KeyCode::Enter);
+        run.wait("shell response", |run| {
+            run.shell.is_some() || !run.app.cards.is_empty()
+        });
+        if !run.app.cards.is_empty() {
+            press(&mut run.app, KeyCode::Enter);
+            run.wait("approved shell response", |run| run.shell.is_some());
+        }
+        let result = run.shell.as_ref().unwrap();
+        let answer = result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("harness_user_shell: {error}"));
+        assert_eq!(answer["status"], "ok", "harness_user_shell: {answer}");
+        assert_eq!(answer["exitCode"], 0, "harness_user_shell: {answer}");
+        assert_eq!(
+            answer["output"], "TERMORCLI_LIVE_SHELL\n",
+            "harness_user_shell: {answer}"
+        );
+        run.wait("projected shell output", |run| run.app.transcript.items.iter().any(|item|
+            matches!(item, Item::Tool(tool) if tool.name == "user_shell" && tool.output == "TERMORCLI_LIVE_SHELL\n")
+        ));
+        assert!(has(&screen(&mut run.app, 100, 30), "TERMORCLI_LIVE_SHELL"));
+        assert!(!run.app.shell_mode);
+    }
+
+    /// Send after the first live model activity, while the journaled turn is still active.
+    #[test]
+    #[ignore]
+    fn a_real_approval_follow_up_steers_the_running_turn() {
+        let mut run = RealApprovals::start("auto");
+        let engine = run.app.settings.engine.as_deref().unwrap();
+        assert!(
+            run.app.supports("steerProtocol")
+                && run.app.status["steeringEngines"]
+                    .as_array()
+                    .is_some_and(|engines| engines.iter().any(|listed| listed == engine)),
+            "steerProtocol = {}, steeringEngines = {}",
+            run.app.status["steerProtocol"],
+            run.app.status["steeringEngines"]
+        );
+        run.submit(
+            "Write a numbered list of 100 distinct short facts about arithmetic. \
+                    Write each fact on its own line. Do not use any tools. \
+                    If a follow-up asks you to stop, honour it and reply to it.",
+        );
+        run.wait("active turn with engine output", |run| {
+            !run.app.busy || (run.model_spoke && run.app.composer_steers())
+        });
+        assert!(
+            run.app.busy && run.app.composer_steers(),
+            "{:?}",
+            run.app.transcript.items
+        );
+        let message = "Stop the list now and reply exactly TERMORCLI_LIVE_STEERING.";
+        type_text(&mut run.app, message);
+        press(&mut run.app, KeyCode::Enter);
+        run.wait("steering response", |run| run.steer.is_some());
+        let result = run.steer.as_ref().unwrap();
+        let answer = result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("harness_steer: {error}"));
+        assert_eq!(answer["status"], "steered", "harness_steer: {answer}");
+        run.wait("projected steering message", |run| {
+            run.app
+                .transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::User(text) if text == message))
+        });
+        assert!(run.app.queued.is_empty());
+        run.wait("steered turn completes", |run| !run.app.busy);
+        assert_eq!(run.app.turns, 1);
+    }
+
     /// A plan turn through the real daemon: the model's question is answered on screen, its
     /// plan comes framed, and the choice to build it follows. Run by hand as
     /// [`a_real_turn_reaches_the_screen`], `TERMORCLI_E2E_ENGINE` (`claude`, `codex`) naming
