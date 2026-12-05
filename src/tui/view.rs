@@ -458,6 +458,38 @@ fn queue_lines(app: &App, room: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// Cells of each of the three steps of the progress bar.
+const STEP_CELLS: usize = 4;
+
+/// The progress of a turn that has shown nothing yet, its three steps (the session, the
+/// engine's start, the model) on a bar: the steps done in `ACCENT`, a light running along
+/// the current one, the steps to come `FAINT`.
+fn phase_bar(phase: Phase, tick: usize) -> Vec<Span<'static>> {
+    let current = match phase {
+        Phase::Preparing => 0,
+        Phase::Starting => 1,
+        Phase::Model => 2,
+    };
+    let mut spans = Vec::new();
+    for step in 0..3 {
+        for cell in 0..STEP_CELLS {
+            let style = match step.cmp(&current) {
+                std::cmp::Ordering::Less => theme::fg(ACCENT),
+                std::cmp::Ordering::Equal if cell == tick % STEP_CELLS => theme::bold(ACCENT),
+                std::cmp::Ordering::Equal => theme::fg(MUTED),
+                std::cmp::Ordering::Greater => theme::fg(FAINT),
+            };
+            let glyph = match step.cmp(&current) {
+                std::cmp::Ordering::Greater => "─",
+                _ => "━",
+            };
+            spans.push(Span::styled(glyph, style));
+        }
+    }
+    spans.push(Span::raw(" "));
+    spans
+}
+
 fn status_line(app: &App) -> Line<'static> {
     if !app.cards.is_empty() {
         return Line::styled(
@@ -471,11 +503,14 @@ fn status_line(app: &App) -> Line<'static> {
             0 => String::new(),
             count => trf!(" · {count} queued", " · {count} en file"),
         };
-        return Line::from(vec![
-            Span::styled(
-                format!("  {} ", SPINNER[app.tick % SPINNER.len()]),
-                theme::fg(ACCENT),
-            ),
+        let mut spans = vec![Span::styled(
+            format!("  {} ", SPINNER[app.tick % SPINNER.len()]),
+            theme::fg(ACCENT),
+        )];
+        if let Some(phase) = app.phase {
+            spans.extend(phase_bar(phase, app.tick));
+        }
+        spans.extend([
             Span::styled(
                 {
                     let engine = app.engine_name();
@@ -502,6 +537,7 @@ fn status_line(app: &App) -> Line<'static> {
             ),
             Span::styled(queued, theme::fg(MUTED)),
         ]);
+        return Line::from(spans);
     }
     if app.scroll > 0 {
         let below = app.scroll;

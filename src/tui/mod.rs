@@ -1542,6 +1542,18 @@ mod tests {
             assert!(has(&waiting, said), "{waiting:#?}");
             assert!(!has(&waiting, "Codex travaille"));
         }
+        // A bar says how far it got: the session ready, the engine starting, the model to
+        // come.
+        app.phase = Some(app::Phase::Starting);
+        let waiting = screen(&mut app, 130, 30);
+        assert!(
+            has(&waiting, "━━━━━━━━──── démarrage de Codex · "),
+            "{waiting:#?}"
+        );
+        let buffer = frame(&mut app, 130, 30);
+        let (x, y) = locate(&buffer, "━━━━━━━━────").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::ACCENT);
+        assert_eq!(buffer[(x + 11, y)].fg, theme::FAINT);
         app.phase = None;
         assert!(has(&wide, "État     en cours"));
         assert!(has(&wide, "M src/lib.rs +4 −1"));

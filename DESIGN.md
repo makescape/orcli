@@ -133,7 +133,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `<engine> is working · 4 s · esc to interrupt`. Until the turn shows anything (text, reasoning, a
   step), its first words say what it waits for, read from the task's journal twice a second:
   `preparing the session` (the task, its worktree, its sandbox), `starting <engine>` (the engine's
-  own program, seconds on a first turn), then `<engine> is waiting for the model`.
+  own program, seconds on a first turn), then `<engine> is waiting for the model`. Before these
+  words, a bar of those three steps, four cells each: `━` `ACCENT` for the steps done, a light
+  running along the current one, `─` `FAINT` for the steps to come.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
   running turn adds `· n queued`. On Linux and macOS termorcli asks the terminal to report
