@@ -461,6 +461,7 @@ mod tests {
             effort: None,
             history: None,
             last: None,
+            user: None,
             chrome: Default::default(),
         }
     }

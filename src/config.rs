@@ -19,7 +19,7 @@ pub struct Defaults {
 }
 
 pub fn path() -> Result<PathBuf, String> {
-    Ok(install::home()?.join("config.json"))
+    Ok(install::user()?.join("config.json"))
 }
 
 pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {

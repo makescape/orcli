@@ -22,7 +22,18 @@ OpenCode RPC methods removed) needs both updated together: a termorcli of protoc
 ```
 
 `<home>` is `%LOCALAPPDATA%\termorcli` on Windows, `~/Library/Application Support/termorcli` on macOS,
-`$XDG_DATA_HOME/termorcli` or `~/.local/share/termorcli` on Linux; `TERMORCLI_HOME` replaces it.
+`$XDG_DATA_HOME/termorcli` or `~/.local/share/termorcli` on Linux.
+
+What you edit by hand lives apart, in `~/.termorcli` on every system (`%USERPROFILE%\.termorcli` on
+Windows), as Claude Code has `~/.claude`:
+
+```
+~/.termorcli/
+  config.json                your defaults, profiles and keys (optional)
+  commands/*.md              your own slash commands
+```
+
+`TERMORCLI_HOME` replaces both folders with one.
 
 ## Commands
 
@@ -117,7 +128,8 @@ sign-in.
 
 ### Defaults and profiles
 
-The optional `config.json` lives in the [termorcli folder](#layout-on-a-machine). Help and
+The optional `config.json` lives in [`~/.termorcli`](#layout-on-a-machine). Without it, a session
+opens in mode `auto`. Help and
 `termorcli doctor` display its path.
 
 ```json

@@ -42,7 +42,7 @@ Session
   --engine <id>          Engine (default: the one last used, else the first announced)
   --model <id>           Model (default: last choice for the engine, else its own default)
   --effort <level>       Reasoning effort: minimal, low, medium, high, xhigh, max
-  --mode <mode>          Permissions: ask (default), auto, plan or full
+  --mode <mode>          Permissions: ask, auto (default), plan or full
   --yolo                 Full mode: kernel outside the sandbox, with your rights: at your own risk
   --last                 resume or -p: the most recent one of this folder, without a list
   --resume <id>          -p: continue the named session
@@ -77,7 +77,7 @@ Session
   --engine <id>          Moteur (défaut : le dernier utilisé, sinon le premier annoncé)
   --model <id>           Modèle (défaut : dernier choix pour le moteur, sinon son modèle par défaut)
   --effort <niveau>      Effort de raisonnement : minimal, low, medium, high, xhigh, max
-  --mode <mode>          Permissions : ask (défaut), auto, plan ou full
+  --mode <mode>          Permissions : ask, auto (défaut), plan ou full
   --yolo                 Mode full : noyau hors sandbox, avec tes droits : à tes risques
   --last                 resume ou -p : la plus récente de ce dossier, sans liste
   --resume <id>          -p : continue la session désignée
@@ -102,13 +102,7 @@ Options
 
 fn configuration_location() -> String {
     let path = config::path().map_or_else(
-        |_| {
-            tr!(
-                "<termorcli folder>/config.json",
-                "<dossier de termorcli>/config.json"
-            )
-            .to_owned()
-        },
+        |_| tr!("~/.termorcli/config.json", "~/.termorcli/config.json").to_owned(),
         |path| path.display().to_string(),
     );
     trf!(
@@ -119,6 +113,8 @@ fn configuration_location() -> String {
 
 const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const MODES: [&str; 4] = ["ask", "auto", "plan", "full"];
+/// The mode of a session that names none: sensitive calls ask, the rest runs in the sandbox.
+const DEFAULT_MODE: &str = "auto";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -464,12 +460,16 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
             effort: options.effort.clone(),
             mode: match options.yolo {
                 true => "full".to_owned(),
-                false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
+                false => options
+                    .mode
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_MODE.to_owned()),
             },
             resume,
             // Kept in termorcli's own folder, as Codex keeps `~/.codex/history.jsonl`.
             history: install::home().ok().map(|home| home.join("history.jsonl")),
             last: choices::path(),
+            user: install::user().ok(),
             chrome: options.chrome.clone(),
         },
     )
@@ -512,7 +512,10 @@ fn print_turn(options: &Options) -> Result<bool, String> {
             effort: options.effort.clone(),
             mode: match options.yolo {
                 true => "full".to_owned(),
-                false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
+                false => options
+                    .mode
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_MODE.to_owned()),
             },
             placement: options.placement.clone(),
             format: match (options.json, options.json_stream) {
