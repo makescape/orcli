@@ -2185,11 +2185,13 @@ mod tests {
         while app.settings.engine.is_none() || app.harness_version.is_none() {
             next(&mut app);
         }
-        type_text(
-            &mut app,
+        // `TERMORCLI_E2E_PROMPT` asks something else; the question is then the model's choice.
+        let prompt = std::env::var("TERMORCLI_E2E_PROMPT").unwrap_or_else(|_| {
             "Planifie l'ajout d'une option --version à main.py. Avant le plan, pose-moi une \
-             seule question à choix sur le format de sortie.",
-        );
+             seule question à choix sur le format de sortie."
+                .to_owned()
+        });
+        type_text(&mut app, &prompt);
         press(&mut app, KeyCode::Enter);
         // An engine named ahead is checked first: Enter sends once its sign-in is read.
         while !app.busy {
@@ -2200,8 +2202,15 @@ mod tests {
         }
         // Each question is answered by its first option, as it comes.
         let mut asked = 0;
+        // The plan is seen being written before its block comes.
+        let mut previewed = false;
         while app.busy {
             next(&mut app);
+            let planned = |item: &Item| matches!(item, Item::Plan(_));
+            let live = |item: &Item| matches!(item, Item::Assistant { live: true, .. });
+            previewed |= asked > 0
+                && !app.transcript.items.iter().any(planned)
+                && app.transcript.items.iter().any(live);
             while !app.questions.is_empty() {
                 if asked == 0 {
                     println!("{}", screen(&mut app, 130, 34).join("\n"));
@@ -2215,6 +2224,7 @@ mod tests {
             .map(|message| app.update(message));
         println!("{}", screen(&mut app, 130, 50).join("\n"));
         assert!(asked >= 1, "the model asked nothing");
+        assert!(previewed, "the plan came at once, not as it was written");
         let plans = app.transcript.items.iter();
         assert!(plans.filter(|item| matches!(item, Item::Plan(_))).count() == 1);
         assert!(app.plan_offer.is_some());
