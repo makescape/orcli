@@ -2311,13 +2311,7 @@ impl App {
     /// for each engine the model and effort chosen and the model's name. `{}` when nothing
     /// is kept or the file cannot be read.
     fn kept(&self) -> Value {
-        self.settings
-            .last
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}))
+        crate::choices::read(self.settings.last.as_deref())
     }
 
     /// Changes what is kept for the next session. A file that cannot be written only costs
@@ -2328,11 +2322,6 @@ impl App {
             change(&mut kept);
             let _ = std::fs::write(path, format!("{kept}\n"));
         }
-    }
-
-    /// The engine the last session ran on or chose, if termorcli kept it.
-    fn last_engine(&self) -> Option<String> {
-        self.kept()["engine"].as_str().map(str::to_owned)
     }
 
     /// Keeps `engine` as the one the next termorcli opens on.
@@ -2359,17 +2348,26 @@ impl App {
         });
     }
 
-    /// The model and effort kept for the engine in use, and the name to show until the
-    /// harness lists the models.
+    /// Fill the missing model and effort from the engine's last choices. Use their
+    /// names until the harness lists the models, if these are still the same choices.
     fn recall_choice(&mut self) {
         let Some(engine) = self.settings.engine.clone() else {
             return;
         };
         let kept = &self.kept()["engines"][engine];
         let text = |key: &str| kept[key].as_str().map(str::to_owned);
-        (self.settings.model, self.settings.effort) = (text("model"), text("effort"));
-        self.model_kept = text("name");
-        self.effort_kept = text("effortName");
+        if self.settings.model.is_none() {
+            self.settings.model = text("model");
+        }
+        if self.settings.effort.is_none() {
+            self.settings.effort = text("effort");
+        }
+        let same_model = self.settings.model.as_deref() == kept["model"].as_str();
+        let same_effort = self.settings.effort.as_deref() == kept["effort"].as_str();
+        self.model_kept = same_model.then(|| text("name")).flatten();
+        self.effort_kept = (same_model && same_effort)
+            .then(|| text("effortName"))
+            .flatten();
     }
 
     /// termorcli leaves: the task prepared and never used is removed before the daemon
@@ -2590,26 +2588,14 @@ impl App {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 (self.engines_listed, self.engines_error) = (true, None);
                 self.load_accounts();
-                // A model or an effort named on the command line wins over the kept ones.
-                let named = self.settings.model.is_some() || self.settings.effort.is_some();
                 if self.settings.engine.is_none() {
-                    let usable = |engine: &&Value| engine["enabled"] != false;
                     // The engine of last time, when it is still there: its session is
                     // prepared from the start, not from the moment it is picked again.
-                    let last = self.last_engine();
-                    let again = |engine: &&Value| {
-                        usable(engine) && last.is_some() && engine["id"].as_str() == last.as_deref()
-                    };
-                    self.settings.engine = self
-                        .engines
-                        .iter()
-                        .find(again)
-                        .or_else(|| self.engines.iter().find(usable))
-                        .and_then(|engine| engine["id"].as_str())
-                        .map(str::to_owned);
+                    self.settings.engine =
+                        crate::choices::engine(&self.engines, self.kept()["engine"].as_str());
                 }
                 self.settle_engine();
-                if !named && self.models.is_empty() {
+                if self.models.is_empty() {
                     self.recall_choice();
                 }
                 self.login_checked();
@@ -4355,6 +4341,8 @@ impl App {
                 }
                 self.remember_engine(&choice.id);
                 self.settings.engine = Some(choice.id);
+                self.settings.model = None;
+                self.settings.effort = None;
                 self.recall_choice();
                 self.sync_models();
                 self.load_catalog();
@@ -4790,7 +4778,7 @@ mod tests {
         assert!(app.models.is_empty());
         assert_eq!(app.model_name(), "Sonnet 5.5");
         assert_eq!(app.effort_name().as_deref(), Some("high"));
-        // A model named on the command line wins over the kept one.
+        // An explicit model wins over the kept one, with the effort still read.
         let mut app = open();
         app.settings.model = Some("opus".into());
         app.update(announced());
@@ -4799,8 +4787,9 @@ mod tests {
                 app.settings.model.as_deref(),
                 app.settings.effort.as_deref()
             ),
-            (Some("opus"), None)
+            (Some("opus"), Some("high"))
         );
+        assert_eq!(app.model_name(), "opus");
     }
 
     #[test]

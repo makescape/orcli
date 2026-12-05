@@ -121,6 +121,27 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 
+## Command line
+
+- **Print** (`-p`): one turn outside the screen. `--last` sends the prompt to the latest
+  session of the current folder. `--resume <id>` sends it to the named session of any folder.
+  The session keeps its engine and account. A missing session is an error on standard error.
+- **Print output**: `--json` writes one object at the end. `--json-stream` writes one JSON
+  object per line to standard output: `text` as it arrives, `tool` when a step starts and
+  ends, `question` when the harness accepts a skip, and a final `result` with the fields of
+  the `--json` object.
+- **Answer file** (`-o <file>`, `--output <file>`): after a print turn, writes its last answer
+  as plain text to the file as well. A write error goes to standard error and fails the command.
+- **Piped input**: with a print prompt on the command line, text read from a pipe follows it
+  between `<stdin>` and `</stdin>`. With no argument, the pipe supplies the whole prompt.
+- **Completions** (`termorcli completions <shell>`): writes a script for Bash, Zsh, Fish or
+  PowerShell to standard output. Its commands and options come from a single table.
+- **Configuration**: help and diagnosis show the path to `config.json` in termorcli's own
+  folder. Its engine, model, effort, mode and language are defaults. `--profile <name>`
+  (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
+  file and options give no value, the last engine, model and effort are recalled before
+  the built-in defaults. A configuration error says which file and key caused it.
+
 ## Components
 
 - **Composer** (the input): a `SURFACE` panel in a rounded `FAINT` border. The text, its

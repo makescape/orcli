@@ -28,10 +28,11 @@ mod icon;
 mod markdown;
 mod orb;
 mod paste;
-mod sessions;
+pub(crate) mod sessions;
 mod shrink;
 mod theme;
 mod transcript;
+pub(crate) use transcript::target_of;
 mod view;
 mod wrap;
 

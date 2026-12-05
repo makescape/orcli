@@ -363,7 +363,7 @@ fn input_language(name: &str, input: &Value) -> &'static str {
 }
 
 /// What a call acts on, in one line: the first line of its code, else its main argument.
-fn target_of(input: &Value) -> String {
+pub(crate) fn target_of(input: &Value) -> String {
     let first_line = |text: &str| {
         text.lines()
             .map(str::trim)
