@@ -1,8 +1,100 @@
-//! The binary as a shell runs it: its output read through a pipe that closes early, and
-//! an argument that is not UTF-8. Unix only: both are built from Unix pipes and bytes.
+//! The binary as a shell runs it. Unix only: these tests use Unix pipes and bytes,
+//! and a shell script that stands for the daemon.
 #![cfg(unix)]
 
 use std::process::{Command, Stdio};
+use std::{os::unix::fs::PermissionsExt, path::Path};
+
+fn print_cli(dir: &Path) -> Command {
+    let daemon = dir.join("harness");
+    let protocol = termorcharness_rpc::PROTOCOL_VERSION;
+    let script = format!("#!/bin/sh\nprotocol={protocol}\n")
+        + r#"
+while IFS= read -r line; do
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    case "$line" in
+        *'"method":"harness_status"'*) result="{\"rpcProtocol\":$protocol}" ;;
+        *'"method":"subscribe"'*) result='{}' ;;
+        *'"method":"harness_engines"'*) result='[{"id":"test","accounts":false}]' ;;
+        *'"method":"harness_folder_kind"'*) result='{"kind":"folder"}' ;;
+        *'"method":"harness_provider_instances"'*) result='[]' ;;
+        *'"method":"harness_journal"'*) result='[]' ;;
+        *'"method":"harness_start"'*)
+            task=${line#*'"taskId":"'}
+            task=${task%%'"'*}
+            printf '%s\n' "$line" > start.json
+            printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+            printf '{"event":{"type":"delta","taskId":"%s","kind":"text","text":"bonjour\\n"}}\n' "$task"
+            printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"bonjour\\n"},{"type":"tool_use","id":"step","name":"read","input":{"path":"README.md"}}]}]}}\n' "$task"
+            printf '{"event":{"type":"question","question":{"id":"q","taskId":"%s","questions":[{"id":"a","question":"Continuer ?"}]}}}\n' "$task"
+            result='{}'
+            ;;
+        *'"method":"harness_answer_question"'*'"answers":{}'*'"questionId":"q"'*)
+            printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"tool","content":[{"type":"tool_result","toolUseId":"step","status":"ok"}]}]}}\n' "$task"
+            printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+            result='{}'
+            ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    std::fs::write(&daemon, script).unwrap();
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_termorcli"));
+    cli.current_dir(dir)
+        .env("TERMORCLI_HOME", dir)
+        .env_remove("TERMORCLI_PROFILE")
+        .args(["-p", "--harness"])
+        .arg(daemon);
+    cli
+}
+
+#[test]
+fn json_stream_writes_only_live_json_lines_and_the_same_result_as_json() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let output = print_cli(dir.path())
+        .args(["--json-stream", "Salut"])
+        .output()
+        .unwrap();
+    let lines = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let events: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0], json!({ "type": "text", "text": "bonjour\n" }));
+    assert_eq!(
+        events[1],
+        json!({ "type": "tool", "id": "step", "name": "read", "target": "README.md", "status": "running" })
+    );
+    assert_eq!(events[2]["type"], "question");
+    assert_eq!(events[2]["status"], "skipped");
+    assert_eq!(
+        events[2]["question"]["questions"][0]["question"],
+        "Continuer ?"
+    );
+    assert_eq!(
+        events[3],
+        json!({ "type": "tool", "id": "step", "name": "read", "target": "README.md", "status": "ok" })
+    );
+    assert_eq!(events[4]["type"], "result");
+    assert_eq!(events[4]["result"], "bonjour\n");
+    let output = print_cli(dir.path())
+        .args(["--json", "Salut"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let final_object: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut streamed = events[4].as_object().unwrap().clone();
+    streamed.remove("type");
+    streamed.insert("durationMs".into(), final_object["durationMs"].clone());
+    streamed.insert("taskId".into(), final_object["taskId"].clone());
+    assert_eq!(Value::Object(streamed), final_object);
+}
 
 /// `termorcli --help | head -0`: the pipe is gone before the usage is written, and
 /// termorcli ends quietly rather than with a panic.

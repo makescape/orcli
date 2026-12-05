@@ -51,6 +51,7 @@ Options
   --lang <en|fr>         Language of the interface (default: en; also TERMORCLI_LANG)
   -p, --print            One turn, no interface; the prompt as argument or on stdin
   --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
+  --json-stream          -p: live JSON events, one object per line, then the result
   --debug                Keep every RPC line in <termorcli folder>/debug.log (also TERMORCLI_DEBUG=1)
   --version              Version of termorcli",
         "\
@@ -82,6 +83,7 @@ Options
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi TERMORCLI_LANG)
   -p, --print            Un tour, sans interface ; la consigne en argument ou sur stdin
   --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
+  --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
   --debug                Garde chaque ligne RPC dans <dossier de termorcli>/debug.log (aussi TERMORCLI_DEBUG=1)
   --version              Version de termorcli"
     )
@@ -102,6 +104,7 @@ struct Options {
     resume_id: Option<String>,
     all: bool,
     json: bool,
+    json_stream: bool,
     print: bool,
     debug: bool,
     positional: Vec<String>,
@@ -169,6 +172,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--resume" => options.resume_id = Some(value()?),
             "--all" => options.all = true,
             "--json" => options.json = true,
+            "--json-stream" => options.json_stream = true,
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
             flag if flag.starts_with("--") => {
@@ -188,6 +192,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         return Err(tr!(
             "--resume needs -p and cannot be combined with --last",
             "--resume demande -p et ne se combine pas avec --last"
+        )
+        .to_owned());
+    }
+    if options.json_stream && (!options.print || options.json) {
+        return Err(tr!(
+            "--json-stream needs -p and cannot be combined with --json",
+            "--json-stream demande -p et ne se combine pas avec --json"
         )
         .to_owned());
     }
@@ -441,7 +452,11 @@ fn print_turn(options: &Options) -> Result<bool, String> {
                 false => options.mode.clone().unwrap_or_else(|| "ask".to_owned()),
             },
             placement: options.placement.clone(),
-            json: options.json,
+            format: match (options.json, options.json_stream) {
+                (_, true) => print::Format::JsonStream,
+                (true, false) => print::Format::Json,
+                (false, false) => print::Format::Text,
+            },
             resume: options
                 .resume_id
                 .clone()

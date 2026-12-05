@@ -44,6 +44,11 @@ termorcli check-package <dir>  Whether this termorcli can run the harness packag
 Print mode's `--last` and `--resume` keep the past session's engine and account. A missing
 session reports an error on stderr and exits nonzero.
 
+In print mode, use `--json` for one final object, or `--json-stream` for live JSON lines on
+stdout. The stream emits `text` (with `text`), `tool` (with `id`, `name`, `target`,
+and `status`), and `question` (with the request in `question` and `status: "skipped"`).
+The last line has `type: "result"` and all the fields of `--json`.
+
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
 line, the composer, and on a wide terminal a sidebar with the session (its values in colour), its
 context (tokens, share of the model's context window, cost, tool calls, read from the task's journal

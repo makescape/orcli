@@ -1,7 +1,7 @@
 //! `termorcli -p`: one turn without the interface, as `claude -p` does. The answer is
 //! written to standard output as the engine writes it; what the turn spent goes to
 //! standard error, so a pipe receives the answer alone. With `--json`, one JSON object
-//! on standard output instead.
+//! on standard output instead, or live JSON lines with `--json-stream`.
 //!
 //! The daemon keeps its guarantees: a permission card is refused (no one is there to
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
@@ -9,7 +9,7 @@ use crate::daemon::{Daemon, Incoming};
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -26,13 +26,20 @@ pub struct Request {
     pub effort: Option<String>,
     pub mode: String,
     pub placement: Option<String>,
-    pub json: bool,
+    pub format: Format,
     pub resume: Option<Resume>,
 }
 
 pub enum Resume {
     Last,
     Id(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    Json,
+    JsonStream,
 }
 
 /// How the turn ended, as `--json` and the summary say it.
@@ -130,6 +137,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
     let mut streamed = false;
     let mut ran = false;
     let mut stdout = std::io::stdout();
+    let mut tools = ToolEvents::default();
     loop {
         let left = TURN_LIMIT.saturating_sub(started.elapsed());
         let event = match rx.recv_timeout(left) {
@@ -164,14 +172,26 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
             );
             outcome.denied.push(name);
             let answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
-            daemon.call("harness_answer", answer)?;
+            if let Err(error) = daemon.call("harness_answer", answer) {
+                outcome.error = Some(error);
+                break;
+            }
             continue;
         }
         // A question of the model: no one is here to answer, it goes on without waiting
         // for the harness to give up on an answer.
         if event["type"] == "question" {
-            let skipped = json!({ "questionId": event["question"]["id"], "answers": {} });
-            daemon.call("harness_answer_question", skipped)?;
+            let question = &event["question"];
+            let skipped = json!({ "questionId": question["id"], "answers": {} });
+            if let Err(error) = daemon.call("harness_answer_question", skipped) {
+                outcome.error = Some(error);
+                break;
+            }
+            if request.format == Format::JsonStream {
+                crate::say(
+                    json!({ "type": "question", "question": question, "status": "skipped" }),
+                );
+            }
             continue;
         }
         if event["taskId"].as_str() != Some(task.as_str()) {
@@ -181,19 +201,18 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
             "delta" if event["kind"].as_str().unwrap_or("text") == "text" => {
                 let text = event["text"].as_str().unwrap_or_default();
                 streamed = true;
-                outcome.text.push_str(text);
-                if !request.json {
-                    let _ = stdout.write_all(text.as_bytes());
-                    let _ = stdout.flush();
-                }
+                emit_text(&mut stdout, &mut outcome, request.format, text);
             }
             // An engine that does not stream: its committed text, once.
-            "entries" if !streamed => {
-                for text in assistant_text(&event["entries"]) {
-                    if !request.json {
-                        let _ = stdout.write_all(text.as_bytes());
+            "entries" => {
+                let entries = &event["entries"];
+                if !streamed {
+                    for text in assistant_text(entries) {
+                        emit_text(&mut stdout, &mut outcome, request.format, &text);
                     }
-                    outcome.text.push_str(&text);
+                }
+                if request.format == Format::JsonStream {
+                    tools.emit(entries, crate::say);
                 }
             }
             "status" => {
@@ -222,8 +241,8 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         .map(|events| Activity::read(&events))
         .unwrap_or_default();
 
-    if request.json {
-        let answer = json!({
+    if request.format != Format::Text {
+        let mut answer = json!({
             "result": outcome.text,
             "isError": outcome.error.is_some(),
             "error": outcome.error,
@@ -235,6 +254,9 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
             "toolCalls": spent.tools,
             "permissionDenials": outcome.denied,
         });
+        if request.format == Format::JsonStream {
+            answer["type"] = json!("result");
+        }
         crate::say(answer);
     } else {
         if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
@@ -246,6 +268,66 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         eprintln!("{}", summary(took, &spent, &task));
     }
     Ok(outcome.error.is_none())
+}
+
+fn emit_text(stdout: &mut impl Write, outcome: &mut Outcome, format: Format, text: &str) {
+    outcome.text.push_str(text);
+    match format {
+        Format::Text => {
+            let _ = stdout.write_all(text.as_bytes());
+            let _ = stdout.flush();
+        }
+        Format::Json => {}
+        Format::JsonStream => crate::say(json!({ "type": "text", "text": text })),
+    }
+}
+
+/// The result block names its call by id. Keep the start's name and target for it.
+#[derive(Default)]
+struct ToolEvents {
+    running: HashMap<String, Value>,
+}
+
+impl ToolEvents {
+    fn emit(&mut self, entries: &Value, mut emit: impl FnMut(Value)) {
+        for block in entries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+        {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    let Some(id) = block["id"].as_str() else {
+                        continue;
+                    };
+                    let input = &block["input"];
+                    let target = input["title"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        .map_or_else(|| crate::tui::target_of(input), str::to_owned);
+                    let step = json!({
+                        "type": "tool", "id": id, "name": block["name"],
+                        "target": target, "status": "running",
+                    });
+                    self.running.insert(id.to_owned(), step.clone());
+                    emit(step);
+                }
+                Some("tool_result") => {
+                    let Some(id) = block["toolUseId"].as_str() else {
+                        continue;
+                    };
+                    let mut step = self.running.remove(id).unwrap_or_else(
+                        || json!({ "type": "tool", "id": id, "name": null, "target": null }),
+                    );
+                    step["status"] = block["status"].clone();
+                    emit(step);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// An exact id can be looked up directly. For the last session, creation and turn

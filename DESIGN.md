@@ -126,6 +126,10 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Print** (`-p`): one turn outside the screen. `--last` sends the prompt to the latest
   session of the current folder. `--resume <id>` sends it to the named session of any folder.
   The session keeps its engine and account. A missing session is an error on standard error.
+- **Print output**: `--json` writes one object at the end. `--json-stream` writes one JSON
+  object per line to standard output: `text` as it arrives, `tool` when a step starts and
+  ends, `question` when the harness accepts a skip, and a final `result` with the fields of
+  the `--json` object.
 
 ## Components
 
