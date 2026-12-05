@@ -90,6 +90,20 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     let mut app = App::new(Some(daemon), tx.clone(), settings);
     app.boot();
 
+    // `init` also restores the terminal if termorcli panics.
+    let mut terminal = ratatui::init();
+    // A steady bar: a blinking cursor restarts its blink at each frame and flickers.
+    let _ = execute!(
+        std::io::stdout(),
+        EnableBracketedPaste,
+        // The clicks and the wheel come to termorcli; the terminal still selects text with
+        // shift held, as in Codex and OpenCode.
+        EnableMouseCapture,
+        SetCursorStyle::SteadyBar
+    );
+    // Asked before the key reader starts: the reader would take the terminal's answer,
+    // and crossterm would wait 2 s for it at every launch.
+    let enhanced = enhance_keys();
     let keys = tx.clone();
     // What waits is read with what came first: a paste that arrives as keys (Windows)
     // is one burst, told apart from typing, and its chunks are waited for.
@@ -117,18 +131,6 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         }
     });
 
-    // `init` also restores the terminal if termorcli panics.
-    let mut terminal = ratatui::init();
-    // A steady bar: a blinking cursor restarts its blink at each frame and flickers.
-    let _ = execute!(
-        std::io::stdout(),
-        EnableBracketedPaste,
-        // The clicks and the wheel come to termorcli; the terminal still selects text with
-        // shift held, as in Codex and OpenCode.
-        EnableMouseCapture,
-        SetCursorStyle::SteadyBar
-    );
-    let enhanced = enhance_keys();
     let outcome = pump(&mut terminal, &mut app, &rx);
     app.leave();
     if enhanced {
