@@ -15,6 +15,7 @@ pub enum PickerKind {
     /// A past session to resume (`termorcli resume`).
     Session,
     Fork,
+    Agents,
     /// The language of the interface.
     Lang,
     /// A skill or an agent to name in the message (`$`).
@@ -190,6 +191,11 @@ pub enum Dialog {
     SignIn(SignIn),
     Report(Report),
     Diff(super::diff::Viewer),
+    Agent {
+        id: String,
+        picker: Picker,
+        offset: Option<usize>,
+    },
     Rename {
         task: String,
         input: super::editor::Editor,
@@ -347,6 +353,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "$",
         ),
         (
+            "agents",
+            tr!("Session sub-agents", "Sous-agents de la session"),
+            "/agents",
+        ),
+        (
             "apply",
             tr!(
                 "Apply the changes to the folder",
@@ -423,10 +434,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("effort", &["effort"]),
     ("mode", &["mode"]),
     ("plan", &["plan", "build", "construction"]),
-    (
-        "skills",
-        &["skills", "agents", "competences", "compétences"],
-    ),
+    ("skills", &["skills", "competences", "compétences"]),
+    ("agents", &["agents"]),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
     ("find", &["find", "chercher"]),
@@ -768,8 +777,8 @@ mod tests {
             ids,
             [
                 "new", "resume", "fork", "rename", "diff", "engine", "model", "effort", "mode",
-                "plan", "skills", "apply", "details", "find", "copy", "login", "lang", "doctor",
-                "editor", "help", "quit"
+                "plan", "skills", "agents", "apply", "details", "find", "copy", "login", "lang",
+                "doctor", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

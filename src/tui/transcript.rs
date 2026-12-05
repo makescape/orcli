@@ -46,7 +46,8 @@ pub struct AgentStep {
     pub step: String,
     /// Its title, or the declared agent's name.
     pub name: String,
-    /// The first line of what the step says.
+    pub engine: String,
+    /// What the step says, as the harness projected it.
     pub text: String,
     /// `Some(false)`: a finished agent that failed.
     pub ok: Option<bool>,
@@ -1382,12 +1383,8 @@ impl Transcript {
                     id: text("agentId"),
                     step: text("step"),
                     name,
-                    text: said
-                        .lines()
-                        .map(str::trim)
-                        .find(|line| !line.is_empty())
-                        .unwrap_or_default()
-                        .to_owned(),
+                    engine: text("engine"),
+                    text: said.trim().to_owned(),
                     ok: block["ok"].as_bool(),
                 };
                 self.agent(step, now);
@@ -1454,6 +1451,17 @@ impl Transcript {
             return;
         }
         self.add(Item::Agents(vec![step]), now);
+    }
+
+    pub fn agent_steps(&self) -> impl Iterator<Item = &AgentStep> {
+        self.items.iter().flat_map(|item| {
+            match item {
+                Item::Tool(tool) => tool.agents.as_slice(),
+                Item::Agents(steps) => steps.as_slice(),
+                _ => &[],
+            }
+            .iter()
+        })
     }
 
     /// The names a `$` mention may take; the messages are drawn again when they change.
@@ -2080,18 +2088,30 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
 }
 
 /// `cell: print(1)`: a step of a sub-agent and what it says, in the interface's language.
-fn step_said(step: &AgentStep) -> String {
-    let what = match step.step.as_str() {
+pub fn agent_step_label(step: &AgentStep) -> &str {
+    match step.step.as_str() {
         "started" => tr!("started", "démarré"),
         "cell" => tr!("cell", "cellule"),
         "output" => tr!("output", "sortie"),
         "message" => tr!("message", "message"),
         "finished" => tr!("finished", "terminé"),
         other => other,
-    };
-    match step.text.is_empty() {
-        true => what.to_owned(),
-        false => format!("{what}: {}", step.text),
+    }
+}
+
+pub fn step_said(step: &AgentStep) -> String {
+    let what = agent_step_label(step);
+    match step.text.lines().next() {
+        None => what.to_owned(),
+        Some(text) => format!("{what}: {}", text.trim()),
+    }
+}
+
+pub fn agent_state(finished: Option<&AgentStep>) -> &'static str {
+    match finished.map(|step| step.ok) {
+        Some(Some(false)) => tr!("failed", "en échec"),
+        Some(_) => tr!("done", "terminé"),
+        None => tr!("running", "en cours"),
     }
 }
 

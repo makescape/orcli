@@ -13,7 +13,7 @@ use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::theme::Family;
-use super::transcript::{Action, Anchor, Head, Item, Outcome, Rows, Transcript};
+use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -349,6 +349,8 @@ pub struct Drawn {
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
     pub changed_files: Vec<(Area, String)>,
+    /// First row, last possible first row, and rows per page in the agent dialog.
+    pub agent_scroll: (usize, usize, usize),
     /// The parts of the composer's toolbar, each with the command a click on it runs.
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
@@ -2857,6 +2859,7 @@ impl App {
                 {
                     self.read_compactions();
                 }
+                self.refresh_agents_picker();
             }
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
@@ -3255,6 +3258,7 @@ impl App {
                 };
                 self.transcript.history(&entries, Some(head));
                 self.transcript.append(typed);
+                self.refresh_agents_picker();
                 if self
                     .transcript
                     .items
@@ -3436,6 +3440,15 @@ impl App {
                         report.scroll = report.scroll.saturating_sub(WHEEL_ROWS)
                     }
                     Some(Dialog::Report(report)) => report.scroll += WHEEL_ROWS,
+                    Some(Dialog::Agent { offset, .. }) => {
+                        let (first, last, _) = self.drawn.borrow().agent_scroll;
+                        let next = if up {
+                            first.saturating_sub(WHEEL_ROWS)
+                        } else {
+                            first + WHEEL_ROWS
+                        };
+                        *offset = (next < last).then_some(next);
+                    }
                     Some(_) => {}
                     None => self.scroll_conversation(up, WHEEL_ROWS),
                 }
@@ -4374,6 +4387,7 @@ impl App {
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
             PickerKind::Fork => "fork",
+            PickerKind::Agents => "agents",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -4909,6 +4923,102 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
     }
 
+    fn open_agents(&mut self) {
+        let mut picker = Picker::new(
+            PickerKind::Agents,
+            tr!("Session sub-agents", "Sous-agents de la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!(
+            "no sub-agents in this session",
+            "aucun sous-agent dans cette session"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.refresh_agents_picker();
+    }
+
+    fn refresh_agents_picker(&mut self) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        if picker.kind != PickerKind::Agents {
+            return;
+        }
+        let previous = picker.chosen();
+        let mut groups = Vec::<(
+            &transcript::AgentStep,
+            &transcript::AgentStep,
+            Option<&transcript::AgentStep>,
+        )>::new();
+        let mut ids = HashMap::new();
+        for step in self
+            .transcript
+            .agent_steps()
+            .filter(|step| !step.id.is_empty())
+        {
+            let index = *ids.entry(&step.id).or_insert(groups.len());
+            if index == groups.len() {
+                groups.push((step, step, None));
+            }
+            let (first, last, finished) = &mut groups[index];
+            if step.step == "started" {
+                *first = step;
+            }
+            *last = step;
+            if step.step == "finished" {
+                *finished = Some(step);
+            }
+        }
+        picker.choices = groups
+            .into_iter()
+            .map(|(first, last, finished)| {
+                let engine = if first.engine.is_empty() {
+                    "…"
+                } else {
+                    &first.engine
+                };
+                let label = format!("{} · {engine}", first.name);
+                let hint = format!(
+                    "{} · {}",
+                    transcript::agent_state(finished),
+                    transcript::step_said(last)
+                );
+                Choice::new(&first.id, &label, &hint)
+            })
+            .collect();
+        if let Some(previous) = previous {
+            picker.selected = picker
+                .visible()
+                .iter()
+                .position(|choice| choice.id == previous.id)
+                .unwrap_or(0);
+        }
+    }
+
+    fn agent_key(&mut self, key: KeyCode) {
+        if key == KeyCode::Esc {
+            if let Some(Dialog::Agent { picker, .. }) = self.dialog.take() {
+                self.dialog = Some(Dialog::Picker(picker));
+                self.refresh_agents_picker();
+            }
+            return;
+        }
+        let Some(Dialog::Agent { offset, .. }) = &mut self.dialog else {
+            return;
+        };
+        let (first, last, page) = self.drawn.borrow().agent_scroll;
+        let next = match key {
+            KeyCode::Up => first.saturating_sub(1),
+            KeyCode::Down => first.saturating_add(1),
+            KeyCode::PageUp => first.saturating_sub(page),
+            KeyCode::PageDown => first.saturating_add(page),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            _ => return,
+        };
+        *offset = (next < last).then_some(next);
+    }
+
     fn open_commands(&mut self, filter: String) {
         let choices = dialog::commands()
             .into_iter()
@@ -5162,6 +5272,7 @@ impl App {
             "details" => self.expanded = !self.expanded,
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
+            "agents" => self.open_agents(),
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
@@ -5192,6 +5303,9 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent) {
+        if matches!(self.dialog, Some(Dialog::Agent { .. })) {
+            return self.agent_key(key.code);
+        }
         if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
             if key.code == KeyCode::Esc {
                 self.dialog = None;
@@ -5258,6 +5372,18 @@ impl App {
                 picker.type_char(ch)
             }
             KeyCode::Enter => {
+                if picker.kind == PickerKind::Agents {
+                    if let Some(choice) = picker.chosen() {
+                        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+                            self.dialog = Some(Dialog::Agent {
+                                id: choice.id,
+                                picker,
+                                offset: None,
+                            });
+                        }
+                    }
+                    return;
+                }
                 let (kind, chosen, back) = (picker.kind, picker.chosen(), picker.back);
                 self.dialog = None;
                 if let Some(choice) = chosen {
@@ -5285,6 +5411,7 @@ impl App {
             PickerKind::Command => self.command(&choice.id),
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
+            PickerKind::Agents => {}
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;

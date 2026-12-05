@@ -1869,6 +1869,46 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_dialog_follows_only_the_selected_agent_and_escape_returns_to_the_list() {
+        let mut app = App::new(None, channel().0, settings());
+        app.task = Some("desk-agents".into());
+        let entries = |content| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "entries", "taskId": "desk-agents", "entries": [
+                    { "role": "system", "content": content }
+                ]
+            })))
+        };
+        app.update(entries(json!([
+            { "type": "agent", "agentId": "one", "step": "started", "title": "Lecture",
+              "engine": "codex", "text": "Lire les fichiers" },
+            { "type": "agent", "agentId": "two", "step": "started", "title": "Vérification",
+              "engine": "claude", "text": "Observer le résultat" }
+        ])));
+        type_text(&mut app, "/agents");
+        press(&mut app, KeyCode::Enter);
+        let rows = screen(&mut app, 100, 25);
+        assert!(has(&rows, "Lecture · codex"));
+        assert!(has(&rows, "Vérification · claude"));
+        assert!(has(&rows, "en cours · démarré"));
+        press(&mut app, KeyCode::Enter);
+        app.update(entries(json!([
+            { "type": "agent", "agentId": "two", "step": "output", "text": "Autre sortie" },
+            { "type": "agent", "agentId": "one", "step": "output", "text": "Première ligne\nDeuxième ligne" },
+            { "type": "agent", "agentId": "one", "step": "finished", "ok": true, "text": "Lecture finie" }
+        ])));
+        let rows = screen(&mut app, 100, 25);
+        let body = &rows[6..21];
+        assert!(has(body, "Première ligne") && has(body, "Deuxième ligne"));
+        assert!(has(body, "Lecture finie") && !has(body, "Autre sortie"));
+        press(&mut app, KeyCode::Esc);
+        let rows = screen(&mut app, 100, 25);
+        assert!(has(&rows, "Sous-agents de la session") && has(&rows, "terminé"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
     fn compactions_fold_the_journaled_summary_and_show_available_token_counts() {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let mut app = App::new(None, channel().0, settings());

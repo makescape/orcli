@@ -76,6 +76,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         Some(Dialog::Report(report)) => report_box(frame, area, report),
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer),
+        Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
         Some(Dialog::Rename { input, error, .. }) => {
             rename_box(frame, area, input, error.as_deref())
         }
@@ -1985,6 +1986,74 @@ fn sign_in_box(
 
 /// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
 /// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
+fn agent_box(frame: &mut Frame, area: Rect, app: &App, id: &str, offset: Option<usize>) {
+    let steps = app
+        .transcript
+        .agent_steps()
+        .filter(|step| step.id == id)
+        .collect::<Vec<_>>();
+    let Some(first) = steps.first() else { return };
+    let finished = steps
+        .iter()
+        .rev()
+        .copied()
+        .find(|step| step.step == "finished");
+    let height = area.height.saturating_sub(area.height / 5 + 2);
+    let title = truncate(
+        &first.name,
+        usize::from(area.width.saturating_sub(12)).min(90),
+    );
+    let inner = overlay(frame, area, REPORT_WIDTH, height, &title);
+    let [header, body, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let color = match finished.map(|step| step.ok) {
+        Some(Some(false)) => RED,
+        Some(_) => GREEN,
+        None => ACCENT,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(&first.engine, theme::on_surface(BLUE)),
+            Span::styled("  ", theme::on_surface(MUTED)),
+            Span::styled(transcript::agent_state(finished), theme::on_surface(color)),
+        ])),
+        header,
+    );
+    let room = usize::from(body.width);
+    let mut lines = Vec::new();
+    for step in steps {
+        lines.push(Line::styled(
+            transcript::agent_step_label(step).to_owned(),
+            theme::on_surface(MUTED),
+        ));
+        lines.extend(
+            wrap(&step.text, room.saturating_sub(2))
+                .into_iter()
+                .map(|line| Line::styled(format!("  {line}"), theme::on_surface(TEXT))),
+        );
+    }
+    let page = usize::from(body.height);
+    let last = lines.len().saturating_sub(page);
+    let first = offset.unwrap_or(last).min(last);
+    app.drawn.borrow_mut().agent_scroll = (first, last, page);
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().skip(first).take(page).collect::<Vec<_>>()),
+        body,
+    );
+    let hint = tr!(
+        "↑↓ scroll · end follow · esc back",
+        "↑↓ défiler · fin suivre · échap retour"
+    );
+    frame.render_widget(
+        Paragraph::new(truncate(hint, room)).style(theme::on_surface(FAINT)),
+        keys,
+    );
+}
+
 fn diff_box(frame: &mut Frame, area: Rect, viewer: &super::diff::Viewer) {
     let height = area.height.saturating_sub(area.height / 5 + 2);
     let inner = overlay(

@@ -335,6 +335,10 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `delegate` call are rows under it, indented, each with its state and
   its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
   the turn gather under a `⑂ sub-agents` step of their own.
+- **Session sub-agents** (`/agents`): a list of the current session's sub-agents with their
+  name, engine, state and last step. Enter opens only that agent's steps and follows new
+  activity. Arrows and page keys read earlier steps, End returns to the live tail, and Esc
+  returns to the list. The `$` catalog still lists the skills and declared agents a prompt can name.
 - **Exploration**: three or more consecutive successful reads, searches or listings in one turn
   share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
   2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step
