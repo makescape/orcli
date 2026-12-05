@@ -143,7 +143,45 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         SetCursorStyle::DefaultUserShape
     );
     ratatui::restore();
+    if let Some(epilogue) = epilogue(&app) {
+        println!("{epilogue}");
+    }
     outcome
+}
+
+/// What stays in the terminal once termorcli closes on a session, as OpenCode and Codex
+/// leave it: the name, the session's title, the command that takes it up again, and
+/// what it cost. Nothing when no message was sent.
+fn epilogue(app: &App) -> Option<String> {
+    const DIM: &str = "\x1b[90m";
+    const BOLD: &str = "\x1b[1m";
+    const ACCENT: &str = "\x1b[38;2;232;163;61m";
+    const RESET: &str = "\x1b[0m";
+    let task = app.task.as_ref()?;
+    let row = |label: &str, value: &str| format!("  {DIM}{label:<10}{RESET}{BOLD}{value}{RESET}");
+    let mut lines = vec![
+        format!("  {ACCENT}▌{RESET}{BOLD}termorcli{RESET}"),
+        String::new(),
+    ];
+    if let Some(title) = app.title.as_deref().filter(|title| !title.is_empty()) {
+        lines.push(row("Session", title));
+    }
+    lines.push(row(
+        tr!("Continue", "Reprendre"),
+        &format!("termorcli resume {task}"),
+    ));
+    if let Some(tokens) = app.activity.tokens.filter(|tokens| *tokens > 0) {
+        let tokens = activity::count(tokens);
+        lines.push(row(
+            tr!("Context", "Contexte"),
+            &trf!("{tokens} tokens", "{tokens} jetons"),
+        ));
+    }
+    if let Some(usd) = app.activity.usd.filter(|usd| *usd > 0.0) {
+        lines.push(row(tr!("Spent", "Dépensé"), &activity::dollars(usd)));
+    }
+    lines.push(String::new());
+    Some(lines.join("\n"))
 }
 
 /// Asks the terminal to tell Ctrl+Enter from Enter, which a legacy terminal sends as the
@@ -1787,6 +1825,47 @@ mod tests {
         assert!(locate(&buffer, "⏎ envoyer").is_some());
         // The text kept all it had.
         assert_eq!(app.editor.text(), "[Image #1] lis $pdf");
+    }
+
+    /// Leaving a session leaves its title, the command that takes it up and its cost in
+    /// the terminal, as OpenCode and Codex do; leaving before any message, nothing.
+    #[test]
+    fn leaving_a_session_says_how_to_take_it_up_again() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        assert_eq!(epilogue(&app), None);
+        app.task = Some("desk-42".into());
+        app.title = Some("la météo à Paris".into());
+        app.activity.tokens = Some(24_972);
+        app.activity.usd = Some(0.08);
+        let plain = |text: String| {
+            let mut out = String::new();
+            let mut escape = false;
+            for ch in text.chars() {
+                match (escape, ch) {
+                    (false, '\x1b') => escape = true,
+                    (true, 'm') => escape = false,
+                    (false, ch) => out.push(ch),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let said = plain(epilogue(&app).unwrap());
+        assert!(said.contains("  Session   la météo à Paris"), "{said}");
+        assert!(
+            said.contains("  Reprendre termorcli resume desk-42"),
+            "{said}"
+        );
+        assert!(said.contains("  Contexte  24"), "{said}");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let said = plain(epilogue(&app).unwrap());
+            assert!(
+                said.contains("  Continue  termorcli resume desk-42"),
+                "{said}"
+            );
+            assert!(said.contains("  Spent     $0.08"), "{said}");
+        });
     }
 
     #[test]

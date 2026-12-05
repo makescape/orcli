@@ -75,7 +75,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
   input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
   message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
-  at once.
+  at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌termorcli`
+  (the bar `ACCENT`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
+  <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
   when all are shown), a separator, the keys and `n / N`.
