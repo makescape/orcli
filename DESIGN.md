@@ -201,9 +201,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Answer**: read as Markdown (`src/tui/markdown.rs`), its marks never shown. `**bold**` bold,
   `*italic*` italic, `~~struck~~` crossed out, a heading bold. A list item after `•` (or its number)
   in `MUTED`, what wraps hanging under its text, a nested item at its depth. A quote in `MUTED`
-  behind a `│` in `FAINT`. A rule (`---`) as `─` in `FAINT`. A table with its header bold over a
-  `─┼─` rule, columns as wide as their widest cell and separated by ` │ ` in `FAINT`; too wide for
-  the reading column, its widest columns narrow and their cells wrap. A mark without its pair stays
+  behind a `│` in `FAINT`. A rule (`---`) as `─` in `FAINT`. A table as a shadcn data table: a
+  rounded frame in `FAINT`, the header bold in `MUTED`, a `├─┤` rule under it and between two rows,
+  no bar between columns (two spaces), each column as wide as its widest cell; the alignment of the
+  rule row (`:-:`, `--:`) kept, a column of numbers on the right; too wide for the reading column,
+  its widest columns narrow and their cells wrap. A mark without its pair stays
   as text, so text being written never loses characters.
 - **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
   `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`

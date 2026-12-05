@@ -247,8 +247,50 @@ fn is_rule_row(row: &str) -> bool {
         && row.chars().all(|ch| matches!(ch, '|' | '-' | ':' | ' '))
 }
 
-/// A table: its header in bold over a rule, its columns as wide as their widest cell and
-/// narrowed, their cells wrapped, when the table is wider than `room`.
+/// How a column's cells sit in it.
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The alignment the rule row gives each column (`:--`, `:-:`, `--:`); a column it leaves
+/// to the default is right-aligned when every cell under the header is a number.
+fn alignments(rows: &[&str], columns: usize) -> Vec<Align> {
+    let rule = rows.get(1).map(|row| cells(row)).unwrap_or_default();
+    let number = |cell: &str| {
+        let cell = cell.trim_start_matches(['-', '+', '−', '~', '≈']);
+        cell.starts_with(|ch: char| ch.is_ascii_digit())
+    };
+    (0..columns)
+        .map(|column| {
+            let mark = rule.get(column).copied().unwrap_or_default();
+            match (mark.starts_with(':'), mark.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                (true, false) => Align::Left,
+                (false, false) => {
+                    let body: Vec<&str> = rows
+                        .iter()
+                        .skip(2)
+                        .filter_map(|row| cells(row).get(column).copied())
+                        .filter(|cell| !cell.is_empty())
+                        .collect();
+                    match !body.is_empty() && body.iter().all(|cell| number(cell)) {
+                        true => Align::Right,
+                        false => Align::Left,
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// A table drawn as a shadcn data table: in a rounded `FAINT` frame, the header bold in
+/// `MUTED`, a rule under it and between two rows, no bar between columns (two spaces part
+/// them), numbers on the right. Its columns are as wide as their widest cell, narrowed
+/// and their cells wrapped when the table is wider than `room`.
 fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'static>>) {
     let parsed: Vec<Vec<Spans>> = rows
         .iter()
@@ -256,7 +298,7 @@ fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'st
         .filter(|(at, _)| *at != 1)
         .map(|(at, row)| {
             let base = match at {
-                0 => theme::bold(TEXT),
+                0 => theme::bold(MUTED),
                 _ => theme::fg(TEXT),
             };
             cells(row)
@@ -273,14 +315,15 @@ fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'st
     if columns == 0 {
         return;
     }
+    let align = alignments(rows, columns);
     let mut widths = vec![1; columns];
     for row in &parsed {
         for (at, cell) in row.iter().enumerate() {
             widths[at] = widths[at].max(spans_width(cell));
         }
     }
-    // Three columns between two cells: ` │ `.
-    let most = room.saturating_sub(INDENT + 3 * (columns - 1));
+    // `│ ` and ` │` around the cells, two spaces between two of them.
+    let most = room.saturating_sub(INDENT + 4 + 2 * (columns - 1));
     while widths.iter().sum::<usize>() > most {
         let widest = (0..columns).max_by_key(|at| widths[*at]).unwrap_or(0);
         if widths[widest] <= NARROWEST {
@@ -288,8 +331,20 @@ fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'st
         }
         widths[widest] -= 1;
     }
+    let inner = widths.iter().sum::<usize>() + 2 * (columns - 1) + 2;
+    let indent = " ".repeat(INDENT);
+    let rule = |left: &str, right: &str| {
+        Line::styled(
+            format!("{indent}{left}{}{right}", "─".repeat(inner)),
+            theme::fg(FAINT),
+        )
+    };
     let bar = |text: &'static str| Span::styled(text, theme::fg(FAINT));
+    lines.push(rule("╭", "╮"));
     for (at, row) in parsed.iter().enumerate() {
+        if at > 0 {
+            lines.push(rule("├", "┤"));
+        }
         let wrapped: Vec<Vec<Spans>> = (0..columns)
             .map(|column| match row.get(column) {
                 Some(cell) => wrap_spans(cell, widths[column]),
@@ -298,28 +353,27 @@ fn table(rows: &[&str], room: usize, links: &mut Links, lines: &mut Vec<Line<'st
             .collect();
         let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
         for line in 0..height {
-            let mut out = vec![Span::raw(" ".repeat(INDENT))];
+            let mut out = vec![Span::raw(indent.clone()), bar("│ ")];
             for (column, cell) in wrapped.iter().enumerate() {
                 if column > 0 {
-                    out.push(bar(" │ "));
+                    out.push(Span::raw("  "));
                 }
                 let part = cell.get(line).cloned().unwrap_or_default();
-                let used = spans_width(&part);
+                let free = widths[column].saturating_sub(spans_width(&part));
+                let before = match align[column] {
+                    Align::Left => 0,
+                    Align::Center => free / 2,
+                    Align::Right => free,
+                };
+                out.push(Span::raw(" ".repeat(before)));
                 out.extend(part);
-                if column + 1 < columns {
-                    out.push(Span::raw(" ".repeat(widths[column].saturating_sub(used))));
-                }
+                out.push(Span::raw(" ".repeat(free - before)));
             }
+            out.push(bar(" │"));
             lines.push(Line::from(out));
         }
-        if at == 0 {
-            let rule: Vec<String> = widths.iter().map(|width| "─".repeat(*width)).collect();
-            lines.push(Line::styled(
-                format!("{}{}", " ".repeat(INDENT), rule.join("─┼─")),
-                theme::fg(FAINT),
-            ));
-        }
     }
+    lines.push(rule("╰", "╯"));
 }
 
 /// An address under the answer: `[1] https://host/path`, the host in blue. It is whole
@@ -667,32 +721,34 @@ mod tests {
     }
 
     #[test]
-    fn a_table_has_its_columns_aligned_under_a_bold_header() {
-        let text = "| Lieu | Neige |\n|---|---|\n| **Jura** | jeudi |\n| Plaine | non |";
+    fn a_table_is_a_framed_data_table_with_a_bold_header_and_numbers_on_the_right() {
+        let text = "| Lieu | Neige | Min |\n|---|:-:|---|\n| **Jura** | jeudi | -1 °C |\n| Plaine | non | 4 °C |";
         assert_eq!(
             rows(text, 60),
             [
-                "  Lieu   │ Neige",
-                "  ───────┼──────",
-                "  Jura   │ jeudi",
-                "  Plaine │ non",
+                "  ╭──────────────────────╮",
+                "  │ Lieu    Neige    Min │",
+                "  ├──────────────────────┤",
+                "  │ Jura    jeudi  -1 °C │",
+                "  ├──────────────────────┤",
+                "  │ Plaine   non    4 °C │",
+                "  ╰──────────────────────╯",
             ]
         );
         let lines = drawn(text, 60);
-        assert!(span(&lines, "Lieu")
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD));
-        // Too wide: the widest column narrows and its cells wrap.
+        let header = span(&lines, "Lieu").style;
+        assert!(header.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(header.fg, Some(MUTED));
+        let frame = lines
+            .iter()
+            .find(|line| line.to_string().contains('╭'))
+            .unwrap();
+        assert_eq!(frame.style.fg, Some(FAINT));
+        // Too wide: the widest column narrows and its cells wrap, inside the frame.
         let wide = "| A | B |\n|---|---|\n| un deux trois quatre cinq | x |";
-        assert_eq!(
-            rows(wide, 20),
-            [
-                format!("  {:<14} │ B", "A"),
-                format!("  {}─┼──", "─".repeat(14)),
-                format!("  {:<14} │ x", "un deux trois"),
-                format!("  {:<14} │", "quatre cinq"),
-            ]
-        );
+        let shown = rows(wide, 24);
+        assert!(shown.iter().all(|row| text_width(row) <= 24), "{shown:#?}");
+        assert_eq!(shown[3], format!("  │ {:<15}  x │", "un deux trois"));
+        assert_eq!(shown[4], format!("  │ {:<15}    │", "quatre cinq"));
     }
 }
