@@ -548,29 +548,28 @@ fn status_line(app: &App, sidebar: bool) -> Line<'static> {
         ]);
         return Line::from(spans);
     }
+    let mut spans = Vec::new();
     if app.scroll > 0 {
         let below = app.scroll;
-        return Line::styled(
+        spans.push(Span::styled(
             trf!(
                 "  ↑ {below} line(s) below · pgdn to go back",
                 "  ↑ {below} ligne(s) plus bas · pg suiv pour y revenir"
             ),
             theme::fg(FAINT),
-        );
+        ));
     }
-    match (&app.transcript.limit, sidebar) {
-        (Some(limit), false) => {
-            let color = match limit.contains("rejected") {
-                true => RED,
-                false => YELLOW,
-            };
-            Line::styled(
-                trf!("  limit {limit}", "  limite {limit}"),
-                theme::fg(color),
-            )
-        }
-        _ => Line::default(),
+    if let (Some(limit), false) = (&app.transcript.limit, sidebar) {
+        let color = match limit.contains("rejected") {
+            true => RED,
+            false => YELLOW,
+        };
+        spans.push(Span::styled(
+            trf!("  limit {limit}", "  limite {limit}"),
+            theme::fg(color),
+        ));
     }
+    Line::from(spans)
 }
 
 fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {

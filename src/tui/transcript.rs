@@ -1693,11 +1693,13 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
     ));
     agent_rows(&tool.agents, 6, look, lines);
     // A task list is shown as such, open or not: its input says nothing more.
+    // A refused one still says why below its tasks.
     if todo_list {
         lines.extend(tool.todos.iter().map(|todo| todo_row(todo, 6, look.width)));
-        return;
-    }
-    if look.open {
+        if ok {
+            return;
+        }
+    } else if look.open {
         let width = look.width;
         let error = |lines: &mut Vec<Line<'static>>| {
             if let Some(error) = &tool.error {
@@ -2275,6 +2277,16 @@ mod tests {
             { "type": "tool_result", "toolUseId": "u", "status": "error", "output": "" },
         ] }]));
         assert_eq!(transcript.todos.len(), 3);
+        // The refused one says why.
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "w", "name": "TodoWrite", "input": { "todos": [] } },
+        ] }, { "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "w", "status": "error", "output": "",
+              "error": "liste invalide" },
+        ] }]));
+        assert!(rows(&transcript, 60, false)
+            .iter()
+            .any(|row| row.contains("╰ liste invalide")));
         // An empty list taken empties it.
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "v", "name": "TodoWrite", "input": { "todos": [] } },

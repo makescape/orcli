@@ -1977,6 +1977,14 @@ mod tests {
             has(&narrow, "limite seven_day: allowed_warning"),
             "{narrow:#?}"
         );
+        // Scrolled up in a long conversation, the line says both.
+        for at in 0..40 {
+            app.transcript.push(Item::Info(format!("ligne {at}")));
+        }
+        app.scroll = 2;
+        let narrow = screen(&mut app, 100, 30);
+        assert!(has(&narrow, "plus bas"), "{narrow:#?}");
+        assert!(has(&narrow, "limite seven_day: allowed_warning"));
         assert!(locate(&buffer, "État").is_some_and(|(_, state)| state + 1 == y));
         // The engine's task list, kept in view under the context.
         app.transcript

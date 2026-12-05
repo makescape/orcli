@@ -65,7 +65,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   is said in termorcli's words as an information row in `MUTED`: `mode yolo : le noyau Python a
   redémarré hors sandbox, ses variables sont perdues`, `full` being `yolo` on screen. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite`),
-  `Tasks  1/3` then the last list it set, each task as in the conversation.
+  `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
+  empties it), each task as in the conversation.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
   `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
   (French: `Outils utilisés  4`). The
