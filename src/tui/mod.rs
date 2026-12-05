@@ -1480,6 +1480,15 @@ mod tests {
         assert!(has(&wide, "◆ Codex"));
         assert!(has(&wide, "✓ ⌘ run_code  print(1)"));
         assert!(has(&wide, "Codex travaille"));
+        // A blank row parts the status line from the composer.
+        let at = wide
+            .iter()
+            .position(|row| row.contains("Codex travaille"))
+            .unwrap();
+        assert!(
+            !wide[at + 1].contains('─') && wide[at + 2].contains('╭'),
+            "{wide:#?}"
+        );
         // Before a turn shows anything, the status line says what it waits for.
         for (phase, said) in [
             (app::Phase::Preparing, "préparation de la session · "),

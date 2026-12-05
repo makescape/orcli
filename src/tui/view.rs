@@ -532,9 +532,11 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App) {
         None => input_height(app, area.width),
     };
     let queue = queue_lines(app, usize::from(area.width));
-    let [talk, waiting, status, bottom] = Layout::vertical([
+    // A blank row between the status line and the composer, so that neither touches.
+    let [talk, waiting, status, _, bottom] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(queue.len() as u16),
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(low),
     ])
