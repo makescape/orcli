@@ -33,40 +33,63 @@ pub fn truncate(text: &str, to: usize) -> String {
 }
 
 /// The lines of `text` at most `width` columns wide: cut at a space when there is one,
-/// in the middle of a word otherwise. Indentation is kept, a tab is four spaces.
+/// in the middle of a word otherwise. A tab is four spaces. A line's indentation is kept,
+/// and the lines it wraps into hang under it (when it takes less than half the width). The
+/// spaces where a line is cut go: no line starts or ends with them, none is left empty.
+/// A character wider than `width` alone still takes its line.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.trim_end_matches('\r').replace('\t', "    ");
-        let (mut line, mut used) = (String::new(), 0);
-        // Byte index in `line` just after its last space.
-        let mut cut: Option<usize> = None;
-        for ch in raw.chars() {
-            let w = ch.width().unwrap_or(0);
-            if used + w > width && !line.is_empty() {
-                if ch == ' ' {
-                    lines.push(std::mem::take(&mut line));
-                    (used, cut) = (0, None);
-                    continue;
-                }
-                let rest = match cut.take() {
-                    Some(at) => line.split_off(at),
-                    None => String::new(),
-                };
-                lines.push(line.trim_end().to_owned());
-                used = self::width(&rest);
-                line = rest;
-            }
-            line.push(ch);
-            used += w;
-            if ch == ' ' {
-                cut = Some(line.len());
-            }
-        }
-        lines.push(line);
+        wrap_line(&raw, width, &mut lines);
     }
     lines
+}
+
+fn wrap_line(raw: &str, width: usize, lines: &mut Vec<String>) {
+    let body = raw.trim_start_matches(' ');
+    let lead = raw.len() - body.len();
+    let hang = match lead * 2 < width {
+        true => lead,
+        false => 0,
+    };
+    let (mut line, mut used) = (" ".repeat(lead), lead);
+    // Whether the line holds a character yet, past its indentation.
+    let mut filled = false;
+    let mut gap = "";
+    let mut rest = body;
+    while !rest.is_empty() {
+        let end = rest.find(' ').unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let spaces = after.len() - after.trim_start_matches(' ').len();
+        rest = &after[spaces..];
+        let word_width = self::width(word);
+        if filled && used + self::width(gap) + word_width <= width {
+            line.push_str(gap);
+            line.push_str(word);
+            used += self::width(gap) + word_width;
+        } else {
+            if filled {
+                lines.push(std::mem::take(&mut line));
+                (line, used, filled) = (" ".repeat(hang), hang, false);
+            }
+            // At the start of a line: the word, cut in its middle when it is too long.
+            for ch in word.chars() {
+                let w = ch.width().unwrap_or(0);
+                if used + w > width && (filled || used > hang) {
+                    if filled {
+                        lines.push(std::mem::take(&mut line));
+                    }
+                    (line, used) = (" ".repeat(hang), hang);
+                }
+                line.push(ch);
+                (used, filled) = (used + w, true);
+            }
+        }
+        gap = &after[..spaces];
+    }
+    lines.push(line);
 }
 
 #[cfg(test)]
@@ -78,6 +101,29 @@ mod tests {
         assert_eq!(wrap("un deux trois", 8), ["un deux", "trois"]);
         assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("a\n\nb", 10), ["a", "", "b"]);
+    }
+
+    /// The spaces where a line is cut go with the cut: no empty line, none ending with
+    /// spaces; an indented line wraps under its indentation; a deep one starts at the left.
+    #[test]
+    fn a_cut_leaves_no_empty_line_and_keeps_the_indentation() {
+        assert_eq!(wrap("ab  cd", 2), ["ab", "cd"]);
+        assert_eq!(wrap("un    deux", 4), ["un", "deux"]);
+        assert_eq!(
+            wrap("    un deux trois quatre", 12),
+            ["    un deux", "    trois", "    quatre"]
+        );
+        assert_eq!(wrap("          long", 8), ["long"]);
+        assert_eq!(wrap("x 日日日", 3), ["x", "日", "日", "日"]);
+        for (text, columns) in [
+            ("ab 日本語です", 5),
+            ("  - item long long", 6),
+            ("a\tb c", 3),
+        ] {
+            assert!(wrap(text, columns)
+                .iter()
+                .all(|line| width(line) <= columns));
+        }
     }
 
     #[test]
