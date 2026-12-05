@@ -1,0 +1,306 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Mcp,
+    Jobs,
+}
+
+impl Kind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Mcp => tr!("MCP servers", "Serveurs MCP"),
+            Self::Jobs => tr!("Background jobs", "Tâches en arrière-plan"),
+        }
+    }
+
+    pub fn events(self) -> &'static [&'static str] {
+        match self {
+            Self::Mcp => &["mcp.servers", "mcp.disabled", "host.result"],
+            Self::Jobs => &["kernel.job_started", "kernel.job_finished"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Read {
+    Catalog,
+    Project,
+    Journal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandReport {
+    pub id: u64,
+    pub kind: Kind,
+    pub pending: usize,
+    catalog: Value,
+    project: Value,
+    journal: Value,
+    errors: Vec<String>,
+}
+
+fn rows(value: &Value) -> std::slice::Iter<'_, Value> {
+    value.as_array().map_or(&[][..], Vec::as_slice).iter()
+}
+
+impl CommandReport {
+    pub fn new(id: u64, kind: Kind, pending: usize) -> Self {
+        Self {
+            id,
+            kind,
+            pending,
+            catalog: Value::Null,
+            project: Value::Null,
+            journal: Value::Null,
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn received(&mut self, read: Read, result: Result<Value, String>) {
+        self.pending -= 1;
+        match (read, result) {
+            (Read::Catalog, Ok(catalog)) => self.catalog = catalog,
+            (Read::Project, Ok(project)) => self.project = project,
+            (Read::Journal, Ok(journal)) => self.journal = journal,
+            (_, Err(error)) => self.errors.push(error),
+        }
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        if self.pending != 0 {
+            return vec![tr!("asking the harness…", "interrogation du harness…").into()];
+        }
+        let mut lines = self.errors.clone();
+        if let Some(error) = self.catalog["error"].as_str() {
+            lines.push(error.to_owned());
+        }
+        lines.extend(match self.kind {
+            Kind::Mcp => self.mcp_lines(),
+            Kind::Jobs => self.job_lines(),
+        });
+        if lines.is_empty() {
+            lines.push(
+                match self.kind {
+                    Kind::Mcp => tr!(
+                        "no MCP server for this folder",
+                        "aucun serveur MCP pour ce dossier"
+                    ),
+                    Kind::Jobs => tr!(
+                        "no background jobs in this session",
+                        "aucune tâche en arrière-plan dans cette session"
+                    ),
+                }
+                .into(),
+            );
+        }
+        lines
+    }
+
+    fn mcp_lines(&self) -> Vec<String> {
+        let mut servers = BTreeMap::<&str, (&str, &str, BTreeSet<&str>)>::new();
+        let project = rows(&self.catalog["projects"]).find(|project| {
+            project["project"].is_string() && project["project"] == self.project["project"]
+        });
+        for server in rows(&self.catalog["servers"]).chain(
+            project
+                .into_iter()
+                .flat_map(|project| rows(&project["servers"])),
+        ) {
+            let Some(name) = server["name"].as_str() else {
+                continue;
+            };
+            let source = server["source"].as_str().unwrap_or_default();
+            let state = match server {
+                server if server["disabled"] == true => tr!("disabled", "désactivé"),
+                server if server["error"].is_string() || rows(&server["missing"]).len() != 0 => {
+                    tr!("unavailable", "indisponible")
+                }
+                server if server["trusted"] == false => tr!("not trusted", "non approuvé"),
+                _ => tr!("configured", "configuré"),
+            };
+            let tools = tool_names(&server["tools"]);
+            if server["trusted"] == false {
+                servers.entry(name).or_insert((source, state, tools));
+            } else {
+                servers.insert(name, (source, state, tools));
+            }
+        }
+        let events = rows(&self.journal);
+        if let Some(report) = events.clone().find(|event| event["kind"] == "mcp.servers") {
+            let payload = &report["payload"];
+            for server in rows(&payload["skipped"]) {
+                if let Some(name) = server["name"].as_str().filter(|name| !name.is_empty()) {
+                    if let Some((_, state, _)) = servers.get_mut(name) {
+                        if *state == tr!("configured", "configuré") {
+                            *state = tr!("unavailable", "indisponible");
+                        }
+                    } else {
+                        servers.insert(
+                            name,
+                            (
+                                server["source"].as_str().unwrap_or_default(),
+                                tr!("unavailable", "indisponible"),
+                                BTreeSet::new(),
+                            ),
+                        );
+                    }
+                }
+            }
+            for server in rows(&payload["servers"]) {
+                if let Some(name) = server["name"].as_str() {
+                    let row = servers.entry(name).or_default();
+                    row.0 = server["source"].as_str().unwrap_or_default();
+                    row.1 = tr!("available to this session", "disponible dans cette session");
+                    row.2.extend(tool_names(&server["tools"]));
+                }
+            }
+        }
+        // The journal is newest first. Show the latest listing and runtime state of each server.
+        let mut listed = BTreeSet::new();
+        for event in events {
+            let payload = &event["payload"];
+            if event["kind"] == "mcp.disabled" {
+                if let Some(row) = payload["server"]
+                    .as_str()
+                    .and_then(|name| servers.get_mut(name))
+                {
+                    row.1 = tr!("disabled for this session", "désactivé dans cette session");
+                }
+            }
+            if event["kind"] == "host.result"
+                && payload["method"] == "mcp.tools"
+                && payload["ok"] == true
+            {
+                if let Some(result) = payload["result"].as_object() {
+                    for (name, tools) in result {
+                        if let Some(row) = servers
+                            .get_mut(name.as_str())
+                            .filter(|_| listed.insert(name))
+                        {
+                            row.2 = tool_names(tools);
+                        }
+                    }
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        for (name, (source, state, tools)) in servers {
+            let source = if source == "user" {
+                tr!("user", "utilisateur")
+            } else {
+                source
+            };
+            lines.push(if source.is_empty() {
+                format!("{name} · {state}")
+            } else {
+                format!("{name} · {state} · {source}")
+            });
+            if !tools.is_empty() {
+                let tools = tools.into_iter().collect::<Vec<_>>().join(", ");
+                lines.push(trf!("  Tools: {tools}", "  Outils : {tools}"));
+            }
+        }
+        lines
+    }
+
+    fn job_lines(&self) -> Vec<String> {
+        let mut jobs = BTreeMap::<&str, (i64, &str, &str, Option<&str>)>::new();
+        for event in rows(&self.journal).rev() {
+            let payload = &event["payload"];
+            let Some(id) = payload["id"].as_str() else {
+                continue;
+            };
+            let job = jobs.entry(id).or_default();
+            job.0 = event["seq"].as_i64().unwrap_or_default();
+            if let Some(command) = payload["command"].as_str() {
+                job.1 = command.lines().next().unwrap_or_default();
+            }
+            if let Some(status) = payload["status"].as_str() {
+                job.2 = status;
+            }
+            if let Some(line) = payload["lastLine"].as_str().or_else(|| {
+                payload["output"]
+                    .as_str()
+                    .and_then(|output| output.lines().last())
+            }) {
+                job.3 = Some(line);
+            }
+        }
+        let mut jobs: Vec<_> = jobs.into_iter().collect();
+        jobs.sort_by_key(|(_, (seq, _, _, _))| std::cmp::Reverse(*seq));
+        let mut lines = Vec::new();
+        for (id, (_, command, state, output)) in jobs {
+            let state = match state {
+                "" | "running" => tr!("running", "en cours"),
+                "succeeded" => tr!("succeeded", "réussi"),
+                "failed" => tr!("failed", "échoué"),
+                "timed_out" => tr!("timed out", "délai dépassé"),
+                "interrupted" => tr!("interrupted", "interrompu"),
+                "cpu_limit" => tr!("CPU limit", "limite CPU"),
+                "memory_limit" => tr!("memory limit", "limite mémoire"),
+                state => state,
+            };
+            let command = if command.is_empty() { id } else { command };
+            lines.push(format!("{command} · {state}"));
+            if let Some(output) = output.filter(|line| !line.is_empty()) {
+                lines.push(format!("  {output}"));
+            }
+        }
+        lines
+    }
+}
+
+fn tool_names(tools: &Value) -> BTreeSet<&str> {
+    rows(tools)
+        .filter_map(|tool| tool.as_str().or_else(|| tool["name"].as_str()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_combines_the_folders_declarations_with_journaled_tool_names() {
+        let mut report = CommandReport::new(1, Kind::Mcp, 3);
+        report.received(Read::Catalog, Ok(json!({
+            "servers": [{ "name": "disabled", "source": "user", "disabled": true }],
+            "projects": [
+                { "project": "one", "servers": [{ "name": "docs", "source": ".mcp.json", "trusted": true }] },
+                { "project": "two", "servers": [{ "name": "unrelated" }] }
+            ]
+        })));
+        report.received(Read::Project, Ok(json!({ "project": "one" })));
+        report.received(Read::Journal, Ok(json!([
+            { "kind": "host.result", "payload": { "method": "mcp.tools", "ok": true,
+                "result": { "docs": [{ "name": "search", "inputSchema": "omitted" }] } } },
+            { "kind": "mcp.servers", "payload": { "servers": [{ "name": "docs", "source": ".mcp.json" }] } }
+        ])));
+        assert_eq!(
+            report.lines(),
+            [
+                "disabled · désactivé · utilisateur",
+                "docs · disponible dans cette session · .mcp.json",
+                "  Outils : search",
+            ]
+        );
+    }
+
+    #[test]
+    fn jobs_join_completion_to_the_command_and_keep_the_last_available_line() {
+        let mut report = CommandReport::new(1, Kind::Jobs, 1);
+        report.received(Read::Journal, Ok(json!([
+            { "seq": 5, "kind": "kernel.job_finished", "payload": { "id": "job-1", "status": "succeeded", "output": "one\ntwo\n" } },
+            { "seq": 3, "kind": "kernel.job_started", "payload": { "id": "job-2", "command": "git status" } },
+            { "seq": 2, "kind": "kernel.job_started", "payload": { "id": "job-1", "command": "cargo test" } }
+        ])));
+        assert_eq!(
+            report.lines(),
+            ["cargo test · réussi", "  two", "git status · en cours"]
+        );
+    }
+}

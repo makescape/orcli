@@ -2,6 +2,7 @@
 //! languages, skills and agents), a sign-in to a provider, the diagnosis and the help. A
 //! permission card is not one of them: it takes the place of the input.
 use super::files;
+use super::reports::CommandReport;
 use super::status::StatusReport;
 use serde_json::Value;
 
@@ -255,6 +256,7 @@ pub struct Report {
     /// The raw answers (`doctor::collect`); `None` while the harness is asked.
     pub answers: Option<Value>,
     pub status: Option<StatusReport>,
+    pub command: Option<CommandReport>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
 }
@@ -442,6 +444,12 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Session status", "État de la session"),
             tr!("/status", "/etat"),
         ),
+        ("mcp", tr!("MCP servers", "Serveurs MCP"), "/mcp"),
+        (
+            "ps",
+            tr!("Background jobs", "Tâches en arrière-plan"),
+            tr!("/ps", "/taches"),
+        ),
         (
             "editor",
             tr!("Open draft in editor", "Ouvrir le brouillon dans l’éditeur"),
@@ -494,6 +502,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
+    ("mcp", &["mcp"]),
+    ("ps", &["ps", "taches", "tâches"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
     ("quit", &["quit", "quitter"]),
@@ -851,8 +861,8 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "speed", "mode", "plan", "skills",
-                "apply", "details", "find", "copy", "login", "lang", "doctor", "status", "editor",
-                "help", "quit"
+                "init", "review", "apply", "details", "find", "copy", "export", "login", "lang",
+                "doctor", "status", "mcp", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

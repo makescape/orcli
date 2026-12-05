@@ -128,6 +128,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   7 days and 30 days by provider and model, including the current quarter-hour bucket. It shows
   input tokens (including cache reads and writes) and output tokens. Unknown values and empty
   sections are left out.
+- **MCP servers** (`/mcp`): a scrollable report of the folder's MCP declarations and the
+  session's journaled servers. Each server has its state and source, and the known tool
+  names from the daemon. Opening the report does not start or probe servers.
+- **Background jobs** (`/ps`, `/taches`): a scrollable report of the session's kernel jobs,
+  with each command, state and last output line when the daemon includes it.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 

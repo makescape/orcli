@@ -1948,12 +1948,13 @@ fn sign_in_box(
 /// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
 /// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
 fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
-    let (title, text) = match (&report.status, &report.answers) {
-        (Some(status), _) => (
+    let (title, text) = match (&report.command, &report.status, &report.answers) {
+        (Some(command), _, _) => (command.kind.title(), command.lines()),
+        (_, Some(status), _) => (
             tr!("Session status", "État de la session"),
             status.lines(app, sessions::now_ms()),
         ),
-        (_, Some(answers)) => {
+        (_, _, Some(answers)) => {
             let head: Vec<(String, String)> = crate::trace::path()
                 .map(|path| ("trace".to_owned(), path.display().to_string()))
                 .into_iter()

@@ -196,6 +196,7 @@ pub enum Call {
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
     StatusReport(u64, StatusRead),
+    CommandReport(u64, super::reports::Read),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
     Instances(u32),
@@ -1615,6 +1616,39 @@ impl App {
         }));
         for (read, method, params) in reads {
             self.call(Call::StatusReport(report, read), method, params);
+        }
+    }
+
+    fn open_command_report(&mut self, kind: super::reports::Kind) {
+        use super::reports::{CommandReport, Kind, Read};
+        self.status_reports += 1;
+        let report = self.status_reports;
+        let mut reads = Vec::new();
+        if kind == Kind::Mcp {
+            reads.push((
+                Read::Catalog,
+                "harness_mcp_servers",
+                json!({ "folders": [self.settings.folder] }),
+            ));
+            reads.push((
+                Read::Project,
+                "harness_project_trust",
+                json!({ "folder": self.settings.folder }),
+            ));
+        }
+        if let Some(task) = &self.task {
+            reads.push((
+                Read::Journal,
+                "harness_journal",
+                json!({ "taskId": task, "kinds": kind.events(), "limit": 2000 }),
+            ));
+        }
+        self.dialog = Some(Dialog::Report(Report {
+            command: Some(CommandReport::new(report, kind, reads.len())),
+            ..Default::default()
+        }));
+        for (read, method, params) in reads {
+            self.call(Call::CommandReport(report, read), method, params);
         }
     }
 
@@ -3117,7 +3151,7 @@ impl App {
             // Closed meanwhile: the answers are for nobody.
             (Call::Doctor, Ok(answers)) => {
                 if let Some(Dialog::Report(report)) = &mut self.dialog {
-                    if report.status.is_some() {
+                    if report.status.is_some() || report.command.is_some() {
                         return;
                     }
                     report.answers = Some(answers);
@@ -3138,6 +3172,16 @@ impl App {
                             StatusRead::Journal => status.journal = value,
                         }
                     }
+                }
+            }
+            (Call::CommandReport(id, read), result) => {
+                if let Some(report) = match &mut self.dialog {
+                    Some(Dialog::Report(report)) => {
+                        report.command.as_mut().filter(|report| report.id == id)
+                    }
+                    _ => None,
+                } {
+                    report.received(read, result);
                 }
             }
             // A listing refused holds no instance: no key kept, and a destination that
@@ -5255,6 +5299,8 @@ impl App {
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "status" => self.open_status(),
+            "mcp" => self.open_command_report(super::reports::Kind::Mcp),
+            "ps" => self.open_command_report(super::reports::Kind::Jobs),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
             "copy" => self.copy_answer(),
