@@ -411,6 +411,8 @@ pub struct App {
     /// The name of the model last shown for this engine, kept from the session before:
     /// shown until the harness lists the models.
     model_kept: Option<String>,
+    /// The effort last shown for this engine, kept the same way.
+    effort_kept: Option<String>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
@@ -632,6 +634,7 @@ impl App {
             instances: Vec::new(),
             models: Vec::new(),
             model_kept: None,
+            effort_kept: None,
             harness_version: None,
             task_instance: None,
             #[cfg(test)]
@@ -1822,11 +1825,37 @@ impl App {
     /// The effort the next turn runs with, when it is known: the one chosen, else the
     /// model's default.
     pub fn effort_name(&self) -> Option<String> {
-        self.settings.effort.clone().or_else(|| {
-            self.model_entry()
-                .and_then(|model| model["defaultEffort"].as_str())
-                .map(str::to_owned)
-        })
+        self.settings
+            .effort
+            .clone()
+            .or_else(|| self.default_effort())
+            .or_else(|| {
+                // Until the harness lists the models: the effort shown the session before.
+                self.models.is_empty().then(|| self.effort_kept.clone())?
+            })
+    }
+
+    /// The effort the model runs with when none is chosen: the one the harness gives, else
+    /// for Claude Code the one its documentation states, since Claude Code does not say it
+    /// (code.claude.com/docs/en/model-config, "Adjust effort level": Fable 5.2, Opus 5.5,
+    /// Sonnet 5.5 and Haiku 5.5 run `medium`, Opus 4.7 `xhigh`, the other models `high`).
+    /// Stopgap until the harness lists it: an organisation's own default is not seen.
+    fn default_effort(&self) -> Option<String> {
+        let entry = self.model_entry()?;
+        if let Some(effort) = entry["defaultEffort"].as_str() {
+            return Some(effort.to_owned());
+        }
+        if self.family() != Family::Claude || self.efforts().is_empty() {
+            return None;
+        }
+        let effort = match self.model_name().as_str() {
+            "Fable 5.2" | "Opus 5.5" | "Sonnet 5.5" | "Haiku 5.5" => "medium",
+            "Opus 4.7" => "xhigh",
+            _ => "high",
+        };
+        Some(effort)
+            .filter(|effort| self.efforts().iter().any(|known| known == effort))
+            .map(str::to_owned)
     }
 
     /// The list of the model's efforts; `None` when the model has none to choose.
@@ -1835,10 +1864,7 @@ impl App {
         if efforts.is_empty() {
             return false;
         }
-        let default = self
-            .model_entry()
-            .and_then(|model| model["defaultEffort"].as_str())
-            .map(str::to_owned);
+        let default = self.default_effort();
         let first = match &default {
             Some(effort) => trf!("Model’s default ({effort})", "Défaut du modèle ({effort})"),
             None => tr!("Model’s default", "Défaut du modèle").to_owned(),
@@ -2248,6 +2274,7 @@ impl App {
             "model": self.settings.model,
             "effort": self.settings.effort,
             "name": Some(self.model_name()).filter(|name| name != "…"),
+            "effortName": self.effort_name(),
         });
         self.keep(|kept| {
             if !kept["engines"].is_object() {
@@ -2267,6 +2294,7 @@ impl App {
         let text = |key: &str| kept[key].as_str().map(str::to_owned);
         (self.settings.model, self.settings.effort) = (text("model"), text("effort"));
         self.model_kept = text("name");
+        self.effort_kept = text("effortName");
     }
 
     /// termorcli leaves: the task prepared and never used is removed before the daemon
@@ -4125,6 +4153,7 @@ mod tests {
         assert_eq!(app.settings.effort.as_deref(), Some("high"));
         assert!(app.models.is_empty());
         assert_eq!(app.model_name(), "Sonnet 5.5");
+        assert_eq!(app.effort_name().as_deref(), Some("high"));
         // A model named on the command line wins over the kept one.
         let mut app = open();
         app.settings.model = Some("opus".into());
@@ -5733,6 +5762,44 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] ");
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
+    }
+
+    /// With no effort chosen, Claude Code's model runs the effort its documentation states:
+    /// the composer, the sidebar and the list name it rather than "the model's default".
+    #[test]
+    fn claude_s_default_effort_is_named() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let levels = json!(["low", "medium", "high", "xhigh", "max"]);
+        app.models = vec![
+            json!({ "id": "default", "name": "Default (recommended)",
+                    "description": "Opus 5.5 · Best", "efforts": levels }),
+            json!({ "id": "claude-opus-4-7", "name": "Opus 4.7", "efforts": levels }),
+            json!({ "id": "claude-opus-4-6", "name": "Opus 4.6", "efforts": levels }),
+            json!({ "id": "haiku-4-5", "name": "Haiku 4.5" }),
+        ];
+        assert_eq!(app.effort_name().as_deref(), Some("medium"));
+        for (model, effort) in [
+            ("claude-opus-4-7", Some("xhigh")),
+            ("claude-opus-4-6", Some("high")),
+            ("haiku-4-5", None),
+        ] {
+            app.settings.model = Some(model.into());
+            assert_eq!(app.effort_name().as_deref(), effort, "{model}");
+        }
+        // The one chosen wins; the list names the default on its first row.
+        app.settings.model = None;
+        app.settings.effort = Some("max".into());
+        assert_eq!(app.effort_name().as_deref(), Some("max"));
+        app.open_efforts();
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no list of efforts");
+        };
+        assert_eq!(picker.choices[0].label, "Défaut du modèle (medium)");
+        // Another engine without a default says none.
+        app.settings.engine = Some("codex".into());
+        app.settings.effort = None;
+        assert_eq!(app.effort_name(), None);
     }
 
     /// Without a model chosen, the composer names the engine's default model, never
