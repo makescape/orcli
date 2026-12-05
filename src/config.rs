@@ -1,5 +1,9 @@
 //! The file's defaults and the selected profile, before explicit command-line options.
-use crate::{i18n, install, tui::chrome, EFFORTS, MODES};
+use crate::{
+    i18n, install,
+    tui::{chrome, theme},
+    EFFORTS, MODES,
+};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -54,6 +58,12 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
                     .chrome
                     .terminal_title
                     .or(defaults.chrome.terminal_title),
+                theme: layer.chrome.theme.or(defaults.chrome.theme),
+                reduced_motion: layer
+                    .chrome
+                    .reduced_motion
+                    .or(defaults.chrome.reduced_motion),
+                mouse: layer.chrome.mouse.or(defaults.chrome.mouse),
             },
         }),
         (Some(name), None) => Err(invalid(
@@ -111,6 +121,15 @@ fn read_layer(
                 };
             }
             "terminal_title" => defaults.chrome.terminal_title = Some(boolean(value, path, &key)?),
+            "theme" => {
+                defaults.chrome.theme = Some(match choice(&["auto", "dark", "light"])?.as_str() {
+                    "dark" => theme::Preference::Dark,
+                    "light" => theme::Preference::Light,
+                    _ => theme::Preference::Auto,
+                });
+            }
+            "reduced_motion" => defaults.chrome.reduced_motion = Some(boolean(value, path, &key)?),
+            "mouse" => defaults.chrome.mouse = Some(boolean(value, path, &key)?),
             "lang" => {
                 defaults.lang = Some(i18n::parse(text()?).ok_or_else(|| {
                     invalid(

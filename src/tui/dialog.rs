@@ -16,6 +16,7 @@ pub enum PickerKind {
     Session,
     /// The language of the interface.
     Lang,
+    Theme,
     /// A skill or an agent to name in the message (`$`).
     Skill,
     /// A file or a folder of the session's folder to name in the message (`@`).
@@ -357,6 +358,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/login", "/connexion"),
         ),
         ("lang", "Language / Langue", tr!("/lang", "/langue")),
+        ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
             "doctor",
             tr!(
@@ -412,6 +414,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("find", &["find", "chercher"]),
     ("copy", &["copy", "copier"]),
     ("lang", &["lang", "langue", "language"]),
+    ("theme", &["theme", "thème"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
@@ -731,8 +734,8 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "sidebar", "find", "copy", "login", "lang", "doctor", "editor", "help",
-                "quit"
+                "details", "sidebar", "find", "copy", "login", "lang", "theme", "doctor", "editor",
+                "help", "quit"
             ]
         );
         let hint = |lang, id| {

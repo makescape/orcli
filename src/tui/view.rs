@@ -38,8 +38,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if area.width >= WIDE {
         app.sidebar_overlay = false;
     }
-    draw_screen(frame, app, area);
-    selection(frame, app);
+    let palette = app.palette();
+    theme::with(palette, || {
+        if palette == theme::Palette::Light
+            || app.detected_background == Some(theme::Palette::Light)
+        {
+            frame.render_widget(
+                Block::new().style(theme::fg(TEXT).bg(theme::color(theme::CANVAS))),
+                area,
+            );
+        }
+        draw_screen(frame, app, area);
+        selection(frame, app);
+    });
 }
 
 fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -318,7 +329,7 @@ fn file_row(
     let matched = if selected {
         base.add_modifier(Modifier::UNDERLINED)
     } else {
-        base.fg(ACCENT).add_modifier(Modifier::BOLD)
+        base.fg(theme::color(ACCENT)).add_modifier(Modifier::BOLD)
     };
     spans.extend(path[start..].char_indices().map(|(at, ch)| {
         Span::styled(
@@ -348,7 +359,7 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
             vec![
                 Span::styled(
                     app.engine_name(),
-                    theme::bold(app.family().color()).bg(SURFACE),
+                    theme::bold(app.family().color()).bg(theme::color(SURFACE)),
                 ),
                 arrow(),
             ],
@@ -371,7 +382,10 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
     parts.push((
         vec![match app.settings.mode.as_str() {
             // No card and no sandbox: said where the eye goes before each message.
-            BYPASS => Span::styled("⏵⏵ bypass permissions on", theme::bold(RED).bg(SURFACE)),
+            BYPASS => Span::styled(
+                "⏵⏵ bypass permissions on",
+                theme::bold(RED).bg(theme::color(SURFACE)),
+            ),
             // Shift+tab's other side: the next turn changes nothing.
             PLAN => Span::styled("❚❚ plan", theme::on_surface(BLUE)),
             mode => Span::styled(format!("mode {mode}"), theme::on_surface(MUTED)),
@@ -431,11 +445,13 @@ fn input_row(
         let chosen = selected.is_some_and(|range| range.contains(&(start + at)));
         match (image, chosen) {
             (true, true) if only_one => Style::new()
-                .fg(SURFACE)
-                .bg(BLUE)
+                .fg(theme::color(SURFACE))
+                .bg(theme::color(BLUE))
                 .add_modifier(Modifier::BOLD),
-            (true, true) => Style::new().fg(BLUE).bg(theme::SELECTION),
-            (false, true) => Style::new().bg(theme::SELECTION),
+            (true, true) => Style::new()
+                .fg(theme::color(BLUE))
+                .bg(theme::color(theme::SELECTION)),
+            (false, true) => Style::new().bg(theme::color(theme::SELECTION)),
             (true, false) => theme::on_surface(BLUE),
             (false, false) => Style::new(),
         }
@@ -469,7 +485,7 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
     let mut lines = vec![Line::from(vec![
         Span::styled(
             tr!("Permission requested", "Autorisation demandée"),
-            theme::bold(ACCENT).bg(SURFACE),
+            theme::bold(ACCENT).bg(theme::color(SURFACE)),
         ),
         Span::styled(more, theme::on_surface(MUTED)),
     ])];
@@ -554,7 +570,7 @@ fn question_lines(
         count => trf!("  ({count} waiting)", "  ({count} en attente)"),
     };
     let mut lines = vec![Line::from(vec![
-        Span::styled(title, theme::bold(ACCENT).bg(SURFACE)),
+        Span::styled(title, theme::bold(ACCENT).bg(theme::color(SURFACE))),
         Span::styled(more, theme::on_surface(MUTED)),
     ])];
     for line in wrap(text("question"), room) {
@@ -612,7 +628,7 @@ fn question_lines(
 fn plan_lines(selected: usize, room: usize) -> Vec<Line<'static>> {
     let mut lines = vec![Line::styled(
         tr!("Plan ready", "Plan prêt"),
-        theme::bold(BLUE).bg(SURFACE),
+        theme::bold(BLUE).bg(theme::color(SURFACE)),
     )];
     let choices = dialog::plan_choices();
     // The hints start on one column.
@@ -632,7 +648,7 @@ fn plan_lines(selected: usize, room: usize) -> Vec<Line<'static>> {
 
 fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     let width = usize::from(area.width);
-    app.transcript.set_tick(app.tick);
+    app.transcript.set_tick(app.motion_tick());
     let finding = app.finding();
     let query = app
         .find
@@ -687,7 +703,9 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
             let style = if index == find.selected {
                 theme::selected()
             } else {
-                Style::new().fg(TEXT).bg(theme::SELECTION)
+                Style::new()
+                    .fg(theme::color(TEXT))
+                    .bg(theme::color(theme::SELECTION))
             };
             for part in hit {
                 if (first..first + shown).contains(&part.row) {
@@ -826,7 +844,7 @@ const STEP_CELLS: usize = 4;
 /// The progress of a turn that has shown nothing yet, its three steps (the session, the
 /// engine's start, the model) on a bar: the steps done in `ACCENT`, a light running along
 /// the current one, the steps to come `FAINT`.
-fn phase_bar(phase: Phase, tick: usize) -> Vec<Span<'static>> {
+fn phase_bar(phase: Phase, tick: Option<usize>) -> Vec<Span<'static>> {
     let current = match phase {
         Phase::Preparing => 0,
         Phase::Starting => 1,
@@ -837,7 +855,10 @@ fn phase_bar(phase: Phase, tick: usize) -> Vec<Span<'static>> {
         for cell in 0..STEP_CELLS {
             let style = match step.cmp(&current) {
                 std::cmp::Ordering::Less => theme::fg(ACCENT),
-                std::cmp::Ordering::Equal if cell == tick % STEP_CELLS => theme::bold(ACCENT),
+                std::cmp::Ordering::Equal if tick.is_some_and(|tick| cell == tick % STEP_CELLS) => {
+                    theme::bold(ACCENT)
+                }
+                std::cmp::Ordering::Equal if tick.is_none() => theme::fg(ACCENT),
                 std::cmp::Ordering::Equal => theme::fg(MUTED),
                 std::cmp::Ordering::Greater => theme::fg(FAINT),
             };
@@ -868,11 +889,11 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
             count => trf!(" · {count} queued", " · {count} en file"),
         };
         let mut spans = vec![Span::styled(
-            format!("  {} ", SPINNER[app.tick % SPINNER.len()]),
+            format!("  {} ", SPINNER[app.motion_tick() % SPINNER.len()]),
             theme::fg(ACCENT),
         )];
         if let Some(phase) = app.phase {
-            spans.extend(phase_bar(phase, app.tick));
+            spans.extend(phase_bar(phase, (!app.reduced_motion).then_some(app.tick)));
         }
         spans.extend([
             Span::styled(
@@ -1491,7 +1512,7 @@ fn overlay(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) -
         .border_style(theme::on_surface(FAINT))
         .title(Span::styled(
             format!(" {title} "),
-            theme::bold(ACCENT).bg(SURFACE),
+            theme::bold(ACCENT).bg(theme::color(SURFACE)),
         ))
         .style(theme::on_surface(TEXT));
     let inner = block.inner(rect);

@@ -4,7 +4,7 @@
 //! It is read leniently, as the text comes while it is written: a mark without its pair
 //! stays as it is, and a line that is none of the above is prose.
 use super::find::{self, Matcher};
-use super::theme::{self, BLUE, FAINT, MUTED, SURFACE, TEXT};
+use super::theme::{self, BLUE, FAINT, MUTED, TEXT};
 use super::wrap::{truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -87,7 +87,7 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
             if let Some(end) = chars[at + 1..].iter().position(|ch| *ch == '`') {
                 flush(&mut plain, spans);
                 let code: String = chars[at + 1..at + 1 + end].iter().collect();
-                spans.push(Span::styled(code, Style::new().fg(BLUE).bg(SURFACE)));
+                spans.push(Span::styled(code, theme::on_surface(BLUE)));
                 at += end + 2;
                 continue;
             }
@@ -108,9 +108,9 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
                     flush(&mut plain, spans);
                     // An address as its own label needs no number: it is all there.
                     if label.trim().is_empty() || label.trim() == url {
-                        spans.push(Span::styled(url, base.fg(BLUE)));
+                        spans.push(Span::styled(url, base.fg(theme::color(BLUE))));
                     } else {
-                        inline(&label, base.fg(BLUE), links, spans);
+                        inline(&label, base.fg(theme::color(BLUE)), links, spans);
                         let number = links.number(&url);
                         spans.push(Span::styled(format!(" [{number}]"), theme::fg(FAINT)));
                     }

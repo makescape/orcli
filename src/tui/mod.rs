@@ -31,7 +31,7 @@ mod orb;
 mod paste;
 pub(crate) mod sessions;
 mod shrink;
-mod theme;
+pub(crate) mod theme;
 mod transcript;
 pub(crate) use transcript::target_of;
 mod view;
@@ -102,11 +102,17 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     let mut terminal = ratatui::init();
     // Asked before the key reader starts: the reader would take the terminal's answer,
     // and crossterm would wait 2 s for it at every launch.
-    enable_input();
+    let mouse = app.settings.chrome.capture_mouse();
+    enable_input(mouse);
+    let (background, pending) = chrome::background();
+    app.detected_background = background;
     let mut enhanced = !cfg!(windows)
         && matches!(supports_keyboard_enhancement(), Ok(true))
         && push_key_enhancement();
     let keys = tx.clone();
+    for event in pending {
+        let _ = keys.send(Msg::Term(event));
+    }
     let (pause, requested) = channel::<PauseInput>();
     // What waits is read with what came first: a paste that arrives as keys (Windows)
     // is one burst, told apart from typing, and its chunks are waited for.
@@ -152,10 +158,10 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         }
     });
 
-    let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced);
+    let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced, mouse);
     drop(pause);
     app.leave();
-    disable_input(enhanced);
+    disable_input(enhanced, mouse);
     ratatui::restore();
     if let Some(epilogue) = epilogue(&app) {
         println!("{epilogue}");
@@ -163,27 +169,31 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     outcome
 }
 
-fn enable_input() {
+fn enable_input(mouse: bool) {
+    if mouse {
+        // Shift still gives selection to the terminal.
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
     let _ = execute!(
         std::io::stdout(),
         EnableBracketedPaste,
         EnableFocusChange,
-        // Shift still gives selection to the terminal.
-        EnableMouseCapture,
         // A blinking cursor restarts its blink at each frame.
         SetCursorStyle::SteadyBar
     );
 }
 
-fn disable_input(enhanced: bool) {
+fn disable_input(enhanced: bool, mouse: bool) {
     if enhanced {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    if mouse {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
         DisableFocusChange,
-        DisableMouseCapture,
         SetCursorStyle::DefaultUserShape,
         Show
     );
@@ -200,6 +210,7 @@ fn edit_draft(
     command: &std::ffi::OsStr,
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
+    mouse: bool,
 ) -> Result<(), String> {
     let (ready, paused) = channel();
     let (resume, wait) = channel();
@@ -220,7 +231,7 @@ fn edit_draft(
     }
     let terminal_error = |error| trf!("terminal: {error}", "terminal : {error}");
     let had_enhancement = std::mem::take(enhanced);
-    disable_input(had_enhancement);
+    disable_input(had_enhancement, mouse);
     let result = ratatui::try_restore()
         .map_err(terminal_error)
         .and_then(|()| editor::edit_externally(command, &app.editor.expanded()));
@@ -231,7 +242,7 @@ fn edit_draft(
         Clear(ClearType::All)
     )
     .map_err(terminal_error)?;
-    enable_input();
+    enable_input(mouse);
     *enhanced = had_enhancement && push_key_enhancement();
     // Both draw buffers belong to the previous screen. Recreate them without querying
     // the cursor, which a PTY or a terminal multiplexer may not report.
@@ -246,14 +257,18 @@ fn edit_draft(
 /// leave it: the name, the session's title, the command that takes it up again, and
 /// what it cost. Nothing when no message was sent.
 fn epilogue(app: &App) -> Option<String> {
-    const DIM: &str = "\x1b[90m";
     const BOLD: &str = "\x1b[1m";
-    const ACCENT: &str = "\x1b[38;2;232;163;61m";
     const RESET: &str = "\x1b[0m";
     let task = app.task.as_ref()?;
-    let row = |label: &str, value: &str| format!("  {DIM}{label:<10}{RESET}{BOLD}{value}{RESET}");
+    let (accent, muted) = theme::with(app.palette(), || {
+        (
+            theme::terminal_fg(theme::ACCENT),
+            theme::terminal_fg(theme::MUTED),
+        )
+    });
+    let row = |label: &str, value: &str| format!("  {muted}{label:<10}{RESET}{BOLD}{value}{RESET}");
     let mut lines = vec![
-        format!("  {ACCENT}▌{RESET}{BOLD}termorcli{RESET}"),
+        format!("  {accent}▌{RESET}{BOLD}termorcli{RESET}"),
         String::new(),
     ];
     // The title is the first line of a message: its control characters would reach the
@@ -330,6 +345,7 @@ fn pump(
     messages: &Receiver<Msg>,
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
+    mouse: bool,
 ) -> Result<(), String> {
     let mut redraw = true;
     let mut drawn_at = Instant::now();
@@ -337,7 +353,7 @@ fn pump(
     while !app.quit {
         if let Some(command) = app.external_editor.take() {
             tab.restore();
-            edit_draft(terminal, app, &command, pause, enhanced)?;
+            edit_draft(terminal, app, &command, pause, enhanced, mouse)?;
             redraw = true;
         }
         if redraw {
@@ -2085,6 +2101,36 @@ mod tests {
         let tight = screen(&mut app, 34, 30);
         let footer = tight.last().unwrap();
         assert!(footer.contains("mode ask") && !footer.contains("12 345"));
+    }
+
+    #[test]
+    fn the_theme_picker_recolours_the_transcript_and_reduced_motion_shows_the_delta_at_once() {
+        let (tx, _) = channel();
+        let mut settings = settings();
+        settings.chrome.reduced_motion = Some(true);
+        let mut app = App::new(None, tx, settings);
+        app.task = Some("session".into());
+        app.transcript.push(Item::User("message à colorer".into()));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "delta", "taskId": "session", "kind": "text",
+            "text": "texte reçu sans animation\n\n```rust\nfn main() {}\n```"
+        }))));
+        assert!(!app.revealing());
+        let dark = frame(&mut app, 100, 25);
+        let (x, y) = locate(&dark, "message à colorer").unwrap();
+        assert_eq!(dark[(x, y)].bg, theme::SURFACE);
+        assert!(locate(&dark, "texte reçu sans animation").is_some());
+        type_text(&mut app, "/theme");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.palette(), theme::Palette::Light);
+        let light = frame(&mut app, 100, 25);
+        assert_eq!(
+            light[(x, y)].bg,
+            theme::with(theme::Palette::Light, || theme::color(theme::SURFACE))
+        );
+        assert_ne!(light[(x, y)].fg, dark[(x, y)].fg);
     }
 
     #[test]

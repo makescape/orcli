@@ -44,7 +44,11 @@ Claude `ACCENT`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `
 colour is its name in the composer, in the sidebar and in the header of its turns, and the spinner of
 its reasoning.
 
-The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
+The dark palette uses the terminal as its canvas when its background is dark or unknown.
+The light palette gives the canvas and raised panels light backgrounds and takes matching
+foreground, accent and selection colours from the same table. Code highlighting also follows
+the palette. Set `"theme": "dark"`, `"light"` or `"auto"` (default), or choose in `/theme`.
+Automatic mode uses the terminal's answer to an OSC 11 background query, falling back to dark.
 
 ## Layout
 
@@ -275,7 +279,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   input, the selection then goes with Backspace or Delete, or is replaced by typed text; a placeholder
   it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
-  stays at hand with shift held.
+  stays at hand with shift held. Set `"mouse": false` to leave all mouse events to the terminal.
+  In tmux with mouse off, termorcli also leaves them to the terminal.
 - **Reading position**: the conversation follows its end while the reader is at the bottom.
   Scrolling up keeps the first visible item's row in place as text streams, the terminal resizes,
   or a step opens or closes. When new activity arrives below, the row above the composer says
@@ -378,6 +383,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
   blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in
   `MUTED`. Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
+  With `"reduced_motion": true`, `NO_MOTION`, `TERMORCLI_SCREEN_READER` or `SCREEN_READER` set,
+  the indicators are static and streamed text appears as soon as it arrives.
 
 ## Icon
 

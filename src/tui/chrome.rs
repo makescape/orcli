@@ -1,11 +1,133 @@
 //! Terminal-side settings and effects.
+use super::theme;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub alerts: Option<Alerts>,
     pub terminal_title: Option<bool>,
+    pub theme: Option<theme::Preference>,
+    pub reduced_motion: Option<bool>,
+    pub mouse: Option<bool>,
+}
+
+impl Settings {
+    pub fn motion_reduced(&self) -> bool {
+        self.reduced_motion == Some(true)
+            || std::env::var_os("NO_MOTION").is_some()
+            || ["TERMORCLI_SCREEN_READER", "SCREEN_READER"]
+                .iter()
+                .any(|name| {
+                    std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+                })
+    }
+
+    pub fn capture_mouse(&self) -> bool {
+        if self.mouse == Some(false) {
+            return false;
+        }
+        // tmux exposes this pane's effective session option, including inherited defaults.
+        let tmux_mouse_off = std::env::var_os("TMUX_PANE")
+            .filter(|_| cfg!(unix) && std::env::var_os("TMUX").is_some())
+            .and_then(|pane| {
+                std::process::Command::new("tmux")
+                    .args(["show-options", "-Aqv", "-t"])
+                    .arg(pane)
+                    .arg("mouse")
+                    .output()
+                    .ok()
+            })
+            .is_some_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "off"
+            });
+        !tmux_mouse_off
+    }
+}
+
+/// Crossterm exposes OSC replies as an Alt+] and ordinary key events. Read the one
+/// reply before starting the input thread. Keep unrelated input in the original order.
+pub fn background() -> (Option<theme::Palette>, Vec<Event>) {
+    let mut pending = Vec::new();
+    let mut reply = Vec::new();
+    let mut text = String::new();
+    if std::io::stdout().write_all(b"\x1b]11;?\x1b\\").is_err()
+        || std::io::stdout().flush().is_err()
+    {
+        return (None, pending);
+    }
+    let timeout = Instant::now() + Duration::from_millis(150);
+    while timeout > Instant::now()
+        && matches!(
+            event::poll(timeout.saturating_duration_since(Instant::now())),
+            Ok(true)
+        )
+    {
+        let Ok(next) = event::read() else { break };
+        let key = |code, modifiers| match &next {
+            Event::Key(KeyEvent {
+                code: actual,
+                modifiers: held,
+                ..
+            }) => *actual == code && *held == modifiers,
+            _ => false,
+        };
+        if !reply.is_empty() {
+            if key(KeyCode::Char('g'), KeyModifiers::CONTROL)
+                || key(KeyCode::Char('\\'), KeyModifiers::ALT)
+            {
+                if let Some(palette) = parse_background(&text) {
+                    return (Some(palette), pending);
+                }
+            } else if let Event::Key(KeyEvent {
+                code: KeyCode::Char(ch),
+                modifiers,
+                ..
+            }) = &next
+            {
+                if modifiers.difference(KeyModifiers::SHIFT).is_empty() && text.len() < 24 {
+                    text.push(*ch);
+                    if "11;rgb:".starts_with(&text)
+                        || (text.starts_with("11;rgb:") && (ch.is_ascii_hexdigit() || *ch == '/'))
+                    {
+                        reply.push(next);
+                        continue;
+                    }
+                }
+            }
+            pending.append(&mut reply);
+            text.clear();
+        }
+        if key(KeyCode::Char(']'), KeyModifiers::ALT) {
+            reply.push(next);
+        } else {
+            pending.push(next);
+        }
+    }
+    pending.append(&mut reply);
+    (None, pending)
+}
+
+fn parse_background(reply: &str) -> Option<theme::Palette> {
+    let mut channels = reply.strip_prefix("11;rgb:")?.split('/');
+    let mut channel = || {
+        let hex = channels.next()?.trim();
+        if !(1..=4).contains(&hex.len()) {
+            return None;
+        }
+        let value = u16::from_str_radix(hex, 16).ok()?;
+        Some(f64::from(value) / f64::from(u16::MAX >> (16 - hex.len() * 4)))
+    };
+    let brightness = 0.2126 * channel()? + 0.7152 * channel()? + 0.0722 * channel()?;
+    if channels.next().is_some() {
+        return None;
+    }
+    Some(if brightness >= 0.55 {
+        theme::Palette::Light
+    } else {
+        theme::Palette::Dark
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,5 +265,18 @@ mod tests {
     fn tab_title_marks_an_answer_and_strips_terminal_commands() {
         assert_eq!(tab_title(None, false), "termorcli");
         assert_eq!(tab_title(Some("a\x07b\x1b"), true), "! termorcli · ab");
+    }
+
+    #[test]
+    fn terminal_background_uses_the_range_of_each_reported_channel() {
+        assert_eq!(
+            parse_background("11;rgb:f0/f0/e8"),
+            Some(theme::Palette::Light)
+        );
+        assert_eq!(
+            parse_background("11;rgb:1111/2222/3333"),
+            Some(theme::Palette::Dark)
+        );
+        assert_eq!(parse_background("11;rgb:ff/ee"), None);
     }
 }

@@ -13,7 +13,7 @@ use super::markdown;
 use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
-use super::theme::Family;
+use super::theme::{self, Family};
 use super::transcript::{Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
@@ -524,6 +524,8 @@ pub struct App {
     pub alerts: Vec<(String, Alert)>,
     pub sidebar_hidden: bool,
     pub sidebar_overlay: bool,
+    pub detected_background: Option<theme::Palette>,
+    pub reduced_motion: bool,
     /// A turn was sent and has not ended.
     pub busy: bool,
     /// The harness said the turn runs: its next `idle` is the end of this turn.
@@ -681,6 +683,7 @@ impl App {
     pub fn new(daemon: Option<Arc<Daemon>>, tx: Sender<Msg>, settings: Settings) -> Self {
         let history = super::history::History::open(settings.history.clone());
         let sidebar_hidden = crate::choices::read(settings.last.as_deref())["sidebar"] == false;
+        let reduced_motion = settings.chrome.motion_reduced();
         let build_mode = match settings.mode.as_str() {
             PLAN => "ask".to_owned(),
             other => other.to_owned(),
@@ -745,6 +748,8 @@ impl App {
             alerts: Vec::new(),
             sidebar_hidden,
             sidebar_overlay: false,
+            detected_background: None,
+            reduced_motion,
             busy: false,
             ran: false,
             stop_asked: false,
@@ -1048,6 +1053,27 @@ impl App {
     /// One frame of the text being revealed; whether the screen changed.
     pub fn reveal(&mut self, now: Instant) -> bool {
         self.revealing() && self.transcript.advance(now)
+    }
+
+    pub fn palette(&self) -> theme::Palette {
+        match self
+            .settings
+            .chrome
+            .theme
+            .unwrap_or(theme::Preference::Auto)
+        {
+            theme::Preference::Auto => self.detected_background.unwrap_or_default(),
+            theme::Preference::Dark => theme::Palette::Dark,
+            theme::Preference::Light => theme::Palette::Light,
+        }
+    }
+
+    pub fn motion_tick(&self) -> usize {
+        if self.reduced_motion {
+            0
+        } else {
+            self.tick
+        }
     }
 
     /// No message yet and no task: the opening screen.
@@ -2675,10 +2701,15 @@ impl App {
                 }
             }
             "status" if self.mine(event) && self.halting => self.halted(event),
-            "delta" if self.mine(event) => self.transcript.delta(
-                event["kind"].as_str().unwrap_or("text"),
-                event["text"].as_str().unwrap_or_default(),
-            ),
+            "delta" if self.mine(event) => {
+                self.transcript.delta(
+                    event["kind"].as_str().unwrap_or("text"),
+                    event["text"].as_str().unwrap_or_default(),
+                );
+                if self.reduced_motion {
+                    self.transcript.show_pending();
+                }
+            }
             "entries" if self.mine(event) => self.transcript.entries(&event["entries"]),
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
@@ -4113,6 +4144,7 @@ impl App {
             PickerKind::Effort => "effort",
             PickerKind::Mode => "mode",
             PickerKind::Lang => "lang",
+            PickerKind::Theme => "theme",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
@@ -4619,6 +4651,25 @@ impl App {
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "lang" => self.open_languages(),
+            "theme" => {
+                let choices = vec![
+                    Choice::new("auto", tr!("Automatic", "Automatique"), ""),
+                    Choice::new("dark", tr!("Dark", "Sombre"), ""),
+                    Choice::new("light", tr!("Light", "Clair"), ""),
+                ];
+                let mut picker = Picker::new(PickerKind::Theme, tr!("Theme", "Thème"), choices);
+                picker.selected = match self
+                    .settings
+                    .chrome
+                    .theme
+                    .unwrap_or(theme::Preference::Auto)
+                {
+                    theme::Preference::Auto => 0,
+                    theme::Preference::Dark => 1,
+                    theme::Preference::Light => 2,
+                };
+                self.dialog = Some(Dialog::Picker(picker));
+            }
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "editor" => self.open_editor(),
@@ -4789,6 +4840,13 @@ impl App {
                     Lang::En
                 });
                 self.flash(tr!("Language: English", "Langue : français"));
+            }
+            PickerKind::Theme => {
+                self.settings.chrome.theme = Some(match choice.id.as_str() {
+                    "dark" => theme::Preference::Dark,
+                    "light" => theme::Preference::Light,
+                    _ => theme::Preference::Auto,
+                });
             }
             // The `$` typed is replaced by the name, a space after it.
             PickerKind::Skill => {
