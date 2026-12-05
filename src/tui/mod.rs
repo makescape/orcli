@@ -1016,6 +1016,8 @@ mod tests {
             },
         );
         app.boot();
+        app.update(Msg::Reply(Call::Status, Ok(json!({}))));
+        app.update(Msg::Reply(Call::Subscribe, Ok(json!({}))));
         let page = |id: &str, before| sessions::Page {
             sessions: sessions::read(
                 &json!([{
@@ -1062,6 +1064,8 @@ mod tests {
             },
         );
         app.boot();
+        app.update(Msg::Reply(Call::Status, Ok(json!({}))));
+        app.update(Msg::Reply(Call::Subscribe, Ok(json!({}))));
         app.update(Msg::SessionsPage(app.sessions_asked.get(), Ok(sessions::Page {
             sessions: sessions::read(&json!([{
                 "kind": "task.created", "taskId": "desk-title", "payload": { "repo": ".", "engine": "codex" }
@@ -1092,6 +1096,136 @@ mod tests {
             sessions::titles(&directory.path().join("session-titles.json")).unwrap()["desk-title"],
             "Le nouveau titre"
         );
+    }
+
+    #[test]
+    fn daemon_metadata_supplies_titles_and_archives_without_deleting_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            channel().0,
+            Settings {
+                resume: Some(Resume::Pick { all: true }),
+                history: Some(directory.path().join("history.jsonl")),
+                ..settings()
+            },
+        );
+        app.boot();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "sessionMetadataProtocol": 1 })),
+        ));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("subscribe", json!({ "includeArchived": true }))
+        );
+        app.update(Msg::Reply(Call::Subscribe, Ok(json!({
+            "tasks": [{ "taskId": "desk-open", "state": "idle", "title": "Titre du snapshot", "archived": false }]
+        }))));
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &("harness_sessions", json!({ "includeArchived": true }))
+        );
+        let asked = app.sessions_asked.get();
+        app.update(Msg::Reply(
+            Call::SessionListing(asked, 0),
+            Ok(json!([
+                { "taskId": "desk-closed", "title": "Titre du daemon", "archived": false },
+                { "taskId": "desk-archived", "title": "Ancienne session", "archived": true },
+            ])),
+        ));
+        app.update(Msg::SessionsPage(asked, Ok(sessions::Page {
+            sessions: sessions::read(&json!([
+                { "kind": "task.created", "taskId": "desk-closed", "tsMs": 3, "payload": { "repo": ".", "engine": "codex" } },
+                { "kind": "task.created", "taskId": "desk-open", "tsMs": 2, "payload": { "repo": ".", "engine": "codex" } },
+                { "kind": "task.created", "taskId": "desk-archived", "tsMs": 1, "payload": { "repo": ".", "engine": "codex" } },
+            ]), &json!([])),
+            before: None,
+        })));
+        let rows = screen(&mut app, 120, 25);
+        assert!(has(&rows, "Titre du daemon") && has(&rows, "Titre du snapshot"));
+        assert!(!has(&rows, "Ancienne session"));
+        let ctrl = |app: &mut App, ch| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        let metadata = |task, title, archived, seq| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "sessionMetadataChanged", "taskId": task, "title": title, "archived": archived, "seq": seq
+            })))
+        };
+        ctrl(&mut app, 'r');
+        assert!(has(&screen(&mut app, 120, 25), "› Titre du daemon"));
+        ctrl(&mut app, 'u');
+        type_text(&mut app, "Nouveau titre");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_title_set",
+                json!({ "taskId": "desk-closed", "title": "Nouveau titre" })
+            )
+        );
+        let error = "le titre doit contenir de 1 à 120 caractères";
+        app.update(Msg::Reply(
+            Call::SessionTitle("desk-closed".into()),
+            Err(error.into()),
+        ));
+        assert!(has(&screen(&mut app, 120, 25), error));
+        press(&mut app, KeyCode::Enter);
+        app.update(metadata("desk-closed", Some("Nouveau titre"), None, 1));
+        app.update(Msg::Reply(
+            Call::SessionTitle("desk-closed".into()),
+            Ok(json!(null)),
+        ));
+        assert!(has(&screen(&mut app, 120, 25), "Nouveau titre"));
+
+        ctrl(&mut app, 'a');
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_archive_set",
+                json!({ "taskId": "desk-closed", "archived": true })
+            )
+        );
+        app.update(metadata("desk-closed", None, Some(true), 2));
+        app.update(Msg::Reply(Call::SessionArchive(true), Ok(json!(null))));
+        assert!(!has(&screen(&mut app, 120, 25), "Nouveau titre"));
+        ctrl(&mut app, 't');
+        let rows = screen(&mut app, 120, 25);
+        assert!(
+            has(&rows, "Nouveau titre")
+                && has(&rows, "Ancienne session")
+                && !has(&rows, "Titre du snapshot")
+        );
+        assert!(has(&rows, "ctrl+a restaurer"));
+        ctrl(&mut app, 'a');
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_archive_set",
+                json!({ "taskId": "desk-closed", "archived": false })
+            )
+        );
+        app.update(metadata("desk-closed", None, Some(false), 3));
+        app.update(Msg::Reply(Call::SessionArchive(false), Ok(json!(null))));
+        ctrl(&mut app, 't');
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Nouveau titre"));
+        type_text(&mut app, "/renommer Dernier titre");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_session_title_set",
+                json!({ "taskId": "desk-closed", "title": "Dernier titre" })
+            )
+        );
+        app.update(metadata("desk-closed", Some("Dernier titre"), None, 4));
+        assert_eq!(app.title.as_deref(), Some("Dernier titre"));
+        assert!(!directory.path().join("session-titles.json").exists());
     }
 
     #[test]

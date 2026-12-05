@@ -45,6 +45,31 @@ pub struct Page {
     pub before: Option<i64>,
 }
 
+#[derive(Default)]
+pub struct Metadata {
+    pub title: Option<String>,
+    pub archived: bool,
+}
+
+impl Metadata {
+    pub fn from_listing(row: &Value) -> Self {
+        Self {
+            title: text(row, "title").map(str::to_owned),
+            archived: row["archived"] == true,
+        }
+    }
+
+    /// An update carries one field. Null fields from the other variant are ignored.
+    pub fn update(&mut self, update: &Value) {
+        if let Some(title) = text(update, "title") {
+            self.title = Some(title.to_owned());
+        }
+        if let Some(archived) = update["archived"].as_bool() {
+            self.archived = archived;
+        }
+    }
+}
+
 pub enum Preview {
     Loading,
     Loaded(Vec<(bool, String)>),

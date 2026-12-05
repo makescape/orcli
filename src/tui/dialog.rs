@@ -256,6 +256,7 @@ pub enum Dialog {
         input: super::editor::Editor,
         picker: Option<Picker>,
         error: Option<String>,
+        saving: bool,
     },
     Help,
 }
