@@ -159,9 +159,8 @@ impl Prepared {
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
-    /// The files and folders of the session's folder, listed outside the interface's
-    /// thread (`@`).
-    Files,
+    /// The files and folders of this folder, listed outside the interface's thread (`@`).
+    Files(PathBuf),
     Version,
     Subscribe,
     Status,
@@ -545,8 +544,8 @@ pub struct App {
     /// The list of files was opened by an `@` typed in the message, which the path chosen
     /// takes the place of.
     at_typed: bool,
-    /// A listing of the folder's files is under way: another `@` does not start one more.
-    files_listing: bool,
+    /// The folder whose files are being listed: another `@` on it does not start one more.
+    files_listing: Option<PathBuf>,
 }
 
 /// Why the engine cannot change once the session started.
@@ -711,7 +710,7 @@ impl App {
             build_mode,
             dollar_typed: false,
             at_typed: false,
-            files_listing: false,
+            files_listing: None,
         }
     }
 
@@ -2003,8 +2002,8 @@ impl App {
                     .to_owned(),
                 ));
             }
-            Msg::Reply(Call::Files, result) => {
-                self.listed_files(&result.unwrap_or_default());
+            Msg::Reply(Call::Files(folder), result) => {
+                self.listed_files(folder, &result.unwrap_or_default());
             }
             Msg::Reply(call, result) => {
                 self.reply(call, result);
@@ -3186,17 +3185,26 @@ impl App {
         );
         picker.empty = Some(tr!("the list is loading…", "la liste se charge…"));
         self.dialog = Some(Dialog::Picker(picker));
-        if !std::mem::replace(&mut self.files_listing, true) {
-            let (tx, folder) = (self.tx.clone(), self.settings.folder.clone());
+        let folder = self.settings.folder.clone();
+        if self.files_listing.as_ref() != Some(&folder) {
+            self.files_listing = Some(folder.clone());
+            let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(Msg::Reply(Call::Files, Ok(json!(files::paths(&folder)))));
+                let listed = json!(files::paths(&folder));
+                let _ = tx.send(Msg::Reply(Call::Files(folder), Ok(listed)));
             });
         }
     }
 
-    /// The listing of `@` came back: the list open fills, its filter kept.
-    fn listed_files(&mut self, paths: &Value) {
-        self.files_listing = false;
+    /// The listing of `@` for `folder` came back: the list open fills, its filter kept. A
+    /// listing of another folder than the session's (one left meanwhile) is dropped.
+    fn listed_files(&mut self, folder: PathBuf, paths: &Value) {
+        if self.files_listing.as_ref() == Some(&folder) {
+            self.files_listing = None;
+        }
+        if folder != self.settings.folder {
+            return;
+        }
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             return;
         };
@@ -6759,7 +6767,10 @@ mod tests {
         // It opens at once, then fills when the listing thread answers.
         assert!(list.choices.is_empty());
         let listed = files::paths(dir.path());
-        app.update(Msg::Reply(Call::Files, Ok(json!(listed))));
+        app.update(Msg::Reply(
+            Call::Files(dir.path().to_path_buf()),
+            Ok(json!(listed)),
+        ));
         let Some(Dialog::Picker(list)) = &app.dialog else {
             panic!("no list of files");
         };
@@ -6770,10 +6781,30 @@ mod tests {
         assert_eq!(app.editor.text(), "lis @src/tui/app.rs ");
         // A folder too, named with its `/`.
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
-        app.update(Msg::Reply(Call::Files, Ok(json!(listed))));
+        app.update(Msg::Reply(
+            Call::Files(dir.path().to_path_buf()),
+            Ok(json!(listed)),
+        ));
         type_text(&mut app, "src/tui/");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "lis @src/tui/app.rs @src/tui/ ");
+        // A listing of a folder left meanwhile fills nothing; the session's own is asked.
+        app.editor.set(String::new());
+        press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
+        app.settings.folder = PathBuf::from("/ailleurs");
+        app.update(Msg::Reply(
+            Call::Files(dir.path().to_path_buf()),
+            Ok(json!(listed)),
+        ));
+        let Some(Dialog::Picker(list)) = &app.dialog else {
+            panic!("no list of files");
+        };
+        assert!(list.choices.is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.set(String::new());
+        press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
+        assert_eq!(app.files_listing, Some(PathBuf::from("/ailleurs")));
+        app.dialog = None;
         // Inside a word, `@` is a character.
         app.editor.set("kev".into());
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);

@@ -20,7 +20,11 @@ const SKIPPED: &[&str] = &[
 /// The relative paths of `folder`, `/` between their parts; a folder's ends with `/`.
 /// In the order of their names, `MOST` at most.
 pub fn paths(folder: &Path) -> Vec<String> {
-    let mut all = match tracked(folder) {
+    paths_within(folder, MOST)
+}
+
+fn paths_within(folder: &Path, most: usize) -> Vec<String> {
+    let mut all = match tracked(folder, most) {
         Some(files) => {
             let mut all = Vec::new();
             for file in files {
@@ -32,17 +36,17 @@ pub fn paths(folder: &Path) -> Vec<String> {
             }
             all
         }
-        None => walked(folder),
+        None => walked(folder, most),
     };
     all.sort();
     all.dedup();
-    all.truncate(MOST);
+    all.truncate(most);
     all
 }
 
 /// What `git ls-files` lists: the files tracked and those not ignored. `None` outside a
 /// repository, or without git.
-fn tracked(folder: &Path) -> Option<Vec<String>> {
+fn tracked(folder: &Path, most: usize) -> Option<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(folder)
@@ -64,15 +68,15 @@ fn tracked(folder: &Path) -> Option<Vec<String>> {
             .split(|byte| *byte == 0)
             .filter_map(|path| std::str::from_utf8(path).ok())
             .filter(|path| !path.is_empty())
-            .take(MOST)
+            .take(most)
             .map(str::to_owned)
             .collect(),
     )
 }
 
 /// The files and folders under `folder`, an empty folder included, hidden folders and
-/// `SKIPPED` left out, until `MOST` are found.
-fn walked(folder: &Path) -> Vec<String> {
+/// `SKIPPED` left out, until `most` are found.
+fn walked(folder: &Path, most: usize) -> Vec<String> {
     let mut found = Vec::new();
     let mut pending = vec![(folder.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
@@ -96,7 +100,7 @@ fn walked(folder: &Path) -> Vec<String> {
             } else {
                 found.push(format!("{prefix}{name}"));
             }
-            if found.len() >= MOST {
+            if found.len() >= most {
                 return found;
             }
         }
@@ -132,7 +136,8 @@ mod tests {
             .any(|path| path.starts_with("target") || path.starts_with(".")));
     }
 
-    /// Folders count in the limit as files do.
+    /// Folders count in the limit as files do: 30 folders of one file each are 60 paths,
+    /// cut at the limit of 50 whether git lists them or a walk does.
     #[test]
     fn the_limit_counts_folders_too() {
         let dir = tempfile::tempdir().unwrap();
@@ -140,7 +145,15 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(format!("d{at}"))).unwrap();
             std::fs::write(dir.path().join(format!("d{at}/f")), "").unwrap();
         }
-        assert_eq!(paths(dir.path()).len(), 60);
+        assert_eq!(paths_within(dir.path(), 50).len(), 50);
+        let git = Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(dir.path())
+            .status();
+        if git.is_ok_and(|status| status.success()) {
+            assert_eq!(paths_within(dir.path(), 50).len(), 50);
+        }
     }
 
     /// A name that is not UTF-8 is left out rather than written as another name.
