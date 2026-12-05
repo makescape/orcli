@@ -3544,6 +3544,135 @@ mod tests {
         assert!(app.transcript.tools() >= 1);
     }
 
+    /// Run with `TERMORCLI_HARNESS`, `TERMORCLI_E2E_DATA` and `TERMORCLI_E2E_ENGINE`
+    /// set for a harness with turn editing and a signed-in engine. It spends one turn.
+    #[test]
+    #[ignore]
+    fn a_real_turn_undoes_and_redoes_its_files_and_conversation() {
+        let program =
+            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let data =
+            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+        let engine = std::env::var("TERMORCLI_E2E_ENGINE").expect("TERMORCLI_E2E_ENGINE");
+        let folder = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=termorcli-test",
+                "-c",
+                "user.email=termorcli-test@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "baseline",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .current_dir(folder.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let (tx, rx) = channel();
+        let events = tx.clone();
+        let daemon = Arc::new(
+            Daemon::start(&program, &data, move |incoming| {
+                let _ = events.send(Msg::Daemon(incoming));
+            })
+            .unwrap(),
+        );
+        let mut app = App::new(
+            Some(daemon),
+            tx,
+            Settings {
+                folder: folder.path().to_owned(),
+                engine: Some(engine),
+                placement: Some("folder".into()),
+                mode: "auto".into(),
+                ..settings()
+            },
+        );
+        let subscribed = std::cell::Cell::new(false);
+        let prepared = std::cell::Cell::new(false);
+        let wait = |app: &mut App, stage: &str, done: &dyn Fn(&App) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(180);
+            while !done(app) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let message = rx.recv_timeout(left).unwrap_or_else(|error| {
+                    panic!(
+                        "{stage}: {error}; {:?}; {:?}",
+                        app.flash_text(),
+                        app.transcript.items
+                    )
+                });
+                match &message {
+                    Msg::Reply(Call::Subscribe, Ok(_)) => subscribed.set(true),
+                    Msg::Reply(Call::Prepare, _) => prepared.set(true),
+                    _ => {}
+                }
+                app.update(message);
+            }
+        };
+        app.boot();
+        wait(&mut app, "startup and engine sign-in", &|app| {
+            subscribed.get() && (app.status["prepareProtocol"].as_u64().is_none() || prepared.get())
+        });
+        assert_eq!(app.status["turnEditProtocol"], 1);
+        let prompt =
+            "Crée rewind.txt avec une seule ligne contenant bonjour, puis réponds « fait ».";
+        let file = folder.path().join("rewind.txt");
+        type_text(&mut app, prompt);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.busy, "{:?}", app.flash_text());
+        wait(&mut app, "file-writing turn", &|app| {
+            !app.busy && app.changes.iter().any(|change| change.path == "rewind.txt")
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "bonjour");
+        assert!(has(&screen(&mut app, 130, 32), prompt));
+
+        type_text(&mut app, "/undo");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::ConfirmUndo)));
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, "undo refresh", &|app| {
+            app.editor.text() == prompt
+                && app
+                    .transcript
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Info(text) if text.contains("1 tour annulé")))
+        });
+        assert!(!file.exists());
+        assert!(!app
+            .transcript
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::User(_) | Item::Assistant { .. })));
+        assert!(has(
+            &screen(&mut app, 130, 32),
+            "fichiers restaurés : rewind.txt"
+        ));
+
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        ))));
+        type_text(&mut app, "/redo");
+        press(&mut app, KeyCode::Enter);
+        wait(&mut app, "redo refresh", &|app| {
+            app.transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Info(text) if text == "1 tour rétabli"))
+        });
+        assert!(app.editor.is_empty());
+        assert_eq!(std::fs::read_to_string(file).unwrap().trim(), "bonjour");
+        assert!(has(&screen(&mut app, 130, 32), prompt));
+    }
+
     /// A plan turn through the real daemon: the model's question is answered on screen, its
     /// plan comes framed, and the choice to build it follows. Run by hand as
     /// [`a_real_turn_reaches_the_screen`], `TERMORCLI_E2E_ENGINE` (`claude`, `codex`) naming
