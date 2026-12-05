@@ -11,6 +11,7 @@
 //! come in: a live item keeps all the text received and shows a part of it that grows each
 //! frame (see [`Transcript::advance`]). Each item's lines are kept until it changes, so a
 //! frame wraps only the text that moved.
+use super::find::{Cells, Hit, Matcher};
 use super::markdown::{self, Link, MEASURE};
 use super::theme::{self, Family, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, TEXT};
 use super::wrap::{pad, truncate, width as text_width, wrap};
@@ -227,6 +228,7 @@ struct Key {
     width: usize,
     open: bool,
     full_output: bool,
+    search_revision: usize,
     english: bool,
     shown: Option<usize>,
     len: u64,
@@ -242,6 +244,7 @@ struct Drawn {
     lines: Vec<Line<'static>>,
     links: Vec<Link>,
     more_output: Option<usize>,
+    hits: Vec<Hit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +315,8 @@ pub struct Transcript {
     /// Content revisions, independent of wrapping, expansion and spinner frames.
     revisions: Vec<usize>,
     pub revision: usize,
+    search_revision: usize,
+    needle: String,
     /// The skills and agents a `$name` of a message names, drawn in blue.
     mentions: Vec<String>,
     /// The header of the turn that started, drawn before its first item.
@@ -1070,6 +1075,36 @@ impl Transcript {
             .any(|&revision| revision > since)
     }
 
+    pub fn set_search(&mut self, query: &str) {
+        let needle = if query.trim().is_empty() {
+            String::new()
+        } else {
+            query.to_uppercase()
+        };
+        if self.needle != needle {
+            self.needle = needle;
+            self.search_revision += 1;
+        }
+    }
+
+    pub fn hits(&self, rows: &Rows) -> Vec<Hit> {
+        let cache = self.cache.borrow();
+        let mut hits = Vec::new();
+        for (item, drawn) in rows.items.iter().zip(cache.iter()) {
+            let Some(drawn) = drawn else { continue };
+            let start = item.range.start + usize::from(item.blank);
+            hits.extend(drawn.hits.iter().map(|hit| {
+                hit.iter()
+                    .map(|part| Cells {
+                        row: start + part.row,
+                        columns: part.columns.clone(),
+                    })
+                    .collect()
+            }));
+        }
+        hits
+    }
+
     /// The item at `at` changed in place: its text shows whole, its lines are drawn again.
     fn changed(&mut self, at: usize) {
         self.reveals.retain(|reveal| reveal.at != at);
@@ -1436,6 +1471,10 @@ impl Transcript {
             width,
             open: self.open(at, expanded),
             full_output: self.full_output.contains(&at),
+            search_revision: match self.items[at] {
+                Item::User(_) | Item::Assistant { .. } => self.search_revision,
+                _ => 0,
+            },
             english: i18n::lang() == Lang::En,
             shown: self.shown(at),
             len,
@@ -1469,12 +1508,25 @@ impl Transcript {
                 mentions: &self.mentions,
             };
             let mut links = Vec::new();
-            let more_output = item_lines(&self.items[at], key.shown, &look, &mut lines, &mut links);
+            let mut search = Matcher {
+                needle: &self.needle,
+                hits: Vec::new(),
+            };
+            let matcher = (!search.needle.is_empty()).then_some(&mut search);
+            let more_output = item_lines(
+                &self.items[at],
+                key.shown,
+                &look,
+                &mut lines,
+                &mut links,
+                matcher,
+            );
             *slot = Some(Drawn {
                 key,
                 lines,
                 links,
                 more_output,
+                hits: search.hits,
             });
         }
     }
@@ -1698,19 +1750,37 @@ fn excerpt(
 }
 
 /// The user's message, its placeholders and mentions in blue.
-fn bubble(text: &str, look: &Look, lines: &mut Vec<Line<'static>>) {
+fn bubble(
+    text: &str,
+    look: &Look,
+    lines: &mut Vec<Line<'static>>,
+    mut search: Option<&mut Matcher<'_>>,
+) {
     // On the left, as the thread always read: the accent bar, the message on the surface
     // across the reading column.
     let room = look.width.min(MEASURE + 3).saturating_sub(3);
-    for row in wrap(text, room) {
-        let mut spans = vec![Span::styled("▌ ", theme::on_surface(ACCENT))];
-        spans.extend(super::paste::spans(
-            &pad(&row, room + 1),
-            theme::on_surface(TEXT),
-            theme::on_surface(BLUE),
-            look.mentions,
-        ));
-        lines.push(Line::from(spans));
+    for raw in text.split('\n') {
+        let wrapped = wrap(raw, room);
+        if let Some(search) = search.as_deref_mut() {
+            let start = lines.len();
+            search.record(
+                &raw.trim_end_matches('\r').replace('\t', "    "),
+                wrapped.iter().enumerate().map(|(row, part)| {
+                    let body = part.trim_start_matches(' ');
+                    (start + row, 2 + part.len() - body.len(), body)
+                }),
+            );
+        }
+        for row in wrapped {
+            let mut spans = vec![Span::styled("▌ ", theme::on_surface(ACCENT))];
+            spans.extend(super::paste::spans(
+                &pad(&row, room + 1),
+                theme::on_surface(TEXT),
+                theme::on_surface(BLUE),
+                look.mentions,
+            ));
+            lines.push(Line::from(spans));
+        }
     }
 }
 
@@ -2229,6 +2299,7 @@ fn item_lines(
     look: &Look,
     lines: &mut Vec<Line<'static>>,
     links: &mut Vec<Link>,
+    search: Option<&mut Matcher<'_>>,
 ) -> Option<usize> {
     let width = look.width;
     let part = |text: &str| -> String {
@@ -2236,9 +2307,14 @@ fn item_lines(
         text[..end].to_owned()
     };
     match item {
-        Item::User(text) => bubble(text, look, lines),
+        Item::User(text) => bubble(text, look, lines, search),
         Item::Head(head) => lines.push(head_line(head, width)),
-        Item::Assistant { text, .. } => links.extend(markdown::answer(&part(text), width, lines)),
+        Item::Assistant { text, .. } => links.extend(markdown::answer_with_find(
+            &part(text),
+            width,
+            lines,
+            search,
+        )),
         Item::Reasoning(reasoning) => {
             reasoning_lines(reasoning, &part(&reasoning.text), look, lines)
         }

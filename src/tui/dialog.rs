@@ -313,6 +313,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "ctrl+o",
         ),
         (
+            "find",
+            tr!("Find in session", "Chercher dans la session"),
+            tr!("/find", "/chercher"),
+        ),
+        (
             "login",
             tr!("Sign in to a provider", "Se connecter à un fournisseur"),
             tr!("/login", "/connexion"),
@@ -364,6 +369,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
+    ("find", &["find", "chercher"]),
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("help", &["help", "aide"]),
@@ -526,6 +532,10 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
             tr!("follow the conversation", "suivre la conversation"),
         ),
         (
+            tr!("F3, /find", "F3, /chercher"),
+            tr!("find in session", "chercher dans la session"),
+        ),
+        (
             tr!("up, down", "haut, bas"),
             tr!("previous messages", "messages précédents"),
         ),
@@ -671,7 +681,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "login", "lang", "doctor", "help", "quit"
+                "details", "find", "login", "lang", "doctor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

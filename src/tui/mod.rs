@@ -22,6 +22,7 @@ mod code;
 mod dialog;
 mod editor;
 mod files;
+mod find;
 mod history;
 mod icon;
 mod markdown;
@@ -1340,6 +1341,67 @@ mod tests {
             KeyModifiers::CONTROL,
         ))));
         assert!(has(&screen(&mut app, 90, 40), "fichier-b"));
+    }
+
+    #[test]
+    fn find_highlights_wrapped_matches_and_restores_the_draft_and_reading() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.transcript
+            .push(Item::User("une phrase de recherche ÉCHO Scénario".into()));
+        for at in 0..25 {
+            app.transcript.push(Item::Info(format!("ligne {at:02}")));
+        }
+        app.transcript.push(Item::Assistant {
+            text: "**Écho** scénario, puis `écho scénario`.\n\n```text\nÉCHO Scénario\n```".into(),
+            live: false,
+        });
+        app.editor.set("brouillon".into());
+        press(&mut app, KeyCode::Left);
+        screen(&mut app, 35, 18);
+        press(&mut app, KeyCode::PageUp);
+        let before = screen(&mut app, 35, 18);
+        let reading = app.reading.anchor;
+
+        press(&mut app, KeyCode::F(3));
+        assert!(has(&screen(&mut app, 65, 18), "chercher dans la session…"));
+        type_text(&mut app, "écho scénario");
+        let first = frame(&mut app, 35, 18);
+        let (x, y) = locate(&first, "ÉCHO").unwrap();
+        assert_eq!(first[(x, y)].bg, theme::ACCENT);
+        let (x, y) = locate(&first, "Scénario").unwrap();
+        assert_eq!(first[(x, y)].bg, theme::ACCENT);
+        assert!(has(&screen(&mut app, 35, 18), "1 sur 4"));
+        press(&mut app, KeyCode::Enter);
+        let second = frame(&mut app, 88, 18);
+        let (x, y) = locate(&second, "Écho scénario").unwrap();
+        assert_eq!(second[(x, y)].bg, theme::ACCENT);
+        let (x, y) = locate(&second, "écho scénario").unwrap();
+        assert_eq!(second[(x, y)].bg, theme::SELECTION);
+        assert!(has(&screen(&mut app, 88, 18), "2 sur 4"));
+
+        for count in ["1 sur 4", "4 sur 4"] {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT,
+            ))));
+            assert!(has(&screen(&mut app, 35, 18), count));
+        }
+        press(&mut app, KeyCode::Char('z'));
+        assert!(has(&screen(&mut app, 35, 18), "aucun résultat"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.reading.anchor, reading);
+        assert_eq!(app.editor.split(), ("brouillo", "n"));
+        assert_eq!(screen(&mut app, 35, 18), before);
+
+        app.editor.take();
+        for command in ["/find", "/chercher"] {
+            type_text(&mut app, command);
+            press(&mut app, KeyCode::Enter);
+            assert!(app.find.is_some(), "{command}");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.editor.is_empty());
+        }
     }
 
     #[test]

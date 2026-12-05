@@ -362,6 +362,16 @@ pub struct ReadingPosition {
     pub revision: usize,
 }
 
+pub struct Find {
+    pub editor: Editor,
+    pub selected: usize,
+    pub total: usize,
+    pub movement: isize,
+    pub seek: bool,
+    pub size: (usize, usize),
+    before: ReadingPosition,
+}
+
 /// Rows of the conversation one turn of the mouse wheel scrolls.
 const WHEEL_ROWS: usize = 3;
 
@@ -514,6 +524,7 @@ pub struct App {
     pub changes: Vec<Change>,
     /// With no anchor, the conversation follows its end.
     pub reading: ReadingPosition,
+    pub find: Option<Find>,
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
@@ -713,6 +724,7 @@ impl App {
             dialog: None,
             changes: Vec::new(),
             reading: ReadingPosition::default(),
+            find: None,
             expanded: false,
             tick: 0,
             flash: None,
@@ -918,6 +930,7 @@ impl App {
         self.activity = Activity::default();
         self.activity_events.clear();
         self.reading = ReadingPosition::default();
+        self.find = None;
         self.task = Some(past.id.clone());
         self.task_instance = Some(past.instance.clone());
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
@@ -1994,9 +2007,12 @@ impl App {
                 self.ask_phase();
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                let finding = self.find.is_some();
                 self.key(key);
-                self.absorb_images();
-                self.number_images();
+                if !finding && self.find.is_none() {
+                    self.absorb_images();
+                    self.number_images();
+                }
             }
             Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
             // A code or a key pasted in a sign-in: one line, its spaces around dropped.
@@ -2016,6 +2032,13 @@ impl App {
                 self.asking.other.push_str(text.trim());
             }
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor
+                        .insert_str(&text.lines().collect::<Vec<_>>().join(" "));
+                    find.selected = 0;
+                    find.seek = true;
+                    return;
+                }
                 // Pasted over the choice that follows a plan, the text refines the plan.
                 self.plan_offer = None;
                 self.editor.delete_selection();
@@ -3110,11 +3133,73 @@ impl App {
         }
     }
 
+    fn open_find(&mut self) {
+        self.find = Some(Find {
+            editor: Editor::default(),
+            selected: 0,
+            total: 0,
+            movement: 0,
+            seek: false,
+            size: (0, 0),
+            before: self.reading,
+        });
+    }
+
+    fn close_find(&mut self) {
+        if let Some(find) = self.find.take() {
+            self.reading = find.before;
+        }
+    }
+
+    pub fn finding(&self) -> bool {
+        self.find.is_some() && self.cards.is_empty() && self.questions.is_empty()
+    }
+
+    fn find_key(&mut self, key: KeyEvent, ctrl: bool) {
+        if matches!(key.code, KeyCode::Esc | KeyCode::F(3)) {
+            return self.close_find();
+        }
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter => {
+                find.movement += if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    -1
+                } else {
+                    1
+                };
+                find.seek = true;
+                return;
+            }
+            KeyCode::Left if ctrl => return find.editor.word_left(),
+            KeyCode::Right if ctrl => return find.editor.word_right(),
+            KeyCode::Left => return find.editor.left(),
+            KeyCode::Right => return find.editor.right(),
+            KeyCode::Home => return find.editor.home(),
+            KeyCode::End => return find.editor.end(),
+            KeyCode::Backspace if ctrl => find.editor.delete_word(),
+            KeyCode::Backspace => find.editor.backspace(),
+            KeyCode::Delete => find.editor.delete(),
+            KeyCode::Char('u') if ctrl => {
+                find.editor.take();
+            }
+            KeyCode::Char(ch) if !ctrl => find.editor.insert(ch),
+            _ => return,
+        }
+        find.selected = 0;
+        find.movement = 0;
+        find.seek = true;
+    }
+
     fn key(&mut self, key: KeyEvent) {
         self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         if ctrl && key.code == KeyCode::Char('c') {
+            if self.finding() {
+                return self.close_find();
+            }
             return self.interrupt_or_quit();
         }
         self.quit_armed = None;
@@ -3158,6 +3243,12 @@ impl App {
                 (false, _) => self.question_key(key),
             }
             return;
+        }
+        if self.find.is_some() {
+            return self.find_key(key, ctrl);
+        }
+        if key.code == KeyCode::F(3) {
+            return self.open_find();
         }
         if let Some(selected) = self.plan_offer {
             let rows = dialog::plan_choices();
@@ -4031,6 +4122,7 @@ impl App {
                 (self.past, self.closed) = (None, false);
                 self.turns = 0;
                 self.reading = ReadingPosition::default();
+                self.find = None;
                 // A new session: where it goes is read again, its model list follows.
                 if let Some(engine) = self.settings.engine.clone() {
                     self.refresh_login(&engine);
@@ -4126,6 +4218,7 @@ impl App {
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
+            "find" => self.open_find(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}

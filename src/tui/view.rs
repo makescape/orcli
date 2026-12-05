@@ -1,7 +1,7 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
-use super::app::{App, Area, InputArea, LinkArea, Phase, BYPASS, PLAN};
+use super::app::{App, Area, Find, InputArea, LinkArea, Phase, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
 use super::icon;
 use super::paste;
@@ -42,7 +42,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    if app.home() {
+    if app.home() && !app.finding() {
         home(frame, main, app);
     } else {
         let side = if main.width >= WIDE { SIDEBAR } else { 0 };
@@ -526,16 +526,46 @@ fn plan_lines(selected: usize, room: usize) -> Vec<Line<'static>> {
 fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     let width = usize::from(area.width);
     app.transcript.set_tick(app.tick);
+    let finding = app.finding();
+    let query = app
+        .find
+        .as_ref()
+        .filter(|_| finding)
+        .map_or("", |find| find.editor.text());
+    app.transcript.set_search(query);
     // Only the rows on screen are copied out of the transcript's lines.
     let rows = app.transcript.rows(width, app.expanded);
     let shown = usize::from(area.height);
     let most = rows.total.saturating_sub(shown);
-    let first = app
+    let mut first = app
         .reading
         .anchor
         .and_then(|anchor| rows.row(anchor))
         .unwrap_or(most)
         .min(most);
+    let mut highlights = Vec::new();
+    if let Some(find) = app.find.as_mut().filter(|_| finding) {
+        highlights = app.transcript.hits(&rows);
+        let total = highlights.len();
+        let seek = find.seek || find.total == 0 || find.size != (width, shown);
+        find.total = total;
+        find.size = (width, shown);
+        find.seek = false;
+        let movement = std::mem::take(&mut find.movement);
+        if total > 0 {
+            let selected = find.selected.min(total - 1) as isize;
+            find.selected = (selected + movement).rem_euclid(total as isize) as usize;
+            if seek {
+                let hit = &highlights[find.selected];
+                let target = hit[0].row;
+                let last = hit.last().unwrap().row;
+                if target < first || last >= first + shown {
+                    first = target.min(most);
+                }
+                app.reading.anchor = rows.anchor(first);
+            }
+        }
+    }
     if first < most {
         app.reading.new_activity |=
             app.transcript
@@ -544,6 +574,24 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     app.reading.revision = app.transcript.revision;
     let window = app.transcript.window(&rows, first, shown);
     frame.render_widget(Paragraph::new(window.lines), area);
+    if let Some(find) = &app.find {
+        let buffer = frame.buffer_mut();
+        for (index, hit) in highlights.into_iter().enumerate() {
+            let style = if index == find.selected {
+                theme::selected()
+            } else {
+                Style::new().fg(TEXT).bg(theme::SELECTION)
+            };
+            for part in hit {
+                if (first..first + shown).contains(&part.row) {
+                    let y = area.y + (part.row - first) as u16;
+                    for column in part.columns.take_while(|&column| column < width) {
+                        buffer[(area.x + column as u16, y)].set_style(style);
+                    }
+                }
+            }
+        }
+    }
     let links: Vec<LinkArea> = window
         .links
         .into_iter()
@@ -782,7 +830,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     // What waits for an answer takes the place of the input, under the conversation: a
     // permission first, then a question of the model, then what to do with a plan.
     let room = usize::from(area.width.saturating_sub(4)).max(1);
-    let card = match (app.cards.front(), app.questions.front(), app.plan_offer) {
+    let finding = app.finding();
+    let card = match (
+        app.cards.front(),
+        app.questions.front(),
+        app.plan_offer.filter(|_| !finding),
+    ) {
         (Some(card), _, _) => Some(card_lines(card, room, app.card_selected, app.cards.len())),
         (None, Some(request), _) => Some(question_lines(
             request,
@@ -795,6 +848,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     };
     let low = match &card {
         Some(lines) => lines.len() as u16 + 2,
+        None if finding => 3,
         None => input_height(app, area.width),
     };
     let queue = queue_lines(app, usize::from(area.width));
@@ -831,8 +885,51 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
             let inner = panel(frame, bottom);
             frame.render_widget(Paragraph::new(lines), inner);
         }
-        None => input(frame, bottom, app),
+        None => match &app.find {
+            Some(find) => find_box(frame, bottom, find),
+            None => input(frame, bottom, app),
+        },
     }
+}
+
+fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
+    let border = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::on_surface(FAINT))
+        .style(theme::on_surface(TEXT));
+    let inside = border.inner(area);
+    frame.render_widget(border, area);
+    if inside.height == 0 || inside.width < 5 {
+        return;
+    }
+    let count = if find.total == 0 {
+        tr!("no match", "aucun résultat").to_owned()
+    } else {
+        let (at, total) = (find.selected + 1, find.total);
+        trf!("{at} of {total}", "{at} sur {total}")
+    };
+    let count = truncate(&count, usize::from(inside.width / 2));
+    let room = usize::from(inside.width) - width(&count) - 3;
+    let (rows, (row, column)) = find.editor.layout(room);
+    let field = if find.editor.is_empty() {
+        tr!("find in session…", "chercher dans la session…").to_owned()
+    } else {
+        rows[row].clone()
+    };
+    let field_style = if find.editor.is_empty() { FAINT } else { TEXT };
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            pad(&truncate(&field, room), room),
+            theme::on_surface(field_style),
+        ),
+        Span::styled(format!(" {count} "), theme::on_surface(MUTED)),
+    ]);
+    frame.render_widget(Paragraph::new(line), inside);
+    frame.set_cursor_position(Position::new(
+        inside.x + 1 + column.min(room) as u16,
+        inside.y,
+    ));
 }
 
 fn centered(text: impl Into<Line<'static>>) -> Line<'static> {

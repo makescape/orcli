@@ -187,7 +187,7 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   with no command of that name, `enter` sends the line as a message. The lists a command then
   opens (engine, model, mode) stay dialogs.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
-  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, language, diagnosis, help,
+  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, language, diagnosis, help,
   quit). Each row's hint is its slash name in the language of the interface, or its key (`shift+tab`,
   `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
 - **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
@@ -220,6 +220,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   or a step opens or closes. When new activity arrives below, the row above the composer says
   `new activity · ↓ back to bottom` in `ACCENT` (`nouvelle activité · ↓ retour en bas`).
   Click it, press `ctrl+end`, or scroll down to the end to follow again.
+- **Find in session** (`F3`, `/find`, `/chercher`): replaces the composer with
+  `find in session…` (`chercher dans la session…`). As the reader types, it highlights
+  case-insensitive matches in prompts and answers, with the current one in `ACCENT` and the others
+  on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
+  Enter and Shift+Enter go to the next and previous match, wrapping at either end. Esc returns
+  to the draft with its cursor and to the reading position from before the search.
 - **User message**: on the left, as the thread always read: an `ACCENT` `▌` then the message on
   `SURFACE` across the reading column, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
   Right-aligned bubbles were tried and left out: the user prefers one reading column.
