@@ -195,10 +195,10 @@ pub fn run(
             "toolCalls": spent.tools,
             "permissionDenials": outcome.denied,
         });
-        println!("{answer}");
+        crate::say(answer);
     } else {
         if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
-            println!();
+            crate::say("");
         }
         if let Some(error) = &outcome.error {
             eprintln!("{}", trf!("error: {error}", "erreur : {error}"));

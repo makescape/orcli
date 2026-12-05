@@ -299,7 +299,7 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
         ),
         Span::styled(more, theme::on_surface(MUTED)),
     ])];
-    for line in wrap(&format!("{} — {}", text("name"), text("summary")), room) {
+    for line in wrap(&format!("{} · {}", text("name"), text("summary")), room) {
         lines.push(Line::styled(line, theme::on_surface(TEXT)));
     }
     let input = match card["input"].get("code").and_then(Value::as_str) {

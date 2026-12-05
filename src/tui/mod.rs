@@ -1619,7 +1619,7 @@ mod tests {
         );
         assert!(has(
             &screen_with_card,
-            "run_code — Exécuter 1 ligne de Python"
+            "run_code · Exécuter 1 ligne de Python"
         ));
         assert!(has(
             &screen_with_card,

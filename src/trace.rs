@@ -128,11 +128,18 @@ impl Trace {
             kept.push(".1");
             let _ = std::fs::rename(path, kept);
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(failed)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        // It holds the messages and the answers of the sessions: the user's alone.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path).map_err(failed)?;
+        // A trace written before, readable by others, becomes the user's alone too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         let trace = Self {
             path: path.to_owned(),
             file: Mutex::new(Some(file)),
@@ -243,6 +250,21 @@ mod tests {
         for name in ["driver", "label", "endpoint", "model", "status"] {
             assert!(!secret_name(name), "{name}");
         }
+    }
+
+    /// The trace holds the sessions' messages: only its user reads it, a trace left by an
+    /// older termorcli included.
+    #[cfg(unix)]
+    #[test]
+    fn the_trace_is_readable_by_its_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("debug.log");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        Trace::open(&path, json!({})).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

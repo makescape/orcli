@@ -213,7 +213,7 @@ fn status(options: &Options) -> Result<(), String> {
     let version = daemon.call("server_version", Value::Null)?;
     let status = daemon.call("harness_status", Value::Null)?;
     if options.json {
-        println!("{status}");
+        say(status);
         return Ok(());
     }
     let unknown = tr!("unknown", "inconnu");
@@ -223,7 +223,7 @@ fn status(options: &Options) -> Result<(), String> {
         other => other.to_string(),
     };
     // Each label padded to the same column, in either language.
-    let row = |label: &str, value: &dyn std::fmt::Display| println!("{label:<13}{value}");
+    let row = |label: &str, value: &dyn std::fmt::Display| say(format_args!("{label:<13}{value}"));
     row("termorcli", &env!("CARGO_PKG_VERSION"));
     row("harness", &text(&version));
     if let Some(announced) = harness
@@ -330,7 +330,7 @@ fn doctor(options: &Options) -> Result<(), String> {
     let report =
         doctor::collect(&|method, params| daemon.call_within(method, params, DOCTOR_CALL_LIMIT));
     if options.json {
-        println!("{report}");
+        say(report);
         return Ok(());
     }
     let mut head = vec![
@@ -347,7 +347,7 @@ fn doctor(options: &Options) -> Result<(), String> {
         head.push(("trace".to_owned(), path.display().to_string()));
     }
     for line in doctor::render(&report, &head) {
-        println!("{line}");
+        say(line);
     }
     Ok(())
 }
@@ -371,7 +371,7 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
         None => Value::Null,
     };
     let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
-    println!("{}", daemon.call(method, params)?);
+    say(daemon.call(method, params)?);
     Ok(())
 }
 
@@ -435,8 +435,47 @@ fn print_turn(options: &Options) -> Result<bool, String> {
     )
 }
 
+/// A line on standard output. Read through a pipe that closed (`| head`), it ends
+/// termorcli quietly, as a command line tool does, where `println!` panicked.
+pub fn say(text: impl std::fmt::Display) {
+    use std::io::Write;
+    if let Err(error) = writeln!(std::io::stdout(), "{text}") {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!(
+                "{}",
+                trf!(
+                    "error: standard output: {error}",
+                    "erreur : sortie standard : {error}"
+                )
+            );
+        }
+        std::process::exit(match error.kind() {
+            std::io::ErrorKind::BrokenPipe => 0,
+            _ => 1,
+        });
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // An argument that is not UTF-8 is refused by name rather than with a panic.
+    let args: Vec<String> = match std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect()
+    {
+        Ok(args) => args,
+        Err(arg) => {
+            let arg = arg.to_string_lossy();
+            eprintln!(
+                "{}",
+                trf!(
+                    "error: the argument {arg:?} is not valid UTF-8",
+                    "erreur : l’argument {arg:?} n’est pas de l’UTF-8 valide"
+                )
+            );
+            return ExitCode::from(2);
+        }
+    };
     // The language first: everything termorcli says follows it, the usage included.
     let env = std::env::var("TERMORCLI_LANG").ok();
     let option = lang_option(&args);
@@ -446,11 +485,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{}", usage());
+        say(usage());
         return ExitCode::SUCCESS;
     }
     if args == ["--version"] {
-        println!("termorcli {}", env!("CARGO_PKG_VERSION"));
+        say(format_args!("termorcli {}", env!("CARGO_PKG_VERSION")));
         return ExitCode::SUCCESS;
     }
     let options = match parse(args) {
@@ -490,7 +529,7 @@ fn main() -> ExitCode {
         ["call", method, params] => call(&options, method, Some(params)),
         ["check-package", folder] => check_package(Path::new(folder)),
         ["help"] => {
-            println!("{}", usage());
+            say(usage());
             Ok(())
         }
         _ => {
