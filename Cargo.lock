@@ -1619,8 +1619,8 @@ dependencies = [
 
 [[package]]
 name = "termorcharness-rpc"
-version = "0.2.10"
-source = "git+https://github.com/makescape/termorcharness.git?rev=85f67d8f346db4b43c3689cec38b2180bfb8033d#85f67d8f346db4b43c3689cec38b2180bfb8033d"
+version = "0.2.11"
+source = "git+https://github.com/makescape/termorcharness.git?rev=944e3ee5a9484260f17fe3b5ffe5adefeb672a74#944e3ee5a9484260f17fe3b5ffe5adefeb672a74"
 dependencies = [
  "serde",
  "serde_json",
