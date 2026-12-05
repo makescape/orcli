@@ -159,7 +159,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   none for this folder, still loading, or (an older harness) that it comes with the first message.
 - **Files and folders** (`@` at the start of the message or after a space): a dialog of the session
   folder's files and folders (what git tracks or would track, else a walk that skips hidden folders
-  and build output), a folder ending with `/` and hinted `folder`, filtered by what is typed. Enter
+  and build output; 20,000 at most, a name that is not UTF-8 left out), a folder ending with `/`
+  and hinted `folder`, filtered by what is typed. It opens at once, `the list is loading…` until
+  the listing, run off the interface's thread, comes back. Enter
   or Tab replaces the `@` by `@path `, as Claude Code and Codex name a file; Esc leaves the `@`.
   Inside a word (an email), `@` is text.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.

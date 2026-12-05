@@ -1,13 +1,12 @@
 //! The files and folders of the session's folder, for `@`: what git tracks or would track
 //! (its ignored files left out), else a walk of the folder that skips hidden folders and
-//! build output.
+//! build output. A name that is not UTF-8 is left out: written back as text, it would name
+//! another file.
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Paths listed at most: a larger repository is cut, its first paths kept.
+/// Paths listed at most, files and folders together: a larger folder is cut.
 const MOST: usize = 20_000;
-/// How deep the walk goes in a folder that is not a git repository.
-const DEPTH: usize = 6;
 /// Folders a walk does not enter: build output and dependencies.
 const SKIPPED: &[&str] = &[
     "node_modules",
@@ -19,26 +18,25 @@ const SKIPPED: &[&str] = &[
 ];
 
 /// The relative paths of `folder`, `/` between their parts; a folder's ends with `/`.
-/// Folders first at each level, then in the order of their names.
+/// In the order of their names, `MOST` at most.
 pub fn paths(folder: &Path) -> Vec<String> {
-    let files = tracked(folder).unwrap_or_else(|| walked(folder));
-    let mut all: Vec<String> = Vec::new();
-    for file in files.iter().take(MOST) {
-        let mut parent = String::new();
-        for part in file
-            .split('/')
-            .collect::<Vec<_>>()
-            .split_last()
-            .map_or(&[][..], |(_, dirs)| dirs)
-        {
-            parent.push_str(part);
-            parent.push('/');
-            all.push(parent.clone());
+    let mut all = match tracked(folder) {
+        Some(files) => {
+            let mut all = Vec::new();
+            for file in files {
+                let parts: Vec<&str> = file.split('/').collect();
+                for end in 1..parts.len() {
+                    all.push(format!("{}/", parts[..end].join("/")));
+                }
+                all.push(file);
+            }
+            all
         }
-        all.push(file.clone());
-    }
+        None => walked(folder),
+    };
     all.sort();
     all.dedup();
+    all.truncate(MOST);
     all
 }
 
@@ -60,36 +58,43 @@ fn tracked(folder: &Path) -> Option<Vec<String>> {
         .output()
         .ok()
         .filter(|output| output.status.success())?;
-    let text = String::from_utf8_lossy(&output.stdout);
     Some(
-        text.split('\0')
+        output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|path| std::str::from_utf8(path).ok())
             .filter(|path| !path.is_empty())
+            .take(MOST)
             .map(str::to_owned)
             .collect(),
     )
 }
 
-/// The files under `folder`, `DEPTH` levels at most, hidden folders and `SKIPPED` left out.
+/// The files and folders under `folder`, an empty folder included, hidden folders and
+/// `SKIPPED` left out, until `MOST` are found.
 fn walked(folder: &Path) -> Vec<String> {
     let mut found = Vec::new();
-    let mut pending = vec![(folder.to_path_buf(), String::new(), 0)];
-    while let Some((dir, prefix, depth)) = pending.pop() {
+    let mut pending = vec![(folder.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = format!("{prefix}{name}");
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             if kind.is_dir() {
-                let hidden = name.starts_with('.') || SKIPPED.contains(&name.as_str());
-                if !hidden && depth + 1 < DEPTH {
-                    pending.push((entry.path(), format!("{path}/"), depth + 1));
+                if name.starts_with('.') || SKIPPED.contains(&name.as_str()) {
+                    continue;
                 }
+                let path = format!("{prefix}{name}/");
+                found.push(path.clone());
+                pending.push((entry.path(), path));
             } else {
-                found.push(path);
+                found.push(format!("{prefix}{name}"));
             }
             if found.len() >= MOST {
                 return found;
@@ -109,14 +114,47 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir_all(root.join("src/tui")).unwrap();
         std::fs::create_dir_all(root.join("target/debug")).unwrap();
-        std::fs::create_dir_all(root.join(".git-not")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("a/b/c/d/e/f")).unwrap();
         std::fs::write(root.join("src/tui/app.rs"), "").unwrap();
         std::fs::write(root.join("README.md"), "").unwrap();
         std::fs::write(root.join("target/debug/x"), "").unwrap();
-        std::fs::write(root.join(".git-not/y"), "").unwrap();
-        assert_eq!(
-            paths(root),
-            ["README.md", "src/", "src/tui/", "src/tui/app.rs"]
-        );
+        std::fs::write(root.join(".hidden/y"), "").unwrap();
+        std::fs::write(root.join("a/b/c/d/e/f/deep.txt"), "").unwrap();
+        let listed = paths(root);
+        // An empty folder is there, and a file however deep.
+        assert!(listed.contains(&"docs/".to_owned()), "{listed:#?}");
+        assert!(listed.contains(&"a/b/c/d/e/f/deep.txt".to_owned()));
+        assert!(listed.contains(&"src/tui/app.rs".to_owned()));
+        assert!(!listed
+            .iter()
+            .any(|path| path.starts_with("target") || path.starts_with(".")));
+    }
+
+    /// Folders count in the limit as files do.
+    #[test]
+    fn the_limit_counts_folders_too() {
+        let dir = tempfile::tempdir().unwrap();
+        for at in 0..30 {
+            std::fs::create_dir_all(dir.path().join(format!("d{at}"))).unwrap();
+            std::fs::write(dir.path().join(format!("d{at}/f")), "").unwrap();
+        }
+        assert_eq!(paths(dir.path()).len(), 60);
+    }
+
+    /// A name that is not UTF-8 is left out rather than written as another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_is_left_out() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")),
+            "",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("good.txt"), "").unwrap();
+        assert_eq!(paths(dir.path()), ["good.txt"]);
     }
 }

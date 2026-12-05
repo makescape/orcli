@@ -159,6 +159,9 @@ impl Prepared {
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
+    /// The files and folders of the session's folder, listed outside the interface's
+    /// thread (`@`).
+    Files,
     Version,
     Subscribe,
     Status,
@@ -542,6 +545,8 @@ pub struct App {
     /// The list of files was opened by an `@` typed in the message, which the path chosen
     /// takes the place of.
     at_typed: bool,
+    /// A listing of the folder's files is under way: another `@` does not start one more.
+    files_listing: bool,
 }
 
 /// Why the engine cannot change once the session started.
@@ -706,6 +711,7 @@ impl App {
             build_mode,
             dollar_typed: false,
             at_typed: false,
+            files_listing: false,
         }
     }
 
@@ -1997,6 +2003,9 @@ impl App {
                     .to_owned(),
                 ));
             }
+            Msg::Reply(Call::Files, result) => {
+                self.listed_files(&result.unwrap_or_default());
+            }
             Msg::Reply(call, result) => {
                 self.reply(call, result);
                 self.prepare_ahead();
@@ -2998,8 +3007,8 @@ impl App {
         }
         if !self.cards.is_empty() {
             // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
-            // the steps, and no other Ctrl or Alt letter answers the card, AltGr's
-            // Ctrl+Alt on Windows included: the answers are plain letters.
+            // the steps, and no key held with Ctrl or Alt answers the card (Ctrl+Enter,
+            // AltGr's Ctrl+Alt on Windows): the answers are plain keys.
             let held = key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -3007,8 +3016,8 @@ impl App {
                 (true, KeyCode::Char('o')) if key.modifiers == KeyModifiers::CONTROL => {
                     self.expanded = !self.expanded
                 }
-                (true, KeyCode::Char(_)) => {}
-                _ => self.card_key(key),
+                (true, _) => {}
+                (false, _) => self.card_key(key),
             }
             return;
         }
@@ -3165,28 +3174,52 @@ impl App {
 
     /// The files and folders of the session's folder, to name one in the message as
     /// `@path`, as Claude Code and Codex do: the engine reads it from there.
+    ///
+    /// The list opens at once and fills when the listing, run on its own thread (a large
+    /// repository or a slow disk never freezes the screen), comes back.
     fn open_files(&mut self) {
         self.at_typed = true;
-        let choices = files::paths(&self.settings.folder)
+        let mut picker = Picker::new(
+            PickerKind::File,
+            tr!("Files & folders", "Fichiers et dossiers"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("the list is loading…", "la liste se charge…"));
+        self.dialog = Some(Dialog::Picker(picker));
+        if !std::mem::replace(&mut self.files_listing, true) {
+            let (tx, folder) = (self.tx.clone(), self.settings.folder.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::Reply(Call::Files, Ok(json!(files::paths(&folder)))));
+            });
+        }
+    }
+
+    /// The listing of `@` came back: the list open fills, its filter kept.
+    fn listed_files(&mut self, paths: &Value) {
+        self.files_listing = false;
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        if picker.kind != PickerKind::File {
+            return;
+        }
+        picker.choices = paths
+            .as_array()
             .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
             .map(|path| {
                 let hint = match path.ends_with('/') {
                     true => tr!("folder", "dossier"),
                     false => "",
                 };
-                Choice::new(&path, &path, hint)
+                Choice::new(path, path, hint)
             })
             .collect();
-        let mut picker = Picker::new(
-            PickerKind::File,
-            tr!("Files & folders", "Fichiers et dossiers"),
-            choices,
-        );
         picker.empty = Some(tr!(
             "no file in this folder",
             "aucun fichier dans ce dossier"
         ));
-        self.dialog = Some(Dialog::Picker(picker));
     }
 
     /// The language as a choice, the current one selected.
@@ -6723,6 +6756,13 @@ mod tests {
             panic!("no list of files");
         };
         assert_eq!(list.kind, PickerKind::File);
+        // It opens at once, then fills when the listing thread answers.
+        assert!(list.choices.is_empty());
+        let listed = files::paths(dir.path());
+        app.update(Msg::Reply(Call::Files, Ok(json!(listed))));
+        let Some(Dialog::Picker(list)) = &app.dialog else {
+            panic!("no list of files");
+        };
         assert_eq!(list.choices.len(), 4);
         type_text(&mut app, "tui/app");
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
@@ -6730,6 +6770,7 @@ mod tests {
         assert_eq!(app.editor.text(), "lis @src/tui/app.rs ");
         // A folder too, named with its `/`.
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::Files, Ok(json!(listed))));
         type_text(&mut app, "src/tui/");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "lis @src/tui/app.rs @src/tui/ ");
@@ -6766,6 +6807,9 @@ mod tests {
             KeyCode::Char('o'),
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         );
+        // Nor Enter with Ctrl or Alt held.
+        press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT);
         assert_eq!(app.cards.len(), 2);
         assert_ne!(app.expanded, expanded);
         press(&mut app, KeyCode::Char('T'), KeyModifiers::SHIFT);
