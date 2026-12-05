@@ -2088,6 +2088,45 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_preference_survives_launch_and_the_narrow_overlay_preserves_the_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("last.json");
+        let session = || {
+            let (tx, _) = channel();
+            let mut app = App::new(
+                None,
+                tx,
+                Settings {
+                    last: Some(path.clone()),
+                    ..settings()
+                },
+            );
+            app.transcript.push(Item::User("salut".into()));
+            app
+        };
+        let mut app = session();
+        let toggle = |app: &mut App| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('b'),
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        assert!(has(&screen(&mut app, 120, 25), "Contexte"));
+        toggle(&mut app);
+        assert!(!has(&screen(&mut app, 120, 25), "Contexte"));
+        let mut next = session();
+        assert!(!has(&screen(&mut next, 120, 25), "Contexte"));
+        type_text(&mut next, "brouillon");
+        assert!(!has(&screen(&mut next, 80, 25), "Contexte"));
+        toggle(&mut next);
+        assert!(has(&screen(&mut next, 80, 25), "Contexte"));
+        press(&mut next, KeyCode::Esc);
+        assert!(!has(&screen(&mut next, 80, 25), "Contexte"));
+        assert_eq!(next.editor.text(), "brouillon");
+        assert!(!has(&screen(&mut next, 120, 25), "Contexte"));
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

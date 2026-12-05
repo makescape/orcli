@@ -337,6 +337,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "ctrl+o",
         ),
         (
+            "sidebar",
+            tr!("Show or hide the sidebar", "Afficher ou masquer le panneau"),
+            tr!("/sidebar", "/panneau"),
+        ),
+        (
             "find",
             tr!("Find in session", "Chercher dans la session"),
             tr!("/find", "/chercher"),
@@ -403,6 +408,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
+    ("sidebar", &["sidebar", "panneau"]),
     ("find", &["find", "chercher"]),
     ("copy", &["copy", "copier"]),
     ("lang", &["lang", "langue", "language"]),
@@ -725,7 +731,8 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "find", "copy", "login", "lang", "doctor", "editor", "help", "quit"
+                "details", "sidebar", "find", "copy", "login", "lang", "doctor", "editor", "help",
+                "quit"
             ]
         );
         let hint = |lang, id| {

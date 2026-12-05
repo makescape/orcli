@@ -22,7 +22,7 @@ use unicode_width::UnicodeWidthChar;
 /// Rows of text the input shows before it scrolls.
 const INPUT_ROWS: usize = 8;
 /// Columns from which the session shows its sidebar.
-const WIDE: u16 = 110;
+pub(super) const WIDE: u16 = 110;
 const SIDEBAR: u16 = 40;
 /// Columns the diagnosis takes at most: its longest rows are paths and verdicts.
 const REPORT_WIDTH: u16 = 100;
@@ -31,7 +31,13 @@ const QUEUE_SHOWN: usize = 3;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    *app.drawn.borrow_mut() = Default::default();
+    *app.drawn.borrow_mut() = super::app::Drawn {
+        columns: area.width,
+        ..Default::default()
+    };
+    if area.width >= WIDE {
+        app.sidebar_overlay = false;
+    }
     draw_screen(frame, app, area);
     selection(frame, app);
 }
@@ -47,13 +53,35 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     if app.home() && !app.finding() {
         home(frame, main, app);
     } else {
-        let side = if main.width >= WIDE { SIDEBAR } else { 0 };
+        let side = if main.width >= WIDE && !app.sidebar_hidden {
+            SIDEBAR
+        } else {
+            0
+        };
         let [body, aside] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(side)]).areas(main);
         session(frame, body, app, side > 0);
         if side > 0 {
             sidebar(frame, aside, app);
         }
+    }
+    if app.sidebar_overlay {
+        let panel_width = main.width.min(SIDEBAR);
+        let panel = Rect::new(main.right() - panel_width, main.y, panel_width, main.height);
+        frame.render_widget(Clear, panel);
+        frame.render_widget(Block::new().style(theme::on_surface(TEXT)), panel);
+        sidebar(frame, panel, app);
+        frame.render_widget(
+            Paragraph::new(
+                Line::styled(
+                    tr!(" esc close ", " échap fermer "),
+                    theme::on_surface(MUTED),
+                )
+                .right_aligned(),
+            ),
+            bottom,
+        );
+        return;
     }
     footer(frame, bottom, app);
     match &app.dialog {

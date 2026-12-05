@@ -340,6 +340,7 @@ fn open_page(url: &str) -> std::io::Result<()> {
 /// conversation are, what a click there does, and text to copy to the clipboard.
 #[derive(Debug, Default)]
 pub struct Drawn {
+    pub columns: u16,
     pub input: Option<InputArea>,
     pub conversation: Option<Area>,
     pub viewport: Option<(Rows, usize)>,
@@ -521,6 +522,8 @@ pub struct App {
     pub title: Option<String>,
     pub focus: Option<bool>,
     pub alerts: Vec<(String, Alert)>,
+    pub sidebar_hidden: bool,
+    pub sidebar_overlay: bool,
     /// A turn was sent and has not ended.
     pub busy: bool,
     /// The harness said the turn runs: its next `idle` is the end of this turn.
@@ -677,6 +680,7 @@ impl App {
     /// `daemon`: `None` in a test that only looks at the state and the screen.
     pub fn new(daemon: Option<Arc<Daemon>>, tx: Sender<Msg>, settings: Settings) -> Self {
         let history = super::history::History::open(settings.history.clone());
+        let sidebar_hidden = crate::choices::read(settings.last.as_deref())["sidebar"] == false;
         let build_mode = match settings.mode.as_str() {
             PLAN => "ask".to_owned(),
             other => other.to_owned(),
@@ -739,6 +743,8 @@ impl App {
             title: None,
             focus: None,
             alerts: Vec::new(),
+            sidebar_hidden,
+            sidebar_overlay: false,
             busy: false,
             ran: false,
             stop_asked: false,
@@ -2026,6 +2032,9 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) {
+        if self.sidebar_overlay && matches!(msg, Msg::Term(Event::Mouse(_) | Event::Paste(_))) {
+            return;
+        }
         let pending = self.clipboard_read.map(|id| (id, self.draft_position()));
         let revision = self.editor.revision;
         let editing = self.draft_edit(&msg);
@@ -3456,6 +3465,15 @@ impl App {
         self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+        if self.sidebar_overlay {
+            if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('b')) {
+                self.sidebar_overlay = false;
+            }
+            return;
+        }
+        if self.dialog.is_none() && ctrl && key.code == KeyCode::Char('b') {
+            return self.toggle_sidebar();
+        }
         if self.history_search.is_some() && self.cards.is_empty() && self.questions.is_empty() {
             return self.history_key(key, ctrl);
         }
@@ -4597,6 +4615,7 @@ impl App {
                 self.list_sessions();
             }
             "details" => self.expanded = !self.expanded,
+            "sidebar" => self.toggle_sidebar(),
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "lang" => self.open_languages(),
@@ -4608,6 +4627,18 @@ impl App {
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        if self.drawn.borrow().columns < super::view::WIDE {
+            self.sidebar_overlay = !self.sidebar_overlay;
+            self.hover = None;
+            self.screen_selection = None;
+            self.drag = None;
+        } else {
+            self.sidebar_hidden = !self.sidebar_hidden;
+            self.keep(|kept| kept["sidebar"] = json!(!self.sidebar_hidden));
         }
     }
 
@@ -4784,7 +4815,8 @@ impl App {
 
     /// Whether the input takes what is typed: no dialog, or a menu the message opened.
     pub fn typing(&self) -> bool {
-        self.history_search.is_none()
+        !self.sidebar_overlay
+            && self.history_search.is_none()
             && match &self.dialog {
                 None => true,
                 Some(Dialog::Picker(picker)) => picker.inline,
