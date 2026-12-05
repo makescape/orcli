@@ -2735,13 +2735,16 @@ impl App {
                 }
             }
             (Call::Resume, Err(error)) => {
-                self.busy = false;
                 self.closed = true;
                 // Not reopened: no status of a stopped turn will come, the queue moves on.
                 self.halting = false;
+                self.transcript.push(Item::Error(error));
                 self.restore_queue();
                 self.restore_sent();
-                self.transcript.push(Item::Error(error));
+                // The turn it began ends on screen, failed, as a refused send's does.
+                if std::mem::take(&mut self.busy) {
+                    self.close_turn(Outcome::Failed);
+                }
             }
             (Call::Start, Err(error)) => {
                 self.transcript.push(Item::Error(error));
@@ -3267,6 +3270,10 @@ impl App {
                 self.quit = true;
                 return;
             }
+        }
+        // A sign-in leaves as with Esc: the harness stops waiting for it too.
+        if matches!(self.dialog, Some(Dialog::SignIn(_))) {
+            return self.sign_in_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         }
         if self.dialog.take().is_some() {
             return;
@@ -4710,6 +4717,19 @@ mod tests {
         assert!(app.halting);
         app.update(Msg::Reply(Call::Resume, Err("refusée".into())));
         assert!(!app.halting);
+        // A resume refused while its turn runs ends that turn on screen, failed.
+        let mut app = claude_app();
+        listing(&mut app, Ok(cli_listing()));
+        app.open_past(cli_past());
+        send_text(&mut app, "reprends");
+        assert!(app.busy);
+        app.update(Msg::Reply(Call::Resume, Err("refusée".into())));
+        assert!(!app.busy);
+        assert!(
+            matches!(app.transcript.items.last(), Some(Item::Footer(footer)) if footer.outcome == Outcome::Failed),
+            "{:?}",
+            app.transcript.items.last()
+        );
         app.editor.take();
         send_text(&mut app, "encore");
         assert!(app.queued.is_empty());
@@ -5117,6 +5137,15 @@ mod tests {
         device_reply(&mut app, Ok(Value::Null));
         assert_eq!(sign_in(&app).device, None);
         assert!(sign_in(&app).device_done);
+    }
+
+    /// Ctrl+C on a sign-in leaves it as Esc does: the harness is told to stop it.
+    #[test]
+    fn ctrl_c_on_a_sign_in_cancels_it_in_the_harness() {
+        let mut app = chatgpt_sign_in();
+        press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.dialog.is_none());
+        assert_eq!(calls_of(&app, "harness_login_cancel").len(), 1);
     }
 
     #[test]
@@ -6120,15 +6149,19 @@ mod tests {
             json!({ "type": "status", "taskId": task, "state": "closed" }),
         );
         assert!(!app.busy && app.closed && app.task.as_deref() == Some(task.as_str()));
-        // A refused resume leaves it closed, with the reason.
+        // A refused resume leaves it closed, with the reason, its turn ended as failed.
         type_text(&mut app, "encore");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         app.update(Msg::Reply(Call::Resume, Err("compte déconnecté".into())));
         assert!(!app.busy && app.closed);
-        assert_eq!(
+        assert!(app
+            .transcript
+            .items
+            .contains(&Item::Error("compte déconnecté".into())));
+        assert!(matches!(
             app.transcript.items.last(),
-            Some(&Item::Error("compte déconnecté".into()))
-        );
+            Some(Item::Footer(footer)) if footer.outcome == Outcome::Failed
+        ));
     }
 
     /// Open in this daemon (`/reprendre` to a session left idle): it takes messages as it is.
