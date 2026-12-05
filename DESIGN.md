@@ -139,6 +139,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   their own labels. A truncated patch reports the omitted changed lines the harness counts.
   `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
   and `esc` closes the viewer.
+- **Session status** (`/status`, `/etat`): a scrollable report in the diagnosis box. It shows the
+  session's engine, model, effort, speed, mode, folder and placement, and the known context tokens,
+  share used and capacity. On opening it reads the session's account, with each known quota's
+  remaining percentage and time until reset, and shows the latest Claude rate-limit notice when
+  available. A past reset has no remaining percentage. Usage summarizes the daemon's last 24 hours,
+  7 days and 30 days by provider and model, including the current quarter-hour bucket. It shows
+  input tokens (including cache reads and writes) and output tokens. Unknown values and empty
+  sections are left out.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 
@@ -170,9 +178,16 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `Ask anything…` in `FAINT`. Then a blank row and the
   toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
   `TEXT` (with none chosen, the engine's default by its own name, `Opus 5.5`, never "default
-  model"; `…` while the list is read), the effort in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
+  model"; `…` while the list is read), the effort and speed in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
   `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
-  fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
+  fits. A click on the engine, the model, the effort, the speed or the mode opens its list, as its
+  command does. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
+  Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
+  the chosen speed per engine, independently of effort, and applies Fast only to models that offer it.
+  `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in the footer.
+  The model list puts favorites first, then recent models, then the remaining choices in catalog
+  order. `ctrl+f` toggles `◆` on the highlighted model and keeps it selected. Favorites and
+  recents are kept per engine, and a model becomes recent when a turn is sent with it.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
@@ -186,13 +201,20 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be
   checked), then the row `Other:` for a free answer; the row under the cursor is drawn as the
   selected row of a list. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
-  `Other:`, `enter` answers and moves to the next question of the request, `esc` skips the whole
-  request (the model goes on without an answer). The status line says `waiting for your answer`.
+  `Other:`. For a single question, `enter` sends the answer. For several, `tab` moves forward,
+  `shift+tab` returns to the previous question, and `enter` accepts the current answer and moves
+  forward. The selected rows, checked boxes and typed text stay when revisiting a question. After
+  the last question, `Review your answers` lists each question and its answer or `Unanswered`.
+  The arrows scroll the review, `shift+tab` goes back to edit, and `enter` sends. With blanks,
+  `enter` asks for confirmation and a second `enter` sends. `esc` skips the whole request
+  (the model goes on without an answer). The status line says `waiting for your answer`.
   Once answered or skipped, the conversation keeps one `·` row in `MUTED` per question:
   `<question> → <answer>`, or `→ skipped`.
 - **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the
   composer's place (never over the conversation: the plan stays readable above) a list titled
-  `Plan ready` in `BLUE`: `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
+  `Plan ready` in `BLUE`. Claude Code and Codex must have produced a plan block in that turn.
+  Engines without plan blocks offer the choice after any successful plan turn. The choices are
+  `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
   stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep

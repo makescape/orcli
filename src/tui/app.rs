@@ -12,6 +12,7 @@ use super::markdown;
 use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
+use super::status::{self, StatusRead, StatusReport};
 use super::theme::Family;
 use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
@@ -180,6 +181,7 @@ pub enum Call {
     Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
+    StatusReport(u64, StatusRead),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
     Instances(u32),
@@ -422,6 +424,12 @@ struct HistorySearch {
     original: Draft,
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ModelOrder {
+    favorites: Vec<String>,
+    recent: Vec<String>,
+}
+
 pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
@@ -466,11 +474,14 @@ pub struct App {
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
     pub models: Vec<Value>,
+    model_order: HashMap<String, ModelOrder>,
     /// The name of the model last shown for this engine, kept from the session before:
     /// shown until the harness lists the models.
     model_kept: Option<String>,
     /// The effort last shown for this engine, kept the same way.
     effort_kept: Option<String>,
+    /// The speed chosen for this engine, with `None` before an explicit choice.
+    speed_fast: Option<bool>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
@@ -487,6 +498,7 @@ pub struct App {
     pub sent: RefCell<Vec<(&'static str, Value)>>,
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
+    status_reports: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
     pub transcript: Transcript,
@@ -632,6 +644,12 @@ fn engine_locked() -> &'static str {
 }
 
 /// What a command that waits for the turn to end says meanwhile.
+fn question_id(question: &Value, at: usize) -> String {
+    question["id"]
+        .as_str()
+        .map_or_else(|| at.to_string(), str::to_owned)
+}
+
 fn busy() -> &'static str {
     tr!(
         "a turn is running: esc to interrupt it",
@@ -695,6 +713,8 @@ impl App {
             .history
             .as_ref()
             .map(|path| path.with_file_name("session-titles.json"));
+        let kept = crate::choices::read(settings.last.as_deref());
+        let model_order = serde_json::from_value(kept["modelOrder"].clone()).unwrap_or_default();
         let build_mode = match settings.mode.as_str() {
             PLAN => "ask".to_owned(),
             other => other.to_owned(),
@@ -726,13 +746,16 @@ impl App {
             models_error: None,
             instances: Vec::new(),
             models: Vec::new(),
+            model_order,
             model_kept: None,
             effort_kept: None,
+            speed_fast: None,
             harness_version: None,
             task_instance: None,
             #[cfg(test)]
             sent: RefCell::default(),
             models_asked: 0,
+            status_reports: 0,
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -1153,6 +1176,7 @@ impl App {
         self.settings.engine = Some(self.engine_of(&past));
         self.settings.model = None;
         self.settings.effort = None;
+        self.speed_fast = None;
         self.settings.placement = Some(past.placement.clone());
         self.placement_given = true;
         self.folder_error = None;
@@ -1702,6 +1726,116 @@ impl App {
         });
     }
 
+    fn open_status(&mut self) {
+        self.status_reports += 1;
+        let report = self.status_reports;
+        let now = sessions::now_ms();
+        let until = (now.div_euclid(status::SLOT_MS) + 1) * status::SLOT_MS;
+        let mut reads = vec![(
+            StatusRead::Usage,
+            "harness_usage_summary",
+            json!({ "sinceMs": until - 30 * status::DAY_MS, "untilMs": until }),
+        )];
+        if let Some(engine) = self.settings.engine.as_deref() {
+            let instance = self.instance();
+            let provider = self
+                .engines
+                .iter()
+                .find(|row| row["id"] == engine)
+                .and_then(|row| row["provider"].as_str());
+            if let Some(provider) = provider.filter(|_| {
+                self.task.is_some()
+                    || instance.is_some()
+                    || self.destination(engine) != Destination::Reading
+            }) {
+                let mut params = json!({ "provider": provider });
+                if let Some(instance) = instance {
+                    params["instance"] = json!(instance);
+                } else if let Some(account) =
+                    self.past.as_ref().and_then(|past| past.account.as_ref())
+                {
+                    params["account"] = json!(account);
+                }
+                reads.push((StatusRead::Account, "harness_account", params));
+            }
+            if let Some(task) = &self.task {
+                reads.push((StatusRead::Journal, "harness_journal", json!({
+                    "taskId": task,
+                    "kinds": ["task.model_selected", format!("engine.{engine}.model_not_restored")],
+                    "limit": 1,
+                })));
+            }
+        }
+        self.dialog = Some(Dialog::Report(Report {
+            status: Some(StatusReport {
+                id: report,
+                pending: reads.len(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        for (read, method, params) in reads {
+            self.call(Call::StatusReport(report, read), method, params);
+        }
+    }
+
+    pub(super) fn status_selection(&self, journal: &Value) -> [Option<String>; 3] {
+        let selected = if self.settings.model.is_none()
+            && self.settings.effort.is_none()
+            && self.speed_fast.is_none()
+        {
+            journal.as_array().and_then(|rows| rows.first()).map(|row| {
+                if row["kind"] == "task.model_selected" {
+                    &row["payload"]
+                } else {
+                    &row["payload"]["kept"]
+                }
+            })
+        } else {
+            None
+        };
+        let id = selected.and_then(|payload| payload["model"].as_str());
+        let entry = if let Some(id) = id {
+            self.models.iter().find(|model| model["id"] == id)
+        } else {
+            self.model_entry()
+        };
+        let model = if let Some(id) = id {
+            Some(
+                entry
+                    .and_then(|entry| entry["name"].as_str())
+                    .unwrap_or(id)
+                    .to_owned(),
+            )
+        } else {
+            Some(self.model_name()).filter(|name| name != "…")
+        };
+        let effort = self
+            .settings
+            .effort
+            .clone()
+            .or_else(|| {
+                selected
+                    .and_then(|payload| payload["effort"].as_str())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                entry
+                    .and_then(|entry| entry["defaultEffort"].as_str())
+                    .map(str::to_owned)
+            });
+        let speed = if selected.is_some_and(|payload| payload["fast"].as_str().is_some()) {
+            Some(tr!("Fast", "Rapide"))
+        } else if selected.is_some() {
+            entry
+                .and_then(|entry| entry["fast"]["id"].as_str())
+                .map(|_| tr!("Standard", "Standard"))
+        } else {
+            self.speed_name()
+        };
+        [model, effort, speed.map(str::to_owned)]
+    }
+
     /// The keys of the diagnosis: the arrows and the page keys scroll it, Esc, Enter or
     /// `q` close it.
     fn report_key(&mut self, key: KeyEvent) {
@@ -2101,6 +2235,89 @@ impl App {
             })
     }
 
+    fn fast_tier(&self) -> Option<&Value> {
+        let tier = &self.model_entry()?["fast"];
+        tier["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|_| tier)
+    }
+
+    fn model_choices(&self) -> Vec<Choice> {
+        let order = self
+            .settings
+            .engine
+            .as_deref()
+            .and_then(|id| self.model_order.get(id));
+        let mut choices = vec![Choice::new(
+            "",
+            tr!("Engine’s default model", "Modèle par défaut du moteur"),
+            "",
+        )];
+        choices.extend(self.models.iter().map(|model| {
+            let id = model["id"].as_str().unwrap_or_default();
+            let mut choice = Choice::new(id, model["name"].as_str().unwrap_or_default(), id);
+            choice.favorite =
+                order.is_some_and(|order| order.favorites.iter().any(|favorite| favorite == id));
+            choice
+        }));
+        choices.sort_by_key(|choice| {
+            let recent =
+                order.and_then(|order| order.recent.iter().position(|id| id == &choice.id));
+            (!choice.favorite, recent.unwrap_or(usize::MAX))
+        });
+        choices
+    }
+
+    fn toggle_favorite(&mut self, model: &str) {
+        if let Some(engine) = self.settings.engine.clone() {
+            let order = self.model_order.entry(engine.clone()).or_default();
+            match order.favorites.iter().position(|id| id == model) {
+                Some(at) => drop(order.favorites.remove(at)),
+                None => order.favorites.push(model.to_owned()),
+            }
+            self.remember_model_order(&engine);
+        }
+    }
+
+    fn remember_model_order(&self, engine: &str) {
+        self.keep(|kept| {
+            if !kept["modelOrder"].is_object() {
+                kept["modelOrder"] = json!({});
+            }
+            kept["modelOrder"][engine] = json!(self.model_order[engine]);
+        });
+    }
+
+    fn cycle_effort(&mut self) {
+        let efforts = self.efforts();
+        if efforts.is_empty() {
+            return self.flash(tr!(
+                "this model has no reasoning effort to choose",
+                "ce modèle n’a pas d’effort de raisonnement à choisir"
+            ));
+        }
+        let at = self
+            .effort_name()
+            .and_then(|effort| efforts.iter().position(|known| *known == effort))
+            .map_or(0, |at| (at + 1) % efforts.len());
+        let effort = &efforts[at];
+        self.pick(PickerKind::Effort, Choice::new(effort, effort, ""));
+        self.flash(trf!(
+            "Reasoning effort: {effort}",
+            "Effort de raisonnement : {effort}"
+        ));
+    }
+
+    pub fn speed_name(&self) -> Option<&'static str> {
+        self.fast_tier()?;
+        Some(if self.speed_fast == Some(true) {
+            tr!("Fast", "Rapide")
+        } else {
+            tr!("Standard", "Standard")
+        })
+    }
+
     /// The effort the model runs with when none is chosen: the one the harness gives, else
     /// for Claude Code the one its documentation states, since Claude Code does not say it
     /// (code.claude.com/docs/en/model-config, "Adjust effort level": Fable 5.2, Opus 5.5,
@@ -2258,8 +2475,11 @@ impl App {
             Msg::Term(Event::Paste(text))
                 if self.dialog.is_none() && self.cards.is_empty() && !self.questions.is_empty() =>
             {
-                self.asking.selected = usize::MAX;
-                self.asking.other.push_str(text.trim());
+                if self.asking.at < dialog::question_list(&self.questions[0]).len() {
+                    let draft = self.asking.draft_mut();
+                    draft.selected = Some(usize::MAX);
+                    draft.other.push_str(text.trim());
+                }
             }
             Msg::Term(Event::Paste(text)) if self.history_search.is_some() => {
                 if let Some(search) = &mut self.history_search {
@@ -2749,6 +2969,7 @@ impl App {
         let choice = json!({
             "model": self.settings.model,
             "effort": self.settings.effort,
+            "speedFast": self.speed_fast,
             "name": Some(self.model_name()).filter(|name| name != "…"),
             "effortName": self.effort_name(),
         });
@@ -2774,6 +2995,7 @@ impl App {
         if self.settings.effort.is_none() {
             self.settings.effort = text("effort");
         }
+        self.speed_fast = kept["speedFast"].as_bool();
         let same_model = self.settings.model.as_deref() == kept["model"].as_str();
         let same_effort = self.settings.effort.as_deref() == kept["effort"].as_str();
         self.model_kept = same_model.then(|| text("name")).flatten();
@@ -2871,10 +3093,19 @@ impl App {
                 match event["state"].as_str() {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
-                    Some("idle") if self.ran => {
+                    Some("idle") if self.ran && self.busy => {
+                        let offer = std::mem::take(&mut self.plan_turn)
+                            && event["error"].is_null()
+                            && self.queued.is_empty()
+                            && (!matches!(
+                                self.settings.engine.as_deref(),
+                                Some("claude" | "codex")
+                            ) || self.transcript.turn_has_plan());
                         self.turn_ended(Outcome::Done);
                         self.drain();
-                        self.offer_plan();
+                        if offer {
+                            self.offer_plan();
+                        }
                     }
                     // A new task could not start: nothing of it is left to send to.
                     Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
@@ -3077,7 +3308,27 @@ impl App {
             // Closed meanwhile: the answers are for nobody.
             (Call::Doctor, Ok(answers)) => {
                 if let Some(Dialog::Report(report)) = &mut self.dialog {
+                    if report.status.is_some() {
+                        return;
+                    }
                     report.answers = Some(answers);
+                }
+            }
+            (Call::StatusReport(id, read), result) => {
+                if let Some(status) = match &mut self.dialog {
+                    Some(Dialog::Report(report)) => {
+                        report.status.as_mut().filter(|status| status.id == id)
+                    }
+                    _ => None,
+                } {
+                    status.pending -= 1;
+                    if let Ok(value) = result {
+                        match read {
+                            StatusRead::Account => status.account = value,
+                            StatusRead::Usage => status.usage = value,
+                            StatusRead::Journal => status.journal = value,
+                        }
+                    }
                 }
             }
             // A listing refused holds no instance: no key kept, and a destination that
@@ -3819,6 +4070,9 @@ impl App {
         if ctrl && key.code == KeyCode::Char('g') {
             return self.open_editor();
         }
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('t') {
+            return self.cycle_effort();
+        }
         if ctrl && key.code == KeyCode::Char('r') {
             self.plan_offer = None;
             self.clipboard_read = None;
@@ -4061,11 +4315,7 @@ impl App {
     /// planning. Once per turn, and only while the mode is still `plan`. The choice takes
     /// the place of the input, so the plan above it stays readable.
     fn offer_plan(&mut self) {
-        if !std::mem::take(&mut self.plan_turn)
-            || self.busy
-            || self.dialog.is_some()
-            || self.settings.mode != PLAN
-        {
+        if self.busy || self.dialog.is_some() || self.settings.mode != PLAN {
             return;
         }
         // The mode used before the plan comes first to hand.
@@ -4102,82 +4352,94 @@ impl App {
         self.plan_offer = None;
     }
 
-    /// A key on the question that waits: the arrows choose, space checks one of several,
-    /// text typed is the free answer, Enter answers and Esc skips the whole request.
+    /// The question card keeps every draft until the whole request is sent or skipped.
     fn question_key(&mut self, key: KeyEvent) {
         let Some(request) = self.questions.front().cloned() else {
             return;
         };
-        let list = request["questions"].as_array().cloned().unwrap_or_default();
-        let Some(question) = list.get(self.asking.at) else {
+        let list = dialog::question_list(&request);
+        if key.code == KeyCode::Esc || list.is_empty() {
             return self.answer_question(&request, None);
-        };
-        let labels: Vec<String> = question["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|option| option["label"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        // The free answer is the row after the options.
-        let (free, rows) = (labels.len(), labels.len() + 1);
-        let multi = question["multiSelect"].as_bool().unwrap_or(false);
+        }
         let asking = &mut self.asking;
-        asking.selected = asking.selected.min(free);
-        match key.code {
-            KeyCode::Up => asking.selected = (asking.selected + rows - 1) % rows,
-            KeyCode::Down | KeyCode::Tab => asking.selected = (asking.selected + 1) % rows,
-            KeyCode::Esc => self.answer_question(&request, None),
-            KeyCode::Backspace if asking.selected == free => {
-                asking.other.pop();
+        if key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            asking.at = asking.at.saturating_sub(1);
+            asking.confirm_blanks = false;
+            asking.review_scroll = 0;
+            return;
+        }
+        if asking.at == list.len() {
+            match key.code {
+                KeyCode::Up => asking.review_scroll = asking.review_scroll.saturating_sub(1),
+                KeyCode::Down => asking.review_scroll = asking.review_scroll.saturating_add(1),
+                KeyCode::Enter => {
+                    let answers: serde_json::Map<String, Value> = list
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, question)| {
+                            let answer = asking.draft(at)?.answer(question);
+                            (!answer.is_empty()).then(|| (question_id(question, at), json!(answer)))
+                        })
+                        .collect();
+                    if answers.len() == list.len() || asking.confirm_blanks {
+                        self.answer_question(&request, Some(answers));
+                    } else {
+                        asking.confirm_blanks = true;
+                    }
+                }
+                _ => {}
             }
-            KeyCode::Char(' ') if multi && asking.selected < free => {
-                let at = asking.selected;
-                match asking.checked.iter().position(|checked| *checked == at) {
-                    Some(known) => drop(asking.checked.remove(known)),
-                    None => asking.checked.push(at),
+            return;
+        }
+        let at = asking.at;
+        let question = &list[at];
+        if key.code == KeyCode::Tab && list.len() > 1 {
+            asking.at += 1;
+            return;
+        }
+        let free = question["options"].as_array().map_or(0, Vec::len);
+        let rows = free + 1;
+        let multi = question["multiSelect"] == true;
+        let draft = asking.draft_mut();
+        let selected = draft.selected.unwrap_or_default().min(free);
+        match key.code {
+            KeyCode::Up => draft.selected = Some((selected + rows - 1) % rows),
+            KeyCode::Down | KeyCode::Tab => draft.selected = Some((selected + 1) % rows),
+            KeyCode::Backspace if selected == free => {
+                draft.other.pop();
+            }
+            KeyCode::Char(' ') if multi && selected < free => {
+                match draft
+                    .checked
+                    .iter()
+                    .position(|checked| *checked == selected)
+                {
+                    Some(known) => drop(draft.checked.remove(known)),
+                    None => draft.checked.push(selected),
                 }
             }
             KeyCode::Char(ch) => {
-                asking.selected = free;
-                asking.other.push(ch);
+                draft.selected = Some(free);
+                draft.other.push(ch);
             }
             KeyCode::Enter => {
-                let other = asking.other.trim().to_owned();
-                let mut chosen: Vec<String> = match multi {
-                    true => {
-                        asking.checked.sort_unstable();
-                        asking
-                            .checked
-                            .iter()
-                            .map(|at| labels[*at].clone())
-                            .collect()
-                    }
-                    false => labels.get(asking.selected).cloned().into_iter().collect(),
-                };
-                if (multi || asking.selected == free) && !other.is_empty() {
-                    chosen.push(other);
+                draft.selected = Some(selected);
+                if multi && selected < free && draft.answer(question).is_empty() {
+                    draft.checked.push(selected);
                 }
-                // Enter on a row with nothing checked takes that row.
-                if chosen.is_empty() {
-                    chosen.extend(labels.get(asking.selected).cloned());
-                }
-                if chosen.is_empty() {
-                    return;
-                }
-                let id = match question["id"].as_str() {
-                    Some(id) => id.to_owned(),
-                    None => asking.at.to_string(),
-                };
-                asking.answers.insert(id, json!(chosen));
-                let answers = std::mem::take(&mut asking.answers);
-                if asking.at + 1 < list.len() {
-                    *asking = dialog::Asking {
-                        at: asking.at + 1,
-                        answers,
-                        ..Default::default()
-                    };
+                if list.len() > 1 {
+                    asking.at += 1;
                 } else {
-                    self.answer_question(&request, Some(answers));
+                    let answer = draft.answer(question);
+                    if !answer.is_empty() {
+                        let answers = serde_json::Map::from_iter([(
+                            question_id(question, at),
+                            json!(answer),
+                        )]);
+                        self.answer_question(&request, Some(answers));
+                    }
                 }
             }
             _ => {}
@@ -4193,11 +4455,8 @@ impl App {
         self.questions.retain(|asked| asked["id"] != request["id"]);
         self.asking = dialog::Asking::default();
         // The panel goes: the conversation keeps what was asked and what was answered.
-        let asked = request["questions"].as_array().into_iter().flatten();
-        for (at, question) in asked.enumerate() {
-            let id = question["id"]
-                .as_str()
-                .map_or(at.to_string(), str::to_owned);
+        for (at, question) in dialog::question_list(request).iter().enumerate() {
+            let id = question_id(question, at);
             let given = answers.as_ref().and_then(|answers| answers.get(&id));
             let given: Vec<&str> = given
                 .and_then(Value::as_array)
@@ -4381,6 +4640,7 @@ impl App {
             PickerKind::Engine => "engine",
             PickerKind::Model => "model",
             PickerKind::Effort => "effort",
+            PickerKind::Speed => "speed",
             PickerKind::Mode => "mode",
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
@@ -4665,6 +4925,20 @@ impl App {
             }
         }
         let params = self.message(&message)?;
+        let model = params["model"].as_str().or_else(|| {
+            self.past
+                .is_none()
+                .then(|| self.model_entry()?.get("id")?.as_str())
+                .flatten()
+        });
+        if let Some(model) = model.filter(|id| !id.is_empty()).map(str::to_owned) {
+            let order = self.model_order.entry(engine.clone()).or_default();
+            if order.recent.first() != Some(&model) {
+                order.recent.retain(|id| id != &model);
+                order.recent.insert(0, model);
+                self.remember_model_order(&engine);
+            }
+        }
         self.plan_turn = self.settings.mode == PLAN;
         self.plan_offer = None;
         let text = message.text.clone();
@@ -4750,6 +5024,17 @@ impl App {
         }
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
+        }
+        if let Some(speed_fast) = self.speed_fast {
+            if let Some(tier) = self.fast_tier().filter(|_| speed_fast) {
+                params["fast"] = tier["id"].clone();
+            } else if params["model"].is_null() && params["effort"].is_null() {
+                // With no named choice, the daemon keeps the session's last tier.
+                // Naming the default model clears that tier when Standard is chosen.
+                if let Some(id) = self.model_entry().and_then(|model| model["id"].as_str()) {
+                    params["model"] = json!(id);
+                }
+            }
         }
         Ok(params)
     }
@@ -5212,22 +5497,10 @@ impl App {
                     self.flash(error.clone());
                     return;
                 }
-                let mut choices = vec![Choice::new(
-                    "",
-                    tr!("Engine’s default model", "Modèle par défaut du moteur"),
-                    "",
-                )];
-                choices.extend(self.models.iter().map(|model| {
-                    Choice::new(
-                        model["id"].as_str().unwrap_or_default(),
-                        model["name"].as_str().unwrap_or_default(),
-                        model["id"].as_str().unwrap_or_default(),
-                    )
-                }));
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Model,
                     tr!("Model", "Modèle"),
-                    choices,
+                    self.model_choices(),
                 )));
             }
             "effort" => {
@@ -5237,6 +5510,29 @@ impl App {
                         "ce modèle n’a pas d’effort de raisonnement à choisir"
                     ));
                 }
+            }
+            "speed" => {
+                let Some(tier) = self.fast_tier() else {
+                    return self.flash(tr!(
+                        "this model has no fast tier",
+                        "ce modèle ne propose pas de vitesse rapide"
+                    ));
+                };
+                let choices = vec![
+                    Choice::new("standard", tr!("Standard", "Standard"), ""),
+                    Choice::new(
+                        "fast",
+                        tr!("Fast", "Rapide"),
+                        tier["description"].as_str().unwrap_or_default(),
+                    ),
+                ];
+                let mut picker = Picker::new(
+                    PickerKind::Speed,
+                    tr!("Model speed", "Vitesse du modèle"),
+                    choices,
+                );
+                picker.selected = usize::from(self.speed_fast == Some(true));
+                self.dialog = Some(Dialog::Picker(picker));
             }
             "mode" => {
                 let choices = dialog::modes()
@@ -5276,6 +5572,7 @@ impl App {
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
+            "status" => self.open_status(),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
             "diff" => self.open_diff(None),
@@ -5328,6 +5625,24 @@ impl App {
         }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
             return self.menu_key(key);
+        }
+        if key.code == KeyCode::Char('f')
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
+        {
+            if let Some(Dialog::Picker(mut picker)) = self.dialog.take() {
+                if let Some(choice) = picker.chosen().filter(|choice| !choice.id.is_empty()) {
+                    self.toggle_favorite(&choice.id);
+                    picker.choices = self.model_choices();
+                    picker.selected = picker
+                        .visible()
+                        .iter()
+                        .position(|row| row.id == choice.id)
+                        .unwrap_or_default();
+                }
+                self.dialog = Some(Dialog::Picker(picker));
+            }
+            return;
         }
         // In the list of skills and agents, or of files, Tab takes the one selected, as
         // Enter does.
@@ -5465,6 +5780,10 @@ impl App {
             }
             PickerKind::Effort => {
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
+                self.remember_choice();
+            }
+            PickerKind::Speed => {
+                self.speed_fast = Some(choice.id == "fast");
                 self.remember_choice();
             }
             PickerKind::Mode => {
@@ -6018,6 +6337,50 @@ mod tests {
             app.update(Msg::Reply(Call::Doctor, Ok(json!({}))));
             assert!(app.dialog.is_none());
         }
+    }
+
+    #[test]
+    fn status_reads_the_tasks_instance_and_ignores_a_reply_to_a_closed_report() {
+        let mut app = app();
+        app.engines[1]["provider"] = json!("chatgpt");
+        app.task = Some("desk-existing".to_owned());
+        app.task_instance = Some(Some("codex-cli".to_owned()));
+        for command in ["/status", "/etat"] {
+            app.editor.set(command.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
+            let sent = app.sent.borrow();
+            let calls = &sent[sent.len() - 3..];
+            assert_eq!(calls[0].0, "harness_usage_summary");
+            let start = calls[0].1["sinceMs"].as_i64().unwrap();
+            let end = calls[0].1["untilMs"].as_i64().unwrap();
+            assert_eq!(start % status::SLOT_MS, 0);
+            assert_eq!(end % status::SLOT_MS, 0);
+            assert_eq!(end - start, 30 * status::DAY_MS);
+            assert_eq!(
+                calls[1],
+                (
+                    "harness_account",
+                    json!({
+                        "provider": "chatgpt", "instance": "codex-cli"
+                    })
+                )
+            );
+            assert_eq!(calls[2].1["taskId"], "desk-existing");
+            drop(sent);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        app.command("status");
+        app.update(Msg::Reply(
+            Call::StatusReport(app.status_reports - 1, StatusRead::Account),
+            Ok(json!({ "account": "old" })),
+        ));
+        let Some(Dialog::Report(report)) = app.dialog else {
+            panic!("status did not open");
+        };
+        let status = report.status.unwrap();
+        assert_eq!(status.pending, 3);
+        assert!(status.account.is_null());
     }
 
     fn sign_in(app: &App) -> &SignIn {
@@ -8046,6 +8409,102 @@ mod tests {
     }
 
     #[test]
+    fn speed_is_remembered_per_engine_and_sent_only_for_an_advertised_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.last = Some(dir.path().join("last.json"));
+        let models = |app: &mut App| {
+            with_models(app);
+            app.models[0]["fast"] = json!({ "id": "priority", "description": "2x quota" });
+        };
+        models(&mut app);
+        app.settings.effort = Some("high".into());
+        app.editor.set("/vitesse".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let picker = picker_of(&app);
+        assert_eq!(picker.kind, PickerKind::Speed);
+        assert_eq!(picker.choices[1].hint, "2x quota");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.speed_name(), Some("Rapide"));
+        let params = |app: &App| app.message(&outgoing(app, "bonjour")).unwrap();
+        assert_eq!(params(&app)["fast"], "priority");
+        assert_eq!(params(&app)["effort"], "high");
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert_eq!(app.speed_fast, None);
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        models(&mut app);
+        assert_eq!(app.speed_name(), Some("Rapide"));
+        app.pick(PickerKind::Model, Choice::new("plain", "Plain", ""));
+        assert!(app.speed_name().is_none());
+        assert!(params(&app).get("fast").is_none());
+        app.pick(PickerKind::Model, Choice::new("", "Default", ""));
+        app.editor.set("/speed".into());
+        app.dialog = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).selected, 1);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.speed_name(), Some("Standard"));
+        assert!(params(&app).get("fast").is_none());
+        assert_eq!(params(&app)["model"], "gpt-sol");
+        assert_eq!(app.kept()["engines"]["codex"]["speedFast"], false);
+    }
+
+    #[test]
+    fn ctrl_t_cycles_the_current_models_effort_without_editing_the_draft() {
+        let mut app = app();
+        with_models(&mut app);
+        type_text(&mut app, "bonjour");
+        for effort in ["medium", "high", "xhigh", "low"] {
+            press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            assert_eq!(app.effort_name().as_deref(), Some(effort));
+            assert_eq!(
+                app.flash_text(),
+                Some(format!("Effort de raisonnement : {effort}").as_str())
+            );
+        }
+        assert_eq!(app.editor.text(), "bonjour");
+    }
+
+    #[test]
+    fn the_model_picker_keeps_favorites_and_recent_turn_models_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.last = Some(dir.path().join("last.json"));
+        with_models(&mut app);
+        for model in ["gpt-sol", "gpt-luna"] {
+            app.settings.model = Some(model.into());
+            send_text(&mut app, "bonjour");
+            let task = app.task.clone().unwrap();
+            app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+            app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
+        }
+        app.command("model");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "gpt-luna");
+        type_text(&mut app, "plain");
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(picker_of(&app).chosen().unwrap().favorite);
+        assert_eq!(picker_of(&app).filter, "plain");
+
+        let (tx, _) = channel();
+        let mut reopened = App::new(None, tx, app.settings);
+        with_models(&mut reopened);
+        reopened.command("model");
+        let ids = |app: &App| {
+            picker_of(app)
+                .choices
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&reopened), ["plain", "gpt-luna", "gpt-sol", ""]);
+        press(&mut reopened, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert_eq!(picker_of(&reopened).chosen().unwrap().id, "plain");
+        assert_eq!(ids(&reopened), ["gpt-luna", "gpt-sol", "", "plain"]);
+    }
+
+    #[test]
     fn choosing_a_model_then_asks_its_effort() {
         let mut app = app();
         with_models(&mut app);
@@ -9058,6 +9517,12 @@ mod tests {
             app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
         };
         let mut app = app();
+        let plan = |app: &mut App| {
+            let task = app.task.clone().unwrap();
+            app.event(&json!({ "type": "entries", "taskId": task, "entries": [
+                { "role": "assistant", "content": [{ "type": "plan", "text": "1. Lire" }] }
+            ] }));
+        };
         // A build turn asks nothing.
         send_text(&mut app, "corrige");
         idle(&mut app);
@@ -9067,6 +9532,7 @@ mod tests {
         app.pick(PickerKind::Mode, Choice::new("auto", "auto", ""));
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "propose");
+        plan(&mut app);
         idle(&mut app);
         assert_eq!(app.plan_offer, Some(1));
         assert!(app.dialog.is_none());
@@ -9076,6 +9542,7 @@ mod tests {
         assert_eq!(app.settings.mode, PLAN);
         // The refined plan asks again; yolo builds it, with a message of its own.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        plan(&mut app);
         idle(&mut app);
         assert_eq!(app.plan_offer, Some(1));
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -9091,10 +9558,45 @@ mod tests {
         assert_eq!(app.plan_offer, None);
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "encore");
+        plan(&mut app);
         idle(&mut app);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.plan_offer.is_none() && !app.busy);
         assert_eq!(app.settings.mode, PLAN);
+        // A failed turn returns to idle too, even if a plan arrived before the error.
+        send_text(&mut app, "dernière proposition");
+        plan(&mut app);
+        let task = app.task.clone().unwrap();
+        app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+        app.event(&json!({ "type": "status", "taskId": task, "state": "idle", "error": "failed after plan" }));
+        assert!(app.plan_offer.is_none());
+    }
+
+    #[test]
+    fn a_plain_reply_does_not_offer_to_build_an_earlier_plan() {
+        for (engine, offer_without_plan) in [
+            ("claude", false),
+            ("codex", false),
+            ("acp:opencode", true),
+            ("openrouter", true),
+        ] {
+            let mut app = app();
+            send_text(&mut app, "start");
+            let task = app.task.clone().unwrap();
+            app.settings.engine = Some(engine.into());
+            app.settings.mode = PLAN.into();
+            let finish = |app: &mut App, block: Value| {
+                app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+                app.event(&json!({ "type": "entries", "taskId": task, "entries": [
+                    { "role": "assistant", "content": [block] }
+                ] }));
+                app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
+            };
+            finish(&mut app, json!({ "type": "plan", "text": "1. Lire" }));
+            send_text(&mut app, "why?");
+            finish(&mut app, json!({ "type": "text", "text": "To compare." }));
+            assert_eq!(app.plan_offer.is_some(), offer_without_plan, "{engine}");
+        }
     }
 
     #[test]
@@ -9129,12 +9631,18 @@ mod tests {
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         type_text(&mut app, "un CDN");
         assert!(app.editor.is_empty());
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.asking.at, 0);
+        assert_eq!(app.asking.draft(0).unwrap().selected, Some(1));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.asking.draft(1).unwrap().other, "un CDN");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.asking.at, 2);
+        assert_eq!(app.questions.len(), 1);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.questions.is_empty());
-        assert_eq!(
-            app.asking.answers.len() + app.asking.at + app.asking.other.len(),
-            0
-        );
+        assert_eq!(app.asking.at, 0);
+        assert!(app.asking.draft(0).is_none());
         assert_eq!(
             app.sent.borrow().last().unwrap(),
             &(
@@ -9146,7 +9654,7 @@ mod tests {
         // Typed straight away, the text is the answer; Esc skips; a closed one goes away.
         ask(&mut app, "q-2", &task);
         type_text(&mut app, "MySQL");
-        assert_eq!(app.asking.other, "MySQL");
+        assert_eq!(app.asking.draft(0).unwrap().other, "MySQL");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.questions.is_empty());
         assert_eq!(
