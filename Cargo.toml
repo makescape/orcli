@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 # The wire contract only (serde and serde_json): the harness itself is never linked in, it is
 # the installed package this program starts. Pinned to an immutable revision of termorcharness.
-termorcharness-rpc = { git = "https://github.com/makescape/termorcharness.git", rev = "78092219c4eed20960e0dd6d1bac879864f62641" }
+termorcharness-rpc = { git = "https://github.com/makescape/termorcharness.git", rev = "85f67d8f346db4b43c3689cec38b2180bfb8033d" }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
