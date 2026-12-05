@@ -113,9 +113,18 @@ impl Client {
         })?
     }
 
-    /// Closes the daemon's stdin: it exits by itself, as when its client goes away.
+    /// Closes the daemon's stdin: it exits by itself, as when its client goes away. A
+    /// write stuck on a daemon that no longer reads holds the input: then nothing is
+    /// closed here, and the daemon is killed past its wait, which ends that write.
     pub fn close(&self) {
-        lock(&self.input).take();
+        let input = match self.input.try_lock() {
+            Ok(input) => Some(input),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut input) = input {
+            input.take();
+        }
     }
 
     /// Reads answers and events until the connection ends; then every call still
@@ -176,6 +185,39 @@ mod tests {
         }
         let id = *lock(&client.pending).keys().max().unwrap();
         (id, call)
+    }
+
+    /// A daemon that no longer reads its input: the write never returns.
+    struct Stuck;
+
+    impl Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_secs(3600));
+            Ok(0)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A write stuck on a daemon that stopped reading holds the input; closing at exit
+    /// returns at once rather than waiting for it forever.
+    #[test]
+    fn closing_never_waits_for_a_stuck_write() {
+        let client = Arc::new(Client::new(Stuck));
+        let caller = Arc::clone(&client);
+        std::thread::spawn(move || caller.call("x", Value::Null, Duration::from_secs(1)));
+        while client.input.try_lock().is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (done, closed) = mpsc::channel();
+        let closer = Arc::clone(&client);
+        std::thread::spawn(move || {
+            closer.close();
+            let _ = done.send(());
+        });
+        assert!(closed.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]
