@@ -254,10 +254,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `skill operator-diagrams`, `write_file src/main.rs`, `grep fn main`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
   is a web step, named `web_search` with what it looks for or `fetch` with the hosts of its pages,
   and says what it brought back before its duration: `6 results · 20s`, `2 pages · 2.8s`. Opened, a
-  search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`), at most 12; a
-  page shows its code then its first 12 rows within the reading column. The sub-agents of a `delegate` call are rows under it, indented, each with its state and
+  search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`). A long output
+  shows its first and last lines around `… N lines hidden` in `ACCENT` (`… N lignes masquées`).
+  Click the row or press `ctrl+shift+o` for the last visible opened step with hidden lines to show
+  its full retained output. A page keeps its output within the reading column. The sub-agents of a
+  `delegate` call are rows under it, indented, each with its state and
   its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
   the turn gather under a `⑂ sub-agents` step of their own.
+- **Exploration**: three or more consecutive successful reads, searches or listings in one turn
+  share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
+  2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step
+  stays visible on its own and ends the run.
 - **Turn footer**: the last row of a turn, in `FAINT`: `✓ done in 12s · 3 tools · 11.2k tokens ·
   $0.02` (French `✓ terminé en 12 s · 3 outils · 11,2 k jetons · 0,02 $`): the turn's time, the
   tools it called, the context of its last request and what the turn cost, as the activity says

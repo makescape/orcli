@@ -1249,6 +1249,100 @@ mod tests {
     }
 
     #[test]
+    fn a_long_output_previews_both_ends_and_can_be_read_in_full() {
+        for click in [true, false] {
+            let (tx, _rx) = channel();
+            let mut app = App::new(None, tx, settings());
+            let output = (1..=230)
+                .map(|row| format!("sortie {row:03}\n"))
+                .collect::<String>();
+            app.transcript.entries(&json!([
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "name": "Read", "id": "r" }
+                ] },
+                { "role": "tool", "content": [
+                    { "type": "tool_result", "toolUseId": "r", "status": "error",
+                      "output": output, "error": "échec de lecture" }
+                ] }
+            ]));
+            let (x, y) = locate(&frame(&mut app, 80, 36), "Read").unwrap();
+            tap(&mut app, x, y);
+            let preview = screen(&mut app, 80, 36);
+            for label in [
+                "sortie 001",
+                "… 210 lignes masquées",
+                "sortie 230",
+                "échec de lecture",
+            ] {
+                assert!(has(&preview, label), "{preview:#?}");
+            }
+            assert!(!has(&preview, "sortie 110"));
+            if click {
+                let (x, y) = locate(&frame(&mut app, 80, 36), "… 210 lignes masquées").unwrap();
+                tap(&mut app, x, y);
+            } else {
+                app.update(Msg::Term(Event::Key(KeyEvent::new(
+                    KeyCode::Char('O'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ))));
+            }
+            let full = screen(&mut app, 80, 36);
+            assert!(has(&full, "sortie 230") && has(&full, "échec de lecture"));
+            for _ in 0..10 {
+                press(&mut app, KeyCode::PageUp);
+            }
+            let middle = screen(&mut app, 80, 36);
+            assert!(has(&middle, "sortie 120"));
+            assert!(!has(&middle, "lignes masquées"));
+        }
+    }
+
+    #[test]
+    fn exploration_groups_only_consecutive_successes_and_opens_by_click_or_key() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.transcript.push(Item::User("explore".into()));
+        for (id, name, status) in [
+            ("a", "Read", Some("ok")),
+            ("b", "Grep", Some("ok")),
+            ("c", "List", Some("ok")),
+            ("d", "Read", Some("ok")),
+            ("e", "Read", Some("error")),
+            ("f", "Grep", Some("ok")),
+            ("g", "List", Some("ok")),
+            ("h", "Read", None),
+        ] {
+            app.transcript.entries(&json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "name": name, "id": id, "input": { "path": format!("fichier-{id}") } }
+            ] }]));
+            if let Some(status) = status {
+                app.transcript
+                    .entries(&json!([{ "role": "tool", "content": [
+                    { "type": "tool_result", "toolUseId": id, "status": status }
+                ] }]));
+            }
+        }
+        let label = "exploration · 2 lectures, 1 recherche, 1 listage";
+        let closed = screen(&mut app, 90, 40);
+        assert!(has(&closed, label));
+        for target in ["fichier-e", "fichier-f", "fichier-g", "fichier-h"] {
+            assert!(has(&closed, target), "{closed:#?}");
+        }
+        assert!(!has(&closed, "fichier-b"));
+
+        let (x, y) = locate(&frame(&mut app, 90, 40), label).unwrap();
+        tap(&mut app, x, y);
+        assert!(has(&screen(&mut app, 90, 40), "fichier-b"));
+        tap(&mut app, x, y);
+        assert!(!has(&screen(&mut app, 90, 40), "fichier-b"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        ))));
+        assert!(has(&screen(&mut app, 90, 40), "fichier-b"));
+    }
+
+    #[test]
     fn a_mention_of_a_known_skill_is_blue_in_the_input() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

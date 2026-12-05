@@ -12,7 +12,7 @@ use super::paste;
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::theme::Family;
-use super::transcript::{Anchor, Head, Item, Outcome, Rows, Transcript};
+use super::transcript::{Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -344,7 +344,8 @@ pub struct Drawn {
     /// The parts of the composer's toolbar, each with the command a click on it runs.
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
-    pub opens: Vec<(u16, usize)>,
+    pub opens: Vec<(u16, Action)>,
+    pub more_output: Option<usize>,
     /// What leads to a page on screen: the mouse over one underlines it, and a click with
     /// ctrl held opens it.
     pub links: Vec<LinkArea>,
@@ -3025,8 +3026,8 @@ impl App {
                         .iter()
                         .find(|(at, _)| *at == row)
                         .map(|(_, item)| *item);
-                    if let Some(item) = found.filter(|_| area.contains(column, row)) {
-                        self.transcript.toggle(item);
+                    if let Some(action) = found.filter(|_| area.contains(column, row)) {
+                        self.transcript.act(action);
                     }
                 }
                 _ => {}
@@ -3122,6 +3123,15 @@ impl App {
         }
         if ctrl && key.code == KeyCode::End {
             return self.follow_conversation();
+        }
+        if ctrl
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('o' | 'O'))
+        {
+            if let Some(at) = self.drawn.borrow().more_output {
+                self.transcript.act(Action::Output(at));
+            }
+            return;
         }
         if !self.cards.is_empty() {
             // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds

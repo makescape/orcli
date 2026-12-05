@@ -542,11 +542,10 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
                 .activity_below(&rows, first + shown, app.reading.revision);
     }
     app.reading.revision = app.transcript.revision;
-    let (visible, opens) = app.transcript.window(width, app.expanded, first, shown);
-    frame.render_widget(Paragraph::new(visible), area);
-    let links: Vec<LinkArea> = app
-        .transcript
-        .links(width, app.expanded, first, shown)
+    let window = app.transcript.window(&rows, first, shown);
+    frame.render_widget(Paragraph::new(window.lines), area);
+    let links: Vec<LinkArea> = window
+        .links
         .into_iter()
         .map(|link| LinkArea {
             row: area.y + link.row as u16,
@@ -573,11 +572,13 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     }
     drawn.links = links;
     // The rows a click opens or closes: a reasoning, a step.
-    drawn.opens = opens
+    drawn.opens = window
+        .actions
         .iter()
         .enumerate()
         .filter_map(|(row, item)| item.map(|item| (area.y + row as u16, item)))
         .collect();
+    drawn.more_output = window.more_output;
     drawn.conversation = Some(Area {
         x: area.x,
         y: area.y,

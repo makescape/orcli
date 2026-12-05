@@ -511,6 +511,13 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
             tr!("expand or collapse tools", "déplier ou replier les outils"),
         ),
         (
+            tr!("ctrl+shift+o", "ctrl+maj+o"),
+            tr!(
+                "show the full tool output",
+                "afficher toute la sortie de l’outil"
+            ),
+        ),
+        (
             tr!("pgup, pgdn", "pg préc, pg suiv"),
             tr!("scroll the conversation", "défiler la conversation"),
         ),

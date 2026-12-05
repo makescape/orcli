@@ -25,9 +25,11 @@ use std::time::{Duration, Instant};
 
 /// Lines of a reasoning shown below its row while the model reasons.
 const THINKING_LINES: usize = 3;
-/// Lines of a tool's input, output or reasoning shown once expanded: a transcript stays
+/// Lines of a tool's input, error or reasoning shown once expanded: a transcript stays
 /// scrollable whatever a tool printed.
 const EXPANDED: usize = 200;
+/// Lines retained in the preview of a tool's output, split between its start and end.
+const OUTPUT_ROWS: usize = 20;
 /// Rows of what a web step brought back shown once expanded: a page is long, and the
 /// answer says what was read in it.
 const WEB_ROWS: usize = 12;
@@ -224,6 +226,7 @@ struct Reveal {
 struct Key {
     width: usize,
     open: bool,
+    full_output: bool,
     english: bool,
     shown: Option<usize>,
     len: u64,
@@ -234,7 +237,28 @@ struct Key {
 }
 
 /// An item's lines, what in them leads to a page, and what they were drawn from.
-type Drawn = Option<(Key, Vec<Line<'static>>, Vec<Link>)>;
+struct Drawn {
+    key: Key,
+    lines: Vec<Line<'static>>,
+    links: Vec<Link>,
+    more_output: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Item(usize),
+    Output(usize),
+    Exploration(usize),
+}
+
+#[derive(Default)]
+pub struct Window {
+    pub lines: Vec<Line<'static>>,
+    pub actions: Vec<Option<Action>>,
+    pub links: Vec<Link>,
+    /// The last visible opened step whose output can still expand.
+    pub more_output: Option<usize>,
+}
 
 /// A row within an item, including the blank row that may precede it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,21 +269,34 @@ pub struct Anchor {
 
 #[derive(Debug, Default)]
 pub struct Rows {
-    items: Vec<Range<usize>>,
+    items: Vec<ItemRows>,
     pub total: usize,
+}
+
+#[derive(Debug)]
+struct ItemRows {
+    range: Range<usize>,
+    blank: bool,
+    exploration: Option<Exploration>,
+    hidden_by: Option<usize>,
 }
 
 impl Rows {
     pub fn anchor(&self, row: usize) -> Option<Anchor> {
-        let item = self.items.partition_point(|range| range.end <= row);
+        let item = self.items.partition_point(|item| item.range.end <= row);
         Some(Anchor {
             item,
-            row: row - self.items.get(item)?.start,
+            row: row - self.items.get(item)?.range.start,
         })
     }
 
     pub fn row(&self, anchor: Anchor) -> Option<usize> {
-        let range = self.items.get(anchor.item)?;
+        let item = self.items.get(anchor.item)?;
+        if let Some(group) = item.hidden_by {
+            let head = &self.items[group];
+            return Some(head.range.start + usize::from(head.blank));
+        }
+        let range = &item.range;
         Some(range.start + anchor.row.min(range.len().saturating_sub(1)))
     }
 }
@@ -271,7 +308,7 @@ pub struct Transcript {
     /// The last frame that revealed text.
     stepped: Option<Instant>,
     /// Each item's lines, as last drawn.
-    cache: RefCell<Vec<Drawn>>,
+    cache: RefCell<Vec<Option<Drawn>>>,
     /// Content revisions, independent of wrapping, expansion and spinner frames.
     revisions: Vec<usize>,
     pub revision: usize,
@@ -285,6 +322,8 @@ pub struct Transcript {
     turn_from: usize,
     /// The items clicked open, or closed when all are expanded.
     toggled: HashSet<usize>,
+    exploration_toggled: HashSet<usize>,
+    full_output: HashSet<usize>,
     /// The spinner's frame of the next drawing.
     tick: Cell<usize>,
     /// The task list the engine last set (`TodoWrite`), for the sidebar.
@@ -605,6 +644,7 @@ pub enum Kind {
     Search,
     Write,
     Read,
+    List,
     Run,
     Other,
 }
@@ -621,7 +661,9 @@ impl Kind {
             Self::Search
         } else if has(&["write", "edit", "patch", "create", "replace", "apply"]) {
             Self::Write
-        } else if has(&["read", "view", "open", "list", "cat"]) {
+        } else if has(&["list"]) {
+            Self::List
+        } else if has(&["read", "view", "open", "cat"]) {
             Self::Read
         } else if has(&[
             "run", "exec", "shell", "bash", "command", "code", "python", "terminal",
@@ -638,10 +680,64 @@ impl Kind {
             Self::Web => "◍",
             Self::Search => "⌕",
             Self::Write => "✎",
-            Self::Read => "▤",
+            Self::Read | Self::List => "▤",
             Self::Run => "⌘",
             Self::Other => "•",
         }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Exploration {
+    reads: usize,
+    searches: usize,
+    listings: usize,
+    open: bool,
+}
+
+impl Exploration {
+    fn count(&mut self, item: &Item) -> bool {
+        let Item::Tool(tool) = item else {
+            return false;
+        };
+        if tool.status.as_deref() != Some("ok") {
+            return false;
+        }
+        match Kind::of(&tool.name) {
+            Kind::Read => self.reads += 1,
+            Kind::Search => self.searches += 1,
+            Kind::List => self.listings += 1,
+            _ => return false,
+        }
+        true
+    }
+
+    fn line(&self, width: usize) -> Line<'static> {
+        let counts = [
+            (self.reads, tr!("read", "lecture"), tr!("reads", "lectures")),
+            (
+                self.searches,
+                tr!("search", "recherche"),
+                tr!("searches", "recherches"),
+            ),
+            (
+                self.listings,
+                tr!("listing", "listage"),
+                tr!("listings", "listages"),
+            ),
+        ];
+        let counts = counts
+            .into_iter()
+            .filter(|(count, _, _)| *count != 0)
+            .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let name = tr!("explored", "exploration");
+        let arrow = if self.open { "▾" } else { "▸" };
+        Line::styled(
+            truncate(&format!("  {arrow} {name} · {counts}"), width),
+            theme::fg(ACCENT),
+        )
     }
 }
 
@@ -802,6 +898,20 @@ impl Transcript {
         }
     }
 
+    pub fn act(&mut self, action: Action) {
+        match action {
+            Action::Item(at) => self.toggle(at),
+            Action::Output(at) => {
+                self.full_output.insert(at);
+            }
+            Action::Exploration(at) => {
+                if !self.exploration_toggled.remove(&at) {
+                    self.exploration_toggled.insert(at);
+                }
+            }
+        }
+    }
+
     /// The spinner's frame the next drawing shows.
     pub fn set_tick(&self, tick: usize) {
         self.tick.set(tick);
@@ -953,7 +1063,7 @@ impl Transcript {
     }
 
     pub fn activity_below(&self, rows: &Rows, bottom: usize, since: usize) -> bool {
-        let first = rows.items.partition_point(|range| range.end <= bottom);
+        let first = rows.items.partition_point(|item| item.range.end <= bottom);
         self.revisions
             .iter()
             .skip(first)
@@ -1325,6 +1435,7 @@ impl Transcript {
         Key {
             width,
             open: self.open(at, expanded),
+            full_output: self.full_output.contains(&at),
             english: i18n::lang() == Lang::En,
             shown: self.shown(at),
             len,
@@ -1341,7 +1452,7 @@ impl Transcript {
         let tick = self.tick.get();
         for (at, slot) in cache.iter_mut().enumerate() {
             let key = self.key(at, width, expanded);
-            if slot.as_ref().is_some_and(|(drawn, ..)| *drawn == key) {
+            if slot.as_ref().is_some_and(|drawn| drawn.key == key) {
                 continue;
             }
             let mut lines = Vec::new();
@@ -1353,133 +1464,147 @@ impl Transcript {
             let look = Look {
                 width: width.max(8 + guide) - guide,
                 open: key.open,
+                full_output: key.full_output,
                 tick,
                 mentions: &self.mentions,
             };
             let mut links = Vec::new();
-            item_lines(&self.items[at], key.shown, &look, &mut lines, &mut links);
-            *slot = Some((key, lines, links));
+            let more_output = item_lines(&self.items[at], key.shown, &look, &mut lines, &mut links);
+            *slot = Some(Drawn {
+                key,
+                lines,
+                links,
+                more_output,
+            });
         }
     }
 
-    /// Calls `each` with the lines of the conversation from `skip` on, `take` of them, and
-    /// with the item a click on that line opens or closes (the first line of a finished
-    /// reasoning or of a step); the number of lines of the whole conversation.
-    ///
-    /// Between two items, a blank line; none after a turn's header, nor between two steps
-    /// of the timeline: a run of steps is a tree, each step on a branch (`├─`, `└─` for the
-    /// last), what it shows open hanging from it (`│`). `each` also gets the columns the
-    /// guide adds before the line.
-    fn walk(
-        &self,
-        width: usize,
-        expanded: bool,
-        skip: usize,
-        take: usize,
-        mut each: impl FnMut(&Line<'static>, Option<usize>, &[Link], usize, usize),
-    ) -> usize {
-        self.draw_items(width, expanded);
-        let cache = self.cache.borrow();
-        let blank = Line::default();
-        let wanted = skip..skip.saturating_add(take);
-        let mut total = 0;
-        let mut previous: Option<&Item> = None;
-        for (at, (item, slot)) in self.items.iter().zip(cache.iter()).enumerate() {
-            let between = separated(previous, item);
-            let last = !self.items.get(at + 1).is_some_and(Item::is_step);
-            previous = Some(item);
-            if between {
-                if wanted.contains(&total) {
-                    each(&blank, None, &[], 0, 0);
-                }
-                total += 1;
-            }
-            let opens = match item {
-                Item::Reasoning(reasoning) => !reasoning.thinking(),
-                Item::Tool(_) | Item::Agents(_) => true,
-                _ => false,
-            };
-            let lines = slot.as_ref().map(|(_, lines, _)| lines.as_slice());
-            let links = slot.as_ref().map(|(_, _, links)| links.as_slice());
-            let lines = lines.unwrap_or_default();
-            let first = wanted.start.saturating_sub(total).min(lines.len());
-            let end = wanted.end.saturating_sub(total).min(lines.len());
-            for (row, line) in lines.iter().enumerate().take(end).skip(first) {
-                let item = (opens && row == 0).then_some(at);
-                let links = links.unwrap_or_default();
-                match self.items[at].is_step() {
-                    true => {
-                        let guide = match (row == 0, last) {
-                            (true, false) => "├─ ",
-                            (true, true) => "└─ ",
-                            (false, false) => "│  ",
-                            (false, true) => "   ",
-                        };
-                        each(&guided(line, guide), item, links, row, GUIDE);
-                    }
-                    false => each(line, item, links, row, 0),
-                }
-            }
-            total += lines.len();
-        }
-        total
-    }
-
-    /// Each item's extent in the conversation, including its leading blank row.
+    /// Each item's extent, including its leading blank and any exploration summary.
     pub fn rows(&self, width: usize, expanded: bool) -> Rows {
         self.draw_items(width, expanded);
         let mut rows = Rows::default();
-        let mut previous = None;
-        for (item, slot) in self.items.iter().zip(self.cache.borrow().iter()) {
+        let cache = self.cache.borrow();
+        let mut group_end = 0;
+        let mut collapsed = None;
+        for (at, item) in self.items.iter().enumerate() {
             let start = rows.total;
-            rows.total += usize::from(separated(previous, item));
-            rows.total += slot.as_ref().map_or(0, |(_, lines, _)| lines.len());
-            rows.items.push(start..rows.total);
-            previous = Some(item);
+            let previous = at.checked_sub(1).map(|before| &self.items[before]);
+            let blank = separated(previous, item);
+            let mut exploration = None;
+            let mut hidden_by = collapsed;
+            if at >= group_end {
+                collapsed = None;
+                hidden_by = None;
+                let mut run = Exploration::default();
+                let len = self.items[at..]
+                    .iter()
+                    .take_while(|item| run.count(item))
+                    .count();
+                if len >= 3 {
+                    group_end = at + len;
+                    run.open = expanded != self.exploration_toggled.contains(&at);
+                    collapsed = (!run.open).then_some(at);
+                    exploration = Some(run);
+                }
+            }
+            if hidden_by.is_none() {
+                rows.total += usize::from(blank) + usize::from(exploration.is_some());
+                if collapsed.is_none() {
+                    rows.total += cache[at].as_ref().map_or(0, |drawn| drawn.lines.len());
+                }
+            }
+            rows.items.push(ItemRows {
+                range: start..rows.total,
+                blank,
+                exploration,
+                hidden_by,
+            });
         }
         rows
     }
 
-    /// `take` lines of the conversation from `skip` on: only what the screen shows is
-    /// copied; with each, the item a click on it opens or closes.
-    pub fn window(
-        &self,
-        width: usize,
-        expanded: bool,
-        skip: usize,
-        take: usize,
-    ) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
-        let mut lines = Vec::new();
-        let mut opens = Vec::new();
-        self.walk(width, expanded, skip, take, |line, item, _, _, _| {
-            lines.push(line.clone());
-            opens.push(item);
-        });
-        (lines, opens)
-    }
-
-    /// What leads to a page in the same `take` lines from `skip` on, its row counted from
-    /// the first of them.
-    pub fn links(&self, width: usize, expanded: bool, skip: usize, take: usize) -> Vec<Link> {
-        let mut found = Vec::new();
-        let mut at = 0;
-        self.walk(width, expanded, skip, take, |_, _, links, row, shift| {
-            let here = links.iter().filter(|link| link.row == row);
-            found.extend(here.map(|link| Link {
-                row: at,
-                from: link.from + shift,
-                to: link.to + shift,
-                ..link.clone()
-            }));
-            at += 1;
-        });
-        found
+    /// The visible rows with their click actions and links. The guide between adjacent
+    /// steps replaces each step's first two columns.
+    pub fn window(&self, rows: &Rows, first: usize, take: usize) -> Window {
+        let mut window = Window::default();
+        let cache = self.cache.borrow();
+        let start = rows.items.partition_point(|item| item.range.end <= first);
+        let end = first.saturating_add(take);
+        for (at, item) in rows.items.iter().enumerate().skip(start) {
+            if item.range.start >= end {
+                break;
+            }
+            if item.range.is_empty() {
+                continue;
+            }
+            let Some(drawn) = &cache[at] else {
+                continue;
+            };
+            let mut body = item.range.start;
+            if item.blank {
+                if body >= first {
+                    window.lines.push(Line::default());
+                    window.actions.push(None);
+                }
+                body += 1;
+            }
+            if let Some(group) = &item.exploration {
+                if (first..end).contains(&body) {
+                    window.lines.push(group.line(drawn.key.width));
+                    window.actions.push(Some(Action::Exploration(at)));
+                }
+                body += 1;
+                if !group.open {
+                    continue;
+                }
+            }
+            let step = self.items[at].is_step();
+            let opens = step || matches!(&self.items[at], Item::Reasoning(r) if !r.thinking());
+            let last = !self.items.get(at + 1).is_some_and(Item::is_step);
+            let shift = if step { GUIDE } else { 0 };
+            let from = first.saturating_sub(body);
+            let to = end.saturating_sub(body).min(drawn.lines.len());
+            if from < to && drawn.more_output.is_some() {
+                window.more_output = Some(at);
+            }
+            for (row, line) in drawn.lines.iter().enumerate().take(to).skip(from) {
+                let action = if opens && row == 0 {
+                    Some(Action::Item(at))
+                } else if drawn.more_output == Some(row) {
+                    Some(Action::Output(at))
+                } else {
+                    None
+                };
+                let here = drawn.links.iter().filter(|link| link.row == row);
+                window.links.extend(here.map(|link| Link {
+                    row: body + row - first,
+                    from: link.from + shift,
+                    to: link.to + shift,
+                    ..link.clone()
+                }));
+                let line = if step {
+                    let guide = match (row == 0, last) {
+                        (true, false) => "├─ ",
+                        (true, true) => "└─ ",
+                        (false, false) => "│  ",
+                        (false, true) => "   ",
+                    };
+                    guided(line, guide)
+                } else {
+                    line.clone()
+                };
+                window.lines.push(line);
+                window.actions.push(action);
+            }
+        }
+        window
     }
 
     /// Every item as lines `width` columns wide.
     #[cfg(test)]
     pub fn lines(&self, width: usize, expanded: bool) -> Vec<Line<'static>> {
-        self.window(width, expanded, 0, usize::MAX).0
+        self.window(&self.rows(width, expanded), 0, usize::MAX)
+            .lines
     }
 }
 
@@ -1524,6 +1649,7 @@ fn agents_running(steps: &[AgentStep]) -> bool {
 struct Look<'a> {
     width: usize,
     open: bool,
+    full_output: bool,
     tick: usize,
     mentions: &'a [String],
 }
@@ -1805,13 +1931,14 @@ fn step_said(step: &AgentStep) -> String {
 /// The results of a web search under its step: each one's rank, title and host.
 fn result_rows(
     found: &[(String, String)],
+    from: usize,
     width: usize,
     lines: &mut Vec<Line<'static>>,
     links: &mut Vec<Link>,
 ) {
-    for (at, (title, url)) in found.iter().enumerate().take(WEB_ROWS) {
+    for (at, (title, url)) in found.iter().enumerate() {
         let host = host_of(url);
-        let rank = format!("      {:>2} ", at + 1);
+        let rank = format!("      {:>2} ", from + at + 1);
         let room = width.saturating_sub(text_width(&rank) + text_width(host) + 2);
         let row = Line::from(vec![
             Span::styled(rank.clone(), theme::fg(FAINT)),
@@ -1828,16 +1955,6 @@ fn result_rows(
             });
         }
         lines.push(row);
-    }
-    if found.len() > WEB_ROWS {
-        let left = found.len() - WEB_ROWS;
-        lines.push(Line::styled(
-            trf!(
-                "         … {left} more result(s)",
-                "         … {left} résultat(s) de plus"
-            ),
-            theme::fg(FAINT),
-        ));
     }
 }
 
@@ -1870,7 +1987,50 @@ fn tool_panel(
     }
 }
 
-fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &mut Vec<Link>) {
+fn output_gap(hidden: usize, width: usize, lines: &mut Vec<Line<'static>>) -> usize {
+    let row = lines.len();
+    let label = match hidden {
+        1 => tr!("    … 1 line hidden", "    … 1 ligne masquée").to_owned(),
+        _ => trf!(
+            "    … {hidden} lines hidden",
+            "    … {hidden} lignes masquées"
+        ),
+    };
+    lines.push(Line::styled(truncate(&label, width), theme::fg(ACCENT)));
+    row
+}
+
+fn output_panel(
+    rows: &[&str],
+    width: usize,
+    limit: usize,
+    full: bool,
+    lines: &mut Vec<Line<'static>>,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let label = tr!("output", "sortie");
+    if full || rows.len() <= limit {
+        super::code::panel(label, "", rows, width, 4, TEXT, lines);
+        return None;
+    }
+    let half = limit / 2;
+    super::code::panel(label, "", &rows[..half], width, 4, TEXT, lines);
+    lines.pop(); // The gap takes the place of the first panel's closing margin.
+    let gap = output_gap(rows.len() - limit, width, lines);
+    let tail = lines.len();
+    super::code::panel("", "", &rows[rows.len() - half..], width, 4, TEXT, lines);
+    lines.remove(tail); // The panel has its label above the first line.
+    Some(gap)
+}
+
+fn tool_lines(
+    tool: &Tool,
+    look: &Look,
+    lines: &mut Vec<Line<'static>>,
+    links: &mut Vec<Link>,
+) -> Option<usize> {
     // A task list: `tasks 1/3`, named in the language of the moment.
     let todo_list = tool.name == TODO_WRITE;
     let kind = match todo_list {
@@ -1909,7 +2069,7 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
     if todo_list {
         lines.extend(tool.todos.iter().map(|todo| todo_row(todo, 6, look.width)));
         if ok {
-            return;
+            return None;
         }
     } else if look.open {
         let width = look.width;
@@ -1926,14 +2086,31 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
                 );
             }
         };
-        // A search: what it found, rather than its code and what it printed.
+        // A web search keeps the clickable results, with the printed output available
+        // when it is too long to show in full.
         let found = match tool.name.as_str() {
             "web_search" => search_results(&tool.output),
             _ => Vec::new(),
         };
-        if !found.is_empty() {
-            result_rows(&found, width, lines, links);
-            return error(lines);
+        if !found.is_empty() && !look.full_output {
+            let more = if found.len() > WEB_ROWS {
+                let half = WEB_ROWS / 2;
+                let tail = found.len() - half;
+                result_rows(&found[..half], 0, width, lines, links);
+                let gap = output_gap(found.len() - WEB_ROWS, width, lines);
+                result_rows(&found[tail..], tail, width, lines, links);
+                Some(gap)
+            } else {
+                result_rows(&found, 0, width, lines, links);
+                let output: Vec<_> = tool.output.lines().collect();
+                if output.len() > OUTPUT_ROWS {
+                    output_panel(&output, width.min(MEASURE + 6), OUTPUT_ROWS, false, lines)
+                } else {
+                    None
+                }
+            };
+            error(lines);
+            return more;
         }
         let label = match tool.language {
             "" | "json" => tr!("input", "entrée"),
@@ -1948,32 +2125,28 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
             EXPANDED,
             lines,
         );
-        match kind {
-            // A page: within the reading column, its first rows only.
-            Kind::Web => {
+        let more = match kind {
+            Kind::Web if !look.full_output && !tool.output.trim().is_empty() => {
                 let column = width.min(MEASURE + 6);
                 let wrapped = wrap(tool.output.trim_end(), column.saturating_sub(6).max(1));
-                tool_panel(
-                    tr!("output", "sortie"),
-                    "",
-                    &wrapped.join("\n"),
-                    TEXT,
-                    column,
-                    WEB_ROWS,
-                    lines,
-                );
+                let rows: Vec<_> = wrapped.iter().map(String::as_str).collect();
+                output_panel(&rows, column, WEB_ROWS, false, lines)
             }
-            _ => tool_panel(
-                tr!("output", "sortie"),
-                "",
-                &tool.output,
-                TEXT,
-                width,
-                EXPANDED,
-                lines,
-            ),
+            _ => {
+                let column = if kind == Kind::Web {
+                    width.min(MEASURE + 6)
+                } else {
+                    width
+                };
+                let rows: Vec<_> = tool.output.lines().collect();
+                output_panel(&rows, column, OUTPUT_ROWS, look.full_output, lines)
+            }
+        };
+        if !found.is_empty() {
+            result_rows(&found, 0, width, lines, links);
         }
-        return error(lines);
+        error(lines);
+        return more;
     }
     // A step that failed says why without being opened.
     if !ok {
@@ -1988,6 +2161,7 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
             ]));
         }
     }
+    None
 }
 
 /// A task of a list, `indent` columns in: `✓` done in `GREEN` and its text `FAINT` crossed
@@ -2055,7 +2229,7 @@ fn item_lines(
     look: &Look,
     lines: &mut Vec<Line<'static>>,
     links: &mut Vec<Link>,
-) {
+) -> Option<usize> {
     let width = look.width;
     let part = |text: &str| -> String {
         let end = shown.unwrap_or(text.len()).min(text.len());
@@ -2078,7 +2252,7 @@ fn item_lines(
             links.extend(markdown::answer(text, width, lines));
             lines.push(Line::styled(rule(""), theme::fg(FAINT)));
         }
-        Item::Tool(tool) => tool_lines(tool, look, lines, links),
+        Item::Tool(tool) => return tool_lines(tool, look, lines, links),
         Item::Agents(steps) => {
             let running = agents_running(steps);
             let ok = !steps
@@ -2106,6 +2280,7 @@ fn item_lines(
         Item::Info(text) => excerpt(text, "  · ", width, EXPANDED, theme::fg(MUTED), lines),
         Item::Footer(footer) => lines.push(footer_line(footer)),
     }
+    None
 }
 
 #[cfg(test)]
@@ -2271,7 +2446,7 @@ mod tests {
         }
         assert_eq!(transcript.rows(40, false).total, 99);
         assert_eq!(
-            plain(&transcript.window(40, false, 96, 10).0),
+            plain(&transcript.window(&transcript.rows(40, false), 96, 10).lines),
             ["  · ligne 48", "", "  · ligne 49"]
         );
         // A tool's result changes its lines, kept until then.
@@ -2279,19 +2454,19 @@ mod tests {
             { "type": "tool_use", "id": "t1", "name": "run_code", "input": null },
         ] }]));
         assert_eq!(
-            plain(&transcript.window(40, false, 100, 5).0),
+            plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines),
             ["  └─ ⣾ ⌘ run_code"]
         );
         // The spinner turns with the ticks.
         transcript.set_tick(1);
         assert_eq!(
-            plain(&transcript.window(40, false, 100, 5).0),
+            plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines),
             ["  └─ ⣽ ⌘ run_code"]
         );
         transcript.entries(&json!([{ "role": "tool", "content": [
             { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "" },
         ] }]));
-        let done = plain(&transcript.window(40, false, 100, 5).0);
+        let done = plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines);
         assert!(done[0].starts_with("  └─ ✓ ⌘ run_code "), "{done:?}");
         // Its duration at the right edge.
         assert!(
@@ -2333,8 +2508,8 @@ mod tests {
         assert_eq!(collapsed.len(), 1);
         assert!(collapsed[0].starts_with("  └─ ✓ ⌘ run_code  print(1)"));
         // A click on its row opens it: its code, highlighted as Python, then its output.
-        let (_, opens) = transcript.window(40, false, 0, 10);
-        assert_eq!(opens, [Some(0)]);
+        let window = transcript.window(&transcript.rows(40, false), 0, 10);
+        assert_eq!(window.actions, [Some(Action::Item(0))]);
         transcript.toggle(0);
         let open = rows(&transcript, 40, false);
         assert_eq!(
@@ -2694,7 +2869,10 @@ mod tests {
         assert_eq!(italic.fg, Some(MUTED));
         assert!(italic.add_modifier.contains(Modifier::ITALIC));
         // Its row is not one a click opens while it runs.
-        assert_eq!(transcript.window(40, false, 0, 9).1, [None; 5]);
+        assert_eq!(
+            transcript.window(&transcript.rows(40, false), 0, 9).actions,
+            [None; 5]
+        );
         // The first other item ends it: one row, with the time it took.
         transcript.delta_at("text", "Voici.", start + Duration::from_secs(6));
         transcript.settle();
@@ -2705,7 +2883,10 @@ mod tests {
             assert_eq!(rows(&transcript, 40, false)[1], "  ▸ Thought for 6s");
         });
         // A click on that row, or ctrl+o, opens it.
-        assert_eq!(transcript.window(40, false, 0, 9).1[1], Some(1));
+        assert_eq!(
+            transcript.window(&transcript.rows(40, false), 0, 9).actions[1],
+            Some(Action::Item(1))
+        );
         transcript.toggle(1);
         let open = rows(&transcript, 40, false);
         assert_eq!(
@@ -3008,7 +3189,7 @@ mod tests {
         );
         // What it looks for is not written in its code: it stays code that runs.
         assert!(shut[2].contains("└─ ⣾ ⌘ run_code  print(termorcharness.web_search(query))"));
-        // Opened, the search lists its results and the page shows its first rows, within
+        // Opened, the search lists its results and the page previews its output, within
         // the reading column.
         let open = rows(&transcript, 300, true);
         assert_eq!(
@@ -3018,9 +3199,9 @@ mod tests {
                 "  │       2 Météo à 15 jours : l'hiver  meteo-direct.com"
             ]
         );
-        assert!(open.iter().any(|row| row.contains("ligne(s) de plus")));
+        assert!(open.iter().any(|row| row.contains("lignes masquées")));
         // A result leads to its page, from its title to its host.
-        let links = transcript.links(300, true, 0, 3);
+        let links = transcript.window(&transcript.rows(300, true), 0, 3).links;
         assert_eq!(
             links,
             [
