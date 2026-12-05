@@ -1053,8 +1053,13 @@ impl Transcript {
                 continue;
             }
             let mut lines = Vec::new();
+            // A step leaves room for the guide of the tree it hangs in.
+            let guide = match self.items[at].is_step() {
+                true => GUIDE,
+                false => 0,
+            };
             let look = Look {
-                width: width.max(8),
+                width: width.max(8 + guide) - guide,
                 open: key.open,
                 tick,
                 mentions: &self.mentions,
@@ -1069,33 +1074,35 @@ impl Transcript {
     /// with the item a click on that line opens or closes (the first line of a finished
     /// reasoning or of a step); the number of lines of the whole conversation.
     ///
-    /// Between two items, a blank line; none after a turn's header, and a rule between
-    /// two steps of the timeline.
+    /// Between two items, a blank line; none after a turn's header, nor between two steps
+    /// of the timeline: a run of steps is a tree, each step on a branch (`├─`, `└─` for the
+    /// last), what it shows open hanging from it (`│`). `each` also gets the columns the
+    /// guide adds before the line.
     fn walk(
         &self,
         width: usize,
         expanded: bool,
         skip: usize,
         take: usize,
-        mut each: impl FnMut(&Line<'static>, Option<usize>, &[Link], usize),
+        mut each: impl FnMut(&Line<'static>, Option<usize>, &[Link], usize, usize),
     ) -> usize {
         self.draw_items(width, expanded);
         let cache = self.cache.borrow();
         let blank = Line::default();
-        let join = Line::styled("  │", theme::fg(FAINT));
         let wanted = skip..skip.saturating_add(take);
         let mut total = 0;
         let mut previous: Option<&Item> = None;
         for (at, (item, slot)) in self.items.iter().zip(cache.iter()).enumerate() {
             let between = match previous {
                 None | Some(Item::Head(_)) => None,
-                Some(before) if before.is_step() && item.is_step() => Some(&join),
+                Some(before) if before.is_step() && item.is_step() => None,
                 Some(_) => Some(&blank),
             };
+            let last = !self.items.get(at + 1).is_some_and(Item::is_step);
             previous = Some(item);
             if let Some(line) = between {
                 if wanted.contains(&total) {
-                    each(line, None, &[], 0);
+                    each(line, None, &[], 0, 0);
                 }
                 total += 1;
             }
@@ -1109,7 +1116,19 @@ impl Transcript {
             for (row, line) in lines.unwrap_or_default().iter().enumerate() {
                 if wanted.contains(&total) {
                     let item = (opens && row == 0).then_some(at);
-                    each(line, item, links.unwrap_or_default(), row);
+                    let links = links.unwrap_or_default();
+                    match self.items[at].is_step() {
+                        true => {
+                            let guide = match (row == 0, last) {
+                                (true, false) => "├─ ",
+                                (true, true) => "└─ ",
+                                (false, false) => "│  ",
+                                (false, true) => "   ",
+                            };
+                            each(&guided(line, guide), item, links, row, GUIDE);
+                        }
+                        false => each(line, item, links, row, 0),
+                    }
                 }
                 total += 1;
             }
@@ -1119,7 +1138,7 @@ impl Transcript {
 
     /// Lines of the whole conversation, `width` columns wide.
     pub fn line_count(&self, width: usize, expanded: bool) -> usize {
-        self.walk(width, expanded, 0, 0, |_, _, _, _| {})
+        self.walk(width, expanded, 0, 0, |_, _, _, _, _| {})
     }
 
     /// `take` lines of the conversation from `skip` on: only what the screen shows is
@@ -1133,7 +1152,7 @@ impl Transcript {
     ) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
         let mut lines = Vec::new();
         let mut opens = Vec::new();
-        self.walk(width, expanded, skip, take, |line, item, _, _| {
+        self.walk(width, expanded, skip, take, |line, item, _, _, _| {
             lines.push(line.clone());
             opens.push(item);
         });
@@ -1145,10 +1164,12 @@ impl Transcript {
     pub fn links(&self, width: usize, expanded: bool, skip: usize, take: usize) -> Vec<Link> {
         let mut found = Vec::new();
         let mut at = 0;
-        self.walk(width, expanded, skip, take, |_, _, links, row| {
+        self.walk(width, expanded, skip, take, |_, _, links, row, shift| {
             let here = links.iter().filter(|link| link.row == row);
             found.extend(here.map(|link| Link {
                 row: at,
+                from: link.from + shift,
+                to: link.to + shift,
                 ..link.clone()
             }));
             at += 1;
@@ -1161,6 +1182,28 @@ impl Transcript {
     pub fn lines(&self, width: usize, expanded: bool) -> Vec<Line<'static>> {
         self.window(width, expanded, 0, usize::MAX).0
     }
+}
+
+/// The columns a step's guide adds: `├─ ` in place of the step's own two-column indent.
+const GUIDE: usize = 3;
+
+/// `line` of a step behind its guide in the tree, in `FAINT`: the guide takes the place of
+/// the line's two-column indent, then pushes it `GUIDE` columns right.
+fn guided(line: &Line<'static>, guide: &'static str) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("  {guide}"), theme::fg(FAINT))];
+    let mut rest = line.spans.iter().cloned();
+    if let Some(first) = rest.next() {
+        let content = first
+            .content
+            .strip_prefix("  ")
+            .unwrap_or(&first.content)
+            .to_owned();
+        if !content.is_empty() {
+            spans.push(Span::styled(content, first.style));
+        }
+    }
+    spans.extend(rest);
+    Line::from(spans).style(line.style)
 }
 
 /// Whether one of the sub-agents of `steps` has not finished.
@@ -1863,19 +1906,19 @@ mod tests {
         ] }]));
         assert_eq!(
             plain(&transcript.window(40, false, 100, 5).0),
-            ["  ⣾ ⌘ run_code"]
+            ["  └─ ⣾ ⌘ run_code"]
         );
         // The spinner turns with the ticks.
         transcript.set_tick(1);
         assert_eq!(
             plain(&transcript.window(40, false, 100, 5).0),
-            ["  ⣽ ⌘ run_code"]
+            ["  └─ ⣽ ⌘ run_code"]
         );
         transcript.entries(&json!([{ "role": "tool", "content": [
             { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "" },
         ] }]));
         let done = plain(&transcript.window(40, false, 100, 5).0);
-        assert!(done[0].starts_with("  ✓ ⌘ run_code "), "{done:?}");
+        assert!(done[0].starts_with("  └─ ✓ ⌘ run_code "), "{done:?}");
         // Its duration at the right edge.
         assert!(
             done[0].ends_with(" s") && done[0].chars().count() == 40,
@@ -1914,7 +1957,7 @@ mod tests {
         assert!(tool.took.is_some());
         let collapsed = rows(&transcript, 40, false);
         assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].starts_with("  ✓ ⌘ run_code  print(1)"));
+        assert!(collapsed[0].starts_with("  └─ ✓ ⌘ run_code  print(1)"));
         // A click on its row opens it: its code, highlighted as Python, then its output.
         let (_, opens) = transcript.window(40, false, 0, 10);
         assert_eq!(opens, [Some(0)]);
@@ -1923,14 +1966,14 @@ mod tests {
         assert_eq!(
             open[1..],
             [
-                "     python",
+                "        python",
                 "",
-                "     print(1)",
-                "     print(2)",
+                "        print(1)",
+                "        print(2)",
                 "",
-                "     sortie",
-                "     1",
-                "     2",
+                "        sortie",
+                "        1",
+                "        2",
                 ""
             ]
         );
@@ -1959,28 +2002,29 @@ mod tests {
         ] }]));
         let lines = transcript.lines(60, false);
         let shown = rows(&transcript, 60, false);
+        // A tree: each step on a branch, the last one closing it, what a step says
+        // hanging from its branch; no blank row between them.
         assert!(
-            shown[0].starts_with("  ✓ ▤ Read  src/main.rs"),
+            shown[0].starts_with("  ├─ ✓ ▤ Read  src/main.rs"),
             "{shown:#?}"
         );
-        assert_eq!(shown[1], "  │");
-        assert!(shown[2].starts_with("  ✗ ⌕ Grep  fn main"));
-        assert_eq!(shown[3], "    ╰ motif invalide");
-        assert_eq!(shown[4], "  │");
-        assert!(shown[5].starts_with("  ⣾ ◍ WebFetch  https://x.dev"));
-        assert!(shown[7].starts_with("  ⣾ ✎ apply_patch"));
-        assert_eq!(shown[9], "  ⣾ • mystery");
+        assert!(shown[1].starts_with("  ├─ ✗ ⌕ Grep  fn main"));
+        assert_eq!(shown[2], "  │    ╰ motif invalide");
+        assert!(shown[3].starts_with("  ├─ ⣾ ◍ WebFetch  https://x.dev"));
+        assert!(shown[4].starts_with("  ├─ ⣾ ✎ apply_patch"));
+        assert_eq!(shown[5], "  └─ ⣾ • mystery");
+        assert_eq!(colour_of(&lines[0], "├─"), Some(FAINT));
         assert_eq!(colour_of(&lines[0], "✓"), Some(GREEN));
-        assert_eq!(colour_of(&lines[1], "│"), Some(FAINT));
-        assert_eq!(colour_of(&lines[2], "✗"), Some(RED));
-        assert_eq!(colour_of(&lines[3], "motif"), Some(RED));
-        assert_eq!(colour_of(&lines[5], "⣾"), Some(ACCENT));
-        // Text between two steps breaks the rule.
+        assert_eq!(colour_of(&lines[1], "✗"), Some(RED));
+        assert_eq!(colour_of(&lines[2], "motif"), Some(RED));
+        assert_eq!(colour_of(&lines[3], "⣾"), Some(ACCENT));
+        // Text after the steps closes the tree: the last step is on `└─`.
         transcript.push(Item::Assistant {
             text: "Voilà.".into(),
             live: false,
         });
-        assert_eq!(rows(&transcript, 60, false)[10..], ["", "  Voilà."]);
+        let shown = rows(&transcript, 60, false);
+        assert_eq!(shown[5..], ["  └─ ⣾ • mystery", "", "  Voilà."]);
     }
 
     #[test]
@@ -2026,7 +2070,7 @@ mod tests {
         let lines = transcript.lines(60, false);
         assert_eq!(colour_of(&lines[0], "Grok"), Some(BLUE));
         assert_eq!(colour_of(&lines[1], "web_search"), Some(BLUE));
-        assert_eq!(colour_of(&lines[3], "run_code"), Some(TEXT));
+        assert_eq!(colour_of(&lines[2], "run_code"), Some(TEXT));
     }
 
     #[test]
@@ -2194,9 +2238,12 @@ mod tests {
         // Under the call: one row an agent, with its last step; no row of their own.
         assert_eq!(transcript.items.len(), 2);
         let shown = rows(&transcript, 60, false);
-        assert!(shown[2].starts_with("  ⣾ ⑂ delegate  Revue"), "{shown:#?}");
-        assert_eq!(shown[3], "      ⣾ Revue  cellule: print(1)");
-        assert_eq!(shown[4], "      ⣾ Tests  démarré: Lance");
+        assert!(
+            shown[2].starts_with("  └─ ⣾ ⑂ delegate  Revue"),
+            "{shown:#?}"
+        );
+        assert_eq!(shown[3], "         ⣾ Revue  cellule: print(1)");
+        assert_eq!(shown[4], "         ⣾ Tests  démarré: Lance");
         transcript.entries(&json!([
             { "role": "system", "content": [
                 { "type": "agent", "agentId": "a1", "step": "finished", "title": "Revue", "text": "RAS", "ok": true },
@@ -2208,8 +2255,8 @@ mod tests {
         ]));
         let lines = transcript.lines(60, false);
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[3], "      ✓ Revue  terminé: RAS");
-        assert_eq!(shown[4], "      ✗ Tests  terminé: Tests");
+        assert_eq!(shown[3], "         ✓ Revue  terminé: RAS");
+        assert_eq!(shown[4], "         ✗ Tests  terminé: Tests");
         assert_eq!(colour_of(&lines[4], "✗"), Some(RED));
         // Opened: every step of each agent.
         transcript.toggle(1);
@@ -2217,10 +2264,10 @@ mod tests {
         assert_eq!(
             open[3..7],
             [
-                "      ✓ Revue  terminé: RAS",
-                "        · démarré: Relis tout",
-                "        · cellule: print(1)",
-                "        · terminé: RAS"
+                "         ✓ Revue  terminé: RAS",
+                "           · démarré: Relis tout",
+                "           · cellule: print(1)",
+                "           · terminé: RAS"
             ]
         );
         // Without a delegation, they gather in a step of their own.
@@ -2233,8 +2280,8 @@ mod tests {
         assert_eq!(
             rows(&alone, 40, false),
             [
-                "  ✓ ⑂ sous-agents  Vérifier",
-                "      ✓ Vérifier  terminé: Vérifier",
+                "  └─ ✓ ⑂ sous-agents  Vérifier",
+                "         ✓ Vérifier  terminé: Vérifier",
                 "",
                 "  · fin"
             ]
@@ -2375,25 +2422,25 @@ mod tests {
         ] }]));
         let shut = rows(&transcript, 80, false);
         assert!(
-            shut[0].starts_with("  ✓ ◍ web_search  neige Suisse 15 jours")
+            shut[0].starts_with("  ├─ ✓ ◍ web_search  neige Suisse 15 jours")
                 && shut[0].contains("2 résultats · "),
             "{shut:#?}"
         );
         assert!(
-            shut[2].starts_with("  ✓ ◍ fetch  meteosuisse.admin.ch, watson.ch")
-                && shut[2].contains("2 pages · "),
+            shut[1].starts_with("  ├─ ✓ ◍ fetch  meteosuisse.admin.ch, watson.ch")
+                && shut[1].contains("2 pages · "),
             "{shut:#?}"
         );
         // What it looks for is not written in its code: it stays code that runs.
-        assert!(shut[4].contains("⌘ run_code  print(termorcharness.web_search(query))"));
+        assert!(shut[2].contains("└─ ⣾ ⌘ run_code  print(termorcharness.web_search(query))"));
         // Opened, the search lists its results and the page shows its first rows, within
         // the reading column.
         let open = rows(&transcript, 300, true);
         assert_eq!(
             open[1..3],
             [
-                "       1 Brouillard et froid  watson.ch",
-                "       2 Météo à 15 jours : l'hiver  meteo-direct.com"
+                "  │       1 Brouillard et froid  watson.ch",
+                "  │       2 Météo à 15 jours : l'hiver  meteo-direct.com"
             ]
         );
         assert!(open.iter().any(|row| row.contains("ligne(s) de plus")));
@@ -2404,24 +2451,28 @@ mod tests {
             [
                 Link {
                     row: 1,
-                    from: 9,
-                    to: 39,
+                    from: 12,
+                    to: 42,
                     url: "https://www.watson.ch/fr/suisse/meteo/1".into()
                 },
                 Link {
                     row: 2,
-                    from: 9,
-                    to: 53,
+                    from: 12,
+                    to: 56,
                     url: "https://meteo-direct.com/15".into()
                 }
             ]
         );
         let fetched = open.iter().position(|row| row.contains("◍ fetch")).unwrap();
-        let output = open.iter().position(|row| row.trim() == "sortie").unwrap();
+        let output = open
+            .iter()
+            .position(|row| row.trim_start_matches([' ', '│']) == "sortie")
+            .unwrap();
+        // Within the reading column, behind the guide of the tree.
         assert!(open[output..]
             .iter()
             .take_while(|row| !row.contains("run_code"))
-            .all(|row| text_width(row) <= MEASURE + 6));
+            .all(|row| text_width(row) <= MEASURE + 6 + GUIDE));
         assert!(output > fetched && open.len() < 40, "{open:#?}");
         with(Lang::En, || {
             assert!(rows(&transcript, 80, false)[0].contains("2 results · "));

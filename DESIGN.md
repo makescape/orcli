@@ -30,7 +30,7 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 | `ACCENT`  | `#E8A33D` | selected row (as background), a running step, headings of cards, the folder and a running session in the sidebar, the bot's antenna and mouth |
 | `TEXT`    | `#E2E2DE` | messages, values, the bot's eyes                            |
 | `MUTED`   | `#8A8E96` | labels, hints, key help, a turn's model and effort, reasoning, a step's target, the bot's frame |
-| `FAINT`   | `#585C64` | placeholders, folder line, separators, the composer's border, the rule between steps, a turn's footer, durations |
+| `FAINT`   | `#585C64` | placeholders, folder line, separators, the composer's border, the guides of the steps' tree, a turn's footer, durations |
 | `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's message, a code panel, the bot's face |
 | `GREEN`   | `#7EBE78` | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
 | `RED`     | `#E06C6C` | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
@@ -173,12 +173,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   (`Reasoning…`, `▸ Reasoned for 6s`, `Raisonnement`); the others think. A reasoning committed
   without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text
   behind the rule. An engine that sends no reasoning shows none.
-- **Steps** (tool calls) as a timeline, one row each: the state (the spinner in `ACCENT` while it
+- **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
   runs, `✓` `GREEN`, `✗` `RED`), the icon of its kind (`⌘` run or shell, `▤` read, `✎` write, edit or
   patch, `⌕` search, grep or glob, `◍` web or fetch, `⑂` delegate or sub-agent, `•` other, read from
   its name), the name bold in `TEXT`, its target in `MUTED` (the first line of its code or its main
   argument, cut with `…`), and its duration at the right edge in `FAINT` (from the call to its result,
-  on the client's clock). Two steps in a row are joined by a `│` row in `FAINT`. A failed step says
+  on the client's clock). Steps in a row form a tree, as BoardUI's tree view with its guide lines:
+  each on a `├─` branch, the last on `└─`, what a step shows open or a failed step's reason hanging
+  behind a `│` guide, all in `FAINT`, no blank row between them. A failed step says
   why on a `╰` row in `RED`. A click on a step, or `ctrl+o` for all, opens it: its input on a code
   panel (Python for `run_code`, highlighted), its output, its error in `RED`. A Grok web step is
   `BLUE`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
