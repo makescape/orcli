@@ -519,6 +519,54 @@ fn body_links(body: &[Line<'static>], urls: &[String]) -> Vec<Link> {
     found
 }
 
+struct Fence<'a> {
+    marker: u8,
+    count: usize,
+    info: &'a str,
+}
+
+impl<'a> Fence<'a> {
+    fn opening(line: &'a str) -> Option<Self> {
+        let line = line.trim_start();
+        let marker = *line.as_bytes().first()?;
+        if !matches!(marker, b'`' | b'~') {
+            return None;
+        }
+        let count = line.bytes().take_while(|&ch| ch == marker).count();
+        let info = line[count..].trim();
+        (count >= 3 && (marker != b'`' || !info.contains('`'))).then_some(Self {
+            marker,
+            count,
+            info,
+        })
+    }
+
+    fn end(&self, rows: &[&str]) -> usize {
+        rows.iter()
+            .position(|row| {
+                let row = row.trim();
+                row.len() >= self.count && row.bytes().all(|ch| ch == self.marker)
+            })
+            .unwrap_or(rows.len())
+    }
+}
+
+pub fn fenced_blocks(markdown: &str) -> Vec<(&str, String)> {
+    let rows: Vec<_> = markdown.lines().collect();
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    while let Some(row) = rows.get(at) {
+        at += 1;
+        if let Some(fence) = Fence::opening(row) {
+            let end = at + fence.end(&rows[at..]);
+            let language = fence.info.split_whitespace().next().unwrap_or_default();
+            blocks.push((language, rows[at..end].join("\n")));
+            at = end + 1;
+        }
+    }
+    blocks
+}
+
 /// The model's answer `width` columns wide: its prose within the reading column, its code
 /// on panels, then the addresses of its links. What leads to a page is returned, its rows
 /// counted from the first line added.
@@ -544,19 +592,16 @@ pub fn answer_with_find(
         let trimmed = raw.trim_start();
         // A fenced block, its language after the fence; one still being written (no
         // closing fence yet) is drawn as far as it goes.
-        if let Some(language) = trimmed.strip_prefix("```") {
-            let start = at;
-            while at < rows.len() && !rows[at].trim_start().starts_with("```") {
-                at += 1;
-            }
+        if let Some(fence) = Fence::opening(trimmed) {
+            let end = at + fence.end(&rows[at..]);
             super::code::block(
-                language,
-                &rows[start..at],
+                fence.info,
+                &rows[at..end],
                 width,
                 lines,
                 search.as_deref_mut(),
             );
-            at += 1;
+            at = end + 1;
             continue;
         }
         if trimmed.starts_with('|') && rows.get(at).is_some_and(|next| is_rule_row(next)) {

@@ -788,6 +788,27 @@ impl Transcript {
         self.items.is_empty()
     }
 
+    /// The last reply from a completed turn, or an answer already in the session history.
+    pub fn last_answer(&self, running: bool) -> Option<&str> {
+        let end = if running {
+            self.turn_from
+        } else {
+            self.items.len()
+        };
+        let mut finished = true;
+        for item in self.items[..end].iter().rev() {
+            match item {
+                Item::Footer(footer) => finished = footer.outcome == Outcome::Done,
+                Item::User(_) => finished = true,
+                Item::Assistant { text, live: false } if finished && !text.trim().is_empty() => {
+                    return Some(text);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn push(&mut self, item: Item) {
         self.add(item, Instant::now());
     }

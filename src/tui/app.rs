@@ -8,6 +8,7 @@ use super::dialog::{
 };
 use super::editor::Editor;
 use super::files;
+use super::markdown;
 use super::paste;
 use super::sessions::{self, Past, Resume};
 use super::shrink;
@@ -3033,7 +3034,9 @@ impl App {
                 Some(Drag::Input { moved: true, .. }) => {
                     if let Some(range) = self.editor.selection() {
                         let text = self.editor.text()[range].to_owned();
-                        self.copied(text);
+                        if !text.trim().is_empty() {
+                            self.copied(text);
+                        }
                     }
                 }
                 Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
@@ -3094,11 +3097,37 @@ impl App {
 
     /// `text` goes to the clipboard after the next frame, and the footer says so.
     pub fn copied(&mut self, text: String) {
-        if text.trim().is_empty() {
-            return;
-        }
         *self.copy.borrow_mut() = Some(text);
         self.flash(tr!("copied", "copié"));
+    }
+
+    fn copy_answer(&mut self) {
+        let Some(answer) = self.transcript.last_answer(self.busy || self.halting) else {
+            return self.flash(tr!("no answer to copy", "aucune réponse à copier"));
+        };
+        let blocks = markdown::fenced_blocks(answer);
+        if blocks.is_empty() {
+            return self.copied(answer.to_owned());
+        }
+        let mut choices = vec![Choice::new(
+            answer,
+            tr!("whole answer", "réponse entière"),
+            "",
+        )];
+        for (language, code) in blocks {
+            let label = if language.is_empty() {
+                tr!("code", "code")
+            } else {
+                language
+            };
+            let first = code.lines().next().unwrap_or_default().trim();
+            choices.push(Choice::new(&code, label, first));
+        }
+        self.dialog = Some(Dialog::Picker(Picker::new(
+            PickerKind::Copy,
+            tr!("Copy to clipboard", "Copier dans le presse-papiers"),
+            choices,
+        )));
     }
 
     fn follow_conversation(&mut self) {
@@ -3720,6 +3749,7 @@ impl App {
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
+            PickerKind::Copy => "copy",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -4219,6 +4249,7 @@ impl App {
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "find" => self.open_find(),
+            "copy" => self.copy_answer(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -4293,6 +4324,7 @@ impl App {
     fn pick(&mut self, kind: PickerKind, choice: Choice) {
         match kind {
             PickerKind::Command => self.command(&choice.id),
+            PickerKind::Copy => self.copied(choice.id),
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;

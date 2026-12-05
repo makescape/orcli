@@ -187,8 +187,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   with no command of that name, `enter` sends the line as a message. The lists a command then
   opens (engine, model, mode) stay dialogs.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
-  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, language, diagnosis, help,
-  quit). Each row's hint is its slash name in the language of the interface, or its key (`shift+tab`,
+  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
+  language, diagnosis, help, quit). Each row's hint is its slash name in the language of the
+  interface, or its key (`shift+tab`,
   `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
 - **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
   (a dialog when the palette opens it) of the folder's
@@ -288,6 +289,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   rule row (`:-:`, `--:`) kept, a column of numbers on the right; too wide for the reading column,
   its widest columns narrow and their cells wrap. A mark without its pair stays
   as text, so text being written never loses characters.
+- **Copy an answer** (`/copy`, `/copier`): sends the last finished answer's original Markdown
+  to the clipboard through the same terminal channel as a mouse selection. With fenced code,
+  `Copy to clipboard` offers `whole answer` first and then one choice per block, with its language
+  and first line. Enter copies the chosen Markdown or bare code, and Esc closes the list.
+  Until an answer has finished, the footer says `no answer to copy` (`aucune réponse à copier`).
 - **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
   `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`
   with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide

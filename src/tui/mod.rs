@@ -1405,6 +1405,95 @@ mod tests {
     }
 
     #[test]
+    fn copy_uses_the_last_finished_answer_and_flashes_when_there_is_none() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        type_text(&mut app, "/copy");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 80, 20), "aucune réponse à copier"));
+        assert!(app.copy.borrow().is_none());
+
+        app.transcript.push(Item::Assistant {
+            text: "**Réponse achevée**\n\n- premier point".into(),
+            live: false,
+        });
+        app.transcript.push(Item::User("continue".into()));
+        app.transcript.begin_turn(Default::default());
+        app.transcript.push(Item::Assistant {
+            text: "Texte intermédiaire".into(),
+            live: false,
+        });
+        app.transcript.delta("text", "Encore en cours");
+        app.busy = true;
+        type_text(&mut app, "/copier");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            app.copy.borrow_mut().take().as_deref(),
+            Some("**Réponse achevée**\n\n- premier point")
+        );
+
+        app.transcript.end_turn(
+            super::transcript::Outcome::Stopped,
+            Duration::from_secs(1),
+            None,
+            None,
+        );
+        app.busy = false;
+        type_text(&mut app, "/copy");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.copy.borrow_mut().take().as_deref(),
+            Some("**Réponse achevée**\n\n- premier point")
+        );
+    }
+
+    #[test]
+    fn copy_offers_the_original_markdown_and_each_bare_fenced_block() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        let answer = "**Exemples**\n\n````markdown\n- exemple\n```sh\nprintf test\n```\n````\n\n~~~rust\nfn main() {\n    println!(\"salut\");\n}\n~~~";
+        app.transcript.push(Item::Assistant {
+            text: answer.into(),
+            live: false,
+        });
+        for (down, expected) in [
+            (0, answer),
+            (1, "- exemple\n```sh\nprintf test\n```"),
+            (2, "fn main() {\n    println!(\"salut\");\n}"),
+        ] {
+            type_text(&mut app, "/copier");
+            press(&mut app, KeyCode::Enter);
+            assert!(app.copy.borrow().is_none());
+            let shown = screen(&mut app, 90, 30);
+            for label in [
+                "Copier dans le presse-papiers",
+                "réponse entière",
+                "markdown",
+                "- exemple",
+                "rust",
+                "fn main() {",
+            ] {
+                assert!(has(&shown, label), "{shown:#?}");
+            }
+            for _ in 0..down {
+                press(&mut app, KeyCode::Down);
+            }
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.copy.borrow_mut().take().as_deref(), Some(expected));
+        }
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            type_text(&mut app, "/copy");
+            press(&mut app, KeyCode::Enter);
+            let shown = screen(&mut app, 90, 30);
+            assert!(has(&shown, "Copy to clipboard") && has(&shown, "whole answer"));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none());
+            assert!(app.copy.borrow().is_none());
+        });
+    }
+
+    #[test]
     fn a_mention_of_a_known_skill_is_blue_in_the_input() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

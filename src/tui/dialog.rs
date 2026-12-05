@@ -19,6 +19,8 @@ pub enum PickerKind {
     Skill,
     /// A file or a folder of the session's folder to name in the message (`@`).
     File,
+    /// What to copy from the last answer (`/copy`).
+    Copy,
     /// The provider to sign in to (`/login`).
     Login,
 }
@@ -318,6 +320,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/find", "/chercher"),
         ),
         (
+            "copy",
+            tr!("Copy the last answer", "Copier la dernière réponse"),
+            tr!("/copy", "/copier"),
+        ),
+        (
             "login",
             tr!("Sign in to a provider", "Se connecter à un fournisseur"),
             tr!("/login", "/connexion"),
@@ -370,6 +377,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
     ("find", &["find", "chercher"]),
+    ("copy", &["copy", "copier"]),
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("help", &["help", "aide"]),
@@ -681,7 +689,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "find", "login", "lang", "doctor", "help", "quit"
+                "details", "find", "copy", "login", "lang", "doctor", "help", "quit"
             ]
         );
         let hint = |lang, id| {
