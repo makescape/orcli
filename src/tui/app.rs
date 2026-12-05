@@ -55,6 +55,20 @@ pub const BYPASS: &str = "full";
 /// The permission mode that reads and plans, and changes nothing (shift+tab).
 pub const PLAN: &str = "plan";
 
+const INIT_PROMPT: &str = "\
+Inspect this repository and write or update AGENTS.md at its root. Read any existing
+AGENTS.md first and preserve its guidance. Read the README, build and test configuration,
+and representative source files to understand how the project actually works.
+
+Write concise, repository-specific guidance for a coding agent: the project layout and
+important boundaries, verified setup, lint and test commands (including running a single
+test where supported), and conventions that are hard to infer from the code. Fold in
+applicable rules from existing project guidance and avoid generic advice. Edit only AGENTS.md.";
+
+const REVIEW_PROMPT: &str = "Review only the scope below. Inspect the changes and relevant
+surrounding code without modifying files. Report actionable findings from most to least
+severe, with the file and line, what can go wrong, and when. If you find no issues, say so.";
+
 /// The images one message may join, and the size of each, as the harness takes them
 /// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorcharness-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
@@ -179,12 +193,15 @@ pub enum Call {
     /// its engine's `Login`.
     CliAccount(String, String, u32, u32),
     /// A task set up ahead of its first message (`harness_prepare`), or one removed.
-    Prepare,
+    Prepare(String),
+    DeletePrepared,
+    ReadRange(u64),
     /// The last events of the task's journal, while a turn has shown nothing yet.
     Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
     StatusReport(u64, StatusRead),
+    CommandReport(u64, super::reports::Read),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
     Instances(u32),
@@ -233,6 +250,8 @@ pub enum Call {
     SessionArchive(bool),
     /// The conversation of a past task, for that task only.
     Transcript(String),
+    Export(super::export::Export),
+    ReviewChoices(u64, PickerKind),
     Compactions(String),
     SessionPreview(String, u32),
     Resume,
@@ -522,10 +541,15 @@ pub struct App {
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
     status_reports: u64,
+    review_reads: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
+    range_reads: u64,
+    range_send: Option<RangeSend>,
     pub transcript: Transcript,
     pub editor: Editor,
+    /// The position just after the space inserted by a file selection.
+    picked_file: Option<(u64, usize)>,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
     pub images: Vec<Image>,
     clipboard_read: Option<u64>,
@@ -708,6 +732,16 @@ pub struct Outgoing {
     pub images: Vec<Image>,
 }
 
+struct RangeSend {
+    task: String,
+    message: Outgoing,
+    /// An input stays in place during validation. A queued message has no draft revision.
+    revision: Option<u64>,
+    remaining: VecDeque<super::ranges::FileRange>,
+    blocks: Vec<String>,
+    reading: bool,
+}
+
 impl PartialEq<&str> for Outgoing {
     fn eq(&self, text: &&str) -> bool {
         self.text == *text
@@ -807,6 +841,7 @@ impl App {
             sent: RefCell::default(),
             models_asked: 0,
             status_reports: 0,
+            review_reads: 0,
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -859,6 +894,9 @@ impl App {
             turn_sent_ms: 0,
             can_prepare: false,
             prepared: None,
+            range_reads: 0,
+            range_send: None,
+            picked_file: None,
             waiting: false,
             phase: None,
             phase_asked: Some(0),
@@ -1313,6 +1351,7 @@ impl App {
     /// Continues a past session: its conversation on screen, its folder, its engine; the
     /// next message resumes its task.
     fn open_past(&mut self, past: Past) {
+        self.cancel_range_send();
         if let Some(task) = self.task.take() {
             self.call(Call::Close, "harness_close", json!({ "taskId": task }));
         }
@@ -1965,6 +2004,39 @@ impl App {
         }));
         for (read, method, params) in reads {
             self.call(Call::StatusReport(report, read), method, params);
+        }
+    }
+
+    fn open_command_report(&mut self, kind: super::reports::Kind) {
+        use super::reports::{CommandReport, Kind, Read};
+        self.status_reports += 1;
+        let report = self.status_reports;
+        let mut reads = Vec::new();
+        if kind == Kind::Mcp {
+            reads.push((
+                Read::Catalog,
+                "harness_mcp_servers",
+                json!({ "folders": [self.settings.folder] }),
+            ));
+            reads.push((
+                Read::Project,
+                "harness_project_trust",
+                json!({ "folder": self.settings.folder }),
+            ));
+        }
+        if let Some(task) = &self.task {
+            reads.push((
+                Read::Journal,
+                "harness_journal",
+                json!({ "taskId": task, "kinds": kind.events(), "limit": 2000 }),
+            ));
+        }
+        self.dialog = Some(Dialog::Report(Report {
+            command: Some(CommandReport::new(report, kind, reads.len())),
+            ..Default::default()
+        }));
+        for (read, method, params) in reads {
+            self.call(Call::CommandReport(report, read), method, params);
         }
     }
 
@@ -2707,6 +2779,13 @@ impl App {
                 }
                 self.preview_match(None);
             }
+            Msg::Term(Event::Paste(text)) if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::ReviewCustom) => {
+                if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                    picker
+                        .filter
+                        .push_str(&text.lines().collect::<Vec<_>>().join(" "));
+                }
+            }
             Msg::Term(Event::Paste(text))
                 if self.find.is_some() && self.dialog.is_none() && self.cards.is_empty() =>
             {
@@ -2736,6 +2815,7 @@ impl App {
                 self.edit_reloading = false;
                 self.compact_requested = false;
                 self.compacting_since = None;
+                self.cancel_range_send();
                 self.restore_queue();
                 match std::mem::take(&mut self.busy) {
                     true => self.close_turn(Outcome::Failed),
@@ -2780,6 +2860,13 @@ impl App {
             }
         }
         if self.editor.revision != revision {
+            if self.range_send.as_ref().is_some_and(|pending| {
+                pending
+                    .revision
+                    .is_some_and(|revision| self.editor.revision != revision)
+            }) {
+                self.range_send = None;
+            }
             if let Some(before) = before {
                 self.remember_edit(before);
             }
@@ -3151,7 +3238,7 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
-        self.call(Call::Prepare, "harness_prepare", params);
+        self.call(Call::Prepare(task.clone()), "harness_prepare", params);
         self.prepared = Some(Prepared {
             task,
             engine,
@@ -3237,7 +3324,7 @@ impl App {
     fn drop_prepared(&mut self) {
         if let Some(prepared) = self.prepared.take() {
             let params = json!({ "taskId": prepared.task });
-            self.call(Call::Prepare, "harness_delete", params);
+            self.call(Call::DeletePrepared, "harness_delete", params);
         }
     }
 
@@ -3252,6 +3339,25 @@ impl App {
             event["state"].as_str(),
         ) {
             self.states.insert(task.to_owned(), state.to_owned());
+            if self
+                .range_send
+                .as_ref()
+                .is_some_and(|pending| pending.task == task)
+            {
+                match state {
+                    "idle" => self.read_next_range(),
+                    "failed" | "closed" => {
+                        self.cancel_range_send();
+                        self.flash(event["error"].as_str().unwrap_or_else(|| {
+                            tr!(
+                                "the session closed before its files could be read",
+                                "la session s’est fermée avant la lecture des fichiers"
+                            )
+                        }));
+                    }
+                    _ => {}
+                }
+            }
         }
         // A stopped turn's tail: its text, its entries, its error.
         let tail = matches!(event["type"].as_str(), Some("delta" | "entries"));
@@ -3452,6 +3558,34 @@ impl App {
 
     fn reply(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
+            (Call::Prepare(task), result)
+                if self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.task == task) =>
+            {
+                match result {
+                    Ok(view) if view["state"] == "idle" => {
+                        self.states.insert(task, "idle".into());
+                        self.read_next_range();
+                    }
+                    Err(error) => {
+                        self.states.insert(task.clone(), "failed".into());
+                        if self
+                            .range_send
+                            .as_ref()
+                            .is_some_and(|pending| pending.task == task)
+                        {
+                            self.cancel_range_send();
+                            self.flash(error);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (Call::ReadRange(read), result) if read == self.range_reads => {
+                self.read_range_result(result);
+            }
             (Call::Version, Ok(version)) => {
                 self.harness_version = version.as_str().map(str::to_owned)
             }
@@ -3571,7 +3705,7 @@ impl App {
             // Closed meanwhile: the answers are for nobody.
             (Call::Doctor, Ok(answers)) => {
                 if let Some(Dialog::Report(report)) = &mut self.dialog {
-                    if report.status.is_some() {
+                    if report.status.is_some() || report.command.is_some() {
                         return;
                     }
                     report.answers = Some(answers);
@@ -3592,6 +3726,16 @@ impl App {
                             StatusRead::Journal => status.journal = value,
                         }
                     }
+                }
+            }
+            (Call::CommandReport(id, read), result) => {
+                if let Some(report) = match &mut self.dialog {
+                    Some(Dialog::Report(report)) => {
+                        report.command.as_mut().filter(|report| report.id == id)
+                    }
+                    _ => None,
+                } {
+                    report.received(read, result);
                 }
             }
             // A listing refused holds no instance: no key kept, and a destination that
@@ -3850,6 +3994,61 @@ impl App {
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
+            (Call::Export(export), result) => {
+                let path = export.path.display();
+                match result {
+                    Ok(entries) => match export.write(&entries) {
+                        Ok(()) => self.flash(trf!("Exported to {path}", "Exporté vers {path}")),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            self.flash(trf!(
+                                "{path} already exists. Use --force to overwrite it.",
+                                "{path} existe déjà. Utilise --force pour le remplacer."
+                            ));
+                        }
+                        Err(error) => self.flash(trf!(
+                            "Could not write {path}: {error}",
+                            "Impossible d’écrire {path} : {error}"
+                        )),
+                    },
+                    Err(error) => self.flash(error),
+                }
+            }
+            (Call::ReviewChoices(read, kind), result) if read == self.review_reads => {
+                let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+                    return;
+                };
+                if picker.kind != kind {
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        picker.choices = rows
+                            .as_str()
+                            .unwrap_or_default()
+                            .lines()
+                            .map(|line| {
+                                if kind == PickerKind::ReviewBase {
+                                    Choice::new(line, line, "")
+                                } else {
+                                    let mut fields = line.splitn(3, '\t');
+                                    let id = fields.next().unwrap_or_default();
+                                    let short = fields.next().unwrap_or(id);
+                                    let subject = fields.next().unwrap_or_default();
+                                    Choice::new(id, &format!("{short} {subject}"), "")
+                                }
+                            })
+                            .collect();
+                        picker.empty = Some(tr!(
+                            "no Git references found",
+                            "aucune référence Git trouvée"
+                        ));
+                    }
+                    Err(error) => {
+                        self.leave_picker();
+                        self.flash(error);
+                    }
+                }
+            }
             (Call::SessionPreview(task, generation), result)
                 if generation == self.preview_generation =>
             {
@@ -4332,6 +4531,14 @@ impl App {
             Some(Dialog::Diff(_)) => keymap::Scope::Diff,
             Some(Dialog::Report(_)) => keymap::Scope::Report,
             None if self.cards.is_empty() && !self.questions.is_empty() => keymap::Scope::Question,
+
+            None if self.cards.is_empty()
+                && self.find.is_none()
+                && self.history_search.is_none()
+                && self.picked_file == Some((self.editor.revision, self.editor.cursor())) =>
+            {
+                keymap::Scope::FileMention
+            }
             _ => keymap::Scope::Shared,
         };
         let action = self.keys.action_in(scope, key);
@@ -4466,6 +4673,11 @@ impl App {
         }
         match action {
             Some(Cancel) if self.busy => self.stop(),
+            Some(Cancel) if self.range_send.is_some() => self.cancel_range_send(),
+            Some(FileRange) => {
+                self.editor.backspace();
+                self.editor.insert('#');
+            }
             Some(Plan) => self.toggle_plan(),
             Some(Commands) => self.open_commands(String::new()),
             Some(Details) => self.expanded = !self.expanded,
@@ -4528,15 +4740,7 @@ impl App {
         match ch {
             '/' if self.editor.is_empty() => {
                 self.editor.insert('/');
-                let choices = dialog::slash_commands()
-                    .into_iter()
-                    .filter(|(id, _, _)| self.command_available(id))
-                    .map(|(id, name, what)| Choice::new(id, &name, what))
-                    .collect();
-                let mut picker =
-                    Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
-                picker.inline = true;
-                self.dialog = Some(Dialog::Picker(picker));
+                self.open_slash(String::new());
             }
             '$' if self.word_starts() => {
                 self.editor.insert('$');
@@ -4929,11 +5133,11 @@ impl App {
 
     /// The language as a choice, the current one selected.
     fn open_languages(&mut self) {
-        let choices = vec![
-            Choice::new("en", "English", ""),
-            Choice::new("fr", "Français", ""),
-        ];
-        let mut picker = Picker::new(PickerKind::Lang, "Language / Langue", choices);
+        let mut picker = Picker::new(
+            PickerKind::Lang,
+            "Language / Langue",
+            self.value_choices(PickerKind::Lang),
+        );
         picker.selected = usize::from(i18n::lang() == Lang::Fr);
         self.dialog = Some(Dialog::Picker(picker));
     }
@@ -4957,6 +5161,9 @@ impl App {
         if self.busy {
             return self.stop();
         }
+        if self.range_send.is_some() {
+            return self.cancel_range_send();
+        }
         if !self.editor.is_empty() {
             self.editor.take();
             return;
@@ -4979,6 +5186,25 @@ impl App {
     /// Leaves a list: one opened from the palette goes back to it, on the row it came
     /// from; any other closes.
     fn leave_picker(&mut self) {
+        if let Some(Dialog::Picker(picker)) = &self.dialog {
+            if matches!(
+                picker.kind,
+                PickerKind::ReviewBase | PickerKind::ReviewCommit | PickerKind::ReviewCustom
+            ) {
+                let back = picker.back;
+                let scope = match picker.kind {
+                    PickerKind::ReviewBase => 1,
+                    PickerKind::ReviewCommit => 2,
+                    _ => 3,
+                };
+                self.open_review();
+                if let Some(Dialog::Picker(review)) = &mut self.dialog {
+                    review.back = back;
+                    review.selected = scope;
+                }
+                return;
+            }
+        }
         let back = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.back => Some(picker.kind),
             _ => None,
@@ -4999,6 +5225,10 @@ impl App {
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
+            PickerKind::Review
+            | PickerKind::ReviewBase
+            | PickerKind::ReviewCommit
+            | PickerKind::ReviewCustom => "review",
             PickerKind::Fork => "fork",
             PickerKind::Agents => "agents",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
@@ -5081,14 +5311,18 @@ impl App {
     }
 
     fn submit(&mut self) {
-        let typed = self.editor.text().trim();
-        if typed.is_empty() {
+        let typed = self.editor.text().trim_start();
+        if typed.trim_end().is_empty() {
             return;
         }
         if !typed.contains('\n') && typed.starts_with('/') {
-            if let Some((name, title)) = typed.split_once(char::is_whitespace) {
-                if dialog::command_of(name) == Some("rename") {
-                    let title = title.trim().to_owned();
+            let (name, args) = dialog::slash_parts(typed);
+            if let Some(command) = dialog::command_of(name) {
+                if let Some(title) = args
+                    .map(str::trim)
+                    .filter(|title| command == "rename" && !title.is_empty())
+                {
+                    let title = title.to_owned();
                     self.editor.take();
                     if let Some(task) = self.task.clone() {
                         match self.save_title(&task, &title) {
@@ -5104,10 +5338,29 @@ impl App {
                     }
                     return;
                 }
-            }
-            if let Some(command) = dialog::command_of(typed) {
-                self.editor.take();
-                return self.command(command);
+                if command == "export" {
+                    let args = args.unwrap_or_default().to_owned();
+                    if self.export(&args) {
+                        self.editor.take();
+                    }
+                    return;
+                }
+                if let Some(args) = args.filter(|args| {
+                    !args.trim_end().is_empty() && dialog::value_kind(command).is_some()
+                }) {
+                    let args = args.trim_end().to_owned();
+                    return self.run_value(command, &args);
+                }
+                if args.is_none_or(|args| args.trim_end().is_empty()) {
+                    self.editor.take();
+                    return self.command(command);
+                }
+            } else {
+                let name = name.trim_start_matches('/').to_lowercase();
+                let args = args.unwrap_or_default().to_owned();
+                if self.run_custom(&name, &args) {
+                    return;
+                }
             }
         }
         if self.lost {
@@ -5137,8 +5390,9 @@ impl App {
                 "message en file : il part à la fin du tour"
             ));
         }
-        match self.send(message) {
-            Ok(()) => self.take_input(),
+        match self.send_with_ranges(message, Some(self.editor.revision)) {
+            Ok(true) => self.take_input(),
+            Ok(false) => {}
             Err(error) => self.flash(error),
         }
     }
@@ -5174,15 +5428,188 @@ impl App {
 
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
-        if self.busy || self.halting || self.editing_turn() || self.compact_requested {
+        if self.busy
+            || self.halting
+            || self.editing_turn()
+            || self.compact_requested
+            || self.range_send.is_some()
+        {
             return;
         }
         let Some(message) = self.queued.pop_front() else {
             return;
         };
-        if let Err(error) = self.send(message.clone()) {
+        if let Err(error) = self.send_with_ranges(message.clone(), None) {
             self.queued.push_front(message);
             self.restore_queue();
+            self.flash(error);
+        }
+    }
+
+    fn range_task(&self) -> Option<&str> {
+        self.task.as_deref().or_else(|| {
+            let engine = self.settings.engine.as_deref()?;
+            let prepared = self.prepared.as_ref()?;
+            prepared
+                .is_for(engine, &self.instance_for(engine), &self.settings.placement)
+                .then_some(prepared.task.as_str())
+        })
+    }
+
+    /// Reads file ranges before a message is committed. A first turn uses the worktree
+    /// made by harness_prepare, which the first harness_start will claim.
+    fn send_with_ranges(
+        &mut self,
+        message: Outgoing,
+        revision: Option<u64>,
+    ) -> Result<bool, String> {
+        self.check_conversation_update()?;
+        if self.range_send.is_some() {
+            return Err(tr!("reading file lines…", "lecture des lignes de fichier…").into());
+        }
+        let ranges = super::ranges::mentions(&message.text)?;
+        if ranges.is_empty() {
+            return self.send(message).map(|()| true);
+        }
+        if self.task.is_none() {
+            if self.prepared.as_ref().is_some_and(|prepared| {
+                self.states
+                    .get(&prepared.task)
+                    .is_some_and(|state| state == "failed")
+            }) {
+                self.drop_prepared();
+            }
+            self.prepare_ahead();
+        }
+        let task = self
+            .range_task()
+            .ok_or_else(|| {
+                tr!(
+                    "file ranges need a session folder prepared by the harness",
+                    "les plages de lignes nécessitent un dossier de session préparé par le harness"
+                )
+            })?
+            .to_owned();
+        self.range_reads += 1;
+        self.range_send = Some(RangeSend {
+            task,
+            message,
+            revision,
+            remaining: ranges.into(),
+            blocks: Vec::new(),
+            reading: false,
+        });
+        self.flash(tr!("reading file lines…", "lecture des lignes de fichier…"));
+        self.read_next_range();
+        Ok(false)
+    }
+
+    fn read_next_range(&mut self) {
+        let Some(pending) = &mut self.range_send else {
+            return;
+        };
+        let ready = self.task.as_ref() == Some(&pending.task)
+            || self
+                .states
+                .get(&pending.task)
+                .is_some_and(|state| state == "idle");
+        if pending.reading || !ready {
+            return;
+        }
+        if let Some(range) = pending.remaining.front() {
+            let params = json!({ "taskId": pending.task, "path": range.path });
+            pending.reading = true;
+            self.call(
+                Call::ReadRange(self.range_reads),
+                "harness_read_file",
+                params,
+            );
+        }
+    }
+
+    fn read_range_result(&mut self, result: Result<Value, String>) {
+        let Some(pending) = &self.range_send else {
+            return;
+        };
+        if self.range_task() != Some(pending.task.as_str()) || self.settings.resume.is_some() {
+            self.cancel_range_send();
+            self.flash(tr!(
+                "the session changed while reading files",
+                "la session a changé pendant la lecture des fichiers"
+            ));
+            return;
+        }
+        let Some(range) = pending.remaining.front() else {
+            return;
+        };
+        let block = result.and_then(|file| range.block(file));
+        match block {
+            Ok(block) => {
+                let pending = self.range_send.as_mut().expect("a range is being read");
+                pending.remaining.pop_front();
+                pending.blocks.push(block);
+                pending.reading = false;
+                if !pending.remaining.is_empty() {
+                    self.read_next_range();
+                    return;
+                }
+            }
+            Err(error) => {
+                self.cancel_range_send();
+                self.flash(error);
+                return;
+            }
+        }
+        let pending = self
+            .range_send
+            .take()
+            .expect("a message holds the read ranges");
+        match self.send_with_context(pending.message.clone(), None, &pending.blocks) {
+            Ok(()) => {
+                self.flash = None;
+                if pending.revision.is_some() {
+                    self.take_input();
+                }
+            }
+            Err(error) => {
+                if pending.revision.is_none() {
+                    self.queued.push_front(pending.message);
+                    self.restore_queue();
+                }
+                self.flash(error);
+            }
+        }
+    }
+
+    fn cancel_range_send(&mut self) {
+        if let Some(pending) = self
+            .range_send
+            .take()
+            .filter(|pending| pending.revision.is_none())
+        {
+            self.queued.push_front(pending.message);
+            self.restore_queue();
+        }
+    }
+
+    fn send_command_prompt(&mut self, text: String, mode: Option<&str>) {
+        if self.busy || self.halting || self.range_send.is_some() {
+            return self.flash(busy());
+        }
+        if self.lost {
+            return self.flash(tr!(
+                "the daemon stopped: restart termorcli",
+                "le daemon s’est arrêté : relance termorcli"
+            ));
+        }
+        if self.settings.resume.is_some() {
+            return self.flash(tr!("loading the session…", "session en chargement…"));
+        }
+        let message = Outgoing {
+            text,
+            images: Vec::new(),
+        };
+        if let Err(error) = self.send_with_context(message, mode, &[]) {
             self.flash(error);
         }
     }
@@ -5227,6 +5654,15 @@ impl App {
 
     /// Sends a message, or says why it cannot go yet, having sent nothing.
     fn send(&mut self, message: Outgoing) -> Result<(), String> {
+        self.send_with_context(message, None, &[])
+    }
+
+    fn send_with_context(
+        &mut self,
+        message: Outgoing,
+        mode: Option<&str>,
+        blocks: &[String],
+    ) -> Result<(), String> {
         if self.starting {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -5234,16 +5670,7 @@ impl App {
             )
             .to_owned());
         }
-        if self.editing_turn() {
-            return Err(turn_edit_wait().to_owned());
-        }
-        if self.compact_requested {
-            return Err(tr!(
-                "context compaction is in progress",
-                "la compaction du contexte est en cours"
-            )
-            .to_owned());
-        }
+        self.check_conversation_update()?;
         let Some(engine) = self.settings.engine.clone() else {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -5288,7 +5715,13 @@ impl App {
                 ));
             }
         }
-        let params = self.message(&message)?;
+        let mut params = self.message(&message)?;
+        if !blocks.is_empty() {
+            params["consigne"] = json!(format!("{}\n\n{}", message.text, blocks.join("\n\n")));
+        }
+        if let Some(mode) = mode {
+            params["permissionMode"] = json!(mode);
+        }
         let model = params["model"].as_str().or_else(|| {
             self.past
                 .is_none()
@@ -5303,10 +5736,11 @@ impl App {
                 self.remember_model_order(&engine);
             }
         }
-        self.plan_turn = self.settings.mode == PLAN;
+        self.plan_turn = mode.is_none() && self.settings.mode == PLAN;
         self.plan_offer = None;
         let text = message.text.clone();
-        self.in_flight = Some(message);
+        // A scoped review can be retried from its picker with the same permissions.
+        self.in_flight = mode.is_none().then_some(message);
         self.history.push(&text, &self.settings.folder);
         self.history_at = None;
         self.draft = None;
@@ -5431,6 +5865,160 @@ impl App {
         }
     }
 
+    fn custom_commands(&self) -> std::collections::BTreeMap<String, super::custom::Custom> {
+        let user = self
+            .settings
+            .last
+            .as_deref()
+            .and_then(std::path::Path::parent);
+        super::custom::commands(user, &self.settings.folder)
+    }
+
+    fn run_custom(&mut self, name: &str, args: &str) -> bool {
+        if dialog::command_of(name).is_some() {
+            self.flash(tr!("built-in name reserved", "nom intégré réservé"));
+            return true;
+        }
+        let Some(command) = self.custom_commands().remove(name) else {
+            return false;
+        };
+        match command.expand(args) {
+            Ok(draft) => self.editor.set(draft),
+            Err(error) => self.flash(error),
+        }
+        true
+    }
+
+    fn open_slash(&mut self, filter: String) {
+        let mut choices: Vec<_> = dialog::slash_commands()
+            .into_iter()
+            .filter(|(id, _, _)| self.command_available(id))
+            .map(|(id, name, what)| Choice::new(id, &name, what))
+            .collect();
+        choices.extend(
+            self.custom_commands()
+                .into_iter()
+                .map(|(name, command)| command.choice(&name)),
+        );
+        let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
+        picker.filter = filter;
+        picker.inline = true;
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn engine_choices(&self) -> Vec<Choice> {
+        self.engines
+            .iter()
+            .map(|engine| {
+                Choice::new(
+                    engine["id"].as_str().unwrap_or_default(),
+                    engine["name"].as_str().unwrap_or_default(),
+                    &self.engine_hint(engine),
+                )
+            })
+            .collect()
+    }
+
+    fn value_choices(&self, kind: PickerKind) -> Vec<Choice> {
+        match kind {
+            PickerKind::Engine => self.engine_choices(),
+            PickerKind::Model => self.model_choices(),
+            PickerKind::Effort => self
+                .efforts()
+                .iter()
+                .map(|effort| Choice::new(effort, effort, ""))
+                .collect(),
+            PickerKind::Mode => dialog::modes()
+                .into_iter()
+                .map(|(id, label, hint)| Choice::new(id, label, hint))
+                .collect(),
+            PickerKind::Lang => vec![
+                Choice::new("en", "English", ""),
+                Choice::new("fr", "Français", ""),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn open_values(&mut self, name: &str) {
+        let Some(kind) = dialog::command_of(name).and_then(dialog::value_kind) else {
+            return;
+        };
+        let choices = self
+            .value_choices(kind)
+            .into_iter()
+            .filter(|choice| !choice.id.is_empty())
+            .map(|choice| {
+                if kind == PickerKind::Mode {
+                    choice
+                } else {
+                    let hint = if choice.label == choice.id {
+                        &choice.hint
+                    } else {
+                        &choice.label
+                    };
+                    Choice::new(&choice.id, &choice.id, hint)
+                }
+            })
+            .collect();
+        let mut picker = Picker::new(kind, tr!("Values", "Valeurs"), choices);
+        picker.inline = true;
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn run_value(&mut self, command: &str, value: &str) {
+        let Some(kind) = dialog::value_kind(command) else {
+            return;
+        };
+        let choices = self.value_choices(kind);
+        // Prefer an identifier over a display name shared by more than one choice.
+        let choice = choices
+            .iter()
+            .find(|choice| !choice.id.is_empty() && choice.id.eq_ignore_ascii_case(value))
+            .or_else(|| {
+                choices.iter().find(|choice| {
+                    !choice.id.is_empty() && choice.label.to_lowercase() == value.to_lowercase()
+                })
+            });
+        if let Some(choice) = choice {
+            self.editor.take();
+            self.pick_value(kind, choice.clone());
+        } else {
+            let valid = choices
+                .iter()
+                .filter(|choice| !choice.id.is_empty())
+                .map(|choice| {
+                    if kind == PickerKind::Mode {
+                        choice.label.as_str()
+                    } else {
+                        choice.id.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.flash(if valid.is_empty() {
+                tr!(
+                    "no value available yet",
+                    "aucune valeur disponible pour le moment"
+                )
+                .into()
+            } else {
+                trf!(
+                    "Unknown value: {value}. Choose: {valid}",
+                    "Valeur inconnue : {value}. Choix : {valid}"
+                )
+            });
+        }
+    }
+
+    fn pick_value(&mut self, kind: PickerKind, choice: Choice) {
+        self.pick(kind, choice);
+        // A model named with an argument is already chosen. Its effort can be set separately.
+        if kind == PickerKind::Model {
+            self.dialog = None;
+        }
+    }
+
     fn open_diff(&mut self, path: Option<String>) {
         let mut viewer = super::diff::Viewer {
             requested_path: path,
@@ -5457,6 +6045,20 @@ impl App {
         self.turn_edit.is_some() || self.edit_reloading
     }
 
+    fn check_conversation_update(&self) -> Result<(), String> {
+        if self.editing_turn() {
+            return Err(turn_edit_wait().to_owned());
+        }
+        if self.compact_requested {
+            return Err(tr!(
+                "context compaction is in progress",
+                "la compaction du contexte est en cours"
+            )
+            .to_owned());
+        }
+        Ok(())
+    }
+
     fn compact(&mut self) {
         if !self.supports("compactionProtocol") {
             return self.flash(tr!(
@@ -5470,11 +6072,11 @@ impl App {
                 "aucune tâche dans cette session"
             ));
         };
-        if self.compact_requested {
-            return self.flash(tr!(
-                "context compaction is in progress",
-                "la compaction du contexte est en cours"
-            ));
+        if let Err(error) = self.check_conversation_update() {
+            return self.flash(error);
+        }
+        if self.range_send.is_some() {
+            return self.flash(tr!("reading file lines…", "lecture des lignes de fichier…"));
         }
         self.compact_requested = true;
         self.call(
@@ -5507,6 +6109,9 @@ impl App {
         };
         if self.editing_turn() {
             return self.flash(turn_edit_wait());
+        }
+        if self.range_send.is_some() {
+            return self.flash(tr!("reading file lines…", "lecture des lignes de fichier…"));
         }
         if !redo && !confirmed && !self.undo_confirmed.contains(&task) {
             self.dialog = Some(Dialog::ConfirmUndo);
@@ -5897,14 +6502,118 @@ impl App {
     }
 
     fn open_commands(&mut self, filter: String) {
-        let choices = dialog::commands()
+        let mut choices: Vec<_> = dialog::commands()
             .into_iter()
             .filter(|(id, _, _)| self.command_available(id))
             .map(|(id, label, hint)| Choice::new(id, label, &self.keys.command_hint(id, hint)))
             .collect();
+        choices.extend(
+            self.custom_commands()
+                .into_iter()
+                .map(|(name, command)| command.choice(&name)),
+        );
         let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
         picker.filter = filter;
         self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn export(&mut self, args: &str) -> bool {
+        let Some(task) = &self.task else {
+            self.flash(tr!("no session to export", "aucune session à exporter"));
+            return false;
+        };
+        match super::export::Export::parse(args, task, &self.settings.folder) {
+            Ok(export) => {
+                self.call(
+                    Call::Export(export),
+                    "harness_transcript",
+                    json!({ "taskId": task }),
+                );
+                true
+            }
+            Err(error) => {
+                self.flash(error);
+                false
+            }
+        }
+    }
+
+    fn open_review(&mut self) {
+        let choices = vec![
+            Choice::new(
+                "working",
+                tr!("Uncommitted changes", "Changements non commités"),
+                "",
+            ),
+            Choice::new(
+                "base",
+                tr!(
+                    "Changes against a base branch",
+                    "Changements par rapport à une branche"
+                ),
+                "",
+            ),
+            Choice::new("commit", tr!("One commit", "Un commit"), ""),
+            Choice::new(
+                "custom",
+                tr!("Custom instructions", "Consignes personnalisées"),
+                "",
+            ),
+        ];
+        self.dialog = Some(Dialog::Picker(Picker::new(
+            PickerKind::Review,
+            tr!("Select a review scope", "Choisir le périmètre de la revue"),
+            choices,
+        )));
+    }
+
+    fn review_refs(&mut self, kind: PickerKind) {
+        let (title, args): (_, &[_]) = match kind {
+            PickerKind::ReviewBase => (
+                tr!("Base branch", "Branche de base"),
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    "refs/heads",
+                    "refs/remotes",
+                ],
+            ),
+            _ => (
+                tr!("Recent commits", "Commits récents"),
+                &["log", "-50", "--format=%H%x09%h%x09%s"],
+            ),
+        };
+        let mut picker = Picker::new(kind, title, Vec::new());
+        picker.empty = Some(tr!(
+            "reading Git references…",
+            "lecture des références Git…"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.review_reads += 1;
+        let read = self.review_reads;
+        let folder = self.settings.folder.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(folder)
+                .output()
+                .map_err(|error| error.to_string())
+                .and_then(|output| {
+                    if output.status.success() {
+                        Ok(json!(String::from_utf8_lossy(&output.stdout)))
+                    } else {
+                        Err(String::from_utf8_lossy(&output.stderr)
+                            .trim_end()
+                            .to_owned())
+                    }
+                });
+            let _ = tx.send(Msg::Reply(Call::ReviewChoices(read, kind), result));
+        });
+    }
+
+    fn run_review(&mut self, scope: &str) {
+        self.send_command_prompt(format!("{REVIEW_PROMPT}\n\nScope: {scope}"), Some(PLAN));
     }
 
     fn toggle_session_preview(&mut self) {
@@ -6096,6 +6805,7 @@ impl App {
         match id {
             "new" if self.busy => self.flash(busy()),
             "new" => {
+                self.cancel_range_send();
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                 }
@@ -6127,21 +6837,10 @@ impl App {
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
                 // says so, rather than missing from the list.
-                let choices = self
-                    .engines
-                    .iter()
-                    .map(|engine| {
-                        Choice::new(
-                            engine["id"].as_str().unwrap_or_default(),
-                            engine["name"].as_str().unwrap_or_default(),
-                            &self.engine_hint(engine),
-                        )
-                    })
-                    .collect();
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Engine,
                     tr!("Engine", "Moteur"),
-                    choices,
+                    self.engine_choices(),
                 )));
             }
             "model" => {
@@ -6187,14 +6886,10 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
             }
             "mode" => {
-                let choices = dialog::modes()
-                    .into_iter()
-                    .map(|(id, label, hint)| Choice::new(id, label, hint))
-                    .collect();
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Mode,
                     tr!("Permission mode", "Mode de permissions"),
-                    choices,
+                    self.value_choices(PickerKind::Mode),
                 )));
             }
             "apply" => match &self.task {
@@ -6222,6 +6917,8 @@ impl App {
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),
+            "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
+            "review" => self.open_review(),
             "lang" => self.open_languages(),
             "theme" => {
                 let choices = vec![
@@ -6245,6 +6942,8 @@ impl App {
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "status" => self.open_status(),
+            "mcp" => self.open_command_report(super::reports::Kind::Mcp),
+            "ps" => self.open_command_report(super::reports::Kind::Jobs),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
             "diff" => self.open_diff(None),
@@ -6260,6 +6959,9 @@ impl App {
                 )),
             },
             "copy" => self.copy_answer(),
+            "export" => {
+                self.export("");
+            }
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -6366,7 +7068,17 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => self.leave_picker(),
-            KeyCode::Left if picker.back => self.leave_picker(),
+            KeyCode::Left
+                if picker.back
+                    || matches!(
+                        picker.kind,
+                        PickerKind::ReviewBase
+                            | PickerKind::ReviewCommit
+                            | PickerKind::ReviewCustom
+                    ) =>
+            {
+                self.leave_picker()
+            }
             KeyCode::Up => picker.step(false),
             KeyCode::Down
                 if picker.kind == PickerKind::Session && self.sessions_before.is_some() =>
@@ -6383,6 +7095,13 @@ impl App {
             {
                 picker.type_char(ch)
             }
+            KeyCode::Enter if picker.kind == PickerKind::ReviewCustom => {
+                let scope = picker.filter.trim().to_owned();
+                if !scope.is_empty() {
+                    self.dialog = None;
+                    self.run_review(&scope);
+                }
+            }
             KeyCode::Enter => {
                 if picker.kind == PickerKind::Agents {
                     if let Some(choice) = picker.chosen() {
@@ -6397,6 +7116,11 @@ impl App {
                     return;
                 }
                 let (kind, chosen, back) = (picker.kind, picker.chosen(), picker.back);
+                if chosen.is_none()
+                    && matches!(kind, PickerKind::ReviewBase | PickerKind::ReviewCommit)
+                {
+                    return;
+                }
                 self.dialog = None;
                 if let Some(choice) = chosen {
                     self.pick(kind, choice);
@@ -6420,10 +7144,38 @@ impl App {
 
     fn pick(&mut self, kind: PickerKind, choice: Choice) {
         match kind {
-            PickerKind::Command => self.command(&choice.id),
+            PickerKind::Command => {
+                if let Some(name) = choice.id.strip_prefix("custom:") {
+                    self.run_custom(name, "");
+                } else {
+                    self.command(&choice.id);
+                }
+            }
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
             PickerKind::Agents => {}
+            PickerKind::Review => match choice.id.as_str() {
+                "working" => {
+                    self.run_review("Uncommitted changes: staged, unstaged and untracked files.")
+                }
+                "base" => self.review_refs(PickerKind::ReviewBase),
+                "commit" => self.review_refs(PickerKind::ReviewCommit),
+                _ => {
+                    let mut picker = Picker::new(
+                        PickerKind::ReviewCustom,
+                        tr!("Custom instructions", "Consignes personnalisées"),
+                        Vec::new(),
+                    );
+                    picker.empty = Some(tr!("What should be reviewed?", "Que faut-il examiner ?"));
+                    self.dialog = Some(Dialog::Picker(picker));
+                }
+            },
+            PickerKind::ReviewBase => self.run_review(&format!(
+                "Changes from the merge base with Git branch `{}` to HEAD.",
+                choice.id
+            )),
+            PickerKind::ReviewCommit => self.run_review(&format!("Git commit {}.", choice.id)),
+            PickerKind::ReviewCustom => {}
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;
@@ -6516,7 +7268,19 @@ impl App {
                 if self.at_typed && self.editor.split().0.ends_with('@') {
                     self.editor.backspace();
                 }
-                self.editor.insert_str(&format!("@{} ", choice.id));
+                let path = choice.id;
+                if path.ends_with('/') {
+                    self.editor.insert_str(&format!("@{path} "));
+                } else {
+                    let name =
+                        if path.contains(|ch: char| ch.is_whitespace() || ch == '#' || ch == '"') {
+                            serde_json::to_string(&path).expect("a path serializes as JSON")
+                        } else {
+                            path
+                        };
+                    self.editor.insert_str(&format!("@{name} "));
+                    self.picked_file = Some((self.editor.revision, self.editor.cursor()));
+                }
             }
             PickerKind::Session => {
                 if let Some(past) = self.sessions.iter().find(|past| past.id == choice.id) {
@@ -6576,6 +7340,10 @@ impl App {
         // The character that opened the menu, then its filter.
         let typed = picker.filter.chars().count() + 1;
         let kind = picker.kind;
+        let values = !matches!(
+            kind,
+            PickerKind::Command | PickerKind::Skill | PickerKind::File
+        );
         let chosen = matches!(key.code, KeyCode::Enter | KeyCode::Tab)
             .then(|| picker.chosen())
             .flatten();
@@ -6586,6 +7354,11 @@ impl App {
             KeyCode::Down => picker.step(true),
             KeyCode::PageUp => (0..8).for_each(|_| picker.step_within(false)),
             KeyCode::PageDown => (0..8).for_each(|_| picker.step_within(true)),
+            KeyCode::Backspace if values && picker.filter.is_empty() => {
+                self.editor.backspace();
+                let filter = self.editor.split().0.trim_start_matches('/').to_owned();
+                self.open_slash(filter);
+            }
             KeyCode::Backspace if picker.filter.is_empty() => {
                 self.dialog = None;
                 self.editor.backspace();
@@ -6598,9 +7371,37 @@ impl App {
             // name (`$`, `@`) is taken, as Enter does.
             KeyCode::Tab if kind == PickerKind::Command => {
                 if let Some(choice) = chosen {
+                    if choice
+                        .id
+                        .strip_prefix("custom:")
+                        .is_some_and(|name| dialog::command_of(name).is_some())
+                    {
+                        self.flash(tr!("built-in name reserved", "nom intégré réservé"));
+                        return;
+                    }
                     self.dialog = None;
                     erase(self);
                     self.editor.insert_str(&format!("{} ", choice.label));
+                    self.open_values(&choice.label);
+                }
+            }
+            KeyCode::Tab if values => {
+                if let Some(choice) = chosen {
+                    for _ in 1..typed {
+                        self.editor.backspace();
+                    }
+                    self.editor.insert_str(&choice.label);
+                    picker.filter = choice.label;
+                    picker.selected = 0;
+                }
+            }
+            KeyCode::Enter if values => {
+                self.dialog = None;
+                if let Some(choice) = chosen {
+                    self.editor.take();
+                    self.pick_value(kind, choice);
+                } else {
+                    self.submit();
                 }
             }
             KeyCode::Tab
@@ -6620,7 +7421,15 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Tab => {
+                let typed_command = (kind == PickerKind::Command
+                    && key.code == KeyCode::Enter
+                    && picker.selected == 0)
+                    .then(|| dialog::command_of(&picker.filter))
+                    .flatten();
                 self.dialog = None;
+                if typed_command.is_some_and(|id| !self.command_available(id)) {
+                    return self.submit();
+                }
                 match chosen {
                     Some(choice) => {
                         erase(self);
@@ -6634,9 +7443,14 @@ impl App {
                 }
             }
             KeyCode::Char(ch) if !ctrl => {
-                match ch {
-                    ' ' => self.dialog = None,
-                    ch => picker.type_char(ch),
+                if ch == ' ' && !values {
+                    self.dialog = None;
+                    if kind == PickerKind::Command {
+                        let name = self.editor.split().0.to_owned();
+                        self.open_values(&name);
+                    }
+                } else {
+                    picker.type_char(ch);
                 }
                 self.editor.insert(ch);
             }
@@ -6872,7 +7686,10 @@ mod tests {
             ("codex", "worktree")
         );
         // Nothing changed: the same task stays prepared, whatever answers come.
-        app.update(Msg::Reply(Call::Prepare, Err("refusé".into())));
+        app.update(Msg::Reply(
+            Call::Prepare(first.task.clone()),
+            Err("refusé".into()),
+        ));
         app.update(Msg::Reply(Call::Models(app.models_asked), Ok(json!([]))));
         assert_eq!(app.prepared.as_ref(), Some(&first));
         // Another engine: another task is prepared for it.
@@ -9951,8 +10768,9 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert!(app.dialog.is_none());
+        assert!(matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.inline));
         assert_eq!(app.editor.text(), "/moteur ");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
             matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Engine)
@@ -9967,15 +10785,16 @@ mod tests {
         );
         assert!(app.editor.is_empty());
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        // Esc closes and keeps the text; a space ends the name; erasing the slash closes.
+        // Esc keeps the text; a space starts the values; erasing the slash closes.
         type_text(&mut app, "/ai");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
         assert_eq!(app.editor.text(), "/ai");
         app.editor.take();
         type_text(&mut app, "/mode ");
-        assert!(app.dialog.is_none());
+        assert_eq!(shown(&app), ["ask", "auto", "plan", "yolo"]);
         assert_eq!(app.editor.text(), "/mode ");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
         type_text(&mut app, "/");
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
@@ -10048,6 +10867,328 @@ mod tests {
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
+    }
+
+    #[test]
+    fn a_file_range_reads_the_prepared_task_before_sending_its_first_turn() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "prepareProtocol": 1 })),
+        ));
+        let task = app.prepared.as_ref().unwrap().task.clone();
+        type_text(&mut app, "Read @");
+        app.update(Msg::Reply(
+            Call::Files(app.settings.folder.clone()),
+            Ok(json!(["a b.rs"])),
+        ));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        type_text(&mut app, "#2-3");
+        assert_eq!(app.editor.text(), "Read @\"a b.rs\"#2-3");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.busy);
+        assert_eq!(app.editor.text(), "Read @\"a b.rs\"#2-3");
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle" }),
+        );
+        {
+            let calls = app.sent.borrow();
+            let (method, read) = calls.last().unwrap();
+            assert_eq!(*method, "harness_read_file");
+            assert_eq!(read, &json!({ "taskId": task, "path": "a b.rs" }));
+        }
+        app.update(Msg::Reply(
+            Call::ReadRange(app.range_reads),
+            Ok(json!({ "path": "a b.rs", "content": "first\nsecond\nthird\nfourth\n", "binary": false, "truncated": false })),
+        ));
+        assert!(app.busy && app.editor.is_empty());
+        let calls = app.sent.borrow();
+        let (method, turn) = calls.last().unwrap();
+        assert_eq!(*method, "harness_start");
+        assert_eq!(turn["taskId"], task);
+        assert_eq!(
+            turn["consigne"],
+            "Read @\"a b.rs\"#2-3\n\nFichier \"a b.rs\", lignes 2-3\n```\nsecond\nthird\n```"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_file_range_never_sends_or_clears_the_draft() {
+        let mut app = app();
+        app.task = Some("desk-existing".into());
+        for result in [
+            Err("missing file".into()),
+            Ok(json!({ "binary": true, "content": "" })),
+            Ok(json!({ "binary": false, "content": "one\ntwo\n" })),
+        ] {
+            app.editor.set("Read @file#3".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.sent.borrow().last().unwrap().0, "harness_read_file");
+            app.update(Msg::Reply(Call::ReadRange(app.range_reads), result));
+            assert_eq!(app.editor.text(), "Read @file#3");
+            assert!(!app.busy && app.range_send.is_none());
+            assert_eq!(app.sent.borrow().last().unwrap().0, "harness_read_file");
+        }
+    }
+
+    #[test]
+    fn review_uses_the_selected_scope_in_plan_mode_and_keeps_the_draft() {
+        let mut app = app();
+        app.settings.mode = "auto".into();
+        app.command("review");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let read = app.review_reads;
+        app.update(Msg::Reply(
+            Call::ReviewChoices(read, PickerKind::ReviewBase),
+            Ok(json!("main\nrelease\n")),
+        ));
+        type_text(&mut app, "release");
+        app.editor.set("unfinished draft".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let calls = app.sent.borrow();
+        let (_, start) = calls
+            .iter()
+            .find(|(method, _)| *method == "harness_start")
+            .unwrap();
+        assert_eq!(start["permissionMode"], "plan");
+        assert!(start["consigne"]
+            .as_str()
+            .unwrap()
+            .ends_with("Git branch `release` to HEAD."));
+        assert!(!app.plan_turn);
+        assert_eq!(app.settings.mode, "auto");
+        assert_eq!(app.editor.text(), "unfinished draft");
+    }
+
+    #[test]
+    fn export_uses_the_daemon_transcript_and_requires_force_to_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.folder = dir.path().to_owned();
+        app.task = Some("desk-export".into());
+        let entries = json!([
+            { "role": "user", "content": [{ "type": "text", "text": "Question" }] },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "step-1", "name": "read", "input": { "title": "Read notes" } },
+                { "type": "plan", "text": "Plan text" },
+                { "type": "text", "text": "Answer" }
+            ] },
+            { "role": "tool", "content": [{ "type": "tool_result", "toolUseId": "step-1", "status": "ok" }] }
+        ]);
+        let export = |app: &mut App, line: &str, args: &str| {
+            app.editor.set(line.into());
+            press(app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.editor.is_empty());
+            assert_eq!(app.sent.borrow().last().unwrap().0, "harness_transcript");
+            let request =
+                super::super::export::Export::parse(args, "desk-export", dir.path()).unwrap();
+            app.update(Msg::Reply(Call::Export(request), Ok(entries.clone())));
+        };
+        export(&mut app, "/exporter", "");
+        let path = dir.path().join("desk-export.md");
+        let markdown = std::fs::read_to_string(&path).unwrap();
+        for text in ["Question", "Answer", "Plan text", "Read notes (terminé)"] {
+            assert!(markdown.contains(text), "{text}");
+        }
+        export(&mut app, "/export", "");
+        assert!(app.flash_text().unwrap().contains("--force"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), markdown);
+        export(
+            &mut app,
+            "/export --json --force desk-export.md",
+            "--json --force desk-export.md",
+        );
+        let exported: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(exported, entries);
+    }
+
+    #[test]
+    fn init_sends_project_instructions_without_taking_a_palette_draft() {
+        let mut app = app();
+        app.editor.set("unfinished draft".into());
+        app.command("init");
+        assert_eq!(app.editor.text(), "unfinished draft");
+        let calls = app.sent.borrow();
+        let (_, start) = calls
+            .iter()
+            .find(|(method, _)| *method == "harness_start")
+            .unwrap();
+        assert_eq!(start["consigne"], INIT_PROMPT);
+    }
+
+    #[test]
+    fn custom_commands_list_origins_and_expand_quoted_arguments_to_a_draft() {
+        let user = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let local = user.path().join("commands");
+        let shared = project.path().join(".termorcli/commands");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(local.join("mode.md"), "Reserved").unwrap();
+        std::fs::write(local.join("check.md"), "User copy").unwrap();
+        std::fs::write(
+            shared.join("check.md"),
+            "---\ndescription: Check files\n---\nCheck $1 and $2 ($ARGUMENTS).",
+        )
+        .unwrap();
+        let mut app = app();
+        app.settings.last = Some(user.path().join("last.json"));
+        app.settings.folder = project.path().to_owned();
+        type_text(&mut app, "/");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing slash menu");
+        };
+        let choices = &picker.choices;
+        assert_eq!(choices[choices.len() - 2].hint, "Check files · projet");
+        assert_eq!(
+            choices.last().unwrap().hint,
+            "Reserved · nom intégré réservé"
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.set("/check \"two words\" src".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.editor.text(),
+            "Check two words and src (\"two words\" src)."
+        );
+        assert!(!app.busy);
+        assert!(app.run_custom("mode", ""));
+        assert_eq!(app.flash_text(), Some("nom intégré réservé"));
+    }
+
+    #[test]
+    fn merged_builtin_names_and_aliases_are_reserved_in_the_custom_menu() {
+        let project = tempfile::tempdir().unwrap();
+        let commands = project.path().join(".termorcli/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        let reserved = [
+            "agents",
+            "diff",
+            "fork",
+            "bifurquer",
+            "undo",
+            "annuler",
+            "redo",
+            "retablir",
+            "rétablir",
+            "compact",
+            "compacter",
+            "rename",
+            "renommer",
+            "resume",
+            "reprendre",
+            "sidebar",
+            "panneau",
+            "theme",
+            "thème",
+        ];
+        for name in reserved {
+            std::fs::write(commands.join(format!("{name}.md")), "Custom prompt").unwrap();
+        }
+        let mut app = app();
+        app.settings.folder = project.path().to_owned();
+        type_text(&mut app, "/agents");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing slash menu");
+        };
+        assert_eq!(picker.chosen().unwrap().id, "agents");
+        for name in reserved {
+            let id = format!("custom:{name}");
+            assert!(picker.choices.iter().any(|choice| {
+                choice.id == id && choice.hint.contains("nom intégré réservé")
+            }));
+        }
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+            if picker.chosen().is_some_and(|choice| choice.id == "custom:agents")));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.flash_text(), Some("nom intégré réservé"));
+        assert!(app.editor.is_empty());
+
+        type_text(&mut app, "/agents");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+            if picker.kind == PickerKind::Agents));
+    }
+
+    #[test]
+    fn turn_commands_keep_their_daemon_gate_even_with_a_matching_custom_file() {
+        let project = tempfile::tempdir().unwrap();
+        let commands = project.path().join(".termorcli/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        let mut app = app();
+        app.settings.folder = project.path().to_owned();
+        app.task = Some("desk-turn".into());
+        for (command, name, method) in [
+            ("undo", "annuler", "harness_undo_turn"),
+            ("redo", "retablir", "harness_redo_turn"),
+            ("compact", "compacter", "harness_compact"),
+        ] {
+            std::fs::write(commands.join(format!("{name}.md")), "Custom prompt").unwrap();
+            type_text(&mut app, &format!("/{name}"));
+            assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+                if picker.chosen().is_some_and(|choice| choice.id == format!("custom:{name}"))
+                    && picker.choices.iter().all(|choice| choice.id != command)));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app
+                .flash_text()
+                .unwrap()
+                .contains("harness est trop ancien"));
+            assert!(app.editor.is_empty());
+            assert!(calls_of(&app, method).is_empty());
+        }
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "turnEditProtocol": 1, "compactionProtocol": 1 })),
+        ));
+        type_text(&mut app, "/annuler");
+        assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
+            if picker.chosen().is_some_and(|choice| choice.id == "undo")));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::ConfirmUndo)));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_undo_turn"),
+            [json!({ "taskId": "desk-turn" })]
+        );
+    }
+
+    #[test]
+    fn slash_values_apply_directly_and_complete_in_the_menu() {
+        let mut app = app();
+        with_models(&mut app);
+        for line in ["/modele gpt-sol", "/effort high", "/engine codex"] {
+            app.editor.set(line.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.editor.is_empty() && app.dialog.is_none(), "{line}");
+        }
+        // Switching engine recalls its settings, so choose the model and effort again.
+        app.editor.set("/model GPT-Luna".into());
+        with_models(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
+        app.editor.set("/effort medium".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.effort.as_deref(), Some("medium"));
+
+        type_text(&mut app, "/mode au");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/mode auto");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.mode, "auto");
+
+        type_text(&mut app, "/mode missing");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/mode missing");
+        assert!(app.flash_text().unwrap().contains("ask, auto, plan, yolo"));
+
+        i18n::with(Lang::En, || {
+            app.editor.set("/lang fr".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(i18n::lang(), Lang::Fr);
+        });
     }
 
     #[test]

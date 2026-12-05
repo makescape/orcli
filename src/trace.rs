@@ -109,6 +109,16 @@ pub fn mask(line: &mut Value) {
             }
         }
     }
+    // harness_read_file returns a whole preview even when the composer asks for a few
+    // lines. Keep its metadata without logging contents that the user did not select.
+    if let Some(result) = line.get_mut("result").filter(|result| {
+        result["path"].is_string()
+            && result["binary"].is_boolean()
+            && result["truncated"].is_boolean()
+            && result["content"].is_string()
+    }) {
+        result["content"] = json!(MASKED);
+    }
     mask_in(line, false);
 }
 
@@ -197,6 +207,18 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_file_preview_keeps_only_its_metadata_in_the_trace() {
+        let mut line = json!({
+            "id": 1,
+            "result": { "path": "notes", "content": "unselected text", "binary": false, "truncated": false }
+        });
+        mask(&mut line);
+        assert_eq!(line["result"]["content"], "***");
+        assert_eq!(line["result"]["path"], "notes");
+        assert_eq!(line["result"]["binary"], false);
     }
 
     #[test]
