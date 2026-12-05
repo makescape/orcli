@@ -408,6 +408,9 @@ pub struct App {
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
     pub models: Vec<Value>,
+    /// The name of the model last shown for this engine, kept from the session before:
+    /// shown until the harness lists the models.
+    model_kept: Option<String>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
@@ -628,6 +631,7 @@ impl App {
             models_error: None,
             instances: Vec::new(),
             models: Vec::new(),
+            model_kept: None,
             harness_version: None,
             task_instance: None,
             #[cfg(test)]
@@ -1863,13 +1867,14 @@ impl App {
 
     /// The name of the model the next turn runs with; without one chosen, the engine's
     /// default by its own name. Claude Code lists it as `default`, its model named first in
-    /// its description (`Opus 5.5 · Best for…`). `…` while the list is read.
+    /// its description (`Opus 5.5 · Best for…`). While the list is read, the name kept from
+    /// the session before, else `…`.
     pub fn model_name(&self) -> String {
         let Some(entry) = self.model_entry() else {
             return self
-                .settings
-                .model
+                .model_kept
                 .clone()
+                .or_else(|| self.settings.model.clone())
                 .unwrap_or_else(|| "…".to_owned());
         };
         let described = entry["description"]
@@ -2199,19 +2204,67 @@ impl App {
         });
     }
 
-    /// The engine the last session ran on or chose, if termorcli kept it.
-    fn last_engine(&self) -> Option<String> {
-        let text = std::fs::read_to_string(self.settings.last.as_ref()?).ok()?;
-        let kept: Value = serde_json::from_str(&text).ok()?;
-        kept["engine"].as_str().map(str::to_owned)
+    /// What termorcli kept of the sessions before (`last.json`): the engine last used, and
+    /// for each engine the model and effort chosen and the model's name. `{}` when nothing
+    /// is kept or the file cannot be read.
+    fn kept(&self) -> Value {
+        self.settings
+            .last
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
     }
 
-    /// Keeps `engine` as the one the next termorcli opens on. A file that cannot be
-    /// written only costs that: the next session opens on the first engine announced.
-    fn remember_engine(&self, engine: &str) {
+    /// Changes what is kept for the next session. A file that cannot be written only costs
+    /// that: the next session opens on the engine's defaults.
+    fn keep(&self, change: impl FnOnce(&mut Value)) {
         if let Some(path) = &self.settings.last {
-            let _ = std::fs::write(path, format!("{}\n", json!({ "engine": engine })));
+            let mut kept = self.kept();
+            change(&mut kept);
+            let _ = std::fs::write(path, format!("{kept}\n"));
         }
+    }
+
+    /// The engine the last session ran on or chose, if termorcli kept it.
+    fn last_engine(&self) -> Option<String> {
+        self.kept()["engine"].as_str().map(str::to_owned)
+    }
+
+    /// Keeps `engine` as the one the next termorcli opens on.
+    fn remember_engine(&self, engine: &str) {
+        self.keep(|kept| kept["engine"] = json!(engine));
+    }
+
+    /// Keeps the model and the effort chosen for the engine, and the model's name.
+    fn remember_choice(&self) {
+        let Some(engine) = self.settings.engine.clone() else {
+            return;
+        };
+        let choice = json!({
+            "model": self.settings.model,
+            "effort": self.settings.effort,
+            "name": Some(self.model_name()).filter(|name| name != "…"),
+        });
+        self.keep(|kept| {
+            if !kept["engines"].is_object() {
+                kept["engines"] = json!({});
+            }
+            kept["engines"][engine] = choice;
+        });
+    }
+
+    /// The model and effort kept for the engine in use, and the name to show until the
+    /// harness lists the models.
+    fn recall_choice(&mut self) {
+        let Some(engine) = self.settings.engine.clone() else {
+            return;
+        };
+        let kept = &self.kept()["engines"][engine];
+        let text = |key: &str| kept[key].as_str().map(str::to_owned);
+        (self.settings.model, self.settings.effort) = (text("model"), text("effort"));
+        self.model_kept = text("name");
     }
 
     /// termorcli leaves: the task prepared and never used is removed before the daemon
@@ -2403,6 +2456,8 @@ impl App {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 (self.engines_listed, self.engines_error) = (true, None);
                 self.load_accounts();
+                // A model or an effort named on the command line wins over the kept ones.
+                let named = self.settings.model.is_some() || self.settings.effort.is_some();
                 if self.settings.engine.is_none() {
                     let usable = |engine: &&Value| engine["enabled"] != false;
                     // The engine of last time, when it is still there: its session is
@@ -2420,6 +2475,9 @@ impl App {
                         .map(str::to_owned);
                 }
                 self.settle_engine();
+                if !named && self.models.is_empty() {
+                    self.recall_choice();
+                }
                 self.login_checked();
                 // The engine is known: the skills and agents a task on it would get.
                 self.load_catalog();
@@ -2518,6 +2576,8 @@ impl App {
             (Call::Models(_), Ok(models)) => {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
+                // The name shown next time, before the list comes.
+                self.remember_choice();
             }
             // The models of an engine that is not signed in, or is off: the model list
             // says why, as the harness said it.
@@ -3697,8 +3757,7 @@ impl App {
                 }
                 self.remember_engine(&choice.id);
                 self.settings.engine = Some(choice.id);
-                self.settings.model = None;
-                self.settings.effort = None;
+                self.recall_choice();
                 self.sync_models();
                 self.load_catalog();
             }
@@ -3714,10 +3773,12 @@ impl App {
                 {
                     self.settings.effort = None;
                 }
+                self.remember_choice();
                 self.open_efforts();
             }
             PickerKind::Effort => {
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
+                self.remember_choice();
             }
             PickerKind::Mode => {
                 if choice.id != PLAN {
@@ -3997,6 +4058,70 @@ mod tests {
         assert_ne!(third.task, second.task);
         app.update(Msg::Reply(Call::Folder, Err("trop gros".into())));
         assert_eq!(app.prepared, None);
+    }
+
+    /// The model and the effort chosen come back with the engine at the next session, and
+    /// the model's name shows before the harness lists the models.
+    #[test]
+    fn the_next_session_keeps_the_model_and_effort_chosen_for_each_engine() {
+        let folder = tempfile::tempdir().unwrap();
+        let last = folder.path().join("last.json");
+        let open = || {
+            let mut app = app();
+            app.settings.last = Some(last.clone());
+            app.settings.engine = None;
+            app
+        };
+        let announced = || {
+            Msg::Reply(
+                Call::Engines,
+                Ok(
+                    json!([{ "id": "codex", "name": "Codex" }, { "id": "claude", "name": "Claude Code" }]),
+                ),
+            )
+        };
+        let models = json!([
+            { "id": "default", "name": "Default (recommended)", "description": "Opus 5.5 · Best" },
+            { "id": "sonnet", "name": "Sonnet 5.5", "efforts": ["low", "high"] },
+        ]);
+        let mut app = open();
+        app.update(announced());
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(models.clone()),
+        ));
+        app.pick(PickerKind::Model, Choice::new("sonnet", "Sonnet 5.5", ""));
+        app.pick(PickerKind::Effort, Choice::new("high", "high", ""));
+        // Another engine has its own choice: none yet.
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        assert_eq!(
+            (
+                app.settings.model.as_deref(),
+                app.settings.effort.as_deref()
+            ),
+            (None, None)
+        );
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        // The next session: Claude, Sonnet, high, named before the list comes.
+        let mut app = open();
+        app.update(announced());
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        assert_eq!(app.settings.model.as_deref(), Some("sonnet"));
+        assert_eq!(app.settings.effort.as_deref(), Some("high"));
+        assert!(app.models.is_empty());
+        assert_eq!(app.model_name(), "Sonnet 5.5");
+        // A model named on the command line wins over the kept one.
+        let mut app = open();
+        app.settings.model = Some("opus".into());
+        app.update(announced());
+        assert_eq!(
+            (
+                app.settings.model.as_deref(),
+                app.settings.effort.as_deref()
+            ),
+            (Some("opus"), None)
+        );
     }
 
     #[test]

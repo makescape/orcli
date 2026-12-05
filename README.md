@@ -18,7 +18,7 @@ OpenCode RPC methods removed) needs both updated together: a termorcli of protoc
       bin/termorcharnessd
   data/                      journal, tasks, accounts: termorcli's own, never shared
   history.jsonl              the messages sent, for the arrows of the composer
-  last.json                  the engine last used: the next session opens on it
+  last.json                  the engine last used, and each engine's model and effort: the next session opens on them
 ```
 
 `<home>` is `%LOCALAPPDATA%\termorcli` on Windows, `~/Library/Application Support/termorcli` on macOS,
@@ -59,7 +59,8 @@ back; elsewhere it works in the folder itself. termorcli refuses to open outside
 As soon as the engine and the folder are known, termorcli asks the harness to prepare the session
 (`harness_prepare`): the task, its worktree, its sandbox and the engine's own program are then ready
 when the first message is sent, as Claude Code's CLI is by the time one has typed. A session opens
-on the engine last used (`last.json`; `--engine` wins), so that this starts with termorcli and not when
+on the engine last used, with the model and effort last chosen for it and the model's name shown
+before the engine lists its models (`last.json`; `--engine`, `--model` and `--effort` win), so that this starts with termorcli and not when
 the engine is picked again: an engine's own start takes seconds (about seven for Claude Code under
 the sandbox on Windows), and a message sent before it is over waits for the rest. Another engine
 prepares another task; one never used is removed (on `/new`, on leaving, or by the harness itself
