@@ -2,6 +2,7 @@
 //! languages, skills and agents), a sign-in to a provider, the diagnosis and the help. A
 //! permission card is not one of them: it takes the place of the input.
 use super::files;
+use super::status::StatusReport;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -244,12 +245,12 @@ pub enum Dialog {
     Help,
 }
 
-/// The diagnosis of `/doctor`: what the harness answered, read once, and how far down
-/// its text is scrolled.
+/// A report opened by `/doctor` or `/status`, with its current scroll position.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Report {
     /// The raw answers (`doctor::collect`); `None` while the harness is asked.
     pub answers: Option<Value>,
+    pub status: Option<StatusReport>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
 }
@@ -415,6 +416,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/doctor", "/diagnostic"),
         ),
         (
+            "status",
+            tr!("Session status", "État de la session"),
+            tr!("/status", "/etat"),
+        ),
+        (
             "editor",
             tr!("Open draft in editor", "Ouvrir le brouillon dans l’éditeur"),
             tr!("/editor", "/editeur"),
@@ -462,6 +468,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("copy", &["copy", "copier"]),
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
+    ("status", &["status", "etat", "état"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
     ("quit", &["quit", "quitter"]),
@@ -801,8 +808,8 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "speed", "mode", "plan", "skills",
-                "apply", "details", "find", "copy", "login", "lang", "doctor", "editor", "help",
-                "quit"
+                "apply", "details", "find", "copy", "login", "lang", "doctor", "status", "editor",
+                "help", "quit"
             ]
         );
         let hint = |lang, id| {

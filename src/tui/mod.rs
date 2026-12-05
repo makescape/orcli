@@ -30,6 +30,7 @@ mod orb;
 mod paste;
 pub(crate) mod sessions;
 mod shrink;
+mod status;
 mod theme;
 mod transcript;
 pub(crate) use transcript::target_of;
@@ -525,6 +526,77 @@ mod tests {
         let end = screen(&mut app, 100, 20);
         assert!(has(&end, "→ utilisable"), "{end:#?}");
         assert!(!has(&end, "harness        0.2.4"), "{end:#?}");
+    }
+
+    #[test]
+    fn status_shows_reported_context_quotas_and_usage_by_period() {
+        use super::status::{StatusRead, DAY_MS, SLOT_MS};
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.engines[0]["provider"] = json!("chatgpt");
+        app.task = Some("desk-status".into());
+        app.activity.tokens = Some(12_000);
+        app.activity.window = Some(100_000);
+        app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
+        app.editor.set("/etat".into());
+        press(&mut app, KeyCode::Enter);
+        let now = sessions::now_ms();
+        let end = (now.div_euclid(SLOT_MS) + 1) * SLOT_MS;
+        app.update(Msg::Reply(
+            Call::StatusReport(1, StatusRead::Journal),
+            Ok(json!([
+                { "kind": "task.model_selected", "payload": {
+                    "model": "sol", "effort": "high", "fast": "priority"
+                } }
+            ])),
+        ));
+        app.update(Msg::Reply(
+            Call::StatusReport(1, StatusRead::Account),
+            Ok(json!({
+                "account": "cli", "plan": "Pro",
+                "windows": [
+                    { "limit": "five_hour", "used": 35, "resetsAtMs": now + 60 * 60_000 },
+                    { "limit": "expired", "used": 99, "resetsAtMs": now - 60 * 60_000 },
+                    { "limit": "unknown" }
+                ]
+            })),
+        ));
+        app.update(Msg::Reply(Call::StatusReport(1, StatusRead::Usage), Ok(json!({
+            "untilMs": end,
+            "buckets": [
+                { "slotStartMs": end - SLOT_MS, "provider": "openai", "model": "sol", "input": 12,
+                  "cacheRead": 2, "cacheWrite": 1, "cacheWriteLong": 1, "output": 4 },
+                { "slotStartMs": end - 2 * DAY_MS, "provider": "openai", "model": "sol", "input": 31,
+                  "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 6 },
+                { "slotStartMs": end - 21 * DAY_MS, "provider": "anthropic", "model": "opus", "input": 1,
+                  "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 2 }
+            ]
+        }))));
+        let report = screen(&mut app, 120, 55);
+        for row in [
+            "État de la session",
+            "Modèle  sol",
+            "Effort  high",
+            "Vitesse  Rapide",
+            "Jetons  12 000",
+            "Utilisé  12 %",
+            "Capacité  100 000",
+            "Compte  cli",
+            "65 % restants",
+            "réinitialisation dans",
+            "seven_day: allowed_warning",
+            "Usage · dernières 24 heures",
+            "sol  16 jetons entrants · 4 jetons sortants",
+            "Usage · 7 derniers jours",
+            "sol  47 jetons entrants · 10 jetons sortants",
+            "Usage · 30 derniers jours",
+            "opus  1 jetons entrants · 2 jetons sortants",
+        ] {
+            assert!(has(&report, row), "{row}: {report:#?}");
+        }
+        assert!(!has(&report, "1 % restants"));
+        assert!(!has(&report, "unknown"));
     }
 
     fn press(app: &mut App, code: KeyCode) {

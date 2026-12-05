@@ -63,7 +63,12 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         Some(Dialog::SignIn(sign_in)) => {
             sign_in_box(frame, area, sign_in, app.hover.as_ref(), &app.drawn)
         }
-        Some(Dialog::Report(report)) => report_box(frame, area, report),
+        Some(Dialog::Report(report)) => {
+            let scroll = report_box(frame, area, report, app);
+            if let Some(Dialog::Report(report)) = &mut app.dialog {
+                report.scroll = scroll;
+            }
+        }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
@@ -1931,17 +1936,26 @@ fn sign_in_box(
 
 /// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
 /// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
-fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
-    let title = tr!("Diagnosis", "Diagnostic");
-    let text: Vec<String> = match &report.answers {
-        Some(answers) => {
+fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
+    let (title, text) = match (&report.status, &report.answers) {
+        (Some(status), _) => (
+            tr!("Session status", "État de la session"),
+            status.lines(app, sessions::now_ms()),
+        ),
+        (_, Some(answers)) => {
             let head: Vec<(String, String)> = crate::trace::path()
                 .map(|path| ("trace".to_owned(), path.display().to_string()))
                 .into_iter()
                 .collect();
-            crate::doctor::render(answers, &head)
+            (
+                tr!("Diagnosis", "Diagnostic"),
+                crate::doctor::render(answers, &head),
+            )
         }
-        None => vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
+        _ => (
+            tr!("Diagnosis", "Diagnostic"),
+            vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
+        ),
     };
     // The width `overlay` leaves inside its box: its borders and a column each side.
     let room = usize::from(
@@ -1962,7 +1976,7 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
             true if trimmed.starts_with(&usable) => theme::on_surface(GREEN),
             true => theme::on_surface(RED),
             // An engine's name, the head of its block.
-            false if !indented && trimmed.ends_with(')') => {
+            false if !indented && (report.status.is_some() || trimmed.ends_with(')')) => {
                 theme::on_surface(TEXT).add_modifier(Modifier::BOLD)
             }
             false => theme::on_surface(TEXT),
@@ -1993,6 +2007,7 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
         theme::on_surface(FAINT),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
+    scroll
 }
 
 fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {

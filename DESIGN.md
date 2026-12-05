@@ -120,6 +120,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
   usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
   the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
+- **Session status** (`/status`, `/etat`): a scrollable report in the diagnosis box. It shows the
+  session's engine, model, effort, speed, mode, folder and placement, and the known context tokens,
+  share used and capacity. On opening it reads the session's account, with each known quota's
+  remaining percentage and time until reset, and shows the latest Claude rate-limit notice when
+  available. A past reset has no remaining percentage. Usage summarizes the daemon's last 24 hours,
+  7 days and 30 days by provider and model, including the current quarter-hour bucket. It shows
+  input tokens (including cache reads and writes) and output tokens. Unknown values and empty
+  sections are left out.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 

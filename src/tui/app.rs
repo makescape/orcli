@@ -12,6 +12,7 @@ use super::markdown;
 use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
+use super::status::{self, StatusRead, StatusReport};
 use super::theme::Family;
 use super::transcript::{Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
@@ -180,6 +181,7 @@ pub enum Call {
     Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
+    StatusReport(u64, StatusRead),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
     Instances(u32),
@@ -479,6 +481,7 @@ pub struct App {
     pub sent: RefCell<Vec<(&'static str, Value)>>,
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
+    status_reports: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
     pub transcript: Transcript,
@@ -724,6 +727,7 @@ impl App {
             #[cfg(test)]
             sent: RefCell::default(),
             models_asked: 0,
+            status_reports: 0,
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -1541,6 +1545,116 @@ impl App {
             let report = crate::doctor::collect(&|method, params| daemon.call(method, params));
             let _ = tx.send(Msg::Reply(Call::Doctor, Ok(report)));
         });
+    }
+
+    fn open_status(&mut self) {
+        self.status_reports += 1;
+        let report = self.status_reports;
+        let now = sessions::now_ms();
+        let until = (now.div_euclid(status::SLOT_MS) + 1) * status::SLOT_MS;
+        let mut reads = vec![(
+            StatusRead::Usage,
+            "harness_usage_summary",
+            json!({ "sinceMs": until - 30 * status::DAY_MS, "untilMs": until }),
+        )];
+        if let Some(engine) = self.settings.engine.as_deref() {
+            let instance = self.instance();
+            let provider = self
+                .engines
+                .iter()
+                .find(|row| row["id"] == engine)
+                .and_then(|row| row["provider"].as_str());
+            if let Some(provider) = provider.filter(|_| {
+                self.task.is_some()
+                    || instance.is_some()
+                    || self.destination(engine) != Destination::Reading
+            }) {
+                let mut params = json!({ "provider": provider });
+                if let Some(instance) = instance {
+                    params["instance"] = json!(instance);
+                } else if let Some(account) =
+                    self.past.as_ref().and_then(|past| past.account.as_ref())
+                {
+                    params["account"] = json!(account);
+                }
+                reads.push((StatusRead::Account, "harness_account", params));
+            }
+            if let Some(task) = &self.task {
+                reads.push((StatusRead::Journal, "harness_journal", json!({
+                    "taskId": task,
+                    "kinds": ["task.model_selected", format!("engine.{engine}.model_not_restored")],
+                    "limit": 1,
+                })));
+            }
+        }
+        self.dialog = Some(Dialog::Report(Report {
+            status: Some(StatusReport {
+                id: report,
+                pending: reads.len(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        for (read, method, params) in reads {
+            self.call(Call::StatusReport(report, read), method, params);
+        }
+    }
+
+    pub(super) fn status_selection(&self, journal: &Value) -> [Option<String>; 3] {
+        let selected = if self.settings.model.is_none()
+            && self.settings.effort.is_none()
+            && self.speed_fast.is_none()
+        {
+            journal.as_array().and_then(|rows| rows.first()).map(|row| {
+                if row["kind"] == "task.model_selected" {
+                    &row["payload"]
+                } else {
+                    &row["payload"]["kept"]
+                }
+            })
+        } else {
+            None
+        };
+        let id = selected.and_then(|payload| payload["model"].as_str());
+        let entry = if let Some(id) = id {
+            self.models.iter().find(|model| model["id"] == id)
+        } else {
+            self.model_entry()
+        };
+        let model = if let Some(id) = id {
+            Some(
+                entry
+                    .and_then(|entry| entry["name"].as_str())
+                    .unwrap_or(id)
+                    .to_owned(),
+            )
+        } else {
+            Some(self.model_name()).filter(|name| name != "…")
+        };
+        let effort = self
+            .settings
+            .effort
+            .clone()
+            .or_else(|| {
+                selected
+                    .and_then(|payload| payload["effort"].as_str())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                entry
+                    .and_then(|entry| entry["defaultEffort"].as_str())
+                    .map(str::to_owned)
+            });
+        let speed = if selected.is_some_and(|payload| payload["fast"].as_str().is_some()) {
+            Some(tr!("Fast", "Rapide"))
+        } else if selected.is_some() {
+            entry
+                .and_then(|entry| entry["fast"]["id"].as_str())
+                .map(|_| tr!("Standard", "Standard"))
+        } else {
+            self.speed_name()
+        };
+        [model, effort, speed.map(str::to_owned)]
     }
 
     /// The keys of the diagnosis: the arrows and the page keys scroll it, Esc, Enter or
@@ -2978,7 +3092,27 @@ impl App {
             // Closed meanwhile: the answers are for nobody.
             (Call::Doctor, Ok(answers)) => {
                 if let Some(Dialog::Report(report)) = &mut self.dialog {
+                    if report.status.is_some() {
+                        return;
+                    }
                     report.answers = Some(answers);
+                }
+            }
+            (Call::StatusReport(id, read), result) => {
+                if let Some(status) = match &mut self.dialog {
+                    Some(Dialog::Report(report)) => {
+                        report.status.as_mut().filter(|status| status.id == id)
+                    }
+                    _ => None,
+                } {
+                    status.pending -= 1;
+                    if let Ok(value) = result {
+                        match read {
+                            StatusRead::Account => status.account = value,
+                            StatusRead::Usage => status.usage = value,
+                            StatusRead::Journal => status.journal = value,
+                        }
+                    }
                 }
             }
             // A listing refused holds no instance: no key kept, and a destination that
@@ -4728,6 +4862,7 @@ impl App {
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
+            "status" => self.open_status(),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
             "copy" => self.copy_answer(),
@@ -5444,6 +5579,50 @@ mod tests {
             app.update(Msg::Reply(Call::Doctor, Ok(json!({}))));
             assert!(app.dialog.is_none());
         }
+    }
+
+    #[test]
+    fn status_reads_the_tasks_instance_and_ignores_a_reply_to_a_closed_report() {
+        let mut app = app();
+        app.engines[1]["provider"] = json!("chatgpt");
+        app.task = Some("desk-existing".to_owned());
+        app.task_instance = Some(Some("codex-cli".to_owned()));
+        for command in ["/status", "/etat"] {
+            app.editor.set(command.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
+            let sent = app.sent.borrow();
+            let calls = &sent[sent.len() - 3..];
+            assert_eq!(calls[0].0, "harness_usage_summary");
+            let start = calls[0].1["sinceMs"].as_i64().unwrap();
+            let end = calls[0].1["untilMs"].as_i64().unwrap();
+            assert_eq!(start % status::SLOT_MS, 0);
+            assert_eq!(end % status::SLOT_MS, 0);
+            assert_eq!(end - start, 30 * status::DAY_MS);
+            assert_eq!(
+                calls[1],
+                (
+                    "harness_account",
+                    json!({
+                        "provider": "chatgpt", "instance": "codex-cli"
+                    })
+                )
+            );
+            assert_eq!(calls[2].1["taskId"], "desk-existing");
+            drop(sent);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        app.command("status");
+        app.update(Msg::Reply(
+            Call::StatusReport(app.status_reports - 1, StatusRead::Account),
+            Ok(json!({ "account": "old" })),
+        ));
+        let Some(Dialog::Report(report)) = app.dialog else {
+            panic!("status did not open");
+        };
+        let status = report.status.unwrap();
+        assert_eq!(status.pending, 3);
+        assert!(status.account.is_null());
     }
 
     fn sign_in(app: &App) -> &SignIn {
