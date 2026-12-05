@@ -90,7 +90,18 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
-  when all are shown), a separator, the keys and `n / N`.
+  when all are shown), a separator, the keys and `n / N`. Moving to the end or searching with
+  no matches reads older journal pages while keeping the selection. A session id can be opened
+  directly, regardless of its position in that list. `ctrl+e` toggles the selected session's
+  latest exchanges below its row. Enter always resumes the selected session.
+- **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
+  a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
+  The rename box starts with the existing title, Enter saves and Esc cancels. Termorcli
+  stores titles by task id in its own folder.
+- **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
+  checkpoints newest first, with the start of each prompt. Enter opens a new session there.
+  An earlier checkpoint puts its turn's prompt in the composer for editing. A running or
+  stopping turn prevents a fork, and the footer gives the reason.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
   `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than
@@ -120,6 +131,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
   usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
   the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
+- **Task changes** (`/diff` or a click on a changed file in the sidebar): a list of files
+  and their added and removed line counts beside the selected patch, with old and new line
+  numbers. Additions and removals use green and red markers and tinted backgrounds. Known languages use the
+  answer's code highlighting. The heading explains that it shows changes since the task
+  started, separate from the folder's uncommitted work. Binary files and empty patches have
+  their own labels. A truncated patch reports the omitted changed lines the harness counts.
+  `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
+  and `esc` closes the viewer.
 - **Session status** (`/status`, `/etat`): a scrollable report in the diagnosis box. It shows the
   session's engine, model, effort, speed, mode, folder and placement, and the known context tokens,
   share used and capacity. On opening it reads the session's account, with each known quota's
@@ -174,6 +193,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
   (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
   and titled `Plan`, the last `FAINT`.
+- **Context compaction**: one muted row, `context compacted`, with the before and after
+  token counts when the journal has them. Click the row or use `ctrl+o` to show the journaled
+  summary. If the harness cut the journal payload, the opened row says the summary is unavailable.
 - **Question** (the model asks during a turn): in the composer's place, as a permission card is,
   and after any card. A title in `ACCENT` (`Question 2/3 · <header>`), the question, its options
   one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be
@@ -335,6 +357,10 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `delegate` call are rows under it, indented, each with its state and
   its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
   the turn gather under a `⑂ sub-agents` step of their own.
+- **Session sub-agents** (`/agents`): a list of the current session's sub-agents with their
+  name, engine, state and last step. Enter opens only that agent's steps and follows new
+  activity. Arrows and page keys read earlier steps, End returns to the live tail, and Esc
+  returns to the list. The `$` catalog still lists the skills and declared agents a prompt can name.
 - **Exploration**: three or more consecutive successful reads, searches or listings in one turn
   share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
   2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step

@@ -46,7 +46,8 @@ pub struct AgentStep {
     pub step: String,
     /// Its title, or the declared agent's name.
     pub name: String,
-    /// The first line of what the step says.
+    pub engine: String,
+    /// What the step says, as the harness projected it.
     pub text: String,
     /// `Some(false)`: a finished agent that failed.
     pub ok: Option<bool>,
@@ -182,6 +183,12 @@ pub enum Item {
     Agents(Vec<AgentStep>),
     /// Something the harness says about the turn (refusal, limit, failed turn).
     Notice(String),
+    Compacted {
+        seq: Option<i64>,
+        summary: String,
+        before: Option<u64>,
+        after: Option<u64>,
+    },
     /// A call termorcli made that the harness refused.
     Error(String),
     Info(String),
@@ -1145,7 +1152,7 @@ impl Transcript {
         for entry in entries.as_array().into_iter().flatten() {
             let role = entry["role"].as_str().unwrap_or_default();
             for block in entry["content"].as_array().into_iter().flatten() {
-                self.block(role, block, now);
+                self.block(role, block, entry["seq"].as_i64(), now);
             }
         }
     }
@@ -1167,14 +1174,14 @@ impl Transcript {
                             self.begin_turn(head.clone());
                         }
                     }
-                    _ => self.block(role, block, now),
+                    _ => self.block(role, block, entry["seq"].as_i64(), now),
                 }
             }
         }
         self.settle();
     }
 
-    fn block(&mut self, role: &str, block: &Value, now: Instant) {
+    fn block(&mut self, role: &str, block: &Value, seq: Option<i64>, now: Instant) {
         let text = |key: &str| block[key].as_str().unwrap_or_default().to_owned();
         match (block["type"].as_str().unwrap_or_default(), role) {
             // The user's own message is on the screen since they sent it.
@@ -1340,6 +1347,30 @@ impl Transcript {
                 let said = text("text");
                 self.add(Item::Notice(cache_miss(&said).unwrap_or(said)), now);
             }
+            ("notice", _)
+                if matches!(
+                    block["kind"].as_str(),
+                    Some(
+                        "runtime.compacted" | "engine.claude.compacted" | "engine.codex.compacted"
+                    )
+                ) =>
+            {
+                let summary = if block["kind"] == "runtime.compacted" {
+                    String::new()
+                } else {
+                    text("text")
+                };
+                self.add(
+                    Item::Compacted {
+                        seq,
+                        summary,
+                        before: None,
+                        after: None,
+                    },
+                    now,
+                );
+            }
+            ("notice", _) if block["kind"] == "runtime.compaction_started" => {}
             ("notice", _) => self.add(Item::Notice(text("text")), now),
             ("agent", _) => {
                 let what = [text("title"), text("text")]
@@ -1358,17 +1389,46 @@ impl Transcript {
                     id: text("agentId"),
                     step: text("step"),
                     name,
-                    text: said
-                        .lines()
-                        .map(str::trim)
-                        .find(|line| !line.is_empty())
-                        .unwrap_or_default()
-                        .to_owned(),
+                    engine: text("engine"),
+                    text: said.trim().to_owned(),
                     ok: block["ok"].as_bool(),
                 };
                 self.agent(step, now);
             }
             _ => {}
+        }
+    }
+
+    pub fn update_compactions(&mut self, events: &Value) {
+        let payloads: std::collections::HashMap<_, _> = events
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|event| Some((event["seq"].as_i64()?, &event["payload"])))
+            .collect();
+        let mut changed = Vec::new();
+        for (index, item) in self.items.iter_mut().enumerate() {
+            let Item::Compacted {
+                seq: Some(seq),
+                summary,
+                before,
+                after,
+            } = item
+            else {
+                continue;
+            };
+            let Some(payload) = payloads.get(seq) else {
+                continue;
+            };
+            if let Some(text) = payload["summary"].as_str() {
+                *summary = text.to_owned();
+            }
+            *before = payload["preTokens"].as_u64();
+            *after = payload["postTokens"].as_u64();
+            changed.push(index);
+        }
+        for index in changed {
+            self.forget_lines(index);
         }
     }
 
@@ -1397,6 +1457,17 @@ impl Transcript {
             return;
         }
         self.add(Item::Agents(vec![step]), now);
+    }
+
+    pub fn agent_steps(&self) -> impl Iterator<Item = &AgentStep> {
+        self.items.iter().flat_map(|item| {
+            match item {
+                Item::Tool(tool) => tool.agents.as_slice(),
+                Item::Agents(steps) => steps.as_slice(),
+                _ => &[],
+            }
+            .iter()
+        })
     }
 
     /// The names a `$` mention may take; the messages are drawn again when they change.
@@ -1444,6 +1515,17 @@ impl Transcript {
             | Item::Error(text)
             | Item::Info(text)
             | Item::Plan(text) => (text.len() as u64, 0, 0, 0),
+            Item::Compacted {
+                summary,
+                before,
+                after,
+                ..
+            } => (
+                summary.len() as u64,
+                before.unwrap_or(0),
+                after.unwrap_or(0),
+                0,
+            ),
             Item::Head(head) => (
                 (head.engine.len() + head.model.len()) as u64,
                 head.effort
@@ -1638,7 +1720,9 @@ impl Transcript {
                 }
             }
             let step = self.items[at].is_step();
-            let opens = step || matches!(&self.items[at], Item::Reasoning(r) if !r.thinking());
+            let opens = step
+                || matches!(&self.items[at], Item::Reasoning(r) if !r.thinking())
+                || matches!(&self.items[at], Item::Compacted { .. });
             let last = !self.items.get(at + 1).is_some_and(Item::is_step);
             let shift = if step { GUIDE } else { 0 };
             let from = first.saturating_sub(body);
@@ -2010,18 +2094,30 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
 }
 
 /// `cell: print(1)`: a step of a sub-agent and what it says, in the interface's language.
-fn step_said(step: &AgentStep) -> String {
-    let what = match step.step.as_str() {
+pub fn agent_step_label(step: &AgentStep) -> &str {
+    match step.step.as_str() {
         "started" => tr!("started", "démarré"),
         "cell" => tr!("cell", "cellule"),
         "output" => tr!("output", "sortie"),
         "message" => tr!("message", "message"),
         "finished" => tr!("finished", "terminé"),
         other => other,
-    };
-    match step.text.is_empty() {
-        true => what.to_owned(),
-        false => format!("{what}: {}", step.text),
+    }
+}
+
+pub fn step_said(step: &AgentStep) -> String {
+    let what = agent_step_label(step);
+    match step.text.lines().next() {
+        None => what.to_owned(),
+        Some(text) => format!("{what}: {}", text.trim()),
+    }
+}
+
+pub fn agent_state(finished: Option<&AgentStep>) -> &'static str {
+    match finished.map(|step| step.ok) {
+        Some(Some(false)) => tr!("failed", "en échec"),
+        Some(_) => tr!("done", "terminé"),
+        None => tr!("running", "en cours"),
     }
 }
 
@@ -2379,6 +2475,38 @@ fn item_lines(
             agent_rows(steps, 6, look, lines);
         }
         Item::Notice(text) => excerpt(text, "  ! ", width, EXPANDED, theme::fg(ACCENT), lines),
+        Item::Compacted {
+            summary,
+            before,
+            after,
+            ..
+        } => {
+            let mark = if look.open { '▾' } else { '▸' };
+            let title = tr!("context compacted", "contexte compacté");
+            let counts = match (before, after) {
+                (Some(before), Some(after)) => trf!(
+                    " · {before} → {after} tokens",
+                    " · {before} → {after} jetons"
+                ),
+                (Some(before), None) => {
+                    trf!(" · {before} tokens before", " · {before} jetons avant")
+                }
+                (None, Some(after)) => trf!(" · {after} tokens after", " · {after} jetons après"),
+                (None, None) => String::new(),
+            };
+            lines.push(Line::styled(
+                truncate(&format!("  {mark} {title}{counts}"), width),
+                theme::fg(MUTED),
+            ));
+            if look.open {
+                let text = if summary.is_empty() {
+                    tr!("summary unavailable", "résumé indisponible")
+                } else {
+                    summary
+                };
+                excerpt(text, "    ", width, usize::MAX, theme::fg(MUTED), lines);
+            }
+        }
         Item::Error(text) => excerpt(text, "  ✗ ", width, EXPANDED, theme::fg(RED), lines),
         Item::Info(text) => excerpt(text, "  · ", width, EXPANDED, theme::fg(MUTED), lines),
         Item::Footer(footer) => lines.push(footer_line(footer)),

@@ -43,6 +43,17 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             return sessions_screen(frame, area, app, picker);
         }
     }
+    if let Some(Dialog::Rename {
+        picker: Some(picker),
+        input,
+        error,
+        ..
+    }) = &app.dialog
+    {
+        sessions_screen(frame, area, app, picker);
+        rename_box(frame, area, input, error.as_deref());
+        return;
+    }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     if app.home() && !app.finding() {
         home(frame, main, app);
@@ -69,11 +80,19 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
                 report.scroll = scroll;
             }
         }
+        Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer),
+        Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
+        Some(Dialog::Rename { input, error, .. }) => {
+            rename_box(frame, area, input, error.as_deref())
+        }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
     if matches!(app.dialog, Some(Dialog::Help)) {
         help_box(frame, area, app);
+    }
+    if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
+        viewer.page = usize::from(area.height.saturating_sub(area.height / 5 + 9)).max(1);
     }
 }
 
@@ -1401,6 +1420,15 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         false => rows.saturating_sub(1),
     };
     for change in app.changes.iter().take(shown) {
+        app.drawn.borrow_mut().changed_files.push((
+            Area {
+                x: inner.x,
+                y: inner.y + lines.len() as u16,
+                width: inner.width,
+                height: 1,
+            },
+            change.path.clone(),
+        ));
         let counts = format!(" +{} −{}", change.add, change.del);
         let color = match change.status.as_str() {
             "A" => GREEN,
@@ -1660,10 +1688,48 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let visible = picker.visible();
     let room = usize::from(list.width.saturating_sub(2));
     let rows = usize::from(list.height.saturating_sub(1)).max(1);
+    let preview_state = app.session_preview.as_ref().and_then(|(id, preview)| {
+        visible
+            .get(picker.selected)
+            .filter(|choice| &choice.id == id)
+            .map(|_| preview)
+    });
+    let preview = preview_state.map_or_else(Vec::new, |preview| {
+        let line = |text| Line::styled(text, theme::fg(MUTED));
+        match preview {
+            sessions::Preview::Loading => vec![line(
+                tr!(
+                    "  reading recent exchanges…",
+                    "  lecture des échanges récents…"
+                )
+                .to_owned(),
+            )],
+            sessions::Preview::Loaded(exchanges) if exchanges.is_empty() => {
+                vec![line(tr!("  no exchanges", "  aucun échange").to_owned())]
+            }
+            sessions::Preview::Loaded(exchanges) => exchanges
+                .iter()
+                .map(|(user, excerpt)| {
+                    let role = if *user {
+                        tr!("You", "Toi")
+                    } else {
+                        tr!("Assistant", "Assistant")
+                    };
+                    line(truncate(&format!("  {role}: {excerpt}"), room))
+                })
+                .collect(),
+            sessions::Preview::Error(error) => {
+                vec![Line::styled(truncate(error, room), theme::fg(RED))]
+            }
+        }
+    });
+    let preview_rows = preview.len().min(rows.saturating_sub(2));
+    let status_rows = usize::from(app.sessions_loading || app.sessions_error.is_some());
+    let rows = rows.saturating_sub(preview_rows + status_rows).max(1);
     let first = (picker.selected + 1).saturating_sub(rows);
     let now = sessions::now_ms();
     let mut lines = vec![Line::default()];
-    if visible.is_empty() {
+    if visible.is_empty() && status_rows == 0 {
         lines.push(Line::styled(
             match (app.sessions.is_empty(), app.sessions_all) {
                 (true, false) => tr!(
@@ -1699,6 +1765,21 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             Span::styled(format!("{title}{gap}"), main),
             Span::styled(format!("{folder} "), aside),
         ]));
+        if at == picker.selected {
+            lines.extend(preview.iter().skip(preview.len() - preview_rows).cloned());
+        }
+    }
+    if app.sessions_loading {
+        lines.push(Line::styled(
+            tr!(
+                " reading older sessions…",
+                " lecture des sessions précédentes…"
+            ),
+            theme::fg(FAINT),
+        ));
+    }
+    if let Some(error) = &app.sessions_error {
+        lines.push(Line::styled(truncate(error, room), theme::fg(RED)));
     }
     frame.render_widget(
         Paragraph::new(lines),
@@ -1714,8 +1795,8 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         total => format!("{} / {total}", picker.selected + 1),
     };
     let keys = tr!(
-        "enter resume · esc new session · tab folders · ctrl+s sort · ctrl+c quit",
-        "entrée reprendre · échap nouvelle session · tab dossiers · ctrl+s tri · ctrl+c quitter"
+        "enter resume · ctrl+e preview · ctrl+r rename · tab folders · ctrl+s sort · esc close",
+        "entrée reprendre · ctrl+e aperçu · ctrl+r renommer · tab dossiers · ctrl+s tri · échap fermer"
     );
     let keys_room = usize::from(foot.width).saturating_sub(width(&count) + 4);
     frame.render_widget(
@@ -1740,6 +1821,57 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 
 /// A sign-in to a provider: its page in the browser and the code it may give, or the
 /// API key to paste, never shown.
+fn rename_box(frame: &mut Frame, area: Rect, input: &super::editor::Editor, error: Option<&str>) {
+    let inner = overlay(
+        frame,
+        area,
+        66,
+        6,
+        tr!("Rename session", "Renommer la session"),
+    );
+    let room = usize::from(inner.width.saturating_sub(2));
+    let before = input.split().0;
+    let skip = width(before).saturating_sub(room.saturating_sub(1));
+    let mut skipped = 0;
+    let start = input
+        .text()
+        .char_indices()
+        .find_map(|(at, ch)| {
+            if skipped >= skip {
+                return Some(at);
+            }
+            skipped += ch.width().unwrap_or(0);
+            None
+        })
+        .unwrap_or(input.text().len());
+    let shown = truncate(&input.text()[start..], room);
+    let cursor = width(before).saturating_sub(skipped) as u16;
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("› ", theme::on_surface(ACCENT)),
+            Span::styled(shown, theme::on_surface(TEXT)),
+        ]),
+        Line::styled(
+            truncate(error.unwrap_or_default(), room),
+            theme::on_surface(RED),
+        ),
+        Line::styled(
+            truncate(
+                tr!(
+                    "enter save · esc cancel",
+                    "entrée enregistrer · échap annuler"
+                ),
+                room,
+            ),
+            theme::on_surface(FAINT),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+    if room > 0 {
+        frame.set_cursor_position(Position::new(inner.x + 2 + cursor, inner.y));
+    }
+}
+
 fn sign_in_box(
     frame: &mut Frame,
     area: Rect,
@@ -1934,8 +2066,209 @@ fn sign_in_box(
     }
 }
 
-/// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
-/// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
+fn agent_box(frame: &mut Frame, area: Rect, app: &App, id: &str, offset: Option<usize>) {
+    let steps = app
+        .transcript
+        .agent_steps()
+        .filter(|step| step.id == id)
+        .collect::<Vec<_>>();
+    let Some(first) = steps.first() else { return };
+    let finished = steps
+        .iter()
+        .rev()
+        .copied()
+        .find(|step| step.step == "finished");
+    let height = area.height.saturating_sub(area.height / 5 + 2);
+    let title = truncate(
+        &first.name,
+        usize::from(area.width.saturating_sub(12)).min(90),
+    );
+    let inner = overlay(frame, area, REPORT_WIDTH, height, &title);
+    let [header, body, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let color = match finished.map(|step| step.ok) {
+        Some(Some(false)) => RED,
+        Some(_) => GREEN,
+        None => ACCENT,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(&first.engine, theme::on_surface(BLUE)),
+            Span::styled("  ", theme::on_surface(MUTED)),
+            Span::styled(transcript::agent_state(finished), theme::on_surface(color)),
+        ])),
+        header,
+    );
+    let room = usize::from(body.width);
+    let mut lines = Vec::new();
+    for step in steps {
+        lines.push(Line::styled(
+            transcript::agent_step_label(step).to_owned(),
+            theme::on_surface(MUTED),
+        ));
+        lines.extend(
+            wrap(&step.text, room.saturating_sub(2))
+                .into_iter()
+                .map(|line| Line::styled(format!("  {line}"), theme::on_surface(TEXT))),
+        );
+    }
+    let page = usize::from(body.height);
+    let last = lines.len().saturating_sub(page);
+    let first = offset.unwrap_or(last).min(last);
+    app.drawn.borrow_mut().agent_scroll = (first, last, page);
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().skip(first).take(page).collect::<Vec<_>>()),
+        body,
+    );
+    let hint = tr!(
+        "↑↓ scroll · end follow · esc back",
+        "↑↓ défiler · fin suivre · échap retour"
+    );
+    frame.render_widget(
+        Paragraph::new(truncate(hint, room)).style(theme::on_surface(FAINT)),
+        keys,
+    );
+}
+
+fn diff_box(frame: &mut Frame, area: Rect, viewer: &super::diff::Viewer) {
+    let height = area.height.saturating_sub(area.height / 5 + 2);
+    let inner = overlay(
+        frame,
+        area,
+        140,
+        height,
+        tr!("Task changes", "Changements de la tâche"),
+    );
+    let [scope, status, body, keys] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .areas(inner);
+    let label = tr!(
+        "Changes since the task started, excluding the folder’s uncommitted work.",
+        "Changements depuis le début de la tâche, hors modifications non validées du dossier."
+    );
+    frame.render_widget(
+        Paragraph::new(label)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme::on_surface(MUTED)),
+        scope,
+    );
+    let hint = tr!(
+        "↑↓ file · [ ] hunks · pgup/pgdn scroll · esc close",
+        "↑↓ fichier · [ ] blocs · page ↑↓ défiler · échap fermer"
+    );
+    frame.render_widget(
+        Paragraph::new(hint)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme::on_surface(FAINT)),
+        keys,
+    );
+    let changes = match &viewer.answer {
+        Some(Ok(changes)) if changes.state == "folderMissing" => Err((
+            tr!(
+                "the task folder is missing",
+                "le dossier de la tâche a disparu"
+            ),
+            RED,
+        )),
+        Some(Ok(changes)) if changes.state == "starting" => {
+            Err((tr!("the task is starting…", "la tâche démarre…"), FAINT))
+        }
+        Some(Ok(changes)) if changes.files.is_empty() => Err((
+            tr!("no changes to show", "aucun changement à afficher"),
+            FAINT,
+        )),
+        Some(Ok(changes)) => Ok(changes),
+        Some(Err(error)) => Err((error.as_str(), RED)),
+        None => Err((tr!("reading changes…", "lecture des changements…"), FAINT)),
+    };
+    let changes = match changes {
+        Ok(changes) => changes,
+        Err((message, color)) => {
+            frame.render_widget(
+                Paragraph::new(message).style(theme::on_surface(color)),
+                body,
+            );
+            return;
+        }
+    };
+    if changes.truncated {
+        let omitted = changes.omitted_changes();
+        let message = if omitted == 0 {
+            tr!(
+                "truncated: context lines omitted",
+                "diff tronqué : lignes de contexte omises"
+            )
+            .to_owned()
+        } else {
+            trf!(
+                "truncated: {omitted} changed lines omitted",
+                "diff tronqué : {omitted} lignes modifiées omises"
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(theme::on_surface(YELLOW)),
+            status,
+        );
+    }
+    let [files, _, patch] = Layout::horizontal([
+        Constraint::Length((body.width / 3).min(42)),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(body);
+    let start = viewer
+        .selected
+        .saturating_sub(usize::from(files.height.saturating_sub(1)));
+    let rows = changes
+        .files
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(usize::from(files.height))
+        .map(|(index, file)| {
+            let counts = format!("+{} −{}", file.add, file.del);
+            let room = usize::from(files.width);
+            let label = truncate(&file.path, room.saturating_sub(width(&counts) + 2));
+            choice_row("", &label, &counts, index == viewer.selected, room)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(rows), files);
+    let Some(file) = changes.files.get(viewer.selected) else {
+        return;
+    };
+    let rows = if file.binary {
+        vec![Line::styled(
+            tr!("binary file", "fichier binaire"),
+            theme::on_surface(MUTED),
+        )]
+    } else if viewer.patch.is_empty() {
+        vec![Line::styled(
+            tr!("no patch lines", "aucune ligne de diff"),
+            theme::on_surface(MUTED),
+        )]
+    } else {
+        let shown = usize::from(patch.height);
+        let start = viewer.scroll.min(viewer.patch.len().saturating_sub(shown));
+        viewer
+            .patch
+            .iter()
+            .skip(start)
+            .take(shown)
+            .cloned()
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(rows), patch);
+}
+
+/// The diagnosis or session status, as tall as the terminal allows and scrollable.
 fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
     let (title, text) = match (&report.status, &report.answers) {
         (Some(status), _) => (
