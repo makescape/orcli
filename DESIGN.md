@@ -236,6 +236,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   the queue and the footer says so. Uncertain delivery is reported without retrying the message.
   Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
   turn to send a new one.
+  When the harness supports user shell commands, typing `!` first on an empty draft enters
+  shell mode. The toolbar starts with `! Shell` in `ACCENT` and Enter runs the command in the
+  open session through the harness. Esc cancels the draft, and Backspace leaves shell mode
+  when the line is empty. The harness asks for permission as for a cell and gives the reason
+  if it refuses the command. The conversation shows its projected step and output.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
   (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
   and titled `Plan`, the last `FAINT`.

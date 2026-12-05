@@ -59,6 +59,7 @@ pub enum Action {
     CardDenyNote,
     CardAllowProject,
     FileRange,
+    ShellMode,
 }
 
 use Action::*;
@@ -73,6 +74,7 @@ pub enum Scope {
     Report,
     Card,
     FileMention,
+    Composer,
 }
 
 impl Action {
@@ -85,6 +87,7 @@ impl Action {
             ReportClose => Scope::Report,
             CardDetails | CardDenyNote | CardAllowProject => Scope::Card,
             FileRange => Scope::FileMention,
+            ShellMode => Scope::Composer,
             _ => Scope::Shared,
         }
     }
@@ -164,6 +167,7 @@ bindings! {
     "delete" => Delete, ["delete"], "Delete the next character", "Effacer le caractère suivant";
     "complete" => Complete, ["tab"], "Complete a name / move to the next option", "Compléter un nom / passer à l’option suivante";
     "file_range" => FileRange, ["#", "shift+#"], "Append a line range to the selected file", "Ajouter des lignes au fichier sélectionné";
+    "shell_mode" => ShellMode, ["!", "shift+!"], "Enter shell mode on an empty draft", "Passer en mode shell sur une saisie vide";
     "session_sort" => SessionSort, ["ctrl+s"], "Change session sort order", "Changer le tri des sessions";
     "session_preview" => SessionPreview, ["ctrl+e"], "Preview the selected session", "Afficher l’aperçu de la session sélectionnée";
     "session_rename" => SessionRename, ["ctrl+r"], "Rename the selected session", "Renommer la session sélectionnée";

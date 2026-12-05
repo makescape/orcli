@@ -2932,6 +2932,71 @@ mod tests {
     }
 
     #[test]
+    fn shell_mode_sends_literal_commands_and_displays_only_projected_output() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.task = Some("desk-test".to_owned());
+        press(&mut app, KeyCode::Char('!'));
+        assert_eq!(app.editor.text(), "!");
+        press(&mut app, KeyCode::Backspace);
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "userShellProtocol": 1 })),
+        ));
+        press(&mut app, KeyCode::Char('!'));
+        assert!(has(&screen(&mut app, 100, 30), "! Shell"));
+        press(&mut app, KeyCode::Backspace);
+        assert!(!app.shell_mode);
+        type_text(&mut app, "!printf $SHELL");
+        app.busy = true;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_user_shell",
+                json!({
+                    "taskId": "desk-test", "command": "printf $SHELL"
+                })
+            )
+        );
+        app.update(Msg::Reply(
+            Call::UserShell("desk-test".into()),
+            Err("Attends la fin du tour.".into()),
+        ));
+        assert_eq!(app.flash_text(), Some("Attends la fin du tour."));
+        assert_eq!(app.editor.text(), "printf $SHELL");
+        app.busy = false;
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-test", "entries": [
+                { "role": "user", "content": [{ "type": "tool_use", "id": "user-shell-3",
+                  "name": "user_shell", "input": { "command": "printf $SHELL" }, "executor": "harness" }] },
+                { "role": "tool", "content": [{ "type": "tool_result", "toolUseId": "user-shell-3",
+                  "status": "ok", "output": "/bin/sh" }] }
+            ]
+        }))));
+        app.update(Msg::Reply(
+            Call::UserShell("desk-test".into()),
+            Ok(json!({
+                "status": "ok", "output": "/bin/sh", "error": null, "exitCode": 0
+            })),
+        ));
+        let view = screen(&mut app, 100, 30);
+        assert!(has(&view, "/bin/sh"), "{view:?}");
+        assert!(!app.shell_mode && app.editor.is_empty());
+        assert_eq!(
+            app.transcript
+                .items
+                .iter()
+                .filter(|item| matches!(item, Item::Tool(_)))
+                .count(),
+            1
+        );
+        assert_eq!(app.turns, 0);
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

@@ -228,6 +228,7 @@ pub enum Call {
     Start,
     Send,
     Steer(String),
+    UserShell(String),
     Stop,
     Answer,
     CardPayload(String),
@@ -662,6 +663,8 @@ pub struct App {
     /// each with its own images.
     pub queued: VecDeque<Outgoing>,
     steering: Option<Steering>,
+    pub shell_mode: bool,
+    shell_pending: Option<u64>,
     /// Ctrl+Enter is stopping the turn: the messages in line stay to go first.
     forcing: bool,
     /// The skills and agents `$` offers.
@@ -863,6 +866,8 @@ impl App {
             halting: false,
             queued: VecDeque::new(),
             steering: None,
+            shell_mode: false,
+            shell_pending: None,
             forcing: false,
             turn_started: None,
             turn_sent_ms: 0,
@@ -2855,6 +2860,7 @@ impl App {
         }
         match content {
             Some(paste::Clipboard::Text(text)) => self.paste_into_draft(&text),
+            Some(paste::Clipboard::Png(_)) if self.shell_mode => {}
             Some(paste::Clipboard::Png(bytes)) => {
                 self.plan_offer = None;
                 self.editor.delete_selection();
@@ -2874,6 +2880,10 @@ impl App {
         // Pasted over the choice that follows a plan, the text refines the plan.
         self.plan_offer = None;
         self.editor.delete_selection();
+        if self.shell_mode {
+            self.editor.insert_str(text);
+            return;
+        }
         self.paste(text);
         self.absorb_images();
         self.number_images();
@@ -2883,7 +2893,7 @@ impl App {
     /// pasted in pieces (Windows Terminal hands a paste over in chunks). Each side of the
     /// cursor is read apart, so a path being typed is taken once the cursor leaves its end.
     fn absorb_images(&mut self) {
-        if !paste::may_name_image(self.editor.text()) {
+        if self.shell_mode || !paste::may_name_image(self.editor.text()) {
             return;
         }
         let count = self.images.len();
@@ -4025,6 +4035,33 @@ impl App {
                     }
                 }
             }
+            (Call::UserShell(task), result) => {
+                if let Some(revision) = self
+                    .shell_pending
+                    .take()
+                    .filter(|_| self.task.as_ref() == Some(&task))
+                {
+                    match result {
+                        Ok(answer) => {
+                            if self.shell_mode && revision == self.editor.revision {
+                                self.leave_shell();
+                            }
+                            if let Some(code) =
+                                answer["exitCode"].as_i64().filter(|code| *code != 0)
+                            {
+                                self.flash(trf!(
+                                    "Shell exited with code {code}.",
+                                    "Le shell a quitté avec le code {code}."
+                                ));
+                            } else if let Some(error) = answer["error"].as_str() {
+                                self.flash(error.to_owned());
+                            }
+                        }
+                        Err(error) => self.flash(error),
+                    }
+                    self.drain();
+                }
+            }
             (Call::Send, Err(error)) => {
                 self.transcript.push(Item::Error(error));
                 self.restore_queue();
@@ -4455,6 +4492,14 @@ impl App {
             Some(Dialog::Report(_)) => keymap::Scope::Report,
             None if !self.cards.is_empty() => keymap::Scope::Card,
             None if self.cards.is_empty() && !self.questions.is_empty() => keymap::Scope::Question,
+            None if self.find.is_none()
+                && self.history_search.is_none()
+                && !self.shell_mode
+                && self.editor.is_empty()
+                && self.supports("userShellProtocol") =>
+            {
+                keymap::Scope::Composer
+            }
 
             None if self.cards.is_empty()
                 && self.find.is_none()
@@ -4569,7 +4614,7 @@ impl App {
         if action == Some(CycleEffort) {
             return self.cycle_effort();
         }
-        if action == Some(History) {
+        if action == Some(History) && !self.shell_mode {
             self.plan_offer = None;
             self.clipboard_read = None;
             self.history_search = Some(HistorySearch {
@@ -4613,6 +4658,15 @@ impl App {
             }
         }
         match action {
+            Some(ShellMode) => {
+                self.plan_offer = None;
+                self.history_at = None;
+                self.draft = None;
+                self.clipboard_read = None;
+                self.shell_mode = true;
+            }
+            Some(Cancel) if self.shell_mode => self.leave_shell(),
+            Some(Backspace) if self.shell_mode && self.editor.is_empty() => self.leave_shell(),
             Some(Cancel) if self.busy => self.stop(),
             Some(Cancel) if self.range_send.is_some() => self.cancel_range_send(),
             Some(FileRange) => {
@@ -4633,7 +4687,7 @@ impl App {
                     });
                 }
             }
-            Some(Yank) => {
+            Some(Yank) if !self.shell_mode => {
                 if let Some(Draft { mut editor, images }) = self.killed.clone() {
                     editor.rewrite(|text| shift_images(text, images.len(), self.images.len()));
                     self.editor.insert_fragment(editor);
@@ -4644,7 +4698,7 @@ impl App {
                 self.editor.take();
             }
             Some(DeleteWord) => self.editor.delete_word(),
-            Some(Force) => self.force(),
+            Some(Force) if !self.shell_mode => self.force(),
             Some(Submit) => self.submit(),
             Some(Backspace) => self.editor.backspace(),
             Some(Delete) => self.editor.delete(),
@@ -4657,7 +4711,7 @@ impl App {
             Some(ScrollUp) => self.scroll_conversation(true, 1),
             Some(ScrollDown) => self.scroll_conversation(false, 1),
             // The last message in line comes back to be edited.
-            Some(Up) if self.editor.is_empty() && !self.queued.is_empty() => {
+            Some(Up) if !self.shell_mode && self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
                     self.editor.set(message.text);
                     self.images = message.images;
@@ -4677,6 +4731,10 @@ impl App {
     }
 
     fn type_character(&mut self, ch: char) {
+        if self.shell_mode {
+            self.editor.insert(ch);
+            return;
+        }
         // The markup stays in the message while it opens a menu.
         match ch {
             '/' if self.editor.is_empty() => {
@@ -4701,7 +4759,7 @@ impl App {
             .borrow()
             .input
             .map_or(usize::MAX, |input| input.columns);
-        if !self.editor.vertical(columns, down) {
+        if !self.editor.vertical(columns, down) && !self.shell_mode {
             self.recall(down);
         }
     }
@@ -5262,6 +5320,9 @@ impl App {
     }
 
     fn submit(&mut self) {
+        if self.shell_mode {
+            return self.submit_shell();
+        }
         let typed = self.editor.text().trim_start();
         if typed.trim_end().is_empty() {
             return;
@@ -5347,7 +5408,7 @@ impl App {
             return;
         }
         // It waits in line with its images.
-        if self.busy || self.halting || self.steering.is_some() {
+        if self.busy || self.halting || self.steering.is_some() || self.shell_pending.is_some() {
             self.take_input();
             self.history_at = None;
             self.draft = None;
@@ -5380,6 +5441,36 @@ impl App {
             .iter()
             .any(|id| id == engine)
             .then_some((self.task.as_deref()?, self.transcript.live_user_turn?))
+    }
+
+    fn submit_shell(&mut self) {
+        if self.shell_pending.is_some() || self.editor.text().trim().is_empty() {
+            return;
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "A shell command needs an open session.",
+                "Une commande shell nécessite une session ouverte."
+            ));
+        };
+        let command = self.editor.expanded();
+        self.shell_pending = Some(self.editor.revision);
+        self.call(
+            Call::UserShell(task.clone()),
+            "harness_user_shell",
+            json!({
+                "taskId": task, "command": command
+            }),
+        );
+    }
+
+    fn leave_shell(&mut self) {
+        self.shell_mode = false;
+        self.take_input();
+    }
+
+    pub fn shell_waiting(&self) -> bool {
+        self.shell_pending.is_some()
     }
 
     fn steerable(text: &str, images: &[Image]) -> bool {
@@ -5428,7 +5519,12 @@ impl App {
 
     /// The turn is over: the next message in line goes.
     fn drain(&mut self) {
-        if self.busy || self.halting || self.range_send.is_some() || self.steering.is_some() {
+        if self.busy
+            || self.halting
+            || self.range_send.is_some()
+            || self.steering.is_some()
+            || self.shell_pending.is_some()
+        {
             return;
         }
         let Some(message) = self.queued.pop_front() else {
@@ -6565,6 +6661,10 @@ impl App {
     fn command(&mut self, id: &str) {
         self.dialog = None;
         match id {
+            "new" | "resume" | "fork" if self.shell_pending.is_some() => self.flash(tr!(
+                "Waiting for the shell command…",
+                "En attente de la commande shell…"
+            )),
             "new" | "resume" | "fork" if self.steering.is_some() => self.flash(tr!(
                 "Waiting for the turn to receive the follow-up…",
                 "En attente de la réponse du tour au message…"

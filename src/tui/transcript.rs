@@ -71,6 +71,7 @@ pub enum TodoState {
 
 /// Claude Code's call that sets its task list.
 const TODO_WRITE: &str = "TodoWrite";
+const USER_SHELL: &str = "user_shell";
 
 /// The task list a `TodoWrite` call sets, empty for any other call.
 fn todos_of(name: &str, input: &Value) -> Vec<Todo> {
@@ -932,7 +933,8 @@ impl Transcript {
     /// Whether the item at `at` shows all it holds: clicked open, or all expanded and
     /// not clicked closed.
     fn open(&self, at: usize, expanded: bool) -> bool {
-        expanded != self.toggled.contains(&at)
+        let shell = matches!(self.items.get(at), Some(Item::Tool(tool)) if tool.name == USER_SHELL);
+        (expanded || shell) != self.toggled.contains(&at)
     }
 
     /// A click on the row of a reasoning or of a step: it opens, or closes.
@@ -1285,8 +1287,13 @@ impl Transcript {
             ("tool_use", _) => {
                 let name = text("name");
                 let input = &block["input"];
+                let command = input["command"].as_str().filter(|_| name == USER_SHELL);
                 let web = self.family == Family::Grok && Kind::of(&name) == Kind::Web;
-                let language = input_language(&name, input);
+                let language = if command.is_some() {
+                    "sh"
+                } else {
+                    input_language(&name, input)
+                };
                 // Code that searches the web, fetches pages or calls one helper of the
                 // harness is a step named for it; any other code says its telling line.
                 let code = input["code"].as_str();
@@ -1305,7 +1312,7 @@ impl Transcript {
                         id: text("id"),
                         language,
                         target,
-                        input: input_text(input),
+                        input: command.map_or_else(|| input_text(input), str::to_owned),
                         name,
                         status: None,
                         output: String::new(),
@@ -2281,6 +2288,7 @@ fn tool_lines(
             let count = format!("{}/{}", done.count(), tool.todos.len());
             (tr!("tasks", "tâches"), count)
         }
+        false if tool.name == USER_SHELL => (tr!("Shell", "Shell"), tool.target.clone()),
         false => (tool.name.as_str(), tool.target.clone()),
     };
     let (icon_style, name_style) = match tool.web {

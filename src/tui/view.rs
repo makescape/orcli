@@ -257,6 +257,10 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     let shown = usize::from(text.height).max(1);
     let first = (row + 1).saturating_sub(shown);
     let lines: Vec<Line> = match app.editor.is_empty() {
+        true if app.shell_mode => vec![Line::styled(
+            tr!("Type a shell command…", "Saisis une commande shell…"),
+            theme::on_surface(FAINT),
+        )],
         true => vec![Line::styled(
             tr!("Ask anything…", "Demande quelque chose…"),
             theme::on_surface(FAINT),
@@ -438,6 +442,24 @@ fn file_row(
 /// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a
 /// click; `⏎ send` on the right when it fits.
 fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
+    if app.shell_mode {
+        let label = tr!("! Shell", "! Shell");
+        let hint = key_hints(
+            &app.keys,
+            &[
+                (KeyAction::Submit, tr!("run", "exécuter")),
+                (KeyAction::Cancel, tr!("leave shell", "quitter le shell")),
+            ],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, theme::on_surface(ACCENT)),
+                Span::styled(format!("  {hint}"), theme::on_surface(FAINT)),
+            ])),
+            bar,
+        );
+        return;
+    }
     let arrow = || Span::styled(" ▾", theme::on_surface(FAINT));
     let mut parts: Vec<(Vec<Span<'static>>, &'static str)> = vec![
         (
@@ -1188,6 +1210,12 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
             theme::fg(ACCENT),
         );
     }
+    if app.shell_waiting() && !app.busy {
+        return Line::styled(
+            tr!("  shell command in progress…", "  commande shell en cours…"),
+            theme::fg(ACCENT),
+        );
+    }
     if app.busy {
         let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
         let queued = match app.queued.len() {
@@ -1462,7 +1490,17 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         .join("   ");
     frame.render_widget(
         Paragraph::new(vec![
-            centered(Line::styled(shortcuts, theme::fg(MUTED))),
+            centered(Line::styled(
+                if app.shell_mode {
+                    key_hints(
+                        &app.keys,
+                        &[(KeyAction::Cancel, tr!("leave shell", "quitter le shell"))],
+                    )
+                } else {
+                    shortcuts
+                },
+                theme::fg(MUTED),
+            )),
             Line::default(),
             centered(where_line),
             Line::default(),
