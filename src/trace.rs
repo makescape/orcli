@@ -123,6 +123,13 @@ impl Trace {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).map_err(failed)?;
         }
+        // A trace written before, readable by others, becomes the user's alone, before it
+        // is kept as `.1` as after.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         if std::fs::metadata(path).is_ok_and(|file| file.len() > ROTATE_AT) {
             let mut kept = path.as_os_str().to_owned();
             kept.push(".1");
@@ -134,12 +141,6 @@ impl Trace {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(path).map_err(failed)?;
-        // A trace written before, readable by others, becomes the user's alone too.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
         let trace = Self {
             path: path.to_owned(),
             file: Mutex::new(Some(file)),
@@ -263,8 +264,14 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
         Trace::open(&path, json!({})).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        // One past the rotation size is kept as `.1`, the user's alone as well.
+        std::fs::write(&path, vec![b'x'; ROTATE_AT as usize + 1]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Trace::open(&path, json!({})).unwrap();
+        assert_eq!(mode(&folder.path().join("debug.log.1")), 0o600);
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]

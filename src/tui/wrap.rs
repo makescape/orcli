@@ -38,19 +38,25 @@ pub fn truncate(text: &str, to: usize) -> String {
 /// spaces where a line is cut go: no line starts or ends with them, none is left empty.
 /// A character wider than `width` alone still takes its line.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_hanging(text, width, true)
+}
+
+/// As [`wrap`], the wrapped lines starting at the left when `hang` is false: each line is
+/// then only characters of `text`, for a caller that maps them back to it (styled prose).
+pub fn wrap_hanging(text: &str, width: usize, hang: bool) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.trim_end_matches('\r').replace('\t', "    ");
-        wrap_line(&raw, width, &mut lines);
+        wrap_line(&raw, width, hang, &mut lines);
     }
     lines
 }
 
-fn wrap_line(raw: &str, width: usize, lines: &mut Vec<String>) {
+fn wrap_line(raw: &str, width: usize, hanging: bool, lines: &mut Vec<String>) {
     let body = raw.trim_start_matches(' ');
     let lead = raw.len() - body.len();
-    let hang = match lead * 2 < width {
+    let hang = match hanging && lead * 2 < width {
         true => lead,
         false => 0,
     };

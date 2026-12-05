@@ -4,7 +4,7 @@
 //! It is read leniently, as the text comes while it is written: a mark without its pair
 //! stays as it is, and a line that is none of the above is prose.
 use super::theme::{self, BLUE, FAINT, MUTED, SURFACE, TEXT};
-use super::wrap::{truncate, width as text_width, wrap};
+use super::wrap::{truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -173,7 +173,8 @@ fn wrap_spans(spans: &[Span<'static>], room: usize) -> Vec<Spans> {
         .collect();
     let mut rows = Vec::new();
     let mut at = 0;
-    for row in wrap(&whole, room) {
+    // No hanging indentation: every character of a row is one of the text's.
+    for row in wrap_hanging(&whole, room, false) {
         let mut out: Spans = Vec::new();
         for ch in row.chars() {
             // A row lost the spaces it was cut at: they are passed over.
@@ -690,6 +691,20 @@ mod tests {
             ]
         );
         assert!(found("du `code` et [1] sans lien", 80).is_empty());
+        // An indented label that wraps keeps its style on every row: no row gains spaces
+        // that are not the text's.
+        let lines = drawn("  [abcdefghij klmnop](https://example.com)", 12);
+        let label: Vec<&Span> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.content.chars().any(|ch| ch.is_ascii_lowercase()))
+            .filter(|span| !span.content.contains("example"))
+            .collect();
+        assert!(label.len() >= 2, "{lines:#?}");
+        assert!(
+            label.iter().all(|span| span.style.fg == Some(BLUE)),
+            "{lines:#?}"
+        );
     }
 
     #[test]
