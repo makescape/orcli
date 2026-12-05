@@ -52,6 +52,7 @@ Options
   -p, --print            One turn, no interface; the prompt as argument or on stdin
   --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
   --json-stream          -p: live JSON events, one object per line, then the result
+  -o, --output <file>    -p: also write the last answer to a file
   --debug                Keep every RPC line in <termorcli folder>/debug.log (also TERMORCLI_DEBUG=1)
   --version              Version of termorcli",
         "\
@@ -84,6 +85,7 @@ Options
   -p, --print            Un tour, sans interface ; la consigne en argument ou sur stdin
   --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
+  -o, --output <fichier> -p : écrit aussi la dernière réponse dans un fichier
   --debug                Garde chaque ligne RPC dans <dossier de termorcli>/debug.log (aussi TERMORCLI_DEBUG=1)
   --version              Version de termorcli"
     )
@@ -105,6 +107,7 @@ struct Options {
     all: bool,
     json: bool,
     json_stream: bool,
+    output: Option<PathBuf>,
     print: bool,
     debug: bool,
     positional: Vec<String>,
@@ -173,6 +176,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--all" => options.all = true,
             "--json" => options.json = true,
             "--json-stream" => options.json_stream = true,
+            "-o" | "--output" => options.output = Some(value()?.into()),
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
             flag if flag.starts_with("--") => {
@@ -201,6 +205,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--json-stream demande -p et ne se combine pas avec --json"
         )
         .to_owned());
+    }
+    if options.output.is_some() && !options.print {
+        return Err(tr!("--output needs -p", "--output demande -p").to_owned());
     }
     Ok(options)
 }
@@ -462,6 +469,7 @@ fn print_turn(options: &Options) -> Result<bool, String> {
                 .clone()
                 .map(print::Resume::Id)
                 .or(options.last.then_some(print::Resume::Last)),
+            output: options.output.clone(),
         },
     )
 }

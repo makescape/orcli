@@ -28,6 +28,7 @@ pub struct Request {
     pub placement: Option<String>,
     pub format: Format,
     pub resume: Option<Resume>,
+    pub output: Option<PathBuf>,
 }
 
 pub enum Resume {
@@ -135,6 +136,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         denied: Vec::new(),
     };
     let mut streamed = false;
+    let mut last_answer = None;
     let mut ran = false;
     let mut stdout = std::io::stdout();
     let mut tools = ToolEvents::default();
@@ -203,12 +205,15 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
                 streamed = true;
                 emit_text(&mut stdout, &mut outcome, request.format, text);
             }
-            // An engine that does not stream: its committed text, once.
             "entries" => {
                 let entries = &event["entries"];
-                if !streamed {
+                if !streamed || request.output.is_some() {
                     for text in assistant_text(entries) {
-                        emit_text(&mut stdout, &mut outcome, request.format, &text);
+                        // An engine that does not stream: its committed text, once.
+                        if !streamed {
+                            emit_text(&mut stdout, &mut outcome, request.format, &text);
+                        }
+                        last_answer = Some(text);
                     }
                 }
                 if request.format == Format::JsonStream {
@@ -240,6 +245,16 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         .call("harness_journal", activity::params(&task))
         .map(|events| Activity::read(&events))
         .unwrap_or_default();
+    let saved = request.output.map_or(Ok(()), |path| {
+        let answer = last_answer.as_deref().unwrap_or(&outcome.text);
+        std::fs::write(&path, answer).map_err(|error| {
+            let path = path.display();
+            trf!(
+                "could not write the answer to {path}: {error}",
+                "impossible d’écrire la réponse dans {path} : {error}"
+            )
+        })
+    });
 
     if request.format != Format::Text {
         let mut answer = json!({
@@ -267,6 +282,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         }
         eprintln!("{}", summary(took, &spent, &task));
     }
+    saved?;
     Ok(outcome.error.is_none())
 }
 
@@ -455,18 +471,27 @@ fn cli_instance(
     Ok(picked.map(str::to_owned))
 }
 
-/// The text of the assistant's messages among committed entries.
-fn assistant_text(entries: &Value) -> Vec<String> {
+/// The text of each committed assistant message, with its blocks joined.
+fn assistant_text(entries: &Value) -> impl Iterator<Item = String> + '_ {
     entries
         .as_array()
         .into_iter()
         .flatten()
         .filter(|entry| entry["role"] == "assistant")
-        .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
-        // A plan the harness sets apart is the model's answer too.
-        .filter(|block| block["type"] == "text" || block["type"] == "plan")
-        .filter_map(|block| block["text"].as_str().map(str::to_owned))
-        .collect()
+        .filter_map(|entry| {
+            let mut blocks = entry["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                // A plan the harness sets apart is the model's answer too.
+                .filter(|block| block["type"] == "text" || block["type"] == "plan")
+                .filter_map(|block| block["text"].as_str());
+            let mut text = blocks.next()?.to_owned();
+            for block in blocks {
+                text.push_str(block);
+            }
+            Some(text)
+        })
 }
 
 /// `done in 3.2 s · 11,279 tokens · $0.0016 · desk-cli-…`, on standard error.
@@ -617,7 +642,10 @@ mod tests {
                 { "type": "plan", "text": "1. lire" },
             ] },
         ]);
-        assert_eq!(assistant_text(&entries), ["bonjour", "1. lire"]);
+        assert_eq!(
+            assistant_text(&entries).collect::<Vec<_>>(),
+            ["bonjour1. lire"]
+        );
     }
 
     #[test]

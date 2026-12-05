@@ -130,6 +130,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   object per line to standard output: `text` as it arrives, `tool` when a step starts and
   ends, `question` when the harness accepts a skip, and a final `result` with the fields of
   the `--json` object.
+- **Answer file** (`-o <file>`, `--output <file>`): after a print turn, writes its last answer
+  as plain text to the file as well. A write error goes to standard error and fails the command.
 
 ## Components
 

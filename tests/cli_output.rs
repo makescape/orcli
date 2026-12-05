@@ -28,10 +28,18 @@ while IFS= read -r line; do
             printf '{"event":{"type":"delta","taskId":"%s","kind":"text","text":"bonjour\\n"}}\n' "$task"
             printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"bonjour\\n"},{"type":"tool_use","id":"step","name":"read","input":{"path":"README.md"}}]}]}}\n' "$task"
             printf '{"event":{"type":"question","question":{"id":"q","taskId":"%s","questions":[{"id":"a","question":"Continuer ?"}]}}}\n' "$task"
+            case "$line" in
+                *'"consigne":"two messages"'*) two_messages=yes ;;
+                *) two_messages=no ;;
+            esac
             result='{}'
             ;;
         *'"method":"harness_answer_question"'*'"answers":{}'*'"questionId":"q"'*)
             printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"tool","content":[{"type":"tool_result","toolUseId":"step","status":"ok"}]}]}}\n' "$task"
+            if [ "$two_messages" = yes ]; then
+                printf '{"event":{"type":"delta","taskId":"%s","text":"réponse finale"}}\n' "$task"
+                printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"réponse "},{"type":"text","text":"finale"}]}]}}\n' "$task"
+            fi
             printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
             result='{}'
             ;;
@@ -45,10 +53,35 @@ done
     let mut cli = Command::new(env!("CARGO_BIN_EXE_termorcli"));
     cli.current_dir(dir)
         .env("TERMORCLI_HOME", dir)
+        .env("TERMORCLI_LANG", "en")
         .env_remove("TERMORCLI_PROFILE")
         .args(["-p", "--harness"])
         .arg(daemon);
     cli
+}
+
+#[test]
+fn an_answer_file_preserves_stdout_and_a_write_failure_exits_after_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = print_cli(dir.path())
+        .args(["-o", "answer.txt", "two messages"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, "bonjour\nréponse finale\n".as_bytes());
+    assert_eq!(
+        std::fs::read(dir.path().join("answer.txt")).unwrap(),
+        "réponse finale".as_bytes()
+    );
+
+    let output = print_cli(dir.path())
+        .args(["--output", "absent/answer.txt", "Salut"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"bonjour\n");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("could not write the answer to absent/answer.txt"));
 }
 
 #[test]
