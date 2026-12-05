@@ -1924,6 +1924,17 @@ mod tests {
         let (x, y) = locate(&buffer, "Limite   seven_day: allowed_warning").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::YELLOW);
         assert!(locate(&buffer, "État").is_some_and(|(_, state)| state + 1 == y));
+        // The engine's task list, kept in view under the context.
+        app.transcript
+            .entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "t", "name": "TodoWrite", "input": { "todos": [
+                { "content": "Lire", "activeForm": "Lecture", "status": "completed" },
+                { "content": "Tester", "activeForm": "Tests en cours", "status": "in_progress" },
+            ] } },
+        ] }]));
+        let shown = screen(&mut app, 130, 30);
+        assert!(has(&shown, "Tâches  1/2"), "{shown:#?}");
+        assert!(has(&shown, "▸ Tests en cours"));
     }
 
     /// A real turn through the real daemon, on the screen of a test: run by hand with

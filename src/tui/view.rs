@@ -7,7 +7,7 @@ use super::icon;
 use super::paste;
 use super::sessions;
 use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, SURFACE, TEXT, YELLOW};
-use super::transcript::SPINNER;
+use super::transcript::{self, SPINNER};
 use super::wrap::{pad, truncate, width, wrap};
 use crate::i18n;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -787,6 +787,22 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     }
     lines.push(Line::default());
     lines.extend(context_lines(app));
+    // The engine's own task list, as Claude Code keeps it in view: the last one it set.
+    let todos = &app.transcript.todos;
+    if !todos.is_empty() {
+        let done = todos
+            .iter()
+            .filter(|todo| todo.state == transcript::TodoState::Done)
+            .count();
+        lines.extend([
+            Line::default(),
+            Line::from(vec![
+                Span::styled(tr!("Tasks", "Tâches").to_owned(), theme::bold(MUTED)),
+                Span::styled(format!("  {done}/{}", todos.len()), theme::fg(FAINT)),
+            ]),
+        ]);
+        lines.extend(todos.iter().map(|todo| transcript::todo_row(todo, 0, room)));
+    }
     lines.extend([Line::default(), heading(tr!("Changes", "Changements"))]);
     if app.changes.is_empty() {
         lines.push(Line::styled(

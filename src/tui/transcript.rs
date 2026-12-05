@@ -48,6 +48,45 @@ pub struct AgentStep {
     pub ok: Option<bool>,
 }
 
+/// One task of the list an engine keeps for itself (Claude Code's `TodoWrite`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Todo {
+    pub text: String,
+    /// What it says while the task is under way (`Running the tests`).
+    pub doing: String,
+    pub state: TodoState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TodoState {
+    Pending,
+    Doing,
+    Done,
+}
+
+/// The task list a `TodoWrite` call sets, empty for any other call.
+fn todos_of(name: &str, input: &Value) -> Vec<Todo> {
+    if name != "TodoWrite" {
+        return Vec::new();
+    }
+    let text = |todo: &Value, key: &str| todo[key].as_str().unwrap_or_default().to_owned();
+    input["todos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|todo| Todo {
+            text: text(todo, "content"),
+            doing: text(todo, "activeForm"),
+            state: match todo["status"].as_str() {
+                Some("completed") => TodoState::Done,
+                Some("in_progress") => TodoState::Doing,
+                _ => TodoState::Pending,
+            },
+        })
+        .filter(|todo| !todo.text.is_empty())
+        .collect()
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Tool {
     pub id: String,
@@ -69,6 +108,8 @@ pub struct Tool {
     pub agents: Vec<AgentStep>,
     /// Drawn in blue: a web step of an engine that searches the web (Grok).
     pub web: bool,
+    /// The task list it sets (`TodoWrite`), drawn as a list rather than as its input.
+    pub todos: Vec<Todo>,
 }
 
 /// The header of a turn of the model: what it runs on.
@@ -202,6 +243,8 @@ pub struct Transcript {
     toggled: HashSet<usize>,
     /// The spinner's frame of the next drawing.
     tick: Cell<usize>,
+    /// The task list the engine last set (`TodoWrite`), for the sidebar.
+    pub todos: Vec<Todo>,
     /// The last rate limit the engine reported (`seven_day: allowed_warning`): the sidebar
     /// says it, not the conversation.
     pub limit: Option<String>,
@@ -827,6 +870,15 @@ impl Transcript {
                     Some((name, target)) => (name.to_owned(), target),
                     None => (name, target_of(input)),
                 };
+                let todos = todos_of(&name, input);
+                let (name, target) = match todos.is_empty() {
+                    true => (name, target),
+                    false => {
+                        let done = todos.iter().filter(|todo| todo.state == TodoState::Done);
+                        let count = format!("{}/{}", done.count(), todos.len());
+                        (tr!("tasks", "tâches").to_owned(), count)
+                    }
+                };
                 self.add(
                     Item::Tool(Tool {
                         id: text("id"),
@@ -841,9 +893,13 @@ impl Transcript {
                         took: None,
                         agents: Vec::new(),
                         web,
+                        todos: todos.clone(),
                     }),
                     now,
                 );
+                if !todos.is_empty() {
+                    self.todos = todos;
+                }
             }
             ("tool_result", _) => {
                 let id = text("toolUseId");
@@ -865,6 +921,7 @@ impl Transcript {
                                 took: None,
                                 agents: Vec::new(),
                                 web: false,
+                                todos: Vec::new(),
                             }),
                             now,
                         );
@@ -1596,6 +1653,11 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
         look.width,
     ));
     agent_rows(&tool.agents, 6, look, lines);
+    // A task list is shown as such, open or not: its input says nothing more.
+    if !tool.todos.is_empty() {
+        lines.extend(tool.todos.iter().map(|todo| todo_row(todo, 6, look.width)));
+        return;
+    }
     if look.open {
         let width = look.width;
         let error = |lines: &mut Vec<Line<'static>>| {
@@ -1673,6 +1735,36 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
             ]));
         }
     }
+}
+
+/// A task of a list, `indent` columns in: `✓` done in `GREEN` and its text `FAINT` crossed
+/// out, `▸` under way in `ACCENT` with what it says while running in bold, `○` to do in
+/// `MUTED`.
+pub fn todo_row(todo: &Todo, indent: usize, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(indent + 2);
+    let (mark, mark_style, text, style) = match todo.state {
+        TodoState::Done => (
+            "✓",
+            theme::fg(GREEN),
+            &todo.text,
+            theme::fg(FAINT).add_modifier(Modifier::CROSSED_OUT),
+        ),
+        TodoState::Doing => (
+            "▸",
+            theme::fg(ACCENT),
+            match todo.doing.is_empty() {
+                true => &todo.text,
+                false => &todo.doing,
+            },
+            theme::bold(TEXT),
+        ),
+        TodoState::Pending => ("○", theme::fg(MUTED), &todo.text, theme::fg(MUTED)),
+    };
+    Line::from(vec![
+        Span::raw(" ".repeat(indent)),
+        Span::styled(format!("{mark} "), mark_style),
+        Span::styled(truncate(text, room), style),
+    ])
 }
 
 fn footer_line(footer: &Footer) -> Line<'static> {
@@ -2076,6 +2168,41 @@ mod tests {
         assert_eq!(target_of(&json!({ "other": "valeur" })), "valeur");
         assert_eq!(input_language("shell", &json!({ "code": "ls" })), "sh");
         assert_eq!(input_language("Read", &json!({ "file_path": "a" })), "json");
+    }
+
+    /// Claude Code's `TodoWrite` is its task list: a step that shows the list itself, each
+    /// task by its state, and the last list is kept for the sidebar.
+    #[test]
+    fn a_task_list_shows_each_task_by_its_state() {
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "t", "name": "TodoWrite", "input": { "todos": [
+                { "content": "Lire le code", "activeForm": "Lecture du code", "status": "completed" },
+                { "content": "Écrire le test", "activeForm": "Écriture du test", "status": "in_progress" },
+                { "content": "Lancer les vérifications", "activeForm": "Vérifications", "status": "pending" },
+            ] } },
+        ] }]));
+        let shown = rows(&transcript, 60, false);
+        assert!(shown[0].starts_with("  └─ ⣾ • tâches  1/3"), "{shown:#?}");
+        assert_eq!(
+            shown[1..],
+            [
+                "         ✓ Lire le code",
+                "         ▸ Écriture du test",
+                "         ○ Lancer les vérifications"
+            ]
+        );
+        let lines = transcript.lines(60, false);
+        let done = lines[1].spans.last().unwrap().style;
+        assert!(done.add_modifier.contains(Modifier::CROSSED_OUT));
+        assert_eq!(colour_of(&lines[2], "▸"), Some(ACCENT));
+        assert_eq!(transcript.todos.len(), 3);
+        assert_eq!(transcript.todos[1].state, TodoState::Doing);
+        // Another call leaves the list as it was.
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "r", "name": "run_code", "input": { "code": "1" } },
+        ] }]));
+        assert_eq!(transcript.todos.len(), 3);
     }
 
     #[test]

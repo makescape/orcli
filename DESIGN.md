@@ -60,7 +60,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   place isolated worktree `GREEN` and the folder itself `ACCENT`, state ready `GREEN`, running
   `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`. Under the state, the engine's last rate
   limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
-  conversation.
+  conversation. Under the context, once the engine keeps a task list (Claude Code's `TodoWrite`),
+  `Tasks  1/3` then the last list it set, each task as in the conversation.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
   `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
   (French: `Outils utilisés  4`). The
@@ -178,6 +179,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   (`Reasoning…`, `▸ Reasoned for 6s`, `Raisonnement`); the others think. A reasoning committed
   without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text
   behind the rule. An engine that sends no reasoning shows none.
+- **Task list** (Claude Code's `TodoWrite`): a step `tasks  1/3`, then one row a task under it,
+  shown open or not: `✓` `GREEN` and the text `FAINT` crossed out once done, `▸` `ACCENT` and what
+  it says while under way in bold, `○` and the text `MUTED` still to do.
 - **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
   runs, `✓` `GREEN`, `✗` `RED`), the icon of its kind (`⌘` run or shell, `▤` read, `✎` write, edit or
   patch, `⌕` search, grep or glob, `◍` web or fetch, `⑂` delegate or sub-agent, `•` other, read from
