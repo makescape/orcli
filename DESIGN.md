@@ -129,11 +129,23 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
-- **Plan ready**: a turn sent in plan mode that ends well, with no message queued, opens a list
-  titled `Plan ready`: `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the last
-  build mode selected. A build row switches to that mode and sends `Carry out the plan.` as the
-  next turn. `keep planning`, `esc`, or any text typed (it goes to the composer) stay in plan mode:
-  the next message refines the plan and its turn asks again.
+- **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
+  (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
+  and titled `Plan`, the last `FAINT`.
+- **Question** (the model asks during a turn): in the composer's place, as a permission card is,
+  and after any card. A title in `ACCENT` (`Question 2/3 · <header>`), the question, its options
+  one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be
+  checked), then the row `Other:` for a free answer; the row under the cursor is drawn as the
+  selected row of a list. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
+  `Other:`, `enter` answers and moves to the next question of the request, `esc` skips the whole
+  request (the model goes on without an answer). The status line says `waiting for your answer`.
+- **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the
+  composer's place (never over the conversation: the plan stays readable above) a list titled
+  `Plan ready` in `BLUE`: `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
+  last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
+  the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
+  stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep
+  the list and do their own work (scrolling the conversation).
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)

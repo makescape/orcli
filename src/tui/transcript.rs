@@ -171,6 +171,8 @@ pub enum Item {
         live: bool,
     },
     Reasoning(Reasoning),
+    /// The plan a turn proposes, as the harness sets it apart from the model's other text.
+    Plan(String),
     Tool(Tool),
     /// Steps of sub-agents that no `delegate` call of the turn holds.
     Agents(Vec<AgentStep>),
@@ -536,7 +538,11 @@ impl Transcript {
         }
         let content = matches!(
             item,
-            Item::Assistant { .. } | Item::Reasoning(_) | Item::Tool(_) | Item::Agents(_)
+            Item::Assistant { .. }
+                | Item::Reasoning(_)
+                | Item::Plan(_)
+                | Item::Tool(_)
+                | Item::Agents(_)
         );
         if content {
             if let Some(head) = self.head.take() {
@@ -839,6 +845,17 @@ impl Transcript {
                     ),
                 }
             }
+            // The plan was previewed as the text being written: it takes its place.
+            ("plan", _) => {
+                let live = |item: &Item| matches!(item, Item::Assistant { live: true, .. });
+                match self.items.iter().rposition(live) {
+                    Some(at) => {
+                        self.items[at] = Item::Plan(text("text"));
+                        self.changed(at);
+                    }
+                    None => self.add(Item::Plan(text("text")), now),
+                }
+            }
             ("reasoning", _) => {
                 let live =
                     |item: &Item| matches!(item, Item::Reasoning(Reasoning { live: true, .. }));
@@ -1064,9 +1081,11 @@ impl Transcript {
                 .sum::<u64>()
         };
         let (len, more, flags, clock) = match &self.items[at] {
-            Item::User(text) | Item::Notice(text) | Item::Error(text) | Item::Info(text) => {
-                (text.len() as u64, 0, 0, 0)
-            }
+            Item::User(text)
+            | Item::Notice(text)
+            | Item::Error(text)
+            | Item::Info(text)
+            | Item::Plan(text) => (text.len() as u64, 0, 0, 0),
             Item::Head(head) => (
                 (head.engine.len() + head.model.len()) as u64,
                 head.effort
@@ -1855,6 +1874,16 @@ fn item_lines(
         Item::Assistant { text, .. } => links.extend(markdown::answer(&part(text), width, lines)),
         Item::Reasoning(reasoning) => {
             reasoning_lines(reasoning, &part(&reasoning.text), look, lines)
+        }
+        Item::Plan(text) => {
+            let title = tr!("Plan", "Plan");
+            let rule = |text: &str| {
+                let rest = width.saturating_sub(text.chars().count() + 2);
+                format!("  {text}{}", "─".repeat(rest))
+            };
+            lines.push(Line::styled(rule(&format!("{title} ")), theme::bold(BLUE)));
+            links.extend(markdown::answer(text, width, lines));
+            lines.push(Line::styled(rule(""), theme::fg(FAINT)));
         }
         Item::Tool(tool) => tool_lines(tool, look, lines, links),
         Item::Agents(steps) => {
