@@ -2,6 +2,7 @@
 //! block: one key deletes it, the cursor crosses it whole and never stops inside.
 use super::paste::placeholders;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -14,6 +15,7 @@ pub struct Editor {
     /// A placeholder selected with a click: the next Backspace, Delete or typed text
     /// replaces it, any other key forgets it.
     selection: Option<Range<usize>>,
+    pub revision: u64,
 }
 
 impl Editor {
@@ -30,12 +32,14 @@ impl Editor {
         self.text = text;
         self.selection = None;
         self.pastes.clear();
+        self.changed();
     }
 
     pub fn take(&mut self) -> String {
         self.cursor = 0;
         self.selection = None;
         self.pastes.clear();
+        self.changed();
         std::mem::take(&mut self.text)
     }
 
@@ -121,6 +125,7 @@ impl Editor {
         }
         if text != self.text {
             self.selection = None;
+            self.changed();
         }
         self.cursor = cursor.unwrap_or(text.len());
         self.text = text;
@@ -172,6 +177,9 @@ impl Editor {
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str) {
+        if self.text[range.clone()] != *text {
+            self.changed();
+        }
         self.pastes.retain_mut(|(block, _)| {
             if block.end <= range.start {
                 true
@@ -184,6 +192,12 @@ impl Editor {
             }
         });
         self.text.replace_range(range, text);
+    }
+
+    fn changed(&mut self) {
+        // A draft parked for history may come back, with its own revision.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn insert(&mut self, ch: char) {

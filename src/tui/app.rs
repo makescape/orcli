@@ -8,7 +8,7 @@ use super::dialog::{
 };
 use super::editor::Editor;
 use super::files;
-use super::paste;
+use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::theme::Family;
@@ -359,6 +359,7 @@ pub enum Msg {
     Term(Event),
     Daemon(Incoming),
     Reply(Call, Result<Value, String>),
+    Clipboard(u64, Option<paste::Clipboard>),
     /// Time passed: the spinner and the elapsed time move.
     Tick,
 }
@@ -439,7 +440,9 @@ pub struct App {
     pub transcript: Transcript,
     pub editor: Editor,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
-    pub images: Vec<PathBuf>,
+    pub images: Vec<Image>,
+    clipboard_read: Option<u64>,
+    clipboard_serial: u64,
     /// The message sent last, with its images, until the model shows output or the turn
     /// ends well: a refusal (of an image, a budget) puts it back in the input.
     in_flight: Option<Outgoing>,
@@ -468,7 +471,7 @@ pub struct App {
     history_at: Option<usize>,
     /// What was being typed when the arrows went up the history, with its images: down
     /// past the newest message brings it back. A message recalled has no image of its own.
-    draft: Option<(Editor, Vec<PathBuf>)>,
+    draft: Option<(Editor, Vec<Image>)>,
     /// The task of this session, from the moment its first turn is sent.
     pub task: Option<String>,
     /// The first line of the first message.
@@ -579,7 +582,7 @@ fn busy() -> &'static str {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outgoing {
     pub text: String,
-    pub images: Vec<PathBuf>,
+    pub images: Vec<Image>,
 }
 
 impl PartialEq<&str> for Outgoing {
@@ -662,6 +665,8 @@ impl App {
             transcript: Transcript::default(),
             editor: Editor::default(),
             images: Vec::new(),
+            clipboard_read: None,
+            clipboard_serial: 0,
             in_flight: None,
             drawn: RefCell::default(),
             screen_selection: None,
@@ -1947,6 +1952,7 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) {
+        let pending = self.clipboard_read.map(|id| (id, self.draft_position()));
         match msg {
             Msg::Tick => {
                 self.tick += 1;
@@ -2005,14 +2011,17 @@ impl App {
                 self.asking.selected = usize::MAX;
                 self.asking.other.push_str(text.trim());
             }
-            Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
-                // Pasted over the choice that follows a plan, the text refines the plan.
-                self.plan_offer = None;
-                self.editor.delete_selection();
-                self.paste(&text);
-                self.absorb_images();
-                self.number_images();
+            Msg::Term(Event::Paste(text))
+                if self.typing() && self.cards.is_empty() && self.questions.is_empty() =>
+            {
+                self.dialog = None;
+                if text.is_empty() {
+                    self.read_clipboard();
+                } else {
+                    self.paste_into_draft(&text);
+                }
             }
+            Msg::Clipboard(id, content) => self.clipboard_result(id, content),
             Msg::Term(_) => {}
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
@@ -2038,6 +2047,63 @@ impl App {
                 self.prepare_ahead();
             }
         }
+        if let Some((id, position)) = pending {
+            if self.clipboard_read == Some(id) && self.draft_position() != position {
+                self.clipboard_read = None;
+            }
+        }
+    }
+
+    fn draft_position(&self) -> (u64, usize, Option<std::ops::Range<usize>>) {
+        (
+            self.editor.revision,
+            self.editor.cursor(),
+            self.editor.selection(),
+        )
+    }
+
+    fn read_clipboard(&mut self) {
+        self.clipboard_serial += 1;
+        let id = self.clipboard_serial;
+        self.clipboard_read = Some(id);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Clipboard(id, paste::clipboard()));
+        });
+    }
+
+    fn clipboard_result(&mut self, id: u64, content: Option<paste::Clipboard>) {
+        if self.clipboard_read != Some(id) {
+            return;
+        }
+        self.clipboard_read = None;
+        if self.dialog.is_some() || !self.cards.is_empty() || !self.questions.is_empty() {
+            return;
+        }
+        match content {
+            Some(paste::Clipboard::Text(text)) => self.paste_into_draft(&text),
+            Some(paste::Clipboard::Png(bytes)) => {
+                self.plan_offer = None;
+                self.editor.delete_selection();
+                self.images.push(Image::Png(bytes.into()));
+                self.editor
+                    .insert_str(&format!("[Image #{}] ", self.images.len()));
+                self.number_images();
+            }
+            None => self.flash(tr!(
+                "could not read the clipboard: paste an image path on this machine",
+                "presse-papiers illisible : colle le chemin d’une image sur cette machine"
+            )),
+        }
+    }
+
+    fn paste_into_draft(&mut self, text: &str) {
+        // Pasted over the choice that follows a plan, the text refines the plan.
+        self.plan_offer = None;
+        self.editor.delete_selection();
+        self.paste(text);
+        self.absorb_images();
+        self.number_images();
     }
 
     /// A path of an image in the message becomes `[Image #N]`, however it came: typed, or
@@ -2053,7 +2119,7 @@ impl App {
             if found.is_empty() {
                 return text.to_owned();
             }
-            self.images.extend(found);
+            self.images.extend(found.into_iter().map(Image::Path));
             rewritten
         });
         // A space after the new placeholder, as Codex leaves one: the next paste is its own word.
@@ -2125,7 +2191,7 @@ impl App {
         if !images.is_empty() && placeholders_end(&text) {
             text.push(' ');
         }
-        self.images.extend(images);
+        self.images.extend(images.into_iter().map(Image::Path));
         self.editor.insert_str(&text);
     }
 
@@ -2136,18 +2202,24 @@ impl App {
     fn images(message: &Outgoing) -> Result<Vec<Value>, String> {
         let text = &message.text;
         let mut images = Vec::new();
-        for (at, path) in message.images.iter().enumerate() {
+        for (at, image) in message.images.iter().enumerate() {
             let number = at + 1;
             if !text.contains(&format!("[Image #{number}]")) {
                 continue;
             }
-            let bytes = std::fs::read(path).map_err(|e| {
-                let path = path.display();
-                trf!(
-                    "image #{number} unreadable ({path}): {e}",
-                    "image #{number} illisible ({path}) : {e}"
-                )
-            })?;
+            let (bytes, path) = match image {
+                Image::Path(path) => {
+                    let bytes = std::fs::read(path).map_err(|e| {
+                        let path = path.display();
+                        trf!(
+                            "image #{number} unreadable ({path}): {e}",
+                            "image #{number} illisible ({path}) : {e}"
+                        )
+                    })?;
+                    (bytes, Some(path.as_path()))
+                }
+                Image::Png(bytes) => (bytes.to_vec(), None),
+            };
             let (bytes, shrunk) = shrink::fit(bytes, MAX_IMAGE_EDGE, MAX_IMAGE_BYTES);
             if bytes.len() > MAX_IMAGE_BYTES {
                 let megabytes = |bytes: usize| format!("{:.2}", bytes as f64 / 1_000_000.0);
@@ -2159,12 +2231,12 @@ impl App {
                 ));
             }
             let media = shrunk
-                .or_else(|| paste::image_type(path))
+                .or_else(|| path.and_then(paste::image_type))
                 .unwrap_or("image/png");
             let extension = match shrunk {
                 Some(media) => media.trim_start_matches("image/").replace("jpeg", "jpg"),
                 None => path
-                    .extension()
+                    .and_then(std::path::Path::extension)
                     .and_then(|extension| extension.to_str())
                     .unwrap_or("png")
                     .to_ascii_lowercase(),
@@ -3104,6 +3176,9 @@ impl App {
                 (false, _) => self.question_key(key),
             }
             return;
+        }
+        if ctrl && key.code == KeyCode::Char('v') {
+            return self.read_clipboard();
         }
         if let Some(selected) = self.plan_offer {
             let rows = dialog::plan_choices();
@@ -6227,6 +6302,47 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_paste_goes_into_the_draft_while_completion_is_open() {
+        let mut app = app();
+        type_text(&mut app, "/mo");
+        assert!(app.dialog.is_some());
+        let paste = "a".repeat(1001);
+        app.update(Msg::Term(Event::Paste(paste.clone())));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.expanded(), format!("/mo{paste}"));
+    }
+
+    #[test]
+    fn a_clipboard_image_is_bound_to_the_draft_that_requested_it() {
+        let mut app = app();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let png = encoded.into_inner();
+        app.editor.set("voir fin".into());
+        app.editor.place(5);
+        app.clipboard_read = Some(1);
+        app.update(Msg::Clipboard(1, Some(paste::Clipboard::Png(png.clone()))));
+        assert_eq!(app.editor.text(), "voir [Image #1] fin");
+        let message = outgoing(&app, app.editor.text());
+        let expected = format!("data:image/png;base64,{}", paste::base64(&png));
+        assert_eq!(
+            app.message(&message).unwrap()["images"][0]["content"],
+            expected
+        );
+
+        app.clipboard_read = Some(2);
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        app.update(Msg::Clipboard(2, Some(paste::Clipboard::Png(png))));
+        assert_eq!(app.images.len(), 1);
+        app.clipboard_read = Some(3);
+        app.update(Msg::Clipboard(3, None));
+        assert!(app.flash.as_ref().unwrap().0.contains("colle le chemin"));
+    }
+
+    #[test]
     fn a_pasted_image_is_numbered_and_only_a_named_one_is_joined() {
         let dir = tempfile::tempdir().unwrap();
         let (first, second) = (dir.path().join("a.png"), dir.path().join("b.jpg"));
@@ -6331,7 +6447,7 @@ mod tests {
         let wide = dir.path().join("wide.png");
         image::RgbImage::new(3180, 8).save(&wide).unwrap();
         let mut app = app();
-        app.images = vec![wide];
+        app.images = vec![Image::Path(wide)];
         let message = app.message(&outgoing(&app, "voir [Image #1]")).unwrap();
         let image = &message["images"][0];
         assert_eq!(image["name"], "image-1.jpg");
@@ -6351,7 +6467,7 @@ mod tests {
         let big = dir.path().join("big.png");
         std::fs::write(&big, vec![0u8; 3_760_000]).unwrap();
         let mut app = app();
-        app.images = vec![screenshot, big];
+        app.images = vec![Image::Path(screenshot), Image::Path(big)];
         assert!(app.message(&outgoing(&app, "voir [Image #1]")).is_ok());
         let error = app.message(&outgoing(&app, "voir [Image #2]")).unwrap_err();
         assert_eq!(
@@ -6364,7 +6480,7 @@ mod tests {
         );
         let small = dir.path().join("small.png");
         std::fs::write(&small, b"png").unwrap();
-        app.images = vec![small; MAX_IMAGES + 1];
+        app.images = vec![Image::Path(small); MAX_IMAGES + 1];
         let text: String = (1..=MAX_IMAGES + 1)
             .map(|n| format!("[Image #{n}] "))
             .collect();
@@ -6672,12 +6788,15 @@ mod tests {
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] [Image #2] ");
-        assert_eq!(app.images, paths[..2]);
+        assert_eq!(
+            app.images,
+            [Image::Path(paths[0].clone()), Image::Path(paths[1].clone())]
+        );
         // The first one goes: the second is #1 now, with its own image.
         press(&mut app, KeyCode::Home, KeyModifiers::NONE);
         press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, [paths[1].clone()]);
+        assert_eq!(app.images, [Image::Path(paths[1].clone())]);
     }
 
     #[test]
@@ -6884,7 +7003,7 @@ mod tests {
             Err("images[0] refusée : 4000x10 px, au-delà de 3000 px".into()),
         ));
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, std::slice::from_ref(&shot));
+        assert_eq!(app.images, [Image::Path(shot.clone())]);
         // Sent again, it carries its image, not a bare marker.
         let message = app.message(&outgoing(&app, app.editor.text())).unwrap();
         assert!(message["images"][0]["content"]
@@ -6905,7 +7024,7 @@ mod tests {
                 "error": "OpenCode ne prend pas d’image jointe à un message" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [shot]);
+        assert_eq!(app.images, [Image::Path(shot)]);
     }
 
     #[test]
@@ -6923,17 +7042,20 @@ mod tests {
         type_text(&mut app, "b");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.queued.len(), 1);
-        assert_eq!(app.queued[0].images, std::slice::from_ref(&two));
+        assert_eq!(app.queued[0].images, [Image::Path(two.clone())]);
         // A is refused: both come back, each with its own image.
         app.update(Msg::Reply(Call::Start, Err("refusée".into())));
         assert!(app.queued.is_empty());
         assert_eq!(app.editor.text(), "[Image #1] a\n[Image #2] b");
-        assert_eq!(app.images, [one.clone(), two.clone()]);
+        assert_eq!(
+            app.images,
+            [Image::Path(one.clone()), Image::Path(two.clone())]
+        );
         // B alone, as the user keeps it: its image is the second, never A's.
         app.editor.set("[Image #2] b".into());
         app.number_images();
         assert_eq!(app.editor.text(), "[Image #1] b");
-        assert_eq!(app.images, std::slice::from_ref(&two));
+        assert_eq!(app.images, [Image::Path(two.clone())]);
         let message = app.message(&outgoing(&app, "[Image #1] b")).unwrap();
         assert_eq!(
             message["images"],
@@ -6976,7 +7098,7 @@ mod tests {
                 "error": "budget de la tâche épuisé" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [shot]);
+        assert_eq!(app.images, [Image::Path(shot)]);
         // Once the model answered, an error later in the turn leaves the input alone.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pushed(
@@ -7028,7 +7150,7 @@ mod tests {
         app.editor.end();
         app.update(Msg::Term(Event::Paste(later.display().to_string())));
         assert_eq!(app.editor.text(), "[Image #0] voir[Image #1] ");
-        assert_eq!(app.images, std::slice::from_ref(&later));
+        assert_eq!(app.images, [Image::Path(later.clone())]);
         assert!(app
             .message(&outgoing(&app, app.editor.text()))
             .unwrap_err()
@@ -7146,7 +7268,7 @@ mod tests {
         let mut app = app();
         app.history = super::super::history::History::open(Some(path));
         app.editor.set("voir [Image #1]".into());
-        app.images = vec![PathBuf::from("privee.png")];
+        app.images = vec![Image::Path(PathBuf::from("privee.png"))];
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "deux");
         // The draft's image never goes with a recalled message.
@@ -7156,7 +7278,7 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "voir [Image #1]");
-        assert_eq!(app.images, [PathBuf::from("privee.png")]);
+        assert_eq!(app.images, [Image::Path(PathBuf::from("privee.png"))]);
     }
 
     /// `@` at the start of a word lists the files and folders of the session's folder; the

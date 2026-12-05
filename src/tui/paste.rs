@@ -6,6 +6,102 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Image {
+    Path(PathBuf),
+    Png(std::sync::Arc<[u8]>),
+}
+
+pub enum Clipboard {
+    Png(Vec<u8>),
+    Text(String),
+}
+
+/// Read from the system on a worker thread. These commands must never read the TUI's stdin.
+fn clipboard_output(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    (output.status.success() && !output.stdout.is_empty()).then_some(output.stdout)
+}
+
+pub fn clipboard() -> Option<Clipboard> {
+    let png = |bytes: Vec<u8>| bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes);
+    let text = |bytes| String::from_utf8(bytes).ok().map(Clipboard::Text);
+
+    #[cfg(target_os = "linux")]
+    {
+        clipboard_output("wl-paste", &["--type", "image/png"])
+            .and_then(png)
+            .or_else(|| {
+                clipboard_output(
+                    "xclip",
+                    &["-selection", "clipboard", "-out", "-t", "image/png"],
+                )
+                .and_then(png)
+            })
+            .map(Clipboard::Png)
+            .or_else(|| {
+                clipboard_output("wl-paste", &["--no-newline", "--type", "text"]).and_then(text)
+            })
+            .or_else(|| {
+                clipboard_output("xclip", &["-selection", "clipboard", "-out"]).and_then(text)
+            })
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // AppleScript exposes a PNG clipboard flavor as a hexadecimal data literal.
+        let apple_png = || {
+            let bytes = clipboard_output("osascript", &["-e", "the clipboard as «class PNGf»"])?;
+            let quoted = std::str::from_utf8(&bytes).ok()?.trim();
+            let hex = quoted.strip_prefix("«data PNGf")?.strip_suffix('»')?;
+            if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+                return None;
+            }
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
+                .collect::<Option<Vec<_>>>()
+                .and_then(png)
+        };
+        clipboard_output("pngpaste", &["-"])
+            .and_then(png)
+            .or_else(apple_png)
+            .map(Clipboard::Png)
+            .or_else(|| clipboard_output("pbpaste", &[]).and_then(text))
+    }
+
+    #[cfg(windows)]
+    {
+        // Windows Forms needs an STA thread. Write binary PNG directly to stdout.
+        let powershell = |script| {
+            clipboard_output(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+            )
+        };
+        powershell(concat!(
+            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "$image = [Windows.Forms.Clipboard]::GetImage(); ",
+            "if ($null -ne $image) { ",
+            "$png = [IO.MemoryStream]::new(); ",
+            "$image.Save($png, [Drawing.Imaging.ImageFormat]::Png); ",
+            "$png.Position = 0; $png.CopyTo([Console]::OpenStandardOutput()) }"
+        ))
+        .and_then(png)
+        .map(Clipboard::Png)
+        .or_else(|| {
+            powershell("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Write((Get-Clipboard -Raw))")
+                .and_then(text)
+        })
+    }
+}
 
 /// Keys read at once from which a burst is a paste, not typing. Windows hands a paste to
 /// the console as keys, one by one, all already waiting.

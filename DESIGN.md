@@ -203,6 +203,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   or Tab replaces the `@` and what follows it by `@path `, as Claude Code and Codex name a file; Esc leaves them.
   Inside a word (an email), `@` is text.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
+  `ctrl+v` or a terminal paste with no text reads an image from the local clipboard; ordinary
+  terminal text paste works as before. If no clipboard content can be read, the footer says
+  to paste an image path on this machine. A late read is discarded if the draft or cursor moved.
   It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others
   are numbered again from 1. As in Codex, a left click selects it (drawn reversed: `SURFACE` on
   `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts

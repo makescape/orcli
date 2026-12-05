@@ -568,7 +568,10 @@ mod tests {
         type_text(&mut app, &path);
         type_text(&mut app, "ok");
         assert_eq!(app.editor.text(), "[Image #1] puis [Image #2] ok");
-        assert_eq!(app.images, [image.clone(), image]);
+        assert_eq!(
+            app.images,
+            [paste::Image::Path(image.clone()), paste::Image::Path(image)]
+        );
         // A path that names no file stays text.
         type_text(&mut app, " C:\\nulle.png");
         assert!(app.editor.text().ends_with(" C:\\nulle.png"));
@@ -873,7 +876,7 @@ mod tests {
         // Backspace removes it whole; the other one is #1 now, with its own image.
         press(&mut app, KeyCode::Backspace);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, std::slice::from_ref(&second));
+        assert_eq!(app.images, [paste::Image::Path(second)]);
         // Typed text takes the place of a selection; a click elsewhere puts the cursor there.
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
@@ -885,7 +888,7 @@ mod tests {
         assert_eq!((app.editor.split().0, app.editor.selection()), ("", None));
         // An arrow forgets a selection without touching the text.
         app.editor.set("[Image #1]".into());
-        app.images = vec![first];
+        app.images = vec![paste::Image::Path(first)];
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
         press(&mut app, KeyCode::Left);
