@@ -139,6 +139,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   selected row of a list. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
   `Other:`, `enter` answers and moves to the next question of the request, `esc` skips the whole
   request (the model goes on without an answer). The status line says `waiting for your answer`.
+  Once answered or skipped, the conversation keeps one `·` row in `MUTED` per question:
+  `<question> → <answer>`, or `→ skipped`.
 - **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the
   composer's place (never over the conversation: the plan stays readable above) a list titled
   `Plan ready` in `BLUE`: `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
@@ -216,14 +218,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
   runs, `✓` `GREEN`, `✗` `RED`), the icon of its kind (`⌘` run or shell, `▤` read, `✎` write, edit or
   patch, `⌕` search, grep or glob, `◍` web or fetch, `⑂` delegate or sub-agent, `•` other, read from
-  its name), the name bold in `TEXT`, its target in `MUTED` (the first line of its code or its main
-  argument, cut with `…`), and its duration at the right edge in `FAINT` (from the call to its result,
+  its name), the name bold in `TEXT`, its target in `MUTED` (its main argument, or for code the line
+  that says what the cell does: the comment it opens with, else its first statement past the
+  imports and past the text of a long string, a command it runs shown as `$ git log -3`; cut
+  with `…`), and its duration at the right edge in `FAINT` (from the call to its result,
   on the client's clock). Steps in a row form a tree, as BoardUI's tree view with its guide lines:
   each on a `├─` branch, the last on `└─`, what a step shows open or a failed step's reason hanging
   behind a `│` guide, all in `FAINT`, no blank row between them. A failed step says
   why on a `╰` row in `RED`. A click on a step, or `ctrl+o` for all, opens it: its input on a code
   panel (Python for `run_code`, highlighted), its output, its error in `RED`. A Grok web step is
-  `BLUE`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
+  `BLUE`. Code that calls a helper of the harness is a step named for it, with what it acts on:
+  `skill operator-diagrams`, `write_file src/main.rs`, `grep fn main`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
   is a web step, named `web_search` with what it looks for or `fetch` with the hosts of its pages,
   and says what it brought back before its duration: `6 results · 20s`, `2 pages · 2.8s`. Opened, a
   search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`), at most 12; a

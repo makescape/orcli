@@ -3364,6 +3364,27 @@ impl App {
     ) {
         self.questions.retain(|asked| asked["id"] != request["id"]);
         self.asking = dialog::Asking::default();
+        // The panel goes: the conversation keeps what was asked and what was answered.
+        let asked = request["questions"].as_array().into_iter().flatten();
+        for (at, question) in asked.enumerate() {
+            let id = question["id"]
+                .as_str()
+                .map_or(at.to_string(), str::to_owned);
+            let given = answers.as_ref().and_then(|answers| answers.get(&id));
+            let given: Vec<&str> = given
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let answer = match given.is_empty() {
+                true => tr!("skipped", "passée").to_owned(),
+                false => given.join(", "),
+            };
+            let question = question["question"].as_str().unwrap_or_default();
+            self.transcript
+                .push(Item::Info(format!("{question} → {answer}")));
+        }
         let params = json!({ "questionId": request["id"], "answers": answers.unwrap_or_default() });
         self.call(Call::Answer, "harness_answer_question", params);
     }
@@ -7433,6 +7454,25 @@ mod tests {
         assert_eq!(
             app.sent.borrow().last().unwrap().1,
             json!({ "questionId": "q-2", "answers": {} })
+        );
+        // The conversation keeps each question with its answer.
+        let kept: Vec<&str> = app
+            .transcript
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Info(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "Quelle base ? → SQLite",
+                "Quoi d’autre ? → Cache, File, un CDN",
+                "Quelle base ? → passée",
+                "Quoi d’autre ? → passée",
+            ]
         );
         ask(&mut app, "q-3", &task);
         app.event(&json!({ "type": "questionClosed", "taskId": task, "questionId": "q-3" }));
