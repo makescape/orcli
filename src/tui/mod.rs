@@ -41,7 +41,8 @@ pub use sessions::Resume;
 
 use crate::daemon::Daemon;
 use app::{App, Msg};
-use ratatui::crossterm::cursor::SetCursorStyle;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
 };
@@ -50,11 +51,12 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    supports_keyboard_enhancement, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+    enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate, Clear, ClearType,
+    EndSynchronizedUpdate, EnterAlternateScreen,
 };
 use std::io::IsTerminal;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -96,23 +98,36 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
 
     // `init` also restores the terminal if termorcli panics.
     let mut terminal = ratatui::init();
-    // A steady bar: a blinking cursor restarts its blink at each frame and flickers.
-    let _ = execute!(
-        std::io::stdout(),
-        EnableBracketedPaste,
-        // The clicks and the wheel come to termorcli; the terminal still selects text with
-        // shift held, as in Codex and OpenCode.
-        EnableMouseCapture,
-        SetCursorStyle::SteadyBar
-    );
     // Asked before the key reader starts: the reader would take the terminal's answer,
     // and crossterm would wait 2 s for it at every launch.
-    let enhanced = enhance_keys();
+    enable_input();
+    let mut enhanced = !cfg!(windows)
+        && matches!(supports_keyboard_enhancement(), Ok(true))
+        && push_key_enhancement();
     let keys = tx.clone();
+    let (pause, requested) = channel::<PauseInput>();
     // What waits is read with what came first: a paste that arrives as keys (Windows)
     // is one burst, told apart from typing, and its chunks are waited for.
     std::thread::spawn(move || {
-        while let Ok(first) = event::read() {
+        loop {
+            match requested.try_recv() {
+                Ok(request) => {
+                    if request.ready.send(()).is_err() || request.resume.recv().is_err() {
+                        return;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {}
+            }
+            // A bounded poll lets the reader give up stdin before an editor takes it.
+            match event::poll(Duration::from_millis(25)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return,
+            }
+            let Ok(first) = event::read() else {
+                return;
+            };
             let batch = paste::read_batch(
                 first,
                 |wait| matches!(event::poll(wait), Ok(true)),
@@ -135,8 +150,29 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         }
     });
 
-    let outcome = pump(&mut terminal, &mut app, &rx);
+    let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced);
+    drop(pause);
     app.leave();
+    disable_input(enhanced);
+    ratatui::restore();
+    if let Some(epilogue) = epilogue(&app) {
+        println!("{epilogue}");
+    }
+    outcome
+}
+
+fn enable_input() {
+    let _ = execute!(
+        std::io::stdout(),
+        EnableBracketedPaste,
+        // Shift still gives selection to the terminal.
+        EnableMouseCapture,
+        // A blinking cursor restarts its blink at each frame.
+        SetCursorStyle::SteadyBar
+    );
+}
+
+fn disable_input(enhanced: bool) {
     if enhanced {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
@@ -144,13 +180,62 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         std::io::stdout(),
         DisableBracketedPaste,
         DisableMouseCapture,
-        SetCursorStyle::DefaultUserShape
+        SetCursorStyle::DefaultUserShape,
+        Show
     );
-    ratatui::restore();
-    if let Some(epilogue) = epilogue(&app) {
-        println!("{epilogue}");
+}
+
+struct PauseInput {
+    ready: Sender<()>,
+    resume: Receiver<()>,
+}
+
+fn edit_draft(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    command: &std::ffi::OsStr,
+    pause: &Sender<PauseInput>,
+    enhanced: &mut bool,
+) -> Result<(), String> {
+    let (ready, paused) = channel();
+    let (resume, wait) = channel();
+    if pause
+        .send(PauseInput {
+            ready,
+            resume: wait,
+        })
+        .is_err()
+        || paused.recv().is_err()
+    {
+        app.edited_externally(Err(tr!(
+            "cannot give the terminal to the editor",
+            "impossible de donner le terminal à l’éditeur"
+        )
+        .to_owned()));
+        return Ok(());
     }
-    outcome
+    let terminal_error = |error| trf!("terminal: {error}", "terminal : {error}");
+    let had_enhancement = std::mem::take(enhanced);
+    disable_input(had_enhancement);
+    let result = ratatui::try_restore()
+        .map_err(terminal_error)
+        .and_then(|()| editor::edit_externally(command, &app.editor.expanded()));
+    enable_raw_mode().map_err(terminal_error)?;
+    execute!(
+        std::io::stdout(),
+        EnterAlternateScreen,
+        Clear(ClearType::All)
+    )
+    .map_err(terminal_error)?;
+    enable_input();
+    *enhanced = had_enhancement && push_key_enhancement();
+    // Both draw buffers belong to the previous screen. Recreate them without querying
+    // the cursor, which a PTY or a terminal multiplexer may not report.
+    *terminal =
+        ratatui::Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(terminal_error)?;
+    let _ = resume.send(());
+    app.edited_externally(result);
+    Ok(())
 }
 
 /// What stays in the terminal once termorcli closes on a session, as OpenCode and Codex
@@ -194,20 +279,14 @@ fn epilogue(app: &App) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// Asks the terminal to tell Ctrl+Enter from Enter, which a legacy terminal sends as the
-/// same byte (or as Ctrl+J). The Windows console reports the modifiers of every key
-/// already and does not take the request, so it is only made elsewhere, where the
-/// terminal says it understands it (kitty, WezTerm, Ghostty, foot, iTerm2…).
-fn enhance_keys() -> bool {
-    if cfg!(windows) {
-        return false;
-    }
-    matches!(supports_keyboard_enhancement(), Ok(true))
-        && execute!(
-            std::io::stdout(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok()
+/// Tell Ctrl+Enter from Enter, which a legacy terminal sends as the same byte (or as
+/// Ctrl+J). Windows reports modifiers already and does not use this flag.
+fn push_key_enhancement() -> bool {
+    execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok()
 }
 
 /// Whether what `messages` did calls for a new frame: anything but time passing, or
@@ -227,6 +306,9 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
             true => app.hover != hover,
             false => moves,
         };
+        if app.external_editor.is_some() {
+            break;
+        }
     }
     redraw
 }
@@ -242,10 +324,16 @@ fn pump(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     messages: &Receiver<Msg>,
+    pause: &Sender<PauseInput>,
+    enhanced: &mut bool,
 ) -> Result<(), String> {
     let mut redraw = true;
     let mut drawn_at = Instant::now();
     while !app.quit {
+        if let Some(command) = app.external_editor.take() {
+            edit_draft(terminal, app, &command, pause, enhanced)?;
+            redraw = true;
+        }
         if redraw {
             drawn_at = Instant::now();
             // One frame shown at once: without it the terminal shows its cursor going to
@@ -510,9 +598,21 @@ mod tests {
             press(&mut app, KeyCode::Char('n'));
             app.editor.set("/help".into());
             press(&mut app, KeyCode::Enter);
-            let help = screen(&mut app, 100, 30);
+            // Tall enough for every key: the help scrolls on a shorter screen.
+            let help = screen(&mut app, 100, 60);
             assert!(has(&help, "send, or queue during a turn"), "{help:#?}");
             assert!(has(&help, "ctrl+enter") && has(&help, "any key to close"));
+            // Taller than the screen, the help scrolls and says so.
+            let short = screen(&mut app, 100, 14);
+            assert!(has(&short, "↑↓ more · any key to close"), "{short:#?}");
+            let first = short.iter().find(|row| row.contains("enter")).cloned();
+            press(&mut app, KeyCode::Down);
+            let scrolled = screen(&mut app, 100, 14);
+            assert_ne!(
+                scrolled.iter().find(|row| row.contains("enter")).cloned(),
+                first
+            );
+            assert!(app.dialog.is_some());
         });
     }
 
@@ -570,7 +670,10 @@ mod tests {
         type_text(&mut app, &path);
         type_text(&mut app, "ok");
         assert_eq!(app.editor.text(), "[Image #1] puis [Image #2] ok");
-        assert_eq!(app.images, [image.clone(), image]);
+        assert_eq!(
+            app.images,
+            [paste::Image::Path(image.clone()), paste::Image::Path(image)]
+        );
         // A path that names no file stays text.
         type_text(&mut app, " C:\\nulle.png");
         assert!(app.editor.text().ends_with(" C:\\nulle.png"));
@@ -875,7 +978,7 @@ mod tests {
         // Backspace removes it whole; the other one is #1 now, with its own image.
         press(&mut app, KeyCode::Backspace);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, std::slice::from_ref(&second));
+        assert_eq!(app.images, [paste::Image::Path(second)]);
         // Typed text takes the place of a selection; a click elsewhere puts the cursor there.
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
@@ -887,7 +990,7 @@ mod tests {
         assert_eq!((app.editor.split().0, app.editor.selection()), ("", None));
         // An arrow forgets a selection without touching the text.
         app.editor.set("[Image #1]".into());
-        app.images = vec![first];
+        app.images = vec![paste::Image::Path(first)];
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
         press(&mut app, KeyCode::Left);
@@ -2171,6 +2274,59 @@ mod tests {
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "✗ échec après 0 s").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::RED);
+    }
+
+    #[test]
+    fn a_narrow_file_menu_keeps_the_basename_and_highlights_the_matching_letters() {
+        let mut app = App::new(None, channel().0, settings());
+        type_text(&mut app, "@af");
+        let path = "long_parent_name/another_long_parent/useful_name/app_file.rs";
+        app.update(Msg::Reply(
+            Call::Files(app.settings.folder.clone()),
+            Ok(json!([path])),
+        ));
+        let buffer = frame(&mut app, 28, 30);
+        let (x, y) = locate(&buffer, "app_file.rs").unwrap();
+        assert!(locate(&buffer, "…").is_some());
+        assert!(locate(&buffer, "long_parent_name").is_none());
+        let underlined = ratatui::style::Modifier::UNDERLINED;
+        assert!(buffer[(x, y)].modifier.contains(underlined));
+        assert!(buffer[(x + 4, y)].modifier.contains(underlined));
+        assert!(!buffer[(x + 1, y)].modifier.contains(underlined));
+    }
+
+    #[test]
+    fn history_search_draws_its_query_just_under_the_composer() {
+        let mut app = App::new(None, channel().0, settings());
+        app.update(engines());
+        type_text(&mut app, "chercher le fichier");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        ))));
+        type_text(&mut app, "fich");
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "historique : fich").unwrap();
+        assert_eq!(buffer[(x, y - 1)].symbol(), "╰");
+        assert!(locate(&buffer, "│ chercher le fichier").is_some());
+    }
+
+    #[test]
+    fn clicking_a_large_paste_expands_only_the_clicked_occurrence() {
+        let mut app = App::new(None, channel().0, settings());
+        let first = "a".repeat(1001);
+        let second = "é".repeat(1001);
+        app.update(Msg::Term(Event::Paste(first.clone())));
+        app.update(Msg::Term(Event::Paste(second.clone())));
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "[Texte collé").unwrap();
+        tap(&mut app, x + 2, y);
+        assert!(app.editor.text().starts_with(&first));
+        assert_eq!(app.editor.expanded(), first + &second);
+        app.editor.end();
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.editor.expanded(), "a".repeat(1001));
     }
 
     #[test]

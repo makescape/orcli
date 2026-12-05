@@ -9,7 +9,7 @@ use super::dialog::{
 use super::editor::Editor;
 use super::files;
 use super::markdown;
-use super::paste;
+use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::theme::Family;
@@ -380,6 +380,7 @@ pub enum Msg {
     Term(Event),
     Daemon(Incoming),
     Reply(Call, Result<Value, String>),
+    Clipboard(u64, Option<paste::Clipboard>),
     /// Time passed: the spinner and the elapsed time move.
     Tick,
 }
@@ -395,6 +396,20 @@ pub struct Change {
 
 /// Ticks a footer message stays on screen (a tick is about 250 ms).
 const FLASH_TICKS: usize = 20;
+const UNDO_STEPS: usize = 64;
+
+#[derive(Clone, Default)]
+struct Draft {
+    editor: Editor,
+    images: Vec<Image>,
+}
+
+#[derive(Default)]
+struct HistorySearch {
+    query: String,
+    matched: Option<usize>,
+    original: Draft,
+}
 
 pub struct App {
     daemon: Option<Arc<Daemon>>,
@@ -460,7 +475,14 @@ pub struct App {
     pub transcript: Transcript,
     pub editor: Editor,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
-    pub images: Vec<PathBuf>,
+    pub images: Vec<Image>,
+    clipboard_read: Option<u64>,
+    clipboard_serial: u64,
+    undo: VecDeque<Draft>,
+    redo: Vec<Draft>,
+    typing_run: bool,
+    killed: Option<Draft>,
+    pub external_editor: Option<std::ffi::OsString>,
     /// The message sent last, with its images, until the model shows output or the turn
     /// ends well: a refusal (of an image, a budget) puts it back in the input.
     in_flight: Option<Outgoing>,
@@ -489,7 +511,8 @@ pub struct App {
     history_at: Option<usize>,
     /// What was being typed when the arrows went up the history, with its images: down
     /// past the newest message brings it back. A message recalled has no image of its own.
-    draft: Option<(String, Vec<PathBuf>)>,
+    draft: Option<Draft>,
+    history_search: Option<HistorySearch>,
     /// The task of this session, from the moment its first turn is sent.
     pub task: Option<String>,
     /// The first line of the first message.
@@ -521,6 +544,8 @@ pub struct App {
     pub asking: dialog::Asking,
     /// A plan turn just ended: the row selected among what to do with the plan.
     pub plan_offer: Option<usize>,
+    /// Rows of the help scrolled past, when it is taller than the screen.
+    pub help_scroll: usize,
     pub dialog: Option<Dialog>,
     pub changes: Vec<Change>,
     /// With no anchor, the conversation follows its end.
@@ -601,7 +626,7 @@ fn busy() -> &'static str {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outgoing {
     pub text: String,
-    pub images: Vec<PathBuf>,
+    pub images: Vec<Image>,
 }
 
 impl PartialEq<&str> for Outgoing {
@@ -684,6 +709,13 @@ impl App {
             transcript: Transcript::default(),
             editor: Editor::default(),
             images: Vec::new(),
+            clipboard_read: None,
+            clipboard_serial: 0,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            typing_run: false,
+            killed: None,
+            external_editor: None,
             in_flight: None,
             drawn: RefCell::default(),
             screen_selection: None,
@@ -698,6 +730,7 @@ impl App {
             history,
             history_at: None,
             draft: None,
+            history_search: None,
             task: None,
             title: None,
             busy: false,
@@ -722,6 +755,7 @@ impl App {
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
+            help_scroll: 0,
             dialog: None,
             changes: Vec::new(),
             reading: ReadingPosition::default(),
@@ -1971,6 +2005,17 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) {
+        let pending = self.clipboard_read.map(|id| (id, self.draft_position()));
+        let revision = self.editor.revision;
+        let editing = self.draft_edit(&msg);
+        let before = editing
+            .filter(|&typing| !typing || !self.typing_run)
+            .map(|_| self.snapshot());
+        if matches!(&msg, Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release)
+            || editing == Some(false)
+        {
+            self.typing_run = editing == Some(true);
+        }
         match msg {
             Msg::Tick => {
                 self.tick += 1;
@@ -2010,7 +2055,7 @@ impl App {
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 let finding = self.find.is_some();
                 self.key(key);
-                if !finding && self.find.is_none() {
+                if !finding && self.find.is_none() && self.history_search.is_none() {
                     self.absorb_images();
                     self.number_images();
                 }
@@ -2032,21 +2077,35 @@ impl App {
                 self.asking.selected = usize::MAX;
                 self.asking.other.push_str(text.trim());
             }
-            Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
+            Msg::Term(Event::Paste(text)) if self.history_search.is_some() => {
+                if let Some(search) = &mut self.history_search {
+                    search
+                        .query
+                        .extend(text.chars().filter(|ch| !ch.is_control()));
+                }
+                self.preview_match(None);
+            }
+            Msg::Term(Event::Paste(text))
+                if self.find.is_some() && self.dialog.is_none() && self.cards.is_empty() =>
+            {
                 if let Some(find) = self.find.as_mut() {
                     find.editor
                         .insert_str(&text.lines().collect::<Vec<_>>().join(" "));
                     find.selected = 0;
                     find.seek = true;
-                    return;
                 }
-                // Pasted over the choice that follows a plan, the text refines the plan.
-                self.plan_offer = None;
-                self.editor.delete_selection();
-                self.paste(&text);
-                self.absorb_images();
-                self.number_images();
             }
+            Msg::Term(Event::Paste(text))
+                if self.typing() && self.cards.is_empty() && self.questions.is_empty() =>
+            {
+                self.dialog = None;
+                if text.is_empty() {
+                    self.read_clipboard();
+                } else {
+                    self.paste_into_draft(&text);
+                }
+            }
+            Msg::Clipboard(id, content) => self.clipboard_result(id, content),
             Msg::Term(_) => {}
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
@@ -2072,30 +2131,169 @@ impl App {
                 self.prepare_ahead();
             }
         }
+        if self.editor.revision != revision {
+            if let Some(before) = before {
+                self.remember_edit(before);
+            }
+        }
+        if let Some((id, position)) = pending {
+            if self.clipboard_read == Some(id) && self.draft_position() != position {
+                self.clipboard_read = None;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Draft {
+        Draft {
+            editor: self.editor.clone(),
+            images: self.images.clone(),
+        }
+    }
+
+    fn restore_draft(&mut self, draft: Draft) {
+        self.editor = draft.editor;
+        self.images = draft.images;
+    }
+
+    /// What can edit the composer, with consecutive typed characters grouped together.
+    fn draft_edit(&self, msg: &Msg) -> Option<bool> {
+        if !self.typing() || !self.cards.is_empty() || !self.questions.is_empty() {
+            return None;
+        }
+        match msg {
+            Msg::Clipboard(id, Some(_)) if self.clipboard_read == Some(*id) => Some(false),
+            Msg::Term(Event::Paste(text)) if !text.is_empty() => Some(false),
+            Msg::Term(Event::Mouse(mouse))
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
+            {
+                // A click can open a collapsed paste.
+                Some(false)
+            }
+            Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(key);
+                match key.code {
+                    KeyCode::Char('z') if key.modifiers == KeyModifiers::ALT => None,
+                    KeyCode::Char(_) if !ctrl => Some(true),
+                    KeyCode::Char('c') if !self.busy && self.dialog.is_none() => Some(false),
+                    KeyCode::Char('j' | 'k' | 'u' | 'w' | 'y')
+                    | KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Tab => Some(false),
+                    KeyCode::Enter
+                        if !ctrl
+                            && (self.dialog.is_some()
+                                || key
+                                    .modifiers
+                                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)) =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn remember_edit(&mut self, before: Draft) {
+        if self.undo.len() == UNDO_STEPS {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(before);
+        self.redo.clear();
+    }
+
+    fn undo_edit(&mut self, redo: bool) {
+        let current = self.snapshot();
+        if redo {
+            if let Some(next) = self.redo.pop() {
+                self.undo.push_back(current);
+                self.restore_draft(next);
+            }
+        } else if let Some(previous) = self.undo.pop_back() {
+            self.redo.push(current);
+            self.restore_draft(previous);
+        }
+        self.history_at = None;
+        self.draft = None;
+    }
+
+    fn draft_position(&self) -> (u64, usize, Option<std::ops::Range<usize>>) {
+        (
+            self.editor.revision,
+            self.editor.cursor(),
+            self.editor.selection(),
+        )
+    }
+
+    fn read_clipboard(&mut self) {
+        self.clipboard_serial += 1;
+        let id = self.clipboard_serial;
+        self.clipboard_read = Some(id);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Clipboard(id, paste::clipboard()));
+        });
+    }
+
+    fn clipboard_result(&mut self, id: u64, content: Option<paste::Clipboard>) {
+        if self.clipboard_read != Some(id) {
+            return;
+        }
+        self.clipboard_read = None;
+        if self.dialog.is_some() || !self.cards.is_empty() || !self.questions.is_empty() {
+            return;
+        }
+        match content {
+            Some(paste::Clipboard::Text(text)) => self.paste_into_draft(&text),
+            Some(paste::Clipboard::Png(bytes)) => {
+                self.plan_offer = None;
+                self.editor.delete_selection();
+                self.images.push(Image::Png(bytes.into()));
+                self.editor
+                    .insert_str(&format!("[Image #{}] ", self.images.len()));
+                self.number_images();
+            }
+            None => self.flash(tr!(
+                "could not read the clipboard: paste an image path on this machine",
+                "presse-papiers illisible : colle le chemin d’une image sur cette machine"
+            )),
+        }
+    }
+
+    fn paste_into_draft(&mut self, text: &str) {
+        // Pasted over the choice that follows a plan, the text refines the plan.
+        self.plan_offer = None;
+        self.editor.delete_selection();
+        self.paste(text);
+        self.absorb_images();
+        self.number_images();
     }
 
     /// A path of an image in the message becomes `[Image #N]`, however it came: typed, or
     /// pasted in pieces (Windows Terminal hands a paste over in chunks). Each side of the
     /// cursor is read apart, so a path being typed is taken once the cursor leaves its end.
     fn absorb_images(&mut self) {
-        let (before, after) = self.editor.split();
-        if !paste::may_name_image(before) && !paste::may_name_image(after) {
+        if !paste::may_name_image(self.editor.text()) {
             return;
         }
-        let (before, mut found) = paste::resolve_images(before, self.images.len());
-        let (after, more) = paste::resolve_images(after, self.images.len() + found.len());
-        if found.is_empty() && more.is_empty() {
-            return;
-        }
-        found.extend(more);
-        self.images.extend(found);
-        let mut before = before;
+        let count = self.images.len();
+        self.editor.rewrite(|text| {
+            let (rewritten, found) = paste::resolve_images(text, self.images.len());
+            if found.is_empty() {
+                return text.to_owned();
+            }
+            self.images.extend(found.into_iter().map(Image::Path));
+            rewritten
+        });
         // A space after the new placeholder, as Codex leaves one: the next paste is its own word.
-        let ends_with_one = placeholders_end(&before);
-        if ends_with_one && !after.starts_with(char::is_whitespace) {
-            before.push(' ');
+        let (before, after) = self.editor.split();
+        if self.images.len() > count
+            && placeholders_end(before)
+            && !after.starts_with(char::is_whitespace)
+        {
+            self.editor.insert(' ');
         }
-        self.editor.replace(before, &after);
     }
 
     /// The images follow the placeholders the message still holds: a deleted one goes, and
@@ -2126,7 +2324,7 @@ impl App {
             })
             .collect();
         let mut next = renumbered.into_iter();
-        let mut rewrite = |side: &str| {
+        self.editor.rewrite(|side| {
             let mut out = String::with_capacity(side.len());
             let mut at = 0;
             for (range, _) in paste::placeholders(side) {
@@ -2137,14 +2335,16 @@ impl App {
             }
             out.push_str(&side[at..]);
             out
-        };
-        let (before, after) = (rewrite(before), rewrite(after));
+        });
         self.images = images;
-        self.editor.replace(before, &after);
     }
 
     /// A paste goes into the message, its images as `[Image #N]`.
     fn paste(&mut self, text: &str) {
+        if text.chars().count() > 1000 {
+            self.editor.collapse_paste(text);
+            return;
+        }
         if paste::names_absent_image(text) {
             self.flash(tr!(
                 "this image is not on this machine (pasted through SSH?): copy it here, then paste its path",
@@ -2155,7 +2355,7 @@ impl App {
         if !images.is_empty() && placeholders_end(&text) {
             text.push(' ');
         }
-        self.images.extend(images);
+        self.images.extend(images.into_iter().map(Image::Path));
         self.editor.insert_str(&text);
     }
 
@@ -2166,18 +2366,24 @@ impl App {
     fn images(message: &Outgoing) -> Result<Vec<Value>, String> {
         let text = &message.text;
         let mut images = Vec::new();
-        for (at, path) in message.images.iter().enumerate() {
+        for (at, image) in message.images.iter().enumerate() {
             let number = at + 1;
             if !text.contains(&format!("[Image #{number}]")) {
                 continue;
             }
-            let bytes = std::fs::read(path).map_err(|e| {
-                let path = path.display();
-                trf!(
-                    "image #{number} unreadable ({path}): {e}",
-                    "image #{number} illisible ({path}) : {e}"
-                )
-            })?;
+            let (bytes, path) = match image {
+                Image::Path(path) => {
+                    let bytes = std::fs::read(path).map_err(|e| {
+                        let path = path.display();
+                        trf!(
+                            "image #{number} unreadable ({path}): {e}",
+                            "image #{number} illisible ({path}) : {e}"
+                        )
+                    })?;
+                    (bytes, Some(path.as_path()))
+                }
+                Image::Png(bytes) => (bytes.to_vec(), None),
+            };
             let (bytes, shrunk) = shrink::fit(bytes, MAX_IMAGE_EDGE, MAX_IMAGE_BYTES);
             if bytes.len() > MAX_IMAGE_BYTES {
                 let megabytes = |bytes: usize| format!("{:.2}", bytes as f64 / 1_000_000.0);
@@ -2189,12 +2395,12 @@ impl App {
                 ));
             }
             let media = shrunk
-                .or_else(|| paste::image_type(path))
+                .or_else(|| path.and_then(paste::image_type))
                 .unwrap_or("image/png");
             let extension = match shrunk {
                 Some(media) => media.trim_start_matches("image/").replace("jpeg", "jpg"),
                 None => path
-                    .extension()
+                    .and_then(std::path::Path::extension)
                     .and_then(|extension| extension.to_str())
                     .unwrap_or("png")
                     .to_ascii_lowercase(),
@@ -2964,6 +3170,9 @@ impl App {
                     if !self.cards.is_empty() {
                         return;
                     }
+                    if self.editor.expand_paste_at(at) {
+                        return;
+                    }
                     let text = self.editor.text();
                     let found = paste::placeholders(text)
                         .into_iter()
@@ -3211,6 +3420,9 @@ impl App {
         self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+        if self.history_search.is_some() && self.cards.is_empty() && self.questions.is_empty() {
+            return self.history_key(key, ctrl);
+        }
         if ctrl && key.code == KeyCode::Char('c') {
             if self.finding() {
                 return self.close_find();
@@ -3218,6 +3430,18 @@ impl App {
             return self.interrupt_or_quit();
         }
         self.quit_armed = None;
+        if self.typing()
+            && self.cards.is_empty()
+            && self.questions.is_empty()
+            && (matches!(key.code, KeyCode::Char('z' | 'Z')) && ctrl
+                || key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::ALT)
+        {
+            self.dialog = None;
+            let redo = key
+                .modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+            return self.undo_edit(redo);
+        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -3265,6 +3489,21 @@ impl App {
         if key.code == KeyCode::F(3) {
             return self.open_find();
         }
+        if ctrl && key.code == KeyCode::Char('v') {
+            return self.read_clipboard();
+        }
+        if ctrl && key.code == KeyCode::Char('g') {
+            return self.open_editor();
+        }
+        if ctrl && key.code == KeyCode::Char('r') {
+            self.plan_offer = None;
+            self.clipboard_read = None;
+            self.history_search = Some(HistorySearch {
+                original: self.snapshot(),
+                ..HistorySearch::default()
+            });
+            return self.preview_match(None);
+        }
         if let Some(selected) = self.plan_offer {
             let rows = dialog::plan_choices();
             match key.code {
@@ -3309,6 +3548,21 @@ impl App {
             KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
             KeyCode::Char('d') if ctrl && self.editor.is_empty() => self.quit = true,
             KeyCode::Char('j') if ctrl => self.editor.insert('\n'),
+            KeyCode::Char('k') if ctrl => {
+                if let Some(editor) = self.editor.kill_to_end() {
+                    self.killed = Some(Draft {
+                        editor,
+                        images: self.images.clone(),
+                    });
+                }
+            }
+            KeyCode::Char('y') if ctrl => {
+                if let Some(Draft { mut editor, images }) = self.killed.clone() {
+                    editor.rewrite(|text| shift_images(text, images.len(), self.images.len()));
+                    self.editor.insert_fragment(editor);
+                    self.images.extend(images);
+                }
+            }
             KeyCode::Char('u') if ctrl => {
                 self.editor.take();
             }
@@ -3363,18 +3617,90 @@ impl App {
                 }
             }
             KeyCode::Up => {
-                if !self.editor.up() {
-                    self.recall(false);
-                }
+                self.move_in_draft(false);
             }
             KeyCode::Down => {
-                if !self.editor.down() {
-                    self.recall(true);
-                }
+                self.move_in_draft(true);
             }
             KeyCode::PageUp => self.scroll_conversation(true, 10),
             KeyCode::PageDown => self.scroll_conversation(false, 10),
             _ => {}
+        }
+    }
+
+    fn move_in_draft(&mut self, down: bool) {
+        let columns = self
+            .drawn
+            .borrow()
+            .input
+            .map_or(usize::MAX, |input| input.columns);
+        if !self.editor.vertical(columns, down) {
+            self.recall(down);
+        }
+    }
+
+    pub fn history_query(&self) -> Option<&str> {
+        self.history_search
+            .as_ref()
+            .map(|search| search.query.as_str())
+    }
+
+    fn history_key(&mut self, key: KeyEvent, ctrl: bool) {
+        match key.code {
+            KeyCode::Esc => self.finish_history_search(false),
+            KeyCode::Char('c') if ctrl => self.finish_history_search(false),
+            KeyCode::Enter => self.finish_history_search(true),
+            KeyCode::Char('r') if ctrl => self.preview_match(Some(false)),
+            KeyCode::Up => self.preview_match(Some(false)),
+            KeyCode::Down => self.preview_match(Some(true)),
+            KeyCode::Backspace => {
+                if let Some(search) = &mut self.history_search {
+                    search.query.pop();
+                }
+                self.preview_match(None);
+            }
+            KeyCode::Char(ch) if !ctrl => {
+                if let Some(search) = &mut self.history_search {
+                    search.query.push(ch);
+                }
+                self.preview_match(None);
+            }
+            _ => {}
+        }
+    }
+
+    fn preview_match(&mut self, direction: Option<bool>) {
+        let Some(search) = &mut self.history_search else {
+            return;
+        };
+        let entries = &self.history.entries;
+        let query = search.query.to_lowercase();
+        let matches = |entry: &String| entry.to_lowercase().contains(&query);
+        search.matched = match (direction, search.matched) {
+            (Some(false), Some(at)) => entries[..at].iter().rposition(matches).or(Some(at)),
+            (Some(true), Some(at)) => entries[at + 1..]
+                .iter()
+                .position(matches)
+                .map(|found| at + 1 + found)
+                .or(Some(at)),
+            _ => entries.iter().rposition(matches),
+        };
+        let preview = search
+            .matched
+            .map_or_else(String::new, |at| entries[at].clone());
+        self.editor.set(preview);
+        self.images.clear();
+    }
+
+    fn finish_history_search(&mut self, accept: bool) {
+        if let Some(search) = self.history_search.take() {
+            if accept && search.matched.is_some() {
+                self.remember_edit(search.original);
+                self.draft = None;
+                self.history_at = None;
+            } else {
+                self.restore_draft(search.original);
+            }
         }
     }
 
@@ -3752,16 +4078,19 @@ impl App {
                 // What is being typed waits for the way back down, its images with it: they
                 // never go with a recalled message's `[Image #N]`.
                 let images = std::mem::take(&mut self.images);
-                self.draft = Some((self.editor.text().to_owned(), images));
+                self.draft = Some(Draft {
+                    editor: std::mem::take(&mut self.editor),
+                    images,
+                });
                 Some(entries.len() - 1)
             }
             (Some(at), false) => Some(at.saturating_sub(1)),
             (Some(at), true) if at + 1 < entries.len() => Some(at + 1),
             (Some(_), true) => {
                 self.history_at = None;
-                let (text, images) = self.draft.take().unwrap_or_default();
-                self.editor.set(text);
-                self.images = images;
+                if let Some(draft) = self.draft.take() {
+                    self.restore_draft(draft);
+                }
                 return;
             }
             _ => return,
@@ -3819,12 +4148,12 @@ impl App {
     }
 
     fn submit(&mut self) {
-        let text = self.editor.text().trim().to_owned();
-        if text.is_empty() {
+        let typed = self.editor.text().trim();
+        if typed.is_empty() {
             return;
         }
-        if !text.contains('\n') && text.starts_with('/') {
-            if let Some(command) = dialog::command_of(&text) {
+        if !typed.contains('\n') && typed.starts_with('/') {
+            if let Some(command) = dialog::command_of(typed) {
                 self.editor.take();
                 return self.command(command);
             }
@@ -3842,7 +4171,7 @@ impl App {
             return self.flash(tr!("loading the session…", "session en chargement…"));
         }
         let message = Outgoing {
-            text,
+            text: self.editor.expanded(),
             images: self.images.clone(),
         };
         // It waits in line with its images.
@@ -3866,6 +4195,8 @@ impl App {
     fn take_input(&mut self) {
         self.editor.take();
         self.images.clear();
+        self.undo.clear();
+        self.redo.clear();
     }
 
     /// Ctrl+Enter: what is typed, or else the first message in line, goes now; the turn
@@ -3874,8 +4205,8 @@ impl App {
         if !self.busy && !self.halting {
             return self.submit();
         }
-        let text = self.editor.text().trim().to_owned();
-        if !text.is_empty() {
+        if !self.editor.text().trim().is_empty() {
+            let text = self.editor.expanded();
             let images = self.images.clone();
             self.take_input();
             self.history_at = None;
@@ -3924,13 +4255,14 @@ impl App {
         if messages.is_empty() {
             return;
         }
+        self.finish_history_search(false);
         let typed = Outgoing {
-            text: self.editor.take(),
+            text: std::mem::take(&mut self.editor).expanded(),
             images: std::mem::take(&mut self.images),
         };
         let mut parts = Vec::new();
         for message in messages.into_iter().chain([typed]) {
-            if message.text.trim().is_empty() {
+            if message.text.is_empty() {
                 continue;
             }
             let offset = self.images.len();
@@ -4234,6 +4566,7 @@ impl App {
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
+            "editor" => self.open_editor(),
             "find" => self.open_find(),
             "copy" => self.copy_answer(),
             "help" => self.dialog = Some(Dialog::Help),
@@ -4272,8 +4605,18 @@ impl App {
             _ => key,
         };
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
-            // The help closes on any key.
-            self.dialog = None;
+            // The help scrolls when it is taller than the screen, and closes on any other
+            // key; the view keeps the scroll within its rows.
+            match key.code {
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down => self.help_scroll += 1,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.help_scroll += 10,
+                _ => {
+                    self.dialog = None;
+                    self.help_scroll = 0;
+                }
+            }
             return;
         };
         match key.code {
@@ -4405,10 +4748,38 @@ impl App {
 
     /// Whether the input takes what is typed: no dialog, or a menu the message opened.
     pub fn typing(&self) -> bool {
-        match &self.dialog {
-            None => true,
-            Some(Dialog::Picker(picker)) => picker.inline,
-            Some(_) => false,
+        self.history_search.is_none()
+            && match &self.dialog {
+                None => true,
+                Some(Dialog::Picker(picker)) => picker.inline,
+                Some(_) => false,
+            }
+    }
+
+    fn open_editor(&mut self) {
+        self.external_editor = ["VISUAL", "EDITOR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|cmd| !cmd.to_string_lossy().trim().is_empty());
+        if self.external_editor.is_none() {
+            self.flash(tr!(
+                "set $VISUAL or $EDITOR to open the draft",
+                "définis $VISUAL ou $EDITOR pour ouvrir le brouillon"
+            ));
+        }
+    }
+
+    pub fn edited_externally(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(text) => {
+                let before = self.snapshot();
+                self.editor.set(text);
+                self.number_images();
+                self.remember_edit(before);
+                self.clipboard_read = None;
+                self.plan_offer = None;
+            }
+            Err(error) => self.flash(error),
         }
     }
 
@@ -4422,7 +4793,10 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         // The character that opened the menu, then its filter.
         let typed = picker.filter.chars().count() + 1;
-        let (kind, chosen) = (picker.kind, picker.chosen());
+        let kind = picker.kind;
+        let chosen = matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+            .then(|| picker.chosen())
+            .flatten();
         let erase = |app: &mut Self| (0..typed).for_each(|_| app.editor.backspace());
         match key.code {
             KeyCode::Esc => self.dialog = None,
@@ -4445,6 +4819,22 @@ impl App {
                     self.dialog = None;
                     erase(self);
                     self.editor.insert_str(&format!("{} ", choice.label));
+                }
+            }
+            KeyCode::Tab
+                if kind == PickerKind::File
+                    && chosen
+                        .as_ref()
+                        .is_some_and(|choice| choice.id.ends_with('/')) =>
+            {
+                if let Some(choice) = chosen {
+                    for _ in 1..typed {
+                        self.editor.backspace();
+                    }
+                    self.editor.insert_str(&choice.id);
+                    picker.filter = choice.id.clone();
+                    picker.file_folder = choice.id;
+                    picker.selected = 0;
                 }
             }
             KeyCode::Enter | KeyCode::Tab => {
@@ -6376,6 +6766,152 @@ mod tests {
     }
 
     #[test]
+    fn a_large_paste_keeps_its_text_through_queue_history_and_refusal() {
+        let mut app = app();
+        let text = format!("  {}\n\tfin  ", "é".repeat(1000));
+        app.update(Msg::Term(Event::Paste(text.clone())));
+        assert_eq!(app.editor.text(), "[Texte collé 1009 caractères]");
+        app.editor.left();
+        assert_eq!(app.editor.cursor(), 0);
+        app.editor.right();
+        assert_eq!(app.editor.cursor(), app.editor.text().len());
+        app.busy = true;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.queued[0].text, text);
+        app.busy = false;
+        app.drain();
+        assert_eq!(app.history.entries.last(), Some(&text));
+        app.restore_sent();
+        assert_eq!(app.editor.text(), text);
+    }
+
+    #[test]
+    fn undo_and_redo_group_typing_and_keep_images_with_their_cursor() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("draft.png");
+        std::fs::write(&image, b"png").unwrap();
+        type_text(&mut app, "avant");
+        app.update(Msg::Term(Event::Paste(image.display().to_string())));
+        let pasted = app.editor.text().to_owned();
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!((app.editor.text(), app.editor.cursor()), ("avant", 5));
+        assert!(app.images.is_empty());
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert!(app.editor.is_empty());
+        press(
+            &mut app,
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(app.editor.text(), "avant");
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::ALT);
+        assert_eq!(app.editor.text(), pasted);
+        assert_eq!(app.editor.cursor(), pasted.len());
+        assert_eq!(app.images, [Image::Path(image)]);
+    }
+
+    #[test]
+    fn cut_and_yank_keep_an_attachment_and_leave_the_next_line_alone() {
+        let mut app = app();
+        app.editor.set("voir [Image #1] ici\nsuite".into());
+        app.editor.place(5);
+        app.images = vec![Image::Png(vec![1].into())];
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(app.editor.text(), "voir \nsuite");
+        assert!(app.images.is_empty());
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.editor.text(), "voir [Image #1] ici\nsuite");
+        assert_eq!(app.images, [Image::Png(vec![1].into())]);
+    }
+
+    #[test]
+    fn history_search_browses_matches_and_cancels_or_accepts_them() {
+        let mut app = app();
+        app.history.entries = vec![
+            "ancienne idée".into(),
+            "ailleurs".into(),
+            "Nouvelle IDÉE".into(),
+        ];
+        app.editor.set("brouillon".into());
+        app.editor.place(2);
+        let search = |app: &mut App| press(app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        search(&mut app);
+        type_text(&mut app, "idée");
+        assert_eq!(app.history_query(), Some("idée"));
+        assert_eq!(app.editor.text(), "Nouvelle IDÉE");
+        search(&mut app);
+        assert_eq!(app.editor.text(), "ancienne idée");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "Nouvelle IDÉE");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.history_query(), None);
+        assert_eq!((app.editor.text(), app.editor.cursor()), ("brouillon", 2));
+        search(&mut app);
+        type_text(&mut app, "ancienne");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "ancienne idée");
+        assert!(!app.busy);
+    }
+
+    #[test]
+    fn the_external_editor_keeps_remaining_images_and_preserves_a_failed_draft() {
+        let mut app = app();
+        app.editor.set("voir [Image #1] [Image #2]".into());
+        app.images = vec![Image::Png(vec![1].into()), Image::Png(vec![2].into())];
+        app.edited_externally(Err("échec".into()));
+        assert_eq!(app.editor.text(), "voir [Image #1] [Image #2]");
+        assert_eq!(app.flash.as_ref().unwrap().0, "échec");
+        app.edited_externally(Ok("reste [Image #2]".into()));
+        assert_eq!(app.editor.text(), "reste [Image #1]");
+        assert_eq!(app.images, [Image::Png(vec![2].into())]);
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(app.editor.text(), "voir [Image #1] [Image #2]");
+        assert_eq!(app.images.len(), 2);
+    }
+
+    #[test]
+    fn a_terminal_paste_goes_into_the_draft_while_completion_is_open() {
+        let mut app = app();
+        type_text(&mut app, "/mo");
+        assert!(app.dialog.is_some());
+        let paste = "a".repeat(1001);
+        app.update(Msg::Term(Event::Paste(paste.clone())));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.expanded(), format!("/mo{paste}"));
+    }
+
+    #[test]
+    fn a_clipboard_image_is_bound_to_the_draft_that_requested_it() {
+        let mut app = app();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let png = encoded.into_inner();
+        app.editor.set("voir fin".into());
+        app.editor.place(5);
+        app.clipboard_read = Some(1);
+        app.update(Msg::Clipboard(1, Some(paste::Clipboard::Png(png.clone()))));
+        assert_eq!(app.editor.text(), "voir [Image #1] fin");
+        let message = outgoing(&app, app.editor.text());
+        let expected = format!("data:image/png;base64,{}", paste::base64(&png));
+        assert_eq!(
+            app.message(&message).unwrap()["images"][0]["content"],
+            expected
+        );
+
+        app.clipboard_read = Some(2);
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        app.update(Msg::Clipboard(2, Some(paste::Clipboard::Png(png))));
+        assert_eq!(app.images.len(), 1);
+        app.clipboard_read = Some(3);
+        app.update(Msg::Clipboard(3, None));
+        assert!(app.flash.as_ref().unwrap().0.contains("colle le chemin"));
+    }
+
+    #[test]
     fn a_pasted_image_is_numbered_and_only_a_named_one_is_joined() {
         let dir = tempfile::tempdir().unwrap();
         let (first, second) = (dir.path().join("a.png"), dir.path().join("b.jpg"));
@@ -6480,7 +7016,7 @@ mod tests {
         let wide = dir.path().join("wide.png");
         image::RgbImage::new(3180, 8).save(&wide).unwrap();
         let mut app = app();
-        app.images = vec![wide];
+        app.images = vec![Image::Path(wide)];
         let message = app.message(&outgoing(&app, "voir [Image #1]")).unwrap();
         let image = &message["images"][0];
         assert_eq!(image["name"], "image-1.jpg");
@@ -6500,7 +7036,7 @@ mod tests {
         let big = dir.path().join("big.png");
         std::fs::write(&big, vec![0u8; 3_760_000]).unwrap();
         let mut app = app();
-        app.images = vec![screenshot, big];
+        app.images = vec![Image::Path(screenshot), Image::Path(big)];
         assert!(app.message(&outgoing(&app, "voir [Image #1]")).is_ok());
         let error = app.message(&outgoing(&app, "voir [Image #2]")).unwrap_err();
         assert_eq!(
@@ -6513,7 +7049,7 @@ mod tests {
         );
         let small = dir.path().join("small.png");
         std::fs::write(&small, b"png").unwrap();
-        app.images = vec![small; MAX_IMAGES + 1];
+        app.images = vec![Image::Path(small); MAX_IMAGES + 1];
         let text: String = (1..=MAX_IMAGES + 1)
             .map(|n| format!("[Image #{n}] "))
             .collect();
@@ -6821,12 +7357,15 @@ mod tests {
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] [Image #2] ");
-        assert_eq!(app.images, paths[..2]);
+        assert_eq!(
+            app.images,
+            [Image::Path(paths[0].clone()), Image::Path(paths[1].clone())]
+        );
         // The first one goes: the second is #1 now, with its own image.
         press(&mut app, KeyCode::Home, KeyModifiers::NONE);
         press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, [paths[1].clone()]);
+        assert_eq!(app.images, [Image::Path(paths[1].clone())]);
     }
 
     #[test]
@@ -7033,7 +7572,7 @@ mod tests {
             Err("images[0] refusée : 4000x10 px, au-delà de 3000 px".into()),
         ));
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, std::slice::from_ref(&shot));
+        assert_eq!(app.images, [Image::Path(shot.clone())]);
         // Sent again, it carries its image, not a bare marker.
         let message = app.message(&outgoing(&app, app.editor.text())).unwrap();
         assert!(message["images"][0]["content"]
@@ -7054,7 +7593,7 @@ mod tests {
                 "error": "OpenCode ne prend pas d’image jointe à un message" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [shot]);
+        assert_eq!(app.images, [Image::Path(shot)]);
     }
 
     #[test]
@@ -7072,17 +7611,20 @@ mod tests {
         type_text(&mut app, "b");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.queued.len(), 1);
-        assert_eq!(app.queued[0].images, std::slice::from_ref(&two));
+        assert_eq!(app.queued[0].images, [Image::Path(two.clone())]);
         // A is refused: both come back, each with its own image.
         app.update(Msg::Reply(Call::Start, Err("refusée".into())));
         assert!(app.queued.is_empty());
         assert_eq!(app.editor.text(), "[Image #1] a\n[Image #2] b");
-        assert_eq!(app.images, [one.clone(), two.clone()]);
+        assert_eq!(
+            app.images,
+            [Image::Path(one.clone()), Image::Path(two.clone())]
+        );
         // B alone, as the user keeps it: its image is the second, never A's.
         app.editor.set("[Image #2] b".into());
         app.number_images();
         assert_eq!(app.editor.text(), "[Image #1] b");
-        assert_eq!(app.images, std::slice::from_ref(&two));
+        assert_eq!(app.images, [Image::Path(two.clone())]);
         let message = app.message(&outgoing(&app, "[Image #1] b")).unwrap();
         assert_eq!(
             message["images"],
@@ -7125,7 +7667,7 @@ mod tests {
                 "error": "budget de la tâche épuisé" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [shot]);
+        assert_eq!(app.images, [Image::Path(shot)]);
         // Once the model answered, an error later in the turn leaves the input alone.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pushed(
@@ -7177,7 +7719,7 @@ mod tests {
         app.editor.end();
         app.update(Msg::Term(Event::Paste(later.display().to_string())));
         assert_eq!(app.editor.text(), "[Image #0] voir[Image #1] ");
-        assert_eq!(app.images, std::slice::from_ref(&later));
+        assert_eq!(app.images, [Image::Path(later.clone())]);
         assert!(app
             .message(&outgoing(&app, app.editor.text()))
             .unwrap_err()
@@ -7295,7 +7837,7 @@ mod tests {
         let mut app = app();
         app.history = super::super::history::History::open(Some(path));
         app.editor.set("voir [Image #1]".into());
-        app.images = vec![PathBuf::from("privee.png")];
+        app.images = vec![Image::Path(PathBuf::from("privee.png"))];
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "deux");
         // The draft's image never goes with a recalled message.
@@ -7305,7 +7847,7 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "voir [Image #1]");
-        assert_eq!(app.images, [PathBuf::from("privee.png")]);
+        assert_eq!(app.images, [Image::Path(PathBuf::from("privee.png"))]);
     }
 
     /// `@` at the start of a word lists the files and folders of the session's folder; the
@@ -7370,6 +7912,42 @@ mod tests {
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
         assert!(app.dialog.is_none());
         assert_eq!(app.editor.text(), "kev@");
+    }
+
+    #[test]
+    fn tab_on_a_folder_filters_inside_it_until_a_file_is_taken() {
+        let mut app = app();
+        app.settings.folder = PathBuf::from("src");
+        type_text(&mut app, "@");
+        app.listed_files(
+            app.settings.folder.clone(),
+            &json!([
+                "docs/",
+                "docs/src/",
+                "docs/src/app.rs",
+                "docs/index.md",
+                "other/",
+                "other/app.rs"
+            ]),
+        );
+        type_text(&mut app, "dcs");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "@docs/");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no file menu")
+        };
+        assert_eq!(
+            picker
+                .visible()
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["docs/src/", "docs/index.md"]
+        );
+        type_text(&mut app, "apr");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "@docs/src/app.rs ");
+        assert!(app.dialog.is_none());
     }
 
     #[test]

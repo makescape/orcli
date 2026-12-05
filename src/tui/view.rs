@@ -3,6 +3,7 @@
 use super::activity;
 use super::app::{App, Area, Find, InputArea, LinkArea, Phase, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
+use super::files;
 use super::icon;
 use super::paste;
 use super::sessions;
@@ -16,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use serde_json::Value;
+use unicode_width::UnicodeWidthChar;
 
 /// Rows of text the input shows before it scrolls.
 const INPUT_ROWS: usize = 8;
@@ -62,8 +64,11 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             sign_in_box(frame, area, sign_in, app.hover.as_ref(), &app.drawn)
         }
         Some(Dialog::Report(report)) => report_box(frame, area, report),
-        Some(Dialog::Help) => help_box(frame, area),
-        None => {}
+        // Drawn below: it keeps its scroll within its rows.
+        Some(Dialog::Help) | None => {}
+    }
+    if matches!(app.dialog, Some(Dialog::Help)) {
+        help_box(frame, area, app);
     }
 }
 
@@ -75,7 +80,7 @@ fn input_text_width(outer: u16) -> usize {
 
 fn input_height(app: &App, outer: u16) -> u16 {
     let rows = app.editor.layout(input_text_width(outer)).0.len();
-    rows.min(INPUT_ROWS) as u16 + 4
+    rows.min(INPUT_ROWS) as u16 + 4 + u16::from(app.history_query().is_some())
 }
 
 /// A raised panel with the accent bar on its left: a card.
@@ -97,7 +102,22 @@ fn panel(frame: &mut Frame, area: Rect) -> Rect {
 
 /// The composer: a rounded panel on the surface; its text, then a toolbar (engine, model, effort, mode, each a click away from
 /// its list) and the keys.
-fn input(frame: &mut Frame, area: Rect, app: &App) {
+fn input(frame: &mut Frame, mut area: Rect, app: &App) {
+    if let Some(query) = app.history_query().filter(|_| area.height > 0) {
+        area.height -= 1;
+        let label = trf!("history: {query}", "historique : {query}");
+        let row = Rect::new(area.x, area.bottom(), area.width, 1);
+        frame.render_widget(
+            Paragraph::new(truncate(&label, usize::from(row.width))).style(theme::fg(MUTED)),
+            row,
+        );
+        if row.width > 0 {
+            frame.set_cursor_position(Position::new(
+                row.x + width(&label).min(usize::from(row.width - 1)) as u16,
+                row.y,
+            ));
+        }
+    }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::on_surface(FAINT))
@@ -126,13 +146,14 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
             let starts = app.editor.row_starts(columns);
             let selected = app.editor.selection();
             let names = app.mention_names();
+            let blocks = app.editor.blocks().collect::<Vec<_>>();
             rows.iter()
                 .enumerate()
                 .skip(first)
                 .take(shown)
                 .map(|(at, row)| {
                     let start = starts.get(at).copied().unwrap_or_default();
-                    input_row(row, start, selected.as_ref(), &names)
+                    input_row(row, start, selected.as_ref(), &names, &blocks)
                 })
                 .collect()
         }
@@ -216,6 +237,10 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker) {
     let widest = widest.unwrap_or(0).min(room / 2);
     let first = (picker.selected + 1).saturating_sub(rows);
     for (at, choice) in visible.iter().enumerate().skip(first).take(rows) {
+        if picker.kind == PickerKind::File {
+            lines.push(file_row(picker, choice, at == picker.selected, room));
+            continue;
+        }
         let label = pad(&truncate(&choice.label, widest), widest + 1);
         lines.push(choice_row(
             " ",
@@ -226,6 +251,64 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker) {
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn file_row(
+    picker: &Picker,
+    choice: &dialog::Choice,
+    selected: bool,
+    room: usize,
+) -> Line<'static> {
+    let path = choice.label.as_str();
+    let path_room = room.saturating_sub(1);
+    if path_room == 0 {
+        return Line::default();
+    }
+    let show_hint = !choice.hint.is_empty() && width(path) + width(&choice.hint) + 2 <= path_room;
+    let base = if selected {
+        theme::selected()
+    } else {
+        theme::on_surface(TEXT)
+    };
+    let letters = files::fuzzy(path, &picker.filter, &picker.file_folder)
+        .map_or_else(Vec::new, |matched| matched.letters);
+    let mut spans = vec![Span::styled(" ", base)];
+    let mut start = 0;
+    if width(path) > path_room {
+        spans.push(Span::styled("…", base));
+        let mut left = path_room - 1;
+        start = path.len();
+        for (at, ch) in path.char_indices().rev() {
+            let columns = ch.width().unwrap_or(0);
+            if columns > left {
+                break;
+            }
+            left -= columns;
+            start = at;
+        }
+    }
+    let matched = if selected {
+        base.add_modifier(Modifier::UNDERLINED)
+    } else {
+        base.fg(ACCENT).add_modifier(Modifier::BOLD)
+    };
+    spans.extend(path[start..].char_indices().map(|(at, ch)| {
+        Span::styled(
+            ch.to_string(),
+            if letters.binary_search(&(start + at)).is_ok() {
+                matched
+            } else {
+                base
+            },
+        )
+    }));
+    if show_hint {
+        spans.push(Span::styled(
+            format!("  {}", choice.hint),
+            theme::on_surface(MUTED),
+        ));
+    }
+    Line::from(spans)
 }
 
 /// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a
@@ -309,17 +392,13 @@ fn input_row(
     start: usize,
     selected: Option<&std::ops::Range<usize>>,
     names: &[String],
+    blocks: &[std::ops::Range<usize>],
 ) -> Line<'static> {
-    let placeholders = paste::placeholders(row);
     let mentions = paste::mentions(row, names);
-    let only_one = selected.is_some_and(|range| {
-        placeholders
-            .iter()
-            .any(|(found, _)| start + found.start == range.start && start + found.end == range.end)
-    });
+    let only_one = selected.is_some_and(|range| blocks.contains(range));
     let style_at = |at: usize| {
         // A placeholder or a `$name` of a skill or an agent: drawn in blue.
-        let image = placeholders.iter().any(|(range, _)| range.contains(&at))
+        let image = blocks.iter().any(|range| range.contains(&(start + at)))
             || mentions.iter().any(|range| range.contains(&at));
         let chosen = selected.is_some_and(|range| range.contains(&(start + at)));
         match (image, chosen) {
@@ -1839,11 +1918,18 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn help_box(frame: &mut Frame, area: Rect) {
+fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {
     let help = dialog::help();
-    let inner = overlay(frame, area, 70, help.len() as u16 + 4, tr!("Help", "Aide"));
+    // The box, its title and the closing row take six rows; the keys scroll in the rest.
+    let room = usize::from(area.height.saturating_sub(6)).max(1);
+    let shown = help.len().min(room);
+    let hidden = help.len() - shown;
+    app.help_scroll = app.help_scroll.min(hidden);
+    let inner = overlay(frame, area, 70, shown as u16 + 4, tr!("Help", "Aide"));
     let mut lines: Vec<Line> = help
         .iter()
+        .skip(app.help_scroll)
+        .take(shown)
         .map(|(keys, what)| {
             Line::from(vec![
                 Span::styled(pad(keys, 32), theme::on_surface(ACCENT)),
@@ -1853,7 +1939,13 @@ fn help_box(frame: &mut Frame, area: Rect) {
         .collect();
     lines.push(Line::default());
     lines.push(Line::styled(
-        tr!("any key to close", "une touche pour fermer"),
+        match hidden {
+            0 => tr!("any key to close", "une touche pour fermer"),
+            _ => tr!(
+                "↑↓ more · any key to close",
+                "↑↓ la suite · une touche pour fermer"
+            ),
+        },
         theme::on_surface(FAINT),
     ));
     frame.render_widget(Paragraph::new(lines), inner);

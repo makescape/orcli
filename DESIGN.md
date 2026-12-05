@@ -93,7 +93,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   when all are shown), a separator, the keys and `n / N`.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
-  `↑↓ move · enter choose · esc close`. A list opened from the palette says `esc back`: `esc`, `←`
+  `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than
+  the screen, it shows what fits, `↑` `↓` scroll it and its last row says `↑↓ more · any key to
+  close`. A list opened from the palette says `esc back`: `esc`, `←`
   or Backspace on an empty filter return to the palette, on the row it was opened from, and a
   model's effort list returns there too. Opened by its own command or a click, a list closes.
   The engine list holds every engine the harness announces, its hint the provider then its state
@@ -178,6 +180,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
   first; `esc` stops it and puts the queue back in the composer, before what is typed; `↑` on an
   empty composer takes the last queued message back to edit.
+- **Draft editing**: `ctrl+z` undoes, `ctrl+shift+z` or `alt+z` redoes. Consecutive typing
+  and a paste each take one step; the cursor, text and attachments come back together.
+  `↑` and `↓` move through wrapped rows before recalling history. `ctrl+k` cuts to the end of
+  the line and `ctrl+y` inserts that cut again.
+  `ctrl+r` opens a row below the composer, `history: <query>` (`historique : <requête>`).
+  The composer shows the newest match while the query is typed; `ctrl+r` or `↑` goes older,
+  `↓` newer, `enter` keeps the match for editing, and `esc` brings back the original draft.
+  `ctrl+g` or `/editor` (`/editeur`) hands the terminal to the editor set in `$VISUAL`
+  or `$EDITOR`, with collapsed text expanded. A successful edit replaces the draft and keeps
+  images whose markers remain. If the editor is missing or fails, the draft stays and the
+  footer says why.
 - **Status line** of a running turn, one blank row above the composer: the spinner in `ACCENT`, then in `MUTED`
   `<engine> is working · 4 s · esc to interrupt`. Until the turn shows anything (text, reasoning, a
   step), its first words say what it waits for, read from the task's journal twice a second:
@@ -220,16 +233,27 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Files and folders** (`@` at the start of the message or after a space): a menu of the message, of the session
   folder's files and folders (what git tracks or would track, else a walk that skips hidden folders
   and build output; 20,000 at most, a name that is not UTF-8 left out), a folder ending with `/`
-  and hinted `folder`, filtered by what is typed. It opens at once, `the list is loading…` until
-  the listing, run off the interface's thread, comes back. Enter
-  or Tab replaces the `@` and what follows it by `@path `, as Claude Code and Codex name a file; Esc leaves them.
+  and hinted `folder`. The typed letters match the path in order, ignoring case. Whole paths
+  come first, then matches in the file name, at word starts and in shorter paths. Matched
+  letters are highlighted; long paths lose their beginning so the file name stays visible.
+  It opens at once, `the list is loading…` until the listing, run off the interface's thread,
+  comes back. Tab on a folder completes `@folder/` and keeps the list open inside it.
+  Enter or Tab on a file inserts `@path `, as Claude Code and Codex name a file. Enter on a
+  folder inserts its path and a space. Esc leaves what is typed.
   Inside a word (an email), `@` is text.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
+  `ctrl+v` or a terminal paste with no text reads an image from the local clipboard; ordinary
+  terminal text paste works as before. If no clipboard content can be read, the footer says
+  to paste an image path on this machine. A late read is discarded if the draft or cursor moved.
   It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others
   are numbered again from 1. As in Codex, a left click selects it (drawn reversed: `SURFACE` on
   `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts
   the cursor there. No underline and no link: Windows Terminal underlines every OSC 8 link. Thumbnails
   were tried (Kitty, Sixel) and left out: they did not render reliably in Windows Terminal.
+- **Large paste**: more than 1,000 characters are shown at the cursor as `[Pasted Content N chars]`
+  in `BLUE` (`[Texte collé N caractères]` in French). The cursor crosses it in one move,
+  Backspace or Delete removes it whole, and a click opens its text for editing. Sending,
+  queuing or recalling the message keeps the full text, including its spaces and newlines.
 - **Mouse**, as in OpenCode: termorcli captures it and selects text itself. A drag highlights text on
   `SELECTION` (`#3A4A66`), in the input or in the conversation, from the cell pressed to the cell
   released, and the release copies it to the clipboard (OSC 52), with `copied` in the footer. In the
