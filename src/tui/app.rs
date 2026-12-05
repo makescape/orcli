@@ -3148,7 +3148,18 @@ impl App {
             KeyCode::Char('w') if ctrl => self.editor.delete_word(),
             KeyCode::Char('a') if ctrl => self.editor.home(),
             KeyCode::Char('e') if ctrl => self.editor.end(),
-            KeyCode::Char('/') if self.editor.is_empty() => self.open_commands(String::new()),
+            // At the start of the message: the commands, in a menu above the input.
+            KeyCode::Char('/') if self.editor.is_empty() => {
+                self.editor.insert('/');
+                let choices = dialog::slash_commands()
+                    .into_iter()
+                    .map(|(id, name, what)| Choice::new(id, &name, what))
+                    .collect();
+                let mut picker =
+                    Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
+                picker.inline = true;
+                self.dialog = Some(Dialog::Picker(picker));
+            }
             // At the start of the message or of a word: the skills and agents to name.
             KeyCode::Char('$') if !ctrl && self.word_starts() => {
                 self.editor.insert('$');
@@ -3426,6 +3437,7 @@ impl App {
             choices,
         );
         picker.empty = Some(empty);
+        picker.inline = typed;
         self.dialog = Some(Dialog::Picker(picker));
     }
 
@@ -3442,6 +3454,7 @@ impl App {
             Vec::new(),
         );
         picker.empty = Some(tr!("the list is loading…", "la liste se charge…"));
+        picker.inline = true;
         self.dialog = Some(Dialog::Picker(picker));
         let folder = self.settings.folder.clone();
         if self.files_listing.as_ref() != Some(&folder) {
@@ -4075,6 +4088,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Report(_))) {
             return self.report_key(key);
         }
+        if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
+            return self.menu_key(key);
+        }
         // In the list of skills and agents, or of files, Tab takes the one selected, as
         // Enter does.
         let is_skill_list = matches!(&self.dialog, Some(Dialog::Picker(picker))
@@ -4208,6 +4224,79 @@ impl App {
                     let past = past.clone();
                     self.open_past(past);
                 }
+            }
+        }
+    }
+
+    /// Whether the input takes what is typed: no dialog, or a menu the message opened.
+    pub fn typing(&self) -> bool {
+        match &self.dialog {
+            None => true,
+            Some(Dialog::Picker(picker)) => picker.inline,
+            Some(_) => false,
+        }
+    }
+
+    /// A key while a menu the message opened (`/`, `$`, `@`) shows: what is typed goes to
+    /// the input and filters the menu, the arrows choose, Tab completes, Enter takes the
+    /// choice, Esc closes and leaves the text. A space ends the name: the menu closes.
+    fn menu_key(&mut self, key: KeyEvent) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+        // The character that opened the menu, then its filter.
+        let typed = picker.filter.chars().count() + 1;
+        let (kind, chosen) = (picker.kind, picker.chosen());
+        let erase = |app: &mut Self| (0..typed).for_each(|_| app.editor.backspace());
+        match key.code {
+            KeyCode::Esc => self.dialog = None,
+            KeyCode::Up => picker.step(false),
+            KeyCode::Down => picker.step(true),
+            KeyCode::PageUp => (0..8).for_each(|_| picker.step_within(false)),
+            KeyCode::PageDown => (0..8).for_each(|_| picker.step_within(true)),
+            KeyCode::Backspace if picker.filter.is_empty() => {
+                self.dialog = None;
+                self.editor.backspace();
+            }
+            KeyCode::Backspace => {
+                picker.erase();
+                self.editor.backspace();
+            }
+            // A command is completed, to be read or given more before Enter runs it; a
+            // name (`$`, `@`) is taken, as Enter does.
+            KeyCode::Tab if kind == PickerKind::Command => {
+                if let Some(choice) = chosen {
+                    self.dialog = None;
+                    erase(self);
+                    self.editor.insert_str(&format!("{} ", choice.label));
+                }
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                self.dialog = None;
+                match chosen {
+                    Some(choice) => {
+                        erase(self);
+                        self.pick(kind, choice);
+                    }
+                    // No command of that name: the line is a message like any other.
+                    None if kind == PickerKind::Command && key.code == KeyCode::Enter => {
+                        self.submit()
+                    }
+                    None => {}
+                }
+            }
+            KeyCode::Char(ch) if !ctrl => {
+                match ch {
+                    ' ' => self.dialog = None,
+                    ch => picker.type_char(ch),
+                }
+                self.editor.insert(ch);
+            }
+            // Any other key leaves the menu and does its work on the input.
+            _ => {
+                self.dialog = None;
+                self.key(key);
             }
         }
     }
@@ -7148,9 +7237,94 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_opens_a_menu_that_what_is_typed_in_the_input_filters() {
+        let shown = |app: &App| -> Vec<String> {
+            let Some(Dialog::Picker(picker)) = &app.dialog else {
+                return Vec::new();
+            };
+            assert!(picker.inline);
+            let labels = picker.visible().into_iter().map(|c| c.label.clone());
+            labels.collect()
+        };
+        let mut app = app();
+        // The slash and what follows stay in the input; a name typed whole comes first,
+        // then the names that start so, then a word of a description.
+        type_text(&mut app, "/mo");
+        assert_eq!(app.editor.text(), "/mo");
+        assert_eq!(shown(&app), ["/moteur", "/modele", "/mode", "/diagnostic"]);
+        type_text(&mut app, "de");
+        assert_eq!(shown(&app)[..2], ["/mode", "/modele"]);
+        // Backspace narrows less, and over the slash closes the menu.
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 4));
+        // Tab completes the name selected, to be run by Enter.
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "/moteur ");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Engine)
+        );
+        assert!(app.editor.is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        // Enter runs the command selected and takes its text out of the input.
+        type_text(&mut app, "/mode");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Mode && !picker.inline)
+        );
+        assert!(app.editor.is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        // Esc closes and keeps the text; a space ends the name; erasing the slash closes.
+        type_text(&mut app, "/ai");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "/ai");
+        app.editor.take();
+        type_text(&mut app, "/mode ");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "/mode ");
+        app.editor.take();
+        type_text(&mut app, "/");
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.editor.is_empty());
+        // No command of that name: Enter sends the line as a message.
+        type_text(&mut app, "/zzz");
+        assert!(shown(&app).is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.busy);
+        assert!(matches!(
+            app.transcript.items.first(),
+            Some(Item::User(text)) if text == "/zzz"
+        ));
+        // A name after `$` is filtered by what follows it in the input, and replaces it.
+        let mut app = self::app();
+        app.catalog = Catalog::Loaded(vec![
+            catalog::Entry {
+                kind: catalog::Kind::Skill,
+                name: "pdf".into(),
+                description: "Lire un PDF".into(),
+            },
+            catalog::Entry {
+                kind: catalog::Kind::Skill,
+                name: "docx".into(),
+                description: "Lire un document".into(),
+            },
+        ]);
+        type_text(&mut app, "lis $do");
+        assert_eq!(app.editor.text(), "lis $do");
+        assert_eq!(shown(&app), ["docx"]);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "lis $docx ");
+    }
+
+    #[test]
     fn the_palette_filters_commands_and_a_pick_changes_the_setting() {
         let mut app = app();
-        press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
         type_text(&mut app, "mode de");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
@@ -7304,7 +7478,7 @@ mod tests {
                     panic!("no palette");
                 };
                 assert_eq!(picker.title, "Commands");
-                assert!(picker.choices.iter().any(|c| c.hint == "/new"));
+                assert!(picker.choices.iter().any(|c| c.label == "/new"));
                 type_text(&mut app, typed);
                 press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
                 assert!(app.task.is_none(), "/{typed} closed nothing");

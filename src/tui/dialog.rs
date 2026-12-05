@@ -66,6 +66,9 @@ pub struct Picker {
     pub empty: Option<&'static str>,
     /// Opened from the palette: leaving it goes back there instead of closing.
     pub back: bool,
+    /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
+    /// where that character and what follows it stay as they filter the list.
+    pub inline: bool,
 }
 
 impl Picker {
@@ -78,6 +81,7 @@ impl Picker {
             selected: 0,
             empty: None,
             back: false,
+            inline: false,
         }
     }
 
@@ -102,12 +106,20 @@ impl Picker {
             })
             .collect();
         if !wanted.is_empty() {
-            let exact = |choice: &&Choice| {
-                named == Some(choice.id.as_str())
-                    || choice.id.to_lowercase() == wanted
-                    || choice.hint.trim_start_matches('/').to_lowercase() == wanted
+            // A name typed whole first, then the names that start with what is typed, then
+            // the rest (a word of a description).
+            let name = |text: &str| text.trim_start_matches('/').to_lowercase();
+            let rank = |choice: &&Choice| {
+                let names = [name(&choice.id), name(&choice.label), name(&choice.hint)];
+                if named == Some(choice.id.as_str()) || names.contains(&wanted) {
+                    0
+                } else if names[..2].iter().any(|name| name.starts_with(&wanted)) {
+                    1
+                } else {
+                    2
+                }
             };
-            kept.sort_by_key(|choice| !exact(choice));
+            kept.sort_by_key(rank);
         }
         kept
     }
@@ -321,6 +333,18 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("quit", tr!("Quit", "Quitter"), tr!("/quit", "/quitter")),
     ]
+}
+
+/// The commands as the menu a typed `/` opens lists them: `(id, slash name, what it does)`.
+/// A command the palette shows with its key is named by its id here.
+pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
+    commands()
+        .into_iter()
+        .map(|(id, label, hint)| match hint.starts_with('/') {
+            true => (id, hint.to_owned(), label),
+            false => (id, format!("/{id}"), label),
+        })
+        .collect()
 }
 
 /// Every name a slash line may give a command, whatever the language of the interface:
