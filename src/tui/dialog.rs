@@ -93,6 +93,7 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub hint: String,
+    pub favorite: bool,
 }
 
 impl Choice {
@@ -101,6 +102,7 @@ impl Choice {
             id: id.to_owned(),
             label: label.to_owned(),
             hint: hint.to_owned(),
+            favorite: false,
         }
     }
 }
@@ -185,7 +187,12 @@ impl Picker {
                     2
                 }
             };
-            kept.sort_by_key(rank);
+            kept.sort_by_key(|choice| {
+                (
+                    self.kind == PickerKind::Model && !choice.favorite,
+                    rank(choice),
+                )
+            });
         }
         kept
     }
@@ -642,6 +649,10 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
             tr!("search message history", "chercher dans l’historique"),
         ),
         (
+            "ctrl+t",
+            tr!("cycle reasoning effort", "changer d’effort de raisonnement"),
+        ),
+        (
             tr!("ctrl+g or /editor", "ctrl+g ou /editeur"),
             tr!(
                 "open the draft in an editor",
@@ -790,7 +801,8 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "speed", "mode", "plan", "skills",
-                "apply", "details", "find", "copy", "login", "lang", "doctor", "editor", "help", "quit"
+                "apply", "details", "find", "copy", "login", "lang", "doctor", "editor", "help",
+                "quit"
             ]
         );
         let hint = |lang, id| {

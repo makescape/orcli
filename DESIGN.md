@@ -157,6 +157,10 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   command does. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
   Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
   the chosen speed per engine, independently of effort, and applies Fast only to models that offer it.
+  `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in the footer.
+  The model list puts favorites first, then recent models, then the remaining choices in catalog
+  order. `ctrl+f` toggles `◆` on the highlighted model and keeps it selected. Favorites and
+  recents are kept per engine, and a model becomes recent when a turn is sent with it.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text

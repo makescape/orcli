@@ -411,6 +411,12 @@ struct HistorySearch {
     original: Draft,
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ModelOrder {
+    favorites: Vec<String>,
+    recent: Vec<String>,
+}
+
 pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
@@ -449,6 +455,7 @@ pub struct App {
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
     pub models: Vec<Value>,
+    model_order: HashMap<String, ModelOrder>,
     /// The name of the model last shown for this engine, kept from the session before:
     /// shown until the harness lists the models.
     model_kept: Option<String>,
@@ -681,6 +688,8 @@ impl App {
     /// `daemon`: `None` in a test that only looks at the state and the screen.
     pub fn new(daemon: Option<Arc<Daemon>>, tx: Sender<Msg>, settings: Settings) -> Self {
         let history = super::history::History::open(settings.history.clone());
+        let kept = crate::choices::read(settings.last.as_deref());
+        let model_order = serde_json::from_value(kept["modelOrder"].clone()).unwrap_or_default();
         let build_mode = match settings.mode.as_str() {
             PLAN => "ask".to_owned(),
             other => other.to_owned(),
@@ -706,6 +715,7 @@ impl App {
             models_error: None,
             instances: Vec::new(),
             models: Vec::new(),
+            model_order,
             model_kept: None,
             effort_kept: None,
             speed_fast: None,
@@ -1938,6 +1948,72 @@ impl App {
             .as_str()
             .filter(|id| !id.is_empty())
             .map(|_| tier)
+    }
+
+    fn model_choices(&self) -> Vec<Choice> {
+        let order = self
+            .settings
+            .engine
+            .as_deref()
+            .and_then(|id| self.model_order.get(id));
+        let mut choices = vec![Choice::new(
+            "",
+            tr!("Engine’s default model", "Modèle par défaut du moteur"),
+            "",
+        )];
+        choices.extend(self.models.iter().map(|model| {
+            let id = model["id"].as_str().unwrap_or_default();
+            let mut choice = Choice::new(id, model["name"].as_str().unwrap_or_default(), id);
+            choice.favorite =
+                order.is_some_and(|order| order.favorites.iter().any(|favorite| favorite == id));
+            choice
+        }));
+        choices.sort_by_key(|choice| {
+            let recent =
+                order.and_then(|order| order.recent.iter().position(|id| id == &choice.id));
+            (!choice.favorite, recent.unwrap_or(usize::MAX))
+        });
+        choices
+    }
+
+    fn toggle_favorite(&mut self, model: &str) {
+        if let Some(engine) = self.settings.engine.clone() {
+            let order = self.model_order.entry(engine.clone()).or_default();
+            match order.favorites.iter().position(|id| id == model) {
+                Some(at) => drop(order.favorites.remove(at)),
+                None => order.favorites.push(model.to_owned()),
+            }
+            self.remember_model_order(&engine);
+        }
+    }
+
+    fn remember_model_order(&self, engine: &str) {
+        self.keep(|kept| {
+            if !kept["modelOrder"].is_object() {
+                kept["modelOrder"] = json!({});
+            }
+            kept["modelOrder"][engine] = json!(self.model_order[engine]);
+        });
+    }
+
+    fn cycle_effort(&mut self) {
+        let efforts = self.efforts();
+        if efforts.is_empty() {
+            return self.flash(tr!(
+                "this model has no reasoning effort to choose",
+                "ce modèle n’a pas d’effort de raisonnement à choisir"
+            ));
+        }
+        let at = self
+            .effort_name()
+            .and_then(|effort| efforts.iter().position(|known| *known == effort))
+            .map_or(0, |at| (at + 1) % efforts.len());
+        let effort = &efforts[at];
+        self.pick(PickerKind::Effort, Choice::new(effort, effort, ""));
+        self.flash(trf!(
+            "Reasoning effort: {effort}",
+            "Effort de raisonnement : {effort}"
+        ));
     }
 
     pub fn speed_name(&self) -> Option<&'static str> {
@@ -3536,6 +3612,9 @@ impl App {
         if ctrl && key.code == KeyCode::Char('g') {
             return self.open_editor();
         }
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('t') {
+            return self.cycle_effort();
+        }
         if ctrl && key.code == KeyCode::Char('r') {
             self.plan_offer = None;
             self.clipboard_read = None;
@@ -4367,6 +4446,20 @@ impl App {
             }
         }
         let params = self.message(&message)?;
+        let model = params["model"].as_str().or_else(|| {
+            self.past
+                .is_none()
+                .then(|| self.model_entry()?.get("id")?.as_str())
+                .flatten()
+        });
+        if let Some(model) = model.filter(|id| !id.is_empty()).map(str::to_owned) {
+            let order = self.model_order.entry(engine.clone()).or_default();
+            if order.recent.first() != Some(&model) {
+                order.recent.retain(|id| id != &model);
+                order.recent.insert(0, model);
+                self.remember_model_order(&engine);
+            }
+        }
         self.plan_turn = self.settings.mode == PLAN;
         self.plan_offer = None;
         let text = message.text.clone();
@@ -4561,22 +4654,10 @@ impl App {
                     self.flash(error.clone());
                     return;
                 }
-                let mut choices = vec![Choice::new(
-                    "",
-                    tr!("Engine’s default model", "Modèle par défaut du moteur"),
-                    "",
-                )];
-                choices.extend(self.models.iter().map(|model| {
-                    Choice::new(
-                        model["id"].as_str().unwrap_or_default(),
-                        model["name"].as_str().unwrap_or_default(),
-                        model["id"].as_str().unwrap_or_default(),
-                    )
-                }));
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Model,
                     tr!("Model", "Modèle"),
-                    choices,
+                    self.model_choices(),
                 )));
             }
             "effort" => {
@@ -4676,6 +4757,24 @@ impl App {
         }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
             return self.menu_key(key);
+        }
+        if key.code == KeyCode::Char('f')
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
+        {
+            if let Some(Dialog::Picker(mut picker)) = self.dialog.take() {
+                if let Some(choice) = picker.chosen().filter(|choice| !choice.id.is_empty()) {
+                    self.toggle_favorite(&choice.id);
+                    picker.choices = self.model_choices();
+                    picker.selected = picker
+                        .visible()
+                        .iter()
+                        .position(|row| row.id == choice.id)
+                        .unwrap_or_default();
+                }
+                self.dialog = Some(Dialog::Picker(picker));
+            }
+            return;
         }
         // In the list of skills and agents, or of files, Tab takes the one selected, as
         // Enter does.
@@ -7401,6 +7500,59 @@ mod tests {
         assert!(params(&app).get("fast").is_none());
         assert_eq!(params(&app)["model"], "gpt-sol");
         assert_eq!(app.kept()["engines"]["codex"]["speedFast"], false);
+    }
+
+    #[test]
+    fn ctrl_t_cycles_the_current_models_effort_without_editing_the_draft() {
+        let mut app = app();
+        with_models(&mut app);
+        type_text(&mut app, "bonjour");
+        for effort in ["medium", "high", "xhigh", "low"] {
+            press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            assert_eq!(app.effort_name().as_deref(), Some(effort));
+            assert_eq!(
+                app.flash_text(),
+                Some(format!("Effort de raisonnement : {effort}").as_str())
+            );
+        }
+        assert_eq!(app.editor.text(), "bonjour");
+    }
+
+    #[test]
+    fn the_model_picker_keeps_favorites_and_recent_turn_models_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.last = Some(dir.path().join("last.json"));
+        with_models(&mut app);
+        for model in ["gpt-sol", "gpt-luna"] {
+            app.settings.model = Some(model.into());
+            send_text(&mut app, "bonjour");
+            let task = app.task.clone().unwrap();
+            app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+            app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
+        }
+        app.command("model");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "gpt-luna");
+        type_text(&mut app, "plain");
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(picker_of(&app).chosen().unwrap().favorite);
+        assert_eq!(picker_of(&app).filter, "plain");
+
+        let (tx, _) = channel();
+        let mut reopened = App::new(None, tx, app.settings);
+        with_models(&mut reopened);
+        reopened.command("model");
+        let ids = |app: &App| {
+            picker_of(app)
+                .choices
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&reopened), ["plain", "gpt-luna", "gpt-sol", ""]);
+        press(&mut reopened, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert_eq!(picker_of(&reopened).chosen().unwrap().id, "plain");
+        assert_eq!(ids(&reopened), ["gpt-luna", "gpt-sol", "", "plain"]);
     }
 
     #[test]

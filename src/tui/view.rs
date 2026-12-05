@@ -1539,7 +1539,14 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
     let first = (picker.selected + 1).saturating_sub(rows);
     for (at, choice) in visible.iter().enumerate().skip(first).take(rows) {
         let hint = truncate(&choice.hint, room / 2);
-        let label = truncate(&choice.label, room.saturating_sub(width(&hint) + 3));
+        let marked;
+        let label = if choice.favorite {
+            marked = format!("◆ {}", choice.label);
+            &marked
+        } else {
+            &choice.label
+        };
+        let label = truncate(label, room.saturating_sub(width(&hint) + 3));
         let gap = room.saturating_sub(width(&label) + width(&hint) + 2);
         let (main, aside): (Style, Style) = match at == picker.selected {
             true => (theme::selected(), theme::selected()),
@@ -1551,12 +1558,20 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
         ]));
     }
     // What leaves the list: back to the palette for a list it opened.
-    let keys = match picker.back {
-        true => tr!(
+    let keys = match (picker.kind, picker.back) {
+        (PickerKind::Model, true) => tr!(
+            "↑↓ move · enter choose · ctrl+f favorite · esc back",
+            "↑↓ déplacer · entrée choisir · ctrl+f favori · esc retour"
+        ),
+        (PickerKind::Model, false) => tr!(
+            "↑↓ move · enter choose · ctrl+f favorite · esc close",
+            "↑↓ déplacer · entrée choisir · ctrl+f favori · esc fermer"
+        ),
+        (_, true) => tr!(
             "↑↓ move · enter choose · esc back",
             "↑↓ déplacer · entrée choisir · échap retour"
         ),
-        false => tr!(
+        (_, false) => tr!(
             "↑↓ move · enter choose · esc close",
             "↑↓ déplacer · entrée choisir · échap fermer"
         ),
