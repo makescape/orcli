@@ -208,8 +208,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   with no command of that name, `enter` sends the line as a message. The lists a command then
   opens (engine, model, mode) stay dialogs.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
-  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, language, diagnosis, help,
-  quit). Each row's hint is its slash name in the language of the interface, or its key (`shift+tab`,
+  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
+  language, diagnosis, help, quit). Each row's hint is its slash name in the language of the
+  interface, or its key (`shift+tab`,
   `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
 - **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
   (a dialog when the palette opens it) of the folder's
@@ -236,6 +237,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
   stays at hand with shift held.
+- **Reading position**: the conversation follows its end while the reader is at the bottom.
+  Scrolling up keeps the first visible item's row in place as text streams, the terminal resizes,
+  or a step opens or closes. When new activity arrives below, the row above the composer says
+  `new activity · ↓ back to bottom` in `ACCENT` (`nouvelle activité · ↓ retour en bas`).
+  Click it, press `ctrl+end`, or scroll down to the end to follow again.
+- **Find in session** (`F3`, `/find`, `/chercher`): replaces the composer with
+  `find in session…` (`chercher dans la session…`). As the reader types, it highlights
+  case-insensitive matches in prompts and answers, with the current one in `ACCENT` and the others
+  on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
+  Enter and Shift+Enter go to the next and previous match, wrapping at either end. Esc returns
+  to the draft with its cursor and to the reading position from before the search.
 - **User message**: on the left, as the thread always read: an `ACCENT` `▌` then the message on
   `SURFACE` across the reading column, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
   Right-aligned bubbles were tried and left out: the user prefers one reading column.
@@ -270,10 +282,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `skill operator-diagrams`, `write_file src/main.rs`, `grep fn main`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
   is a web step, named `web_search` with what it looks for or `fetch` with the hosts of its pages,
   and says what it brought back before its duration: `6 results · 20s`, `2 pages · 2.8s`. Opened, a
-  search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`), at most 12; a
-  page shows its code then its first 12 rows within the reading column. The sub-agents of a `delegate` call are rows under it, indented, each with its state and
+  search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`). A long output
+  shows its first and last lines around `… N lines hidden` in `ACCENT` (`… N lignes masquées`).
+  Click the row or press `ctrl+shift+o` for the last visible opened step with hidden lines to show
+  its full retained output. A page keeps its output within the reading column. The sub-agents of a
+  `delegate` call are rows under it, indented, each with its state and
   its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
   the turn gather under a `⑂ sub-agents` step of their own.
+- **Exploration**: three or more consecutive successful reads, searches or listings in one turn
+  share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
+  2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step
+  stays visible on its own and ends the run.
 - **Turn footer**: the last row of a turn, in `FAINT`: `✓ done in 12s · 3 tools · 11.2k tokens ·
   $0.02` (French `✓ terminé en 12 s · 3 outils · 11,2 k jetons · 0,02 $`): the turn's time, the
   tools it called, the context of its last request and what the turn cost, as the activity says
@@ -291,6 +310,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   rule row (`:-:`, `--:`) kept, a column of numbers on the right; too wide for the reading column,
   its widest columns narrow and their cells wrap. A mark without its pair stays
   as text, so text being written never loses characters.
+- **Copy an answer** (`/copy`, `/copier`): sends the last finished answer's original Markdown
+  to the clipboard through the same terminal channel as a mouse selection. With fenced code,
+  `Copy to clipboard` offers `whole answer` first and then one choice per block, with its language
+  and first line. Enter copies the chosen Markdown or bare code, and Esc closes the list.
+  Until an answer has finished, the footer says `no answer to copy` (`aucune réponse à copier`).
 - **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
   `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`
   with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide

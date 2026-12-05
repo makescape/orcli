@@ -8,11 +8,12 @@ use super::dialog::{
 };
 use super::editor::Editor;
 use super::files;
+use super::markdown;
 use super::paste;
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::theme::Family;
-use super::transcript::{Head, Item, Outcome, Transcript};
+use super::transcript::{Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -339,10 +340,13 @@ fn open_page(url: &str) -> std::io::Result<()> {
 pub struct Drawn {
     pub input: Option<InputArea>,
     pub conversation: Option<Area>,
+    pub viewport: Option<(Rows, usize)>,
+    pub back_to_bottom: Option<Area>,
     /// The parts of the composer's toolbar, each with the command a click on it runs.
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
-    pub opens: Vec<(u16, usize)>,
+    pub opens: Vec<(u16, Action)>,
+    pub more_output: Option<usize>,
     /// What leads to a page on screen: the mouse over one underlines it, and a click with
     /// ctrl held opens it.
     pub links: Vec<LinkArea>,
@@ -350,6 +354,23 @@ pub struct Drawn {
     pub hovered: Option<String>,
     /// Read from the frame's own cells when a selection of the conversation ends.
     pub copy: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadingPosition {
+    pub anchor: Option<Anchor>,
+    pub new_activity: bool,
+    pub revision: usize,
+}
+
+pub struct Find {
+    pub editor: Editor,
+    pub selected: usize,
+    pub total: usize,
+    pub movement: isize,
+    pub seek: bool,
+    pub size: (usize, usize),
+    before: ReadingPosition,
 }
 
 /// Rows of the conversation one turn of the mouse wheel scrolls.
@@ -502,8 +523,9 @@ pub struct App {
     pub plan_offer: Option<usize>,
     pub dialog: Option<Dialog>,
     pub changes: Vec<Change>,
-    /// Lines scrolled up from the end of the conversation; 0 follows it.
-    pub scroll: usize,
+    /// With no anchor, the conversation follows its end.
+    pub reading: ReadingPosition,
+    pub find: Option<Find>,
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
@@ -702,7 +724,8 @@ impl App {
             plan_offer: None,
             dialog: None,
             changes: Vec::new(),
-            scroll: 0,
+            reading: ReadingPosition::default(),
+            find: None,
             expanded: false,
             tick: 0,
             flash: None,
@@ -907,7 +930,8 @@ impl App {
         // The input keeps its text and its images together: a draft goes to this session.
         self.activity = Activity::default();
         self.activity_events.clear();
-        self.scroll = 0;
+        self.reading = ReadingPosition::default();
+        self.find = None;
         self.task = Some(past.id.clone());
         self.task_instance = Some(past.instance.clone());
         self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
@@ -1984,9 +2008,12 @@ impl App {
                 self.ask_phase();
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                let finding = self.find.is_some();
                 self.key(key);
-                self.absorb_images();
-                self.number_images();
+                if !finding && self.find.is_none() {
+                    self.absorb_images();
+                    self.number_images();
+                }
             }
             Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
             // A code or a key pasted in a sign-in: one line, its spaces around dropped.
@@ -2006,6 +2033,13 @@ impl App {
                 self.asking.other.push_str(text.trim());
             }
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor
+                        .insert_str(&text.lines().collect::<Vec<_>>().join(" "));
+                    find.selected = 0;
+                    find.seek = true;
+                    return;
+                }
                 // Pasted over the choice that follows a plan, the text refines the plan.
                 self.plan_offer = None;
                 self.editor.delete_selection();
@@ -2899,13 +2933,20 @@ impl App {
                     }
                     Some(Dialog::Report(report)) => report.scroll += WHEEL_ROWS,
                     Some(_) => {}
-                    None if up => self.scroll += WHEEL_ROWS,
-                    None => self.scroll = self.scroll.saturating_sub(WHEEL_ROWS),
+                    None => self.scroll_conversation(up, WHEEL_ROWS),
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
                 self.screen_selection = None;
                 self.drag = None;
+                let back = self
+                    .drawn
+                    .borrow()
+                    .back_to_bottom
+                    .is_some_and(|area| area.contains(column, row));
+                if back {
+                    return self.follow_conversation();
+                }
                 let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
                     let tool = drawn
@@ -2979,7 +3020,9 @@ impl App {
                 Some(Drag::Input { moved: true, .. }) => {
                     if let Some(range) = self.editor.selection() {
                         let text = self.editor.text()[range].to_owned();
-                        self.copied(text);
+                        if !text.trim().is_empty() {
+                            self.copied(text);
+                        }
                     }
                 }
                 Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
@@ -2995,8 +3038,8 @@ impl App {
                         .iter()
                         .find(|(at, _)| *at == row)
                         .map(|(_, item)| *item);
-                    if let Some(item) = found.filter(|_| area.contains(column, row)) {
-                        self.transcript.toggle(item);
+                    if let Some(action) = found.filter(|_| area.contains(column, row)) {
+                        self.transcript.act(action);
                     }
                 }
                 _ => {}
@@ -3040,11 +3083,128 @@ impl App {
 
     /// `text` goes to the clipboard after the next frame, and the footer says so.
     pub fn copied(&mut self, text: String) {
-        if text.trim().is_empty() {
-            return;
-        }
         *self.copy.borrow_mut() = Some(text);
         self.flash(tr!("copied", "copié"));
+    }
+
+    fn copy_answer(&mut self) {
+        let Some(answer) = self.transcript.last_answer(self.busy || self.halting) else {
+            return self.flash(tr!("no answer to copy", "aucune réponse à copier"));
+        };
+        let blocks = markdown::fenced_blocks(answer);
+        if blocks.is_empty() {
+            return self.copied(answer.to_owned());
+        }
+        let mut choices = vec![Choice::new(
+            answer,
+            tr!("whole answer", "réponse entière"),
+            "",
+        )];
+        for (language, code) in blocks {
+            let label = if language.is_empty() {
+                tr!("code", "code")
+            } else {
+                language
+            };
+            let first = code.lines().next().unwrap_or_default().trim();
+            choices.push(Choice::new(&code, label, first));
+        }
+        self.dialog = Some(Dialog::Picker(Picker::new(
+            PickerKind::Copy,
+            tr!("Copy to clipboard", "Copier dans le presse-papiers"),
+            choices,
+        )));
+    }
+
+    fn follow_conversation(&mut self) {
+        self.reading = ReadingPosition {
+            revision: self.transcript.revision,
+            ..ReadingPosition::default()
+        };
+    }
+
+    fn scroll_conversation(&mut self, up: bool, count: usize) {
+        let drawn = self.drawn.borrow();
+        let Some((rows, height)) = &drawn.viewport else {
+            return;
+        };
+        let last = rows.total.saturating_sub(*height);
+        let first = self
+            .reading
+            .anchor
+            .and_then(|anchor| rows.row(anchor))
+            .unwrap_or(last)
+            .min(last);
+        let next = if up {
+            first.saturating_sub(count)
+        } else {
+            (first + count).min(last)
+        };
+        if next == last {
+            drop(drawn);
+            self.follow_conversation();
+        } else {
+            self.reading.anchor = rows.anchor(next);
+        }
+    }
+
+    fn open_find(&mut self) {
+        self.find = Some(Find {
+            editor: Editor::default(),
+            selected: 0,
+            total: 0,
+            movement: 0,
+            seek: false,
+            size: (0, 0),
+            before: self.reading,
+        });
+    }
+
+    fn close_find(&mut self) {
+        if let Some(find) = self.find.take() {
+            self.reading = find.before;
+        }
+    }
+
+    pub fn finding(&self) -> bool {
+        self.find.is_some() && self.cards.is_empty() && self.questions.is_empty()
+    }
+
+    fn find_key(&mut self, key: KeyEvent, ctrl: bool) {
+        if matches!(key.code, KeyCode::Esc | KeyCode::F(3)) {
+            return self.close_find();
+        }
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter => {
+                find.movement += if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    -1
+                } else {
+                    1
+                };
+                find.seek = true;
+                return;
+            }
+            KeyCode::Left if ctrl => return find.editor.word_left(),
+            KeyCode::Right if ctrl => return find.editor.word_right(),
+            KeyCode::Left => return find.editor.left(),
+            KeyCode::Right => return find.editor.right(),
+            KeyCode::Home => return find.editor.home(),
+            KeyCode::End => return find.editor.end(),
+            KeyCode::Backspace if ctrl => find.editor.delete_word(),
+            KeyCode::Backspace => find.editor.backspace(),
+            KeyCode::Delete => find.editor.delete(),
+            KeyCode::Char('u') if ctrl => {
+                find.editor.take();
+            }
+            KeyCode::Char(ch) if !ctrl => find.editor.insert(ch),
+            _ => return,
+        }
+        find.selected = 0;
+        find.movement = 0;
+        find.seek = true;
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -3052,11 +3212,26 @@ impl App {
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         if ctrl && key.code == KeyCode::Char('c') {
+            if self.finding() {
+                return self.close_find();
+            }
             return self.interrupt_or_quit();
         }
         self.quit_armed = None;
         if self.dialog.is_some() {
             return self.dialog_key(key);
+        }
+        if ctrl && key.code == KeyCode::End {
+            return self.follow_conversation();
+        }
+        if ctrl
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('o' | 'O'))
+        {
+            if let Some(at) = self.drawn.borrow().more_output {
+                self.transcript.act(Action::Output(at));
+            }
+            return;
         }
         if !self.cards.is_empty() {
             // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
@@ -3083,6 +3258,12 @@ impl App {
                 (false, _) => self.question_key(key),
             }
             return;
+        }
+        if self.find.is_some() {
+            return self.find_key(key, ctrl);
+        }
+        if key.code == KeyCode::F(3) {
+            return self.open_find();
         }
         if let Some(selected) = self.plan_offer {
             let rows = dialog::plan_choices();
@@ -3172,8 +3353,8 @@ impl App {
             KeyCode::Right => self.editor.right(),
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
-            KeyCode::Up if ctrl => self.scroll += 1,
-            KeyCode::Down if ctrl => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Up if ctrl => self.scroll_conversation(true, 1),
+            KeyCode::Down if ctrl => self.scroll_conversation(false, 1),
             // The last message in line comes back to be edited.
             KeyCode::Up if self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
@@ -3191,8 +3372,8 @@ impl App {
                     self.recall(true);
                 }
             }
-            KeyCode::PageUp => self.scroll += 10,
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::PageUp => self.scroll_conversation(true, 10),
+            KeyCode::PageDown => self.scroll_conversation(false, 10),
             _ => {}
         }
     }
@@ -3554,6 +3735,7 @@ impl App {
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
+            PickerKind::Copy => "copy",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -3815,7 +3997,7 @@ impl App {
         self.draft = None;
         self.transcript.push(Item::User(text.clone()));
         self.transcript.begin_turn(self.head());
-        (self.scroll, self.busy, self.ran, self.stop_asked) = (0, true, false, false);
+        (self.busy, self.ran, self.stop_asked) = (true, false, false);
         self.turn_started = Some(Instant::now());
         self.turn_sent_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3954,7 +4136,9 @@ impl App {
                 self.forget_asked();
                 // The input keeps its text and its images together for the new session.
                 (self.past, self.closed) = (None, false);
-                (self.turns, self.scroll) = (0, 0);
+                self.turns = 0;
+                self.reading = ReadingPosition::default();
+                self.find = None;
                 // A new session: where it goes is read again, its model list follows.
                 if let Some(engine) = self.settings.engine.clone() {
                     self.refresh_login(&engine);
@@ -4050,6 +4234,8 @@ impl App {
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
+            "find" => self.open_find(),
+            "copy" => self.copy_answer(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -4124,6 +4310,7 @@ impl App {
     fn pick(&mut self, kind: PickerKind, choice: Choice) {
         match kind {
             PickerKind::Command => self.command(&choice.id),
+            PickerKind::Copy => self.copied(choice.id),
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;
