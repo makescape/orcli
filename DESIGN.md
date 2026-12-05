@@ -62,8 +62,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
   conversation. Without the sidebar (under 110 columns), the status line says `limit …` in the
   same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
-  is said in termorcli's words as an information row in `MUTED`: `mode yolo : le noyau Python a
-  redémarré hors sandbox, ses variables sont perdues`, `full` being `yolo` on screen. Under the
+  is said in termorcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
+  on screen; with `--debug` it also says why the kernel restarted (`mode yolo : le noyau Python a
+  redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
+  cache (`cache.miss`, which it writes in French) is said in the language of the interface:
+  `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
+  changed)`. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite`),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
@@ -218,7 +222,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
   runs, `✓` `GREEN`, `✗` `RED`), the icon of its kind (`⌘` run or shell, `▤` read, `✎` write, edit or
   patch, `⌕` search, grep or glob, `◍` web or fetch, `⑂` delegate or sub-agent, `•` other, read from
-  its name), the name bold in `TEXT`, its target in `MUTED` (its main argument, or for code the line
+  its name), the name bold in `TEXT`, its target in `MUTED` (its main argument, or for code the `title`
+  the model gave the cell, else the line
   that says what the cell does: the comment it opens with, else its first statement past the
   imports and past the text of a long string, a command it runs shown as `$ git log -3`; cut
   with `…`), and its duration at the right edge in `FAINT` (from the call to its result,
