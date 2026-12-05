@@ -379,6 +379,14 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "$",
         ),
         (
+            "init",
+            tr!(
+                "Write project instructions",
+                "Écrire les consignes du projet"
+            ),
+            "/init",
+        ),
+        (
             "apply",
             tr!(
                 "Apply the changes to the folder",
@@ -462,6 +470,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
         "skills",
         &["skills", "agents", "competences", "compétences"],
     ),
+    ("init", &["init"]),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
     ("find", &["find", "chercher"]),

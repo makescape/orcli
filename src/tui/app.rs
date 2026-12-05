@@ -52,6 +52,16 @@ pub const BYPASS: &str = "full";
 /// The permission mode that reads and plans, and changes nothing (shift+tab).
 pub const PLAN: &str = "plan";
 
+const INIT_PROMPT: &str = "\
+Inspect this repository and write or update AGENTS.md at its root. Read any existing
+AGENTS.md first and preserve its guidance. Read the README, build and test configuration,
+and representative source files to understand how the project actually works.
+
+Write concise, repository-specific guidance for a coding agent: the project layout and
+important boundaries, verified setup, lint and test commands (including running a single
+test where supported), and conventions that are hard to infer from the code. Fold in
+applicable rules from existing project guidance and avoid generic advice. Edit only AGENTS.md.";
+
 /// The images one message may join, and the size of each, as the harness takes them
 /// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorcharness-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
@@ -4503,6 +4513,28 @@ impl App {
         }
     }
 
+    fn send_command_prompt(&mut self, text: String) {
+        if self.busy || self.halting {
+            return self.flash(busy());
+        }
+        if self.lost {
+            return self.flash(tr!(
+                "the daemon stopped: restart termorcli",
+                "le daemon s’est arrêté : relance termorcli"
+            ));
+        }
+        if self.settings.resume.is_some() {
+            return self.flash(tr!("loading the session…", "session en chargement…"));
+        }
+        let message = Outgoing {
+            text,
+            images: Vec::new(),
+        };
+        if let Err(error) = self.send(message) {
+            self.flash(error);
+        }
+    }
+
     /// The messages in line go back to the input, before what is typed, to be sent again.
     fn restore_queue(&mut self) {
         let messages: Vec<Outgoing> = self.queued.drain(..).collect();
@@ -5010,6 +5042,7 @@ impl App {
             "details" => self.expanded = !self.expanded,
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
+            "init" => self.send_command_prompt(INIT_PROMPT.into()),
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
@@ -8773,6 +8806,20 @@ mod tests {
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
+    }
+
+    #[test]
+    fn init_sends_project_instructions_without_taking_a_palette_draft() {
+        let mut app = app();
+        app.editor.set("unfinished draft".into());
+        app.command("init");
+        assert_eq!(app.editor.text(), "unfinished draft");
+        let calls = app.sent.borrow();
+        let (_, start) = calls
+            .iter()
+            .find(|(method, _)| *method == "harness_start")
+            .unwrap();
+        assert_eq!(start["consigne"], INIT_PROMPT);
     }
 
     #[test]

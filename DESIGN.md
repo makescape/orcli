@@ -254,6 +254,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   that name and the custom command's row says so. Enter expands the Markdown into
   a draft. `$ARGUMENTS` keeps the supplied text and `$1`, `$2` and so on take its
   words, with single or double quotes grouping words. Enter again sends the draft.
+- **Project instructions** (`/init`): sends the engine a prompt to inspect the project
+  and write or update its `AGENTS.md`, preserving existing guidance. Any draft stays
+  in the composer.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
   language, diagnosis, help, quit). Each row's hint is its slash name in the language of the
