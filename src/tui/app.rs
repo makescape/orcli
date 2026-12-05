@@ -14,8 +14,9 @@ use super::markdown;
 use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
+use super::status::{self, StatusRead, StatusReport};
 use super::theme::{self, Family};
-use super::transcript::{Action, Anchor, Head, Item, Outcome, Rows, Transcript};
+use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -183,6 +184,7 @@ pub enum Call {
     Phase,
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
+    StatusReport(u64, StatusRead),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
     Instances(u32),
@@ -212,6 +214,10 @@ pub enum Call {
     Answer,
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String),
+    Diff(String),
+    ForkPoints(String),
+    ForkPrompts(String),
+    Forked(String, Box<Past>, Option<String>),
     Apply,
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
@@ -220,6 +226,8 @@ pub enum Call {
     Turns(u32),
     /// The conversation of a past task, for that task only.
     Transcript(String),
+    Compactions(String),
+    SessionPreview(String, u32),
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
     Activity(String),
@@ -346,6 +354,9 @@ pub struct Drawn {
     pub conversation: Option<Area>,
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
+    pub changed_files: Vec<(Area, String)>,
+    /// First row, last possible first row, and rows per page in the agent dialog.
+    pub agent_scroll: (usize, usize, usize),
     /// The parts of the composer's toolbar, each with the command a click on it runs.
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
@@ -384,6 +395,8 @@ pub enum Msg {
     Term(Event),
     Daemon(Incoming),
     Reply(Call, Result<Value, String>),
+    SessionsPage(u32, Result<sessions::Page, String>),
+    SessionById(u32, String, Result<Option<Box<Past>>, String>),
     Clipboard(u64, Option<paste::Clipboard>),
     /// Time passed: the spinner and the elapsed time move.
     Tick,
@@ -413,6 +426,12 @@ struct HistorySearch {
     query: String,
     matched: Option<usize>,
     original: Draft,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ModelOrder {
+    favorites: Vec<String>,
+    recent: Vec<String>,
 }
 
 pub struct App {
@@ -446,6 +465,12 @@ pub struct App {
     login_after_check: Option<String>,
     /// Readings of the past sessions asked so far (`list_sessions`).
     pub sessions_asked: Cell<u32>,
+    sessions_before: Option<i64>,
+    pub sessions_loading: bool,
+    pub sessions_error: Option<String>,
+    pub session_preview: Option<(String, sessions::Preview)>,
+    preview_generation: u32,
+    titles_path: Option<PathBuf>,
     /// The engine and instance of the model list asked last (`sync_models`).
     models_key: Option<(String, Option<String>)>,
     /// A sign-in may have changed that list: it is asked again once where the next
@@ -454,11 +479,14 @@ pub struct App {
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
     pub models: Vec<Value>,
+    model_order: HashMap<String, ModelOrder>,
     /// The name of the model last shown for this engine, kept from the session before:
     /// shown until the harness lists the models.
     model_kept: Option<String>,
     /// The effort last shown for this engine, kept the same way.
     effort_kept: Option<String>,
+    /// The speed chosen for this engine, with `None` before an explicit choice.
+    speed_fast: Option<bool>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
@@ -475,6 +503,7 @@ pub struct App {
     pub sent: RefCell<Vec<(&'static str, Value)>>,
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
+    status_reports: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
     pub transcript: Transcript,
@@ -558,6 +587,7 @@ pub struct App {
     /// Rows of the help scrolled past, when it is taller than the screen.
     pub help_scroll: usize,
     pub dialog: Option<Dialog>,
+    fork_points: Vec<sessions::ForkPoint>,
     pub changes: Vec<Change>,
     /// With no anchor, the conversation follows its end.
     pub reading: ReadingPosition,
@@ -625,6 +655,12 @@ fn engine_locked() -> &'static str {
 }
 
 /// What a command that waits for the turn to end says meanwhile.
+fn question_id(question: &Value, at: usize) -> String {
+    question["id"]
+        .as_str()
+        .map_or_else(|| at.to_string(), str::to_owned)
+}
+
 fn busy() -> &'static str {
     tr!(
         "a turn is running: esc to interrupt it",
@@ -684,7 +720,13 @@ impl App {
     /// `daemon`: `None` in a test that only looks at the state and the screen.
     pub fn new(daemon: Option<Arc<Daemon>>, tx: Sender<Msg>, settings: Settings) -> Self {
         let history = super::history::History::open(settings.history.clone());
-        let sidebar_hidden = crate::choices::read(settings.last.as_deref())["sidebar"] == false;
+        let titles_path = settings
+            .history
+            .as_ref()
+            .map(|path| path.with_file_name("session-titles.json"));
+        let kept = crate::choices::read(settings.last.as_deref());
+        let model_order = serde_json::from_value(kept["modelOrder"].clone()).unwrap_or_default();
+        let sidebar_hidden = kept["sidebar"] == false;
         let reduced_motion = settings.chrome.motion_reduced();
         let keys = keymap::Keys::new(&settings.chrome.keys);
         let build_mode = match settings.mode.as_str() {
@@ -708,18 +750,27 @@ impl App {
             send_waits: false,
             login_after_check: None,
             sessions_asked: Cell::new(0),
+            sessions_before: None,
+            sessions_loading: false,
+            sessions_error: None,
+            session_preview: None,
+            preview_generation: 0,
+            titles_path,
             models_key: None,
             models_stale: false,
             models_error: None,
             instances: Vec::new(),
             models: Vec::new(),
+            model_order,
             model_kept: None,
             effort_kept: None,
+            speed_fast: None,
             harness_version: None,
             task_instance: None,
             #[cfg(test)]
             sent: RefCell::default(),
             models_asked: 0,
+            status_reports: 0,
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -778,6 +829,7 @@ impl App {
             plan_offer: None,
             help_scroll: 0,
             dialog: None,
+            fork_points: Vec::new(),
             changes: Vec::new(),
             reading: ReadingPosition::default(),
             find: None,
@@ -807,7 +859,7 @@ impl App {
     }
 
     /// What the interface asks the harness as it opens.
-    pub fn boot(&self) {
+    pub fn boot(&mut self) {
         self.call(Call::Version, "server_version", Value::Null);
         self.call(Call::Subscribe, "subscribe", Value::Null);
         self.call(Call::Status, "harness_status", Value::Null);
@@ -826,6 +878,15 @@ impl App {
                 "harness_journal",
                 activity::params(task),
             );
+        }
+    }
+
+    fn read_compactions(&self) {
+        if let Some(task) = &self.task {
+            self.call(Call::Compactions(task.clone()), "harness_journal", json!({
+                "taskId": task, "limit": 2000,
+                "kinds": ["runtime.compacted", "engine.claude.compacted", "engine.codex.compacted"]
+            }));
         }
     }
 
@@ -854,61 +915,170 @@ impl App {
     }
 
     /// Reads the past sessions from the journal; what to do with them follows `resume`.
-    fn list_sessions(&self) {
+    fn list_sessions(&mut self) {
         let asked = self.sessions_asked.get() + 1;
         self.sessions_asked.set(asked);
-        let params = json!({ "limit": sessions::JOURNAL_LIMIT, "kind": "task.created" });
-        self.call(Call::Created(asked), "harness_journal", params);
-    }
-
-    /// The journal answered: the session asked for opens, or the list to pick from.
-    fn sessions_listed(&mut self, created: Value, turns: &Value) {
-        self.all_sessions = sessions::read(&created, turns);
-        // Only a session opened is something Enter now sends to: what else ends the
-        // resume (none found, a list to pick from) stays on screen as said.
-        let waited = std::mem::take(&mut self.send_waits);
-        let before = self.task.clone();
-        self.open_resumed();
-        self.send_waits = waited && self.task.is_some() && self.task != before;
-    }
-
-    /// Opens the session `resume` asked for, or the list to pick from, or says none.
-    fn open_resumed(&mut self) {
-        let last = match self.settings.resume.take() {
-            Some(Resume::Id(id)) => {
-                return match self.all_sessions.iter().find(|past| past.id == id) {
-                    Some(past) => self.open_past(past.clone()),
-                    None => self.transcript.push(Item::Error(trf!(
-                        "no session {id} in the journal",
-                        "aucune session {id} dans le journal"
-                    ))),
-                };
-            }
-            Some(Resume::Last { all }) => {
-                self.sessions_all = all;
-                true
-            }
+        match self.settings.resume.clone() {
             Some(Resume::Pick { all }) => {
                 self.sessions_all = all;
-                false
+                self.sessions_by_created = false;
+                self.sessions_before = None;
+                self.sessions_loading = false;
+                self.session_preview = None;
+                self.sessions.clear();
+                self.all_sessions.clear();
+                self.read_sessions_page();
             }
-            None => return,
+            Some(Resume::Id(id)) => {
+                let Some(daemon) = self.daemon.clone() else {
+                    return;
+                };
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let result =
+                        sessions::task(&id, |params| daemon.call("harness_journal", params))
+                            .map(|past| past.map(Box::new));
+                    let _ = tx.send(Msg::SessionById(asked, id, result));
+                });
+            }
+            _ => {
+                let params = json!({ "limit": sessions::JOURNAL_LIMIT, "kind": "task.created" });
+                self.call(Call::Created(asked), "harness_journal", params);
+            }
+        }
+    }
+
+    fn read_sessions_page(&mut self) {
+        if self.sessions_loading {
+            return;
+        }
+        self.sessions_loading = true;
+        self.sessions_error = None;
+        let Some(daemon) = self.daemon.clone() else {
+            return;
         };
+        let tx = self.tx.clone();
+        let asked = self.sessions_asked.get();
+        let before = self.sessions_before;
+        let known = self
+            .all_sessions
+            .iter()
+            .map(|past| past.id.clone())
+            .collect();
+        std::thread::spawn(move || {
+            let result = sessions::page(before, &known, |params| {
+                daemon.call("harness_journal", params)
+            });
+            let _ = tx.send(Msg::SessionsPage(asked, result));
+        });
+    }
+
+    fn read_older_if_needed(&mut self) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        if picker.kind == PickerKind::Session
+            && (self.sessions_before.is_some() || self.sessions_error.is_some())
+            && picker.selected + 1 >= picker.visible().len()
+        {
+            self.read_sessions_page();
+        }
+    }
+
+    fn sessions_page(&mut self, result: Result<sessions::Page, String>) {
+        self.sessions_loading = false;
+        let opening = matches!(self.settings.resume, Some(Resume::Pick { .. }));
+        let (filter, selected, before_count) = match &self.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => (
+                picker.filter.clone(),
+                picker.chosen().map(|choice| choice.id),
+                picker.visible().len(),
+            ),
+            Some(Dialog::Rename {
+                picker: Some(picker),
+                ..
+            }) => (
+                picker.filter.clone(),
+                picker.chosen().map(|choice| choice.id),
+                picker.visible().len(),
+            ),
+            _ if opening => (String::new(), None, 0),
+            _ => return,
+        };
+        match result {
+            Ok(page) => {
+                self.sessions_before = page.before;
+                self.all_sessions.extend(page.sessions);
+                self.all_sessions
+                    .sort_by_key(|past| std::cmp::Reverse(past.at_ms));
+            }
+            Err(error) => {
+                self.sessions_error = Some(error);
+            }
+        }
+        self.settings.resume = None;
+        self.send_waits = false;
+        self.apply_session_titles();
+        self.sort_sessions();
+        let mut picker = self.session_picker(filter);
+        if let Some(selected) = selected {
+            picker.selected = picker
+                .visible()
+                .iter()
+                .position(|choice| choice.id == selected)
+                .unwrap_or(0);
+        }
+        let more = self.sessions_error.is_none()
+            && (picker.visible().is_empty()
+                || (before_count != 0 && picker.visible().len() == before_count));
+        match &mut self.dialog {
+            Some(Dialog::Rename {
+                picker: original, ..
+            }) => *original = Some(picker),
+            _ => self.dialog = Some(Dialog::Picker(picker)),
+        }
+        if more {
+            self.read_older_if_needed();
+        }
+    }
+
+    fn apply_session_titles(&mut self) {
+        if let Some(titles) = self
+            .titles_path
+            .as_deref()
+            .and_then(|path| sessions::titles(path).ok())
+        {
+            for past in &mut self.all_sessions {
+                if let Some(title) = titles.get(&past.id) {
+                    past.title.clone_from(title);
+                }
+            }
+        }
+    }
+
+    /// The two newest-event reads used by `resume --last` answered.
+    fn sessions_listed(&mut self, created: Value, turns: &Value) {
+        let Some(Resume::Last { all }) = self.settings.resume.take() else {
+            return;
+        };
+        self.all_sessions = sessions::read(&created, turns);
+        self.apply_session_titles();
+        let waited = std::mem::take(&mut self.send_waits);
+        let before = self.task.clone();
+        self.sessions_all = all;
         self.sessions_by_created = false;
         self.sort_sessions();
-        if last {
-            return match self.sessions.first() {
-                Some(past) => self.open_past(past.clone()),
-                None => self.flash(match self.sessions_all {
+        match self.sessions.first() {
+            Some(past) => self.open_past(past.clone()),
+            None => self.flash(match self.sessions_all {
                     true => tr!("no session to resume", "aucune session à reprendre"),
                     false => tr!(
                         "no session to resume in this folder (termorcli resume --all for every folder)",
                         "aucune session à reprendre dans ce dossier (termorcli resume --all pour toutes)"
                     ),
                 }),
-            };
         }
-        self.show_sessions(String::new());
+        self.send_waits = waited && self.task.is_some() && self.task != before;
     }
 
     /// The sessions the list shows, from every one the journal gave.
@@ -928,7 +1098,7 @@ impl App {
     }
 
     /// The screen to pick a past session from, its filter kept.
-    fn show_sessions(&mut self, filter: String) {
+    fn session_picker(&self, filter: String) -> Picker {
         let choices = self
             .sessions
             .iter()
@@ -946,27 +1116,53 @@ impl App {
             choices,
         );
         picker.filter = filter;
-        self.dialog = Some(Dialog::Picker(picker));
+        picker
+    }
+
+    fn show_sessions(&mut self, filter: String) {
+        self.dialog = Some(Dialog::Picker(self.session_picker(filter)));
     }
 
     /// The keys of the session screen that the other lists do not have.
-    fn sessions_key(&mut self, key: KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+    fn sessions_key(&mut self, action: Option<KeyAction>) -> bool {
         let filter = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
                 picker.filter.clone()
             }
             _ => return false,
         };
-        match key.code {
-            KeyCode::Tab | KeyCode::BackTab => self.sessions_all = !self.sessions_all,
-            KeyCode::Char('s') if ctrl => self.sessions_by_created = !self.sessions_by_created,
+        match action {
+            Some(KeyAction::SessionFolders) => self.sessions_all = !self.sessions_all,
+            Some(KeyAction::SessionSort) => self.sessions_by_created = !self.sessions_by_created,
+            Some(KeyAction::SessionPreview) => {
+                self.toggle_session_preview();
+                return true;
+            }
+            Some(KeyAction::SessionRename) => {
+                let Some(Dialog::Picker(picker)) = &self.dialog else {
+                    return true;
+                };
+                if let Some(choice) = picker.chosen() {
+                    let previous = match self.dialog.take() {
+                        Some(Dialog::Picker(picker)) => Some(picker),
+                        _ => None,
+                    };
+                    let title = self
+                        .sessions
+                        .iter()
+                        .find(|past| past.id == choice.id)
+                        .map_or_else(String::new, |past| past.title.clone());
+                    self.open_rename(choice.id, title, previous);
+                }
+                return true;
+            }
             // An empty filter stays: the screen closes on `échap` only.
-            KeyCode::Backspace if filter.is_empty() => return true,
+            Some(KeyAction::Backspace) if filter.is_empty() => return true,
             _ => return false,
         }
         self.sort_sessions();
         self.show_sessions(filter);
+        self.read_older_if_needed();
         true
     }
 
@@ -989,12 +1185,18 @@ impl App {
         self.find = None;
         self.task = Some(past.id.clone());
         self.task_instance = Some(past.instance.clone());
-        self.title = Some(past.title.clone()).filter(|title| !title.is_empty());
+        let title = self
+            .titles_path
+            .as_deref()
+            .and_then(|path| sessions::titles(path).ok())
+            .and_then(|mut titles| titles.remove(&past.id));
+        self.title = title.or_else(|| Some(past.title.clone()).filter(|title| !title.is_empty()));
         self.turns = past.turns as u32;
         self.settings.folder = past.repo.clone();
         self.settings.engine = Some(self.engine_of(&past));
         self.settings.model = None;
         self.settings.effort = None;
+        self.speed_fast = None;
         self.settings.placement = Some(past.placement.clone());
         self.placement_given = true;
         self.folder_error = None;
@@ -1565,19 +1767,130 @@ impl App {
         });
     }
 
+    fn open_status(&mut self) {
+        self.status_reports += 1;
+        let report = self.status_reports;
+        let now = sessions::now_ms();
+        let until = (now.div_euclid(status::SLOT_MS) + 1) * status::SLOT_MS;
+        let mut reads = vec![(
+            StatusRead::Usage,
+            "harness_usage_summary",
+            json!({ "sinceMs": until - 30 * status::DAY_MS, "untilMs": until }),
+        )];
+        if let Some(engine) = self.settings.engine.as_deref() {
+            let instance = self.instance();
+            let provider = self
+                .engines
+                .iter()
+                .find(|row| row["id"] == engine)
+                .and_then(|row| row["provider"].as_str());
+            if let Some(provider) = provider.filter(|_| {
+                self.task.is_some()
+                    || instance.is_some()
+                    || self.destination(engine) != Destination::Reading
+            }) {
+                let mut params = json!({ "provider": provider });
+                if let Some(instance) = instance {
+                    params["instance"] = json!(instance);
+                } else if let Some(account) =
+                    self.past.as_ref().and_then(|past| past.account.as_ref())
+                {
+                    params["account"] = json!(account);
+                }
+                reads.push((StatusRead::Account, "harness_account", params));
+            }
+            if let Some(task) = &self.task {
+                reads.push((StatusRead::Journal, "harness_journal", json!({
+                    "taskId": task,
+                    "kinds": ["task.model_selected", format!("engine.{engine}.model_not_restored")],
+                    "limit": 1,
+                })));
+            }
+        }
+        self.dialog = Some(Dialog::Report(Report {
+            status: Some(StatusReport {
+                id: report,
+                pending: reads.len(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        for (read, method, params) in reads {
+            self.call(Call::StatusReport(report, read), method, params);
+        }
+    }
+
+    pub(super) fn status_selection(&self, journal: &Value) -> [Option<String>; 3] {
+        let selected = if self.settings.model.is_none()
+            && self.settings.effort.is_none()
+            && self.speed_fast.is_none()
+        {
+            journal.as_array().and_then(|rows| rows.first()).map(|row| {
+                if row["kind"] == "task.model_selected" {
+                    &row["payload"]
+                } else {
+                    &row["payload"]["kept"]
+                }
+            })
+        } else {
+            None
+        };
+        let id = selected.and_then(|payload| payload["model"].as_str());
+        let entry = if let Some(id) = id {
+            self.models.iter().find(|model| model["id"] == id)
+        } else {
+            self.model_entry()
+        };
+        let model = if let Some(id) = id {
+            Some(
+                entry
+                    .and_then(|entry| entry["name"].as_str())
+                    .unwrap_or(id)
+                    .to_owned(),
+            )
+        } else {
+            Some(self.model_name()).filter(|name| name != "…")
+        };
+        let effort = self
+            .settings
+            .effort
+            .clone()
+            .or_else(|| {
+                selected
+                    .and_then(|payload| payload["effort"].as_str())
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                entry
+                    .and_then(|entry| entry["defaultEffort"].as_str())
+                    .map(str::to_owned)
+            });
+        let speed = if selected.is_some_and(|payload| payload["fast"].as_str().is_some()) {
+            Some(tr!("Fast", "Rapide"))
+        } else if selected.is_some() {
+            entry
+                .and_then(|entry| entry["fast"]["id"].as_str())
+                .map(|_| tr!("Standard", "Standard"))
+        } else {
+            self.speed_name()
+        };
+        [model, effort, speed.map(str::to_owned)]
+    }
+
     /// The keys of the diagnosis: the arrows and the page keys scroll it, Esc, Enter or
     /// `q` close it.
-    fn report_key(&mut self, key: KeyEvent) {
+    fn report_key(&mut self, action: Option<KeyAction>) {
+        use KeyAction::*;
         let Some(Dialog::Report(report)) = &mut self.dialog else {
             return;
         };
-        match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.dialog = None,
-            KeyCode::Up => report.scroll = report.scroll.saturating_sub(1),
-            KeyCode::Down => report.scroll += 1,
-            KeyCode::PageUp => report.scroll = report.scroll.saturating_sub(10),
-            KeyCode::PageDown => report.scroll += 10,
-            KeyCode::Home => report.scroll = 0,
+        match action {
+            Some(Cancel | Submit | ReportClose) => self.dialog = None,
+            Some(Up) => report.scroll = report.scroll.saturating_sub(1),
+            Some(Down) => report.scroll += 1,
+            Some(PageUp) => report.scroll = report.scroll.saturating_sub(10),
+            Some(PageDown) => report.scroll += 10,
+            Some(Home) => report.scroll = 0,
             _ => {}
         }
     }
@@ -1979,6 +2292,89 @@ impl App {
             })
     }
 
+    fn fast_tier(&self) -> Option<&Value> {
+        let tier = &self.model_entry()?["fast"];
+        tier["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|_| tier)
+    }
+
+    fn model_choices(&self) -> Vec<Choice> {
+        let order = self
+            .settings
+            .engine
+            .as_deref()
+            .and_then(|id| self.model_order.get(id));
+        let mut choices = vec![Choice::new(
+            "",
+            tr!("Engine’s default model", "Modèle par défaut du moteur"),
+            "",
+        )];
+        choices.extend(self.models.iter().map(|model| {
+            let id = model["id"].as_str().unwrap_or_default();
+            let mut choice = Choice::new(id, model["name"].as_str().unwrap_or_default(), id);
+            choice.favorite =
+                order.is_some_and(|order| order.favorites.iter().any(|favorite| favorite == id));
+            choice
+        }));
+        choices.sort_by_key(|choice| {
+            let recent =
+                order.and_then(|order| order.recent.iter().position(|id| id == &choice.id));
+            (!choice.favorite, recent.unwrap_or(usize::MAX))
+        });
+        choices
+    }
+
+    fn toggle_favorite(&mut self, model: &str) {
+        if let Some(engine) = self.settings.engine.clone() {
+            let order = self.model_order.entry(engine.clone()).or_default();
+            match order.favorites.iter().position(|id| id == model) {
+                Some(at) => drop(order.favorites.remove(at)),
+                None => order.favorites.push(model.to_owned()),
+            }
+            self.remember_model_order(&engine);
+        }
+    }
+
+    fn remember_model_order(&self, engine: &str) {
+        self.keep(|kept| {
+            if !kept["modelOrder"].is_object() {
+                kept["modelOrder"] = json!({});
+            }
+            kept["modelOrder"][engine] = json!(self.model_order[engine]);
+        });
+    }
+
+    fn cycle_effort(&mut self) {
+        let efforts = self.efforts();
+        if efforts.is_empty() {
+            return self.flash(tr!(
+                "this model has no reasoning effort to choose",
+                "ce modèle n’a pas d’effort de raisonnement à choisir"
+            ));
+        }
+        let at = self
+            .effort_name()
+            .and_then(|effort| efforts.iter().position(|known| *known == effort))
+            .map_or(0, |at| (at + 1) % efforts.len());
+        let effort = &efforts[at];
+        self.pick(PickerKind::Effort, Choice::new(effort, effort, ""));
+        self.flash(trf!(
+            "Reasoning effort: {effort}",
+            "Effort de raisonnement : {effort}"
+        ));
+    }
+
+    pub fn speed_name(&self) -> Option<&'static str> {
+        self.fast_tier()?;
+        Some(if self.speed_fast == Some(true) {
+            tr!("Fast", "Rapide")
+        } else {
+            tr!("Standard", "Standard")
+        })
+    }
+
     /// The effort the model runs with when none is chosen: the one the harness gives, else
     /// for Claude Code the one its documentation states, since Claude Code does not say it
     /// (code.claude.com/docs/en/model-config, "Adjust effort level": Fable 5.2, Opus 5.5,
@@ -2135,12 +2531,20 @@ impl App {
                     }
                 }
             }
+            Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::Rename { .. })) => {
+                if let Some(Dialog::Rename { input, .. }) = &mut self.dialog {
+                    input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+            }
             // Pasted over a question, the text is its free answer.
             Msg::Term(Event::Paste(text))
                 if self.dialog.is_none() && self.cards.is_empty() && !self.questions.is_empty() =>
             {
-                self.asking.selected = usize::MAX;
-                self.asking.other.push_str(text.trim());
+                if self.asking.at < dialog::question_list(&self.questions[0]).len() {
+                    let draft = self.asking.draft_mut();
+                    draft.selected = Some(usize::MAX);
+                    draft.other.push_str(text.trim());
+                }
             }
             Msg::Term(Event::Paste(text)) if self.history_search.is_some() => {
                 if let Some(search) = &mut self.history_search {
@@ -2191,6 +2595,28 @@ impl App {
             Msg::Reply(Call::Files(folder), result) => {
                 self.listed_files(folder, &result.unwrap_or_default());
             }
+            Msg::SessionsPage(asked, result) if asked == self.sessions_asked.get() => {
+                self.sessions_page(result);
+                self.prepare_ahead();
+            }
+            Msg::SessionById(asked, id, result) if asked == self.sessions_asked.get() => {
+                self.settings.resume = None;
+                let waited = std::mem::take(&mut self.send_waits);
+                match result {
+                    Ok(Some(past)) => {
+                        self.open_past(*past);
+                        self.send_waits = waited;
+                    }
+                    Ok(None) => self.transcript.push(Item::Error(trf!(
+                        "no session {id} in the journal",
+                        "aucune session {id} dans le journal"
+                    ))),
+                    Err(error) => self.transcript.push(Item::Error(error)),
+                }
+                self.login_checked();
+                self.prepare_ahead();
+            }
+            Msg::SessionsPage(..) | Msg::SessionById(..) => {}
             Msg::Reply(call, result) => {
                 self.reply(call, result);
                 self.prepare_ahead();
@@ -2607,6 +3033,7 @@ impl App {
         let choice = json!({
             "model": self.settings.model,
             "effort": self.settings.effort,
+            "speedFast": self.speed_fast,
             "name": Some(self.model_name()).filter(|name| name != "…"),
             "effortName": self.effort_name(),
         });
@@ -2632,6 +3059,7 @@ impl App {
         if self.settings.effort.is_none() {
             self.settings.effort = text("effort");
         }
+        self.speed_fast = kept["speedFast"].as_bool();
         let same_model = self.settings.model.as_deref() == kept["model"].as_str();
         let same_effort = self.settings.effort.as_deref() == kept["effort"].as_str();
         self.model_kept = same_model.then(|| text("name")).flatten();
@@ -2713,7 +3141,17 @@ impl App {
                     self.transcript.show_pending();
                 }
             }
-            "entries" if self.mine(event) => self.transcript.entries(&event["entries"]),
+            "entries" if self.mine(event) => {
+                let old = self.transcript.items.len();
+                self.transcript.entries(&event["entries"]);
+                if self.transcript.items[old..]
+                    .iter()
+                    .any(|item| matches!(item, Item::Compacted { .. }))
+                {
+                    self.read_compactions();
+                }
+                self.refresh_agents_picker();
+            }
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
                     self.transcript.push(Item::Error(error.to_owned()));
@@ -2724,11 +3162,20 @@ impl App {
                 match event["state"].as_str() {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
-                    Some("idle") if self.ran => {
+                    Some("idle") if self.ran && self.busy => {
+                        let offer = std::mem::take(&mut self.plan_turn)
+                            && event["error"].is_null()
+                            && self.queued.is_empty()
+                            && (!matches!(
+                                self.settings.engine.as_deref(),
+                                Some("claude" | "codex")
+                            ) || self.transcript.turn_has_plan());
                         let before = self.alerts.len();
                         self.turn_ended(Outcome::Done);
                         self.drain();
-                        self.offer_plan();
+                        if offer {
+                            self.offer_plan();
+                        }
                         if let Some((_, alert)) = self.alerts.get_mut(before) {
                             if self.plan_offer.is_some() {
                                 *alert = Alert::Plan;
@@ -2940,7 +3387,27 @@ impl App {
             // Closed meanwhile: the answers are for nobody.
             (Call::Doctor, Ok(answers)) => {
                 if let Some(Dialog::Report(report)) = &mut self.dialog {
+                    if report.status.is_some() {
+                        return;
+                    }
                     report.answers = Some(answers);
+                }
+            }
+            (Call::StatusReport(id, read), result) => {
+                if let Some(status) = match &mut self.dialog {
+                    Some(Dialog::Report(report)) => {
+                        report.status.as_mut().filter(|status| status.id == id)
+                    }
+                    _ => None,
+                } {
+                    status.pending -= 1;
+                    if let Ok(value) = result {
+                        match read {
+                            StatusRead::Account => status.account = value,
+                            StatusRead::Usage => status.usage = value,
+                            StatusRead::Journal => status.journal = value,
+                        }
+                    }
                 }
             }
             // A listing refused holds no instance: no key kept, and a destination that
@@ -2992,8 +3459,72 @@ impl App {
             }
             // An answer about a task left meanwhile (another session opened, `/new`): it
             // tells nothing of the one on screen.
-            (Call::Changes(task) | Call::Transcript(task) | Call::Activity(task), _)
-                if self.task.as_ref() != Some(&task) => {}
+            (
+                Call::Changes(task)
+                | Call::Diff(task)
+                | Call::Transcript(task)
+                | Call::Compactions(task)
+                | Call::Activity(task),
+                _,
+            ) if self.task.as_ref() != Some(&task) => {}
+            (Call::Diff(_), answer) => {
+                if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
+                    viewer.receive(answer.and_then(|value| {
+                        serde_json::from_value(value).map_err(|error| error.to_string())
+                    }));
+                }
+            }
+            (Call::ForkPoints(task), answer)
+                if self.task.as_ref() == Some(&task)
+                    && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Fork) =>
+            {
+                self.show_fork_points(task, answer);
+            }
+            (Call::ForkPrompts(task), answer)
+                if self.task.as_ref() == Some(&task)
+                    && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Fork) =>
+            {
+                if let Ok(entries) = answer {
+                    sessions::fill_fork_prompts(&mut self.fork_points, &entries);
+                }
+                self.fill_fork_picker();
+            }
+            (Call::Forked(source, mut past, prompt), answer) => {
+                match answer {
+                    Ok(fork)
+                        if self.task.as_ref() == Some(&source) && !self.busy && !self.halting =>
+                    {
+                        self.dialog = None;
+                        if let Some(repo) = fork["repo"].as_str() {
+                            past.repo = PathBuf::from(repo);
+                        }
+                        if fork["worktree"] == false {
+                            past.placement = "folder".into();
+                        }
+                        // The daemon opens forks closed. Its next turn receives the checkpoint recap.
+                        self.open_past(*past);
+                        if let Some(prompt) = prompt {
+                            let before = self.snapshot();
+                            self.editor.set(prompt);
+                            self.images.clear();
+                            self.clipboard_read = None;
+                            self.remember_edit(before);
+                        }
+                    }
+                    Ok(_) => self.flash(trf!(
+                        "fork created: termorcli resume {}",
+                        "bifurcation créée : termorcli resume {}",
+                        past.id
+                    )),
+                    Err(error) => {
+                        if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Fork)
+                        {
+                            self.dialog = None;
+                        }
+                        self.flash(error);
+                    }
+                }
+            }
             (Call::Changes(_), Ok(changes)) => {
                 self.changes = changes["files"]
                     .as_array()
@@ -3057,11 +3588,33 @@ impl App {
                 };
                 self.transcript.history(&entries, Some(head));
                 self.transcript.append(typed);
+                self.refresh_agents_picker();
+                if self
+                    .transcript
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Compacted { .. }))
+                {
+                    self.read_compactions();
+                }
             }
+            (Call::Compactions(_), Ok(events)) => self.transcript.update_compactions(&events),
             (Call::Transcript(_), Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
+            (Call::SessionPreview(task, generation), result)
+                if generation == self.preview_generation =>
+            {
+                if let Some((id, preview)) = &mut self.session_preview {
+                    if *id == task {
+                        *preview = match result {
+                            Ok(entries) => sessions::Preview::Loaded(sessions::preview(&entries)),
+                            Err(error) => sessions::Preview::Error(error),
+                        };
+                    }
+                }
+            }
             (Call::Activity(_), Ok(events)) => {
                 self.activity_events = events.as_array().cloned().unwrap_or_default();
                 self.activity = Activity::read(&events);
@@ -3217,8 +3770,20 @@ impl App {
                         report.scroll = report.scroll.saturating_sub(WHEEL_ROWS)
                     }
                     Some(Dialog::Report(report)) => report.scroll += WHEEL_ROWS,
+                    Some(Dialog::Agent { offset, .. }) => {
+                        let (first, last, _) = self.drawn.borrow().agent_scroll;
+                        let next = if up {
+                            first.saturating_sub(WHEEL_ROWS)
+                        } else {
+                            first + WHEEL_ROWS
+                        };
+                        *offset = (next < last).then_some(next);
+                    }
                     Some(_) => {}
                     None => self.scroll_conversation(up, WHEEL_ROWS),
+                }
+                if !up {
+                    self.read_older_if_needed();
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
@@ -3231,6 +3796,16 @@ impl App {
                     .is_some_and(|area| area.contains(column, row));
                 if back {
                     return self.follow_conversation();
+                }
+                let path = self
+                    .drawn
+                    .borrow()
+                    .changed_files
+                    .iter()
+                    .find(|(area, _)| area.contains(column, row))
+                    .map(|(_, path)| path.clone());
+                if path.is_some() {
+                    return self.open_diff(path);
                 }
                 let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
@@ -3500,11 +4075,23 @@ impl App {
         self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
-        let action = self.keys.action(key);
+        let scope = match &self.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
+                keymap::Scope::Session
+            }
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model => {
+                keymap::Scope::Model
+            }
+            Some(Dialog::Diff(_)) => keymap::Scope::Diff,
+            Some(Dialog::Report(_)) => keymap::Scope::Report,
+            None if self.cards.is_empty() && !self.questions.is_empty() => keymap::Scope::Question,
+            _ => keymap::Scope::Shared,
+        };
+        let action = self.keys.action_in(scope, key);
         if action != Some(Interrupt) {
             self.quit_armed = None;
         }
-        if action.is_none() && self.keys.removed(key) {
+        if action.is_none() && self.keys.removed_in(scope, key) {
             return;
         }
         let dialog_key = self.keys.dialog(action, key);
@@ -3537,7 +4124,7 @@ impl App {
             return self.undo_edit(action == Some(Redo));
         }
         if self.dialog.is_some() {
-            return self.dialog_key(dialog_key, key);
+            return self.dialog_key(dialog_key, key, action);
         }
         if action == Some(Follow) {
             return self.follow_conversation();
@@ -3563,14 +4150,10 @@ impl App {
             return;
         }
         if !self.questions.is_empty() {
-            // AltGr is still text of the free answer.
             if action == Some(Details) {
                 self.expanded = !self.expanded;
-            } else if (!dialog_key.modifiers.contains(KeyModifiers::CONTROL)
-                || paste::altgr(&dialog_key))
-                && (dialog_key.code != KeyCode::Enter || action == Some(Submit))
-            {
-                self.question_key(dialog_key);
+            } else {
+                self.question_key(action, key);
             }
             return;
         }
@@ -3587,6 +4170,9 @@ impl App {
         }
         if action == Some(Editor) {
             return self.open_editor();
+        }
+        if action == Some(CycleEffort) {
+            return self.cycle_effort();
         }
         if action == Some(History) {
             self.plan_offer = None;
@@ -3825,11 +4411,7 @@ impl App {
     /// planning. Once per turn, and only while the mode is still `plan`. The choice takes
     /// the place of the input, so the plan above it stays readable.
     fn offer_plan(&mut self) {
-        if !std::mem::take(&mut self.plan_turn)
-            || self.busy
-            || self.dialog.is_some()
-            || self.settings.mode != PLAN
-        {
+        if self.busy || self.dialog.is_some() || self.settings.mode != PLAN {
             return;
         }
         // The mode used before the plan comes first to hand.
@@ -3866,85 +4448,103 @@ impl App {
         self.plan_offer = None;
     }
 
-    /// A key on the question that waits: the arrows choose, space checks one of several,
-    /// text typed is the free answer, Enter answers and Esc skips the whole request.
-    fn question_key(&mut self, key: KeyEvent) {
+    /// The question card keeps every draft until the whole request is sent or skipped.
+    fn question_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
         let Some(request) = self.questions.front().cloned() else {
             return;
         };
-        let list = request["questions"].as_array().cloned().unwrap_or_default();
-        let Some(question) = list.get(self.asking.at) else {
+        let list = dialog::question_list(&request);
+        if action == Some(Cancel) || list.is_empty() {
             return self.answer_question(&request, None);
-        };
-        let labels: Vec<String> = question["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|option| option["label"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        // The free answer is the row after the options.
-        let (free, rows) = (labels.len(), labels.len() + 1);
-        let multi = question["multiSelect"].as_bool().unwrap_or(false);
+        }
         let asking = &mut self.asking;
-        asking.selected = asking.selected.min(free);
-        match key.code {
-            KeyCode::Up => asking.selected = (asking.selected + rows - 1) % rows,
-            KeyCode::Down | KeyCode::Tab => asking.selected = (asking.selected + 1) % rows,
-            KeyCode::Esc => self.answer_question(&request, None),
-            KeyCode::Backspace if asking.selected == free => {
-                asking.other.pop();
-            }
-            KeyCode::Char(' ') if multi && asking.selected < free => {
-                let at = asking.selected;
-                match asking.checked.iter().position(|checked| *checked == at) {
-                    Some(known) => drop(asking.checked.remove(known)),
-                    None => asking.checked.push(at),
-                }
-            }
-            KeyCode::Char(ch) => {
-                asking.selected = free;
-                asking.other.push(ch);
-            }
-            KeyCode::Enter => {
-                let other = asking.other.trim().to_owned();
-                let mut chosen: Vec<String> = match multi {
-                    true => {
-                        asking.checked.sort_unstable();
-                        asking
-                            .checked
-                            .iter()
-                            .map(|at| labels[*at].clone())
-                            .collect()
+        if action == Some(QuestionPrevious) {
+            asking.at = asking.at.saturating_sub(1);
+            asking.confirm_blanks = false;
+            asking.review_scroll = 0;
+            return;
+        }
+        if asking.at == list.len() {
+            match action {
+                Some(Up) => asking.review_scroll = asking.review_scroll.saturating_sub(1),
+                Some(Down) => asking.review_scroll = asking.review_scroll.saturating_add(1),
+                Some(Submit) => {
+                    let answers: serde_json::Map<String, Value> = list
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, question)| {
+                            let answer = asking.draft(at)?.answer(question);
+                            (!answer.is_empty()).then(|| (question_id(question, at), json!(answer)))
+                        })
+                        .collect();
+                    if answers.len() == list.len() || asking.confirm_blanks {
+                        self.answer_question(&request, Some(answers));
+                    } else {
+                        asking.confirm_blanks = true;
                     }
-                    false => labels.get(asking.selected).cloned().into_iter().collect(),
-                };
-                if (multi || asking.selected == free) && !other.is_empty() {
-                    chosen.push(other);
                 }
-                // Enter on a row with nothing checked takes that row.
-                if chosen.is_empty() {
-                    chosen.extend(labels.get(asking.selected).cloned());
-                }
-                if chosen.is_empty() {
-                    return;
-                }
-                let id = match question["id"].as_str() {
-                    Some(id) => id.to_owned(),
-                    None => asking.at.to_string(),
-                };
-                asking.answers.insert(id, json!(chosen));
-                let answers = std::mem::take(&mut asking.answers);
-                if asking.at + 1 < list.len() {
-                    *asking = dialog::Asking {
-                        at: asking.at + 1,
-                        answers,
-                        ..Default::default()
-                    };
-                } else {
-                    self.answer_question(&request, Some(answers));
+                _ => {}
+            }
+            return;
+        }
+        let at = asking.at;
+        let question = &list[at];
+        if action == Some(QuestionNext) && list.len() > 1 {
+            asking.at += 1;
+            return;
+        }
+        let free = question["options"].as_array().map_or(0, Vec::len);
+        let rows = free + 1;
+        let multi = question["multiSelect"] == true;
+        let draft = asking.draft_mut();
+        let selected = draft.selected.unwrap_or_default().min(free);
+        match action {
+            Some(Up) => draft.selected = Some((selected + rows - 1) % rows),
+            Some(Down | QuestionNext) => draft.selected = Some((selected + 1) % rows),
+            Some(Backspace) if selected == free => {
+                draft.other.pop();
+            }
+            Some(QuestionCheck) if multi && selected < free => {
+                match draft
+                    .checked
+                    .iter()
+                    .position(|checked| *checked == selected)
+                {
+                    Some(known) => drop(draft.checked.remove(known)),
+                    None => draft.checked.push(selected),
                 }
             }
-            _ => {}
+            Some(Submit) => {
+                draft.selected = Some(selected);
+                if multi && selected < free && draft.answer(question).is_empty() {
+                    draft.checked.push(selected);
+                }
+                if list.len() > 1 {
+                    asking.at += 1;
+                } else {
+                    let answer = draft.answer(question);
+                    if !answer.is_empty() {
+                        let answers = serde_json::Map::from_iter([(
+                            question_id(question, at),
+                            json!(answer),
+                        )]);
+                        self.answer_question(&request, Some(answers));
+                    }
+                }
+            }
+            _ => {
+                // Space also types a space when there is no box to check. AltGr is text.
+                let space = action == Some(QuestionCheck) && key.code == KeyCode::Char(' ');
+                if (action.is_none() || space)
+                    && (!key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key))
+                {
+                    if let KeyCode::Char(ch) = key.code {
+                        draft.selected = Some(free);
+                        draft.other.push(ch);
+                    }
+                }
+            }
         }
     }
 
@@ -3957,11 +4557,8 @@ impl App {
         self.questions.retain(|asked| asked["id"] != request["id"]);
         self.asking = dialog::Asking::default();
         // The panel goes: the conversation keeps what was asked and what was answered.
-        let asked = request["questions"].as_array().into_iter().flatten();
-        for (at, question) in asked.enumerate() {
-            let id = question["id"]
-                .as_str()
-                .map_or(at.to_string(), str::to_owned);
+        for (at, question) in dialog::question_list(request).iter().enumerate() {
+            let id = question_id(question, at);
             let given = answers.as_ref().and_then(|answers| answers.get(&id));
             let given: Vec<&str> = given
                 .and_then(Value::as_array)
@@ -4147,12 +4744,15 @@ impl App {
             PickerKind::Engine => "engine",
             PickerKind::Model => "model",
             PickerKind::Effort => "effort",
+            PickerKind::Speed => "speed",
             PickerKind::Mode => "mode",
             PickerKind::Lang => "lang",
             PickerKind::Theme => "theme",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
+            PickerKind::Fork => "fork",
+            PickerKind::Agents => "agents",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -4244,6 +4844,25 @@ impl App {
             return;
         }
         if !typed.contains('\n') && typed.starts_with('/') {
+            if let Some((name, title)) = typed.split_once(char::is_whitespace) {
+                if dialog::command_of(name) == Some("rename") {
+                    let title = title.trim().to_owned();
+                    self.editor.take();
+                    if let Some(task) = self.task.clone() {
+                        if let Err(error) = self.save_title(&task, &title) {
+                            self.flash(error);
+                        } else {
+                            self.flash(tr!("session renamed", "session renommée"));
+                        }
+                    } else {
+                        self.flash(tr!(
+                            "no task in this session",
+                            "aucune tâche dans cette session"
+                        ));
+                    }
+                    return;
+                }
+            }
             if let Some(command) = dialog::command_of(typed) {
                 self.editor.take();
                 return self.command(command);
@@ -4411,6 +5030,20 @@ impl App {
             }
         }
         let params = self.message(&message)?;
+        let model = params["model"].as_str().or_else(|| {
+            self.past
+                .is_none()
+                .then(|| self.model_entry()?.get("id")?.as_str())
+                .flatten()
+        });
+        if let Some(model) = model.filter(|id| !id.is_empty()).map(str::to_owned) {
+            let order = self.model_order.entry(engine.clone()).or_default();
+            if order.recent.first() != Some(&model) {
+                order.recent.retain(|id| id != &model);
+                order.recent.insert(0, model);
+                self.remember_model_order(&engine);
+            }
+        }
         self.plan_turn = self.settings.mode == PLAN;
         self.plan_offer = None;
         let text = message.text.clone();
@@ -4497,6 +5130,17 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
+        if let Some(speed_fast) = self.speed_fast {
+            if let Some(tier) = self.fast_tier().filter(|_| speed_fast) {
+                params["fast"] = tier["id"].clone();
+            } else if params["model"].is_null() && params["effort"].is_null() {
+                // With no named choice, the daemon keeps the session's last tier.
+                // Naming the default model clears that tier when Standard is chosen.
+                if let Some(id) = self.model_entry().and_then(|model| model["id"].as_str()) {
+                    params["model"] = json!(id);
+                }
+            }
+        }
         Ok(params)
     }
 
@@ -4528,6 +5172,244 @@ impl App {
         }
     }
 
+    fn open_diff(&mut self, path: Option<String>) {
+        let mut viewer = super::diff::Viewer {
+            requested_path: path,
+            palette: self.palette(),
+            ..Default::default()
+        };
+        if let Some(task) = &self.task {
+            self.call(
+                Call::Diff(task.clone()),
+                "harness_changes",
+                json!({ "taskId": task }),
+            );
+        } else {
+            viewer.receive(Ok(super::diff::Changes {
+                state: "ready".into(),
+                files: Vec::new(),
+                truncated: false,
+            }));
+        }
+        self.dialog = Some(Dialog::Diff(viewer));
+    }
+
+    fn open_fork(&mut self) {
+        if self.busy || self.halting {
+            return self.flash(busy());
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "no task in this session",
+                "aucune tâche dans cette session"
+            ));
+        };
+        let mut picker = Picker::new(
+            PickerKind::Fork,
+            tr!("Fork session", "Bifurquer la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("reading checkpoints…", "lecture des checkpoints…"));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.fork_points.clear();
+        self.call(Call::ForkPoints(task.clone()), "harness_journal", json!({
+            "taskId": task, "limit": 2000,
+            "kinds": ["checkpoint.created", "checkpoint.restored", "task.rebased", "turn.started"]
+        }));
+    }
+
+    fn show_fork_points(&mut self, task: String, answer: Result<Value, String>) {
+        let events = match answer {
+            Ok(events) => events,
+            Err(error) => {
+                self.dialog = None;
+                return self.flash(error);
+            }
+        };
+        self.fork_points = sessions::fork_points(&events);
+        if self
+            .fork_points
+            .iter()
+            .any(|point| point.turn.is_some() && point.prompt.is_none())
+        {
+            self.call(
+                Call::ForkPrompts(task.clone()),
+                "harness_transcript",
+                json!({ "taskId": task }),
+            );
+        } else {
+            self.fill_fork_picker();
+        }
+    }
+
+    fn fill_fork_picker(&mut self) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        picker.empty = Some(tr!(
+            "no checkpoint available",
+            "aucun checkpoint disponible"
+        ));
+        picker.choices = self
+            .fork_points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| {
+                let label = match (index, point.turn) {
+                    (0, _) => tr!("Latest checkpoint", "Dernier checkpoint").to_owned(),
+                    (_, Some(turn)) => trf!("Turn {turn}", "Tour {turn}"),
+                    _ => String::new(),
+                };
+                let hint = point
+                    .prompt
+                    .as_deref()
+                    .map(sessions::first_line)
+                    .unwrap_or_default();
+                Choice::new(&index.to_string(), &label, &hint)
+            })
+            .collect();
+    }
+
+    fn fork(&mut self, choice: &Choice) {
+        if self.busy || self.halting {
+            return self.flash(busy());
+        }
+        let Some(source) = self.task.clone() else {
+            return;
+        };
+        let Some(index) = choice.id.parse::<usize>().ok() else {
+            return;
+        };
+        let Some(point) = self.fork_points.get(index) else {
+            return;
+        };
+        let id = new_task_id();
+        let past = Past {
+            id: id.clone(),
+            repo: self.settings.folder.clone(),
+            engine: self.settings.engine.clone().unwrap_or_default(),
+            engine_named: true,
+            instance: self.task_instance.clone().flatten(),
+            account: self.past.as_ref().and_then(|past| past.account.clone()),
+            placement: "worktree".into(),
+            at_ms: sessions::now_ms(),
+            created_ms: sessions::now_ms(),
+            title: self.title.clone().unwrap_or_default(),
+            turns: 0,
+        };
+        let prompt = (index != 0).then(|| point.prompt.clone()).flatten();
+        self.call(
+            Call::Forked(source.clone(), Box::new(past), prompt),
+            "harness_fork_task",
+            json!({
+                "taskId": source, "checkpoint": point.checkpoint, "forkId": id
+            }),
+        );
+        let mut picker = Picker::new(
+            PickerKind::Fork,
+            tr!("Fork session", "Bifurquer la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("creating the fork…", "création de la bifurcation…"));
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn open_agents(&mut self) {
+        let mut picker = Picker::new(
+            PickerKind::Agents,
+            tr!("Session sub-agents", "Sous-agents de la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!(
+            "no sub-agents in this session",
+            "aucun sous-agent dans cette session"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.refresh_agents_picker();
+    }
+
+    fn refresh_agents_picker(&mut self) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        if picker.kind != PickerKind::Agents {
+            return;
+        }
+        let previous = picker.chosen();
+        let mut groups = Vec::<(
+            &transcript::AgentStep,
+            &transcript::AgentStep,
+            Option<&transcript::AgentStep>,
+        )>::new();
+        let mut ids = HashMap::new();
+        for step in self
+            .transcript
+            .agent_steps()
+            .filter(|step| !step.id.is_empty())
+        {
+            let index = *ids.entry(&step.id).or_insert(groups.len());
+            if index == groups.len() {
+                groups.push((step, step, None));
+            }
+            let (first, last, finished) = &mut groups[index];
+            if step.step == "started" {
+                *first = step;
+            }
+            *last = step;
+            if step.step == "finished" {
+                *finished = Some(step);
+            }
+        }
+        picker.choices = groups
+            .into_iter()
+            .map(|(first, last, finished)| {
+                let engine = if first.engine.is_empty() {
+                    "…"
+                } else {
+                    &first.engine
+                };
+                let label = format!("{} · {engine}", first.name);
+                let hint = format!(
+                    "{} · {}",
+                    transcript::agent_state(finished),
+                    transcript::step_said(last)
+                );
+                Choice::new(&first.id, &label, &hint)
+            })
+            .collect();
+        if let Some(previous) = previous {
+            picker.selected = picker
+                .visible()
+                .iter()
+                .position(|choice| choice.id == previous.id)
+                .unwrap_or(0);
+        }
+    }
+
+    fn agent_key(&mut self, action: Option<KeyAction>) {
+        if action == Some(KeyAction::Cancel) {
+            if let Some(Dialog::Agent { picker, .. }) = self.dialog.take() {
+                self.dialog = Some(Dialog::Picker(picker));
+                self.refresh_agents_picker();
+            }
+            return;
+        }
+        let Some(Dialog::Agent { offset, .. }) = &mut self.dialog else {
+            return;
+        };
+        let (first, last, page) = self.drawn.borrow().agent_scroll;
+        let next = match action {
+            Some(KeyAction::Up) => first.saturating_sub(1),
+            Some(KeyAction::Down) => first.saturating_add(1),
+            Some(KeyAction::PageUp) => first.saturating_sub(page),
+            Some(KeyAction::PageDown) => first.saturating_add(page),
+            Some(KeyAction::Home) => 0,
+            Some(KeyAction::End) => last,
+            _ => return,
+        };
+        *offset = (next < last).then_some(next);
+    }
+
     fn open_commands(&mut self, filter: String) {
         let choices = dialog::commands()
             .into_iter()
@@ -4536,6 +5418,132 @@ impl App {
         let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
         picker.filter = filter;
         self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn toggle_session_preview(&mut self) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        let Some(choice) = picker.chosen() else {
+            return;
+        };
+        if self
+            .session_preview
+            .as_ref()
+            .is_some_and(|(id, _)| *id == choice.id)
+        {
+            self.session_preview = None;
+            return;
+        }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.call(
+            Call::SessionPreview(choice.id.clone(), self.preview_generation),
+            "harness_transcript",
+            json!({ "taskId": choice.id }),
+        );
+        self.session_preview = Some((choice.id, sessions::Preview::Loading));
+    }
+
+    fn open_rename(&mut self, task: String, title: String, picker: Option<Picker>) {
+        let mut input = Editor::default();
+        input.set(title);
+        self.dialog = Some(Dialog::Rename {
+            task,
+            input,
+            picker,
+            error: None,
+        });
+    }
+
+    fn save_title(&mut self, task: &str, title: &str) -> Result<(), String> {
+        let title = title.trim();
+        if title.is_empty() || title.chars().any(char::is_control) {
+            return Err(
+                tr!("enter a title on one line", "saisis un titre sur une ligne").to_owned(),
+            );
+        }
+        let Some(path) = &self.titles_path else {
+            return Err(tr!(
+                "termorcli’s data folder is unavailable",
+                "le dossier de données de termorcli est indisponible"
+            )
+            .to_owned());
+        };
+        sessions::rename(path, task, title).map_err(|error| {
+            trf!(
+                "could not save the title: {error}",
+                "impossible d’enregistrer le titre : {error}"
+            )
+        })?;
+        if self.task.as_deref() == Some(task) {
+            self.title = Some(title.to_owned());
+        }
+        for past in self.all_sessions.iter_mut().chain(&mut self.sessions) {
+            if past.id == task {
+                past.title = title.to_owned();
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
+        let Some(Dialog::Rename {
+            task,
+            input,
+            picker,
+            error,
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        match action {
+            Some(Cancel) => {
+                self.dialog = picker.take().map(Dialog::Picker);
+            }
+            Some(Submit) => {
+                let (task, title, previous) =
+                    (task.clone(), input.text().to_owned(), picker.take());
+                match self.save_title(&task, &title) {
+                    Ok(()) => {
+                        self.dialog = previous.map(|previous| {
+                            let mut picker = self.session_picker(previous.filter);
+                            picker.selected = picker
+                                .visible()
+                                .iter()
+                                .position(|choice| choice.id == task)
+                                .unwrap_or_else(|| {
+                                    previous
+                                        .selected
+                                        .min(picker.visible().len().saturating_sub(1))
+                                });
+                            Dialog::Picker(picker)
+                        });
+                        self.flash(tr!("session renamed", "session renommée"));
+                    }
+                    Err(reason) => {
+                        if let Some(Dialog::Rename { picker, error, .. }) = &mut self.dialog {
+                            *picker = previous;
+                            *error = Some(reason);
+                        }
+                    }
+                }
+            }
+            Some(Backspace) => input.backspace(),
+            Some(Delete) => input.delete(),
+            Some(Home) => input.home(),
+            Some(End) => input.end(),
+            Some(Left) => input.left(),
+            Some(Right) => input.right(),
+            Some(ClearDraft) => input.set(String::new()),
+            None if !key.modifiers.contains(KeyModifiers::CONTROL) || paste::altgr(&key) => {
+                if let KeyCode::Char(ch) = key.code {
+                    input.insert(ch);
+                    *error = None;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn command(&mut self, id: &str) {
@@ -4594,22 +5602,10 @@ impl App {
                     self.flash(error.clone());
                     return;
                 }
-                let mut choices = vec![Choice::new(
-                    "",
-                    tr!("Engine’s default model", "Modèle par défaut du moteur"),
-                    "",
-                )];
-                choices.extend(self.models.iter().map(|model| {
-                    Choice::new(
-                        model["id"].as_str().unwrap_or_default(),
-                        model["name"].as_str().unwrap_or_default(),
-                        model["id"].as_str().unwrap_or_default(),
-                    )
-                }));
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Model,
                     tr!("Model", "Modèle"),
-                    choices,
+                    self.model_choices(),
                 )));
             }
             "effort" => {
@@ -4619,6 +5615,29 @@ impl App {
                         "ce modèle n’a pas d’effort de raisonnement à choisir"
                     ));
                 }
+            }
+            "speed" => {
+                let Some(tier) = self.fast_tier() else {
+                    return self.flash(tr!(
+                        "this model has no fast tier",
+                        "ce modèle ne propose pas de vitesse rapide"
+                    ));
+                };
+                let choices = vec![
+                    Choice::new("standard", tr!("Standard", "Standard"), ""),
+                    Choice::new(
+                        "fast",
+                        tr!("Fast", "Rapide"),
+                        tier["description"].as_str().unwrap_or_default(),
+                    ),
+                ];
+                let mut picker = Picker::new(
+                    PickerKind::Speed,
+                    tr!("Model speed", "Vitesse du modèle"),
+                    choices,
+                );
+                picker.selected = usize::from(self.speed_fast == Some(true));
+                self.dialog = Some(Dialog::Picker(picker));
             }
             "mode" => {
                 let choices = dialog::modes()
@@ -4655,6 +5674,7 @@ impl App {
             "sidebar" => self.toggle_sidebar(),
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
+            "agents" => self.open_agents(),
             "lang" => self.open_languages(),
             "theme" => {
                 let choices = vec![
@@ -4677,8 +5697,18 @@ impl App {
             }
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
+            "status" => self.open_status(),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
+            "diff" => self.open_diff(None),
+            "fork" => self.open_fork(),
+            "rename" => match self.task.clone() {
+                Some(task) => self.open_rename(task, self.title.clone().unwrap_or_default(), None),
+                None => self.flash(tr!(
+                    "no task in this session",
+                    "aucune tâche dans cette session"
+                )),
+            },
             "copy" => self.copy_answer(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
@@ -4706,18 +5736,49 @@ impl App {
         }
     }
 
-    fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent) {
-        if self.sessions_key(key) {
+    fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent, action: Option<KeyAction>) {
+        if matches!(self.dialog, Some(Dialog::Agent { .. })) {
+            return self.agent_key(action);
+        }
+        if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
+            if action == Some(KeyAction::Cancel) {
+                self.dialog = None;
+            } else if let Some(action) = action {
+                viewer.key(action);
+            }
+            return;
+        }
+        if matches!(self.dialog, Some(Dialog::Rename { .. })) {
+            return self.rename_key(action, raw);
+        }
+        if self.sessions_key(action) {
             return;
         }
         if matches!(self.dialog, Some(Dialog::SignIn(_))) {
             return self.sign_in_key(key);
         }
         if matches!(self.dialog, Some(Dialog::Report(_))) {
-            return self.report_key(key);
+            return self.report_key(action);
         }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
             return self.menu_key(key, raw);
+        }
+        if action == Some(KeyAction::ModelFavorite)
+            && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
+        {
+            if let Some(Dialog::Picker(mut picker)) = self.dialog.take() {
+                if let Some(choice) = picker.chosen().filter(|choice| !choice.id.is_empty()) {
+                    self.toggle_favorite(&choice.id);
+                    picker.choices = self.model_choices();
+                    picker.selected = picker
+                        .visible()
+                        .iter()
+                        .position(|row| row.id == choice.id)
+                        .unwrap_or_default();
+                }
+                self.dialog = Some(Dialog::Picker(picker));
+            }
+            return;
         }
         // In the list of skills and agents, or of files, Tab takes the one selected, as
         // Enter does.
@@ -4746,6 +5807,11 @@ impl App {
             KeyCode::Esc => self.leave_picker(),
             KeyCode::Left if picker.back => self.leave_picker(),
             KeyCode::Up => picker.step(false),
+            KeyCode::Down
+                if picker.kind == PickerKind::Session && self.sessions_before.is_some() =>
+            {
+                picker.step_within(true);
+            }
             KeyCode::Down | KeyCode::Tab => picker.step(true),
             KeyCode::PageUp => (0..10).for_each(|_| picker.step_within(false)),
             KeyCode::PageDown => (0..10).for_each(|_| picker.step_within(true)),
@@ -4757,6 +5823,18 @@ impl App {
                 picker.type_char(ch)
             }
             KeyCode::Enter => {
+                if picker.kind == PickerKind::Agents {
+                    if let Some(choice) = picker.chosen() {
+                        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+                            self.dialog = Some(Dialog::Agent {
+                                id: choice.id,
+                                picker,
+                                offset: None,
+                            });
+                        }
+                    }
+                    return;
+                }
                 let (kind, chosen, back) = (picker.kind, picker.chosen(), picker.back);
                 self.dialog = None;
                 if let Some(choice) = chosen {
@@ -4771,12 +5849,20 @@ impl App {
             }
             _ => {}
         }
+        if matches!(
+            key.code,
+            KeyCode::Down | KeyCode::PageDown | KeyCode::Char(_) | KeyCode::Backspace
+        ) {
+            self.read_older_if_needed();
+        }
     }
 
     fn pick(&mut self, kind: PickerKind, choice: Choice) {
         match kind {
             PickerKind::Command => self.command(&choice.id),
             PickerKind::Copy => self.copied(choice.id),
+            PickerKind::Fork => self.fork(&choice),
+            PickerKind::Agents => {}
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;
@@ -4830,6 +5916,10 @@ impl App {
             }
             PickerKind::Effort => {
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
+                self.remember_choice();
+            }
+            PickerKind::Speed => {
+                self.speed_fast = Some(choice.id == "fast");
                 self.remember_choice();
             }
             PickerKind::Mode => {
@@ -5392,6 +6482,50 @@ mod tests {
             app.update(Msg::Reply(Call::Doctor, Ok(json!({}))));
             assert!(app.dialog.is_none());
         }
+    }
+
+    #[test]
+    fn status_reads_the_tasks_instance_and_ignores_a_reply_to_a_closed_report() {
+        let mut app = app();
+        app.engines[1]["provider"] = json!("chatgpt");
+        app.task = Some("desk-existing".to_owned());
+        app.task_instance = Some(Some("codex-cli".to_owned()));
+        for command in ["/status", "/etat"] {
+            app.editor.set(command.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
+            let sent = app.sent.borrow();
+            let calls = &sent[sent.len() - 3..];
+            assert_eq!(calls[0].0, "harness_usage_summary");
+            let start = calls[0].1["sinceMs"].as_i64().unwrap();
+            let end = calls[0].1["untilMs"].as_i64().unwrap();
+            assert_eq!(start % status::SLOT_MS, 0);
+            assert_eq!(end % status::SLOT_MS, 0);
+            assert_eq!(end - start, 30 * status::DAY_MS);
+            assert_eq!(
+                calls[1],
+                (
+                    "harness_account",
+                    json!({
+                        "provider": "chatgpt", "instance": "codex-cli"
+                    })
+                )
+            );
+            assert_eq!(calls[2].1["taskId"], "desk-existing");
+            drop(sent);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        app.command("status");
+        app.update(Msg::Reply(
+            Call::StatusReport(app.status_reports - 1, StatusRead::Account),
+            Ok(json!({ "account": "old" })),
+        ));
+        let Some(Dialog::Report(report)) = app.dialog else {
+            panic!("status did not open");
+        };
+        let status = report.status.unwrap();
+        assert_eq!(status.pending, 3);
+        assert!(status.account.is_null());
     }
 
     fn sign_in(app: &App) -> &SignIn {
@@ -5994,22 +7128,18 @@ mod tests {
         let first = app.sessions_asked.get();
         app.dialog = None;
         app.command("resume");
-        app.update(Msg::Reply(
-            Call::Created(first),
-            Err("délai dépassé".into()),
-        ));
+        app.update(Msg::SessionsPage(first, Err("délai dépassé".into())));
         // Still waiting for the newer reading: Enter starts nothing.
         send_text(&mut app, "salut");
         assert!(calls_of(&app, "harness_start").is_empty());
         let created = json!([{ "kind": "task.created", "taskId": "desk-own", "tsMs": 10,
             "payload": { "repo": "/projets/demo", "instance": "claude", "inPlace": true } }]);
-        app.update(Msg::Reply(
-            Call::Created(app.sessions_asked.get()),
-            Ok(created),
-        ));
-        app.update(Msg::Reply(
-            Call::Turns(app.sessions_asked.get()),
-            Ok(json!([])),
+        app.update(Msg::SessionsPage(
+            app.sessions_asked.get(),
+            Ok(sessions::Page {
+                sessions: sessions::read(&created, &json!([])),
+                before: None,
+            }),
         ));
         assert!(
             matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session)
@@ -7212,7 +8342,6 @@ mod tests {
     fn resumed(resume: Resume) -> App {
         let mut app = app();
         app.settings.folder = std::env::current_dir().unwrap();
-        app.settings.resume = Some(resume);
         // The journal names instances only: the listing maps them to their engines.
         listing(
             &mut app,
@@ -7223,13 +8352,36 @@ mod tests {
                   "availability": { "state": "ready" } },
             ])),
         );
-        let (created, turns) = journal();
-        app.update(Msg::Reply(
-            Call::Created(app.sessions_asked.get()),
-            Ok(created),
-        ));
-        app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
+        fixture_resume(&mut app, resume);
         app
+    }
+
+    fn fixture_resume(app: &mut App, resume: Resume) {
+        app.settings.resume = Some(resume.clone());
+        let asked = app.sessions_asked.get();
+        let (created, turns) = journal();
+        match resume {
+            Resume::Last { .. } => {
+                app.update(Msg::Reply(Call::Created(asked), Ok(created)));
+                app.update(Msg::Reply(Call::Turns(asked), Ok(turns)));
+            }
+            Resume::Pick { .. } => {
+                app.list_sessions();
+                app.update(Msg::SessionsPage(
+                    app.sessions_asked.get(),
+                    Ok(sessions::Page {
+                        sessions: sessions::read(&created, &turns),
+                        before: None,
+                    }),
+                ));
+            }
+            Resume::Id(id) => {
+                let past = sessions::read(&created, &turns)
+                    .into_iter()
+                    .find(|past| past.id == id);
+                app.update(Msg::SessionById(asked, id, Ok(past.map(Box::new))));
+            }
+        }
     }
 
     #[test]
@@ -7368,13 +8520,7 @@ mod tests {
         let none_here = |resume| {
             let mut app = app();
             app.settings.folder = PathBuf::from("/nulle/part");
-            app.settings.resume = Some(resume);
-            let (created, turns) = journal();
-            app.update(Msg::Reply(
-                Call::Created(app.sessions_asked.get()),
-                Ok(created),
-            ));
-            app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
+            fixture_resume(&mut app, resume);
             app
         };
         // The screen opens empty, as in Codex: `tab` shows the other folders' sessions.
@@ -7405,6 +8551,102 @@ mod tests {
     fn pick_in_list(app: &mut App, typed: &str) {
         type_text(app, typed);
         press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn speed_is_remembered_per_engine_and_sent_only_for_an_advertised_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.last = Some(dir.path().join("last.json"));
+        let models = |app: &mut App| {
+            with_models(app);
+            app.models[0]["fast"] = json!({ "id": "priority", "description": "2x quota" });
+        };
+        models(&mut app);
+        app.settings.effort = Some("high".into());
+        app.editor.set("/vitesse".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let picker = picker_of(&app);
+        assert_eq!(picker.kind, PickerKind::Speed);
+        assert_eq!(picker.choices[1].hint, "2x quota");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.speed_name(), Some("Rapide"));
+        let params = |app: &App| app.message(&outgoing(app, "bonjour")).unwrap();
+        assert_eq!(params(&app)["fast"], "priority");
+        assert_eq!(params(&app)["effort"], "high");
+        app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert_eq!(app.speed_fast, None);
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        models(&mut app);
+        assert_eq!(app.speed_name(), Some("Rapide"));
+        app.pick(PickerKind::Model, Choice::new("plain", "Plain", ""));
+        assert!(app.speed_name().is_none());
+        assert!(params(&app).get("fast").is_none());
+        app.pick(PickerKind::Model, Choice::new("", "Default", ""));
+        app.editor.set("/speed".into());
+        app.dialog = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).selected, 1);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.speed_name(), Some("Standard"));
+        assert!(params(&app).get("fast").is_none());
+        assert_eq!(params(&app)["model"], "gpt-sol");
+        assert_eq!(app.kept()["engines"]["codex"]["speedFast"], false);
+    }
+
+    #[test]
+    fn ctrl_t_cycles_the_current_models_effort_without_editing_the_draft() {
+        let mut app = app();
+        with_models(&mut app);
+        type_text(&mut app, "bonjour");
+        for effort in ["medium", "high", "xhigh", "low"] {
+            press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            assert_eq!(app.effort_name().as_deref(), Some(effort));
+            assert_eq!(
+                app.flash_text(),
+                Some(format!("Effort de raisonnement : {effort}").as_str())
+            );
+        }
+        assert_eq!(app.editor.text(), "bonjour");
+    }
+
+    #[test]
+    fn the_model_picker_keeps_favorites_and_recent_turn_models_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.last = Some(dir.path().join("last.json"));
+        with_models(&mut app);
+        for model in ["gpt-sol", "gpt-luna"] {
+            app.settings.model = Some(model.into());
+            send_text(&mut app, "bonjour");
+            let task = app.task.clone().unwrap();
+            app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+            app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
+        }
+        app.command("model");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "gpt-luna");
+        type_text(&mut app, "plain");
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(picker_of(&app).chosen().unwrap().favorite);
+        assert_eq!(picker_of(&app).filter, "plain");
+
+        let (tx, _) = channel();
+        let mut reopened = App::new(None, tx, app.settings);
+        with_models(&mut reopened);
+        reopened.command("model");
+        let ids = |app: &App| {
+            picker_of(app)
+                .choices
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&reopened), ["plain", "gpt-luna", "gpt-sol", ""]);
+        press(&mut reopened, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert_eq!(picker_of(&reopened).chosen().unwrap().id, "plain");
+        assert_eq!(ids(&reopened), ["gpt-luna", "gpt-sol", "", "plain"]);
     }
 
     #[test]
@@ -8420,6 +9662,12 @@ mod tests {
             app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
         };
         let mut app = app();
+        let plan = |app: &mut App| {
+            let task = app.task.clone().unwrap();
+            app.event(&json!({ "type": "entries", "taskId": task, "entries": [
+                { "role": "assistant", "content": [{ "type": "plan", "text": "1. Lire" }] }
+            ] }));
+        };
         // A build turn asks nothing.
         send_text(&mut app, "corrige");
         idle(&mut app);
@@ -8429,6 +9677,7 @@ mod tests {
         app.pick(PickerKind::Mode, Choice::new("auto", "auto", ""));
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "propose");
+        plan(&mut app);
         idle(&mut app);
         assert_eq!(app.plan_offer, Some(1));
         assert!(app.dialog.is_none());
@@ -8438,6 +9687,7 @@ mod tests {
         assert_eq!(app.settings.mode, PLAN);
         // The refined plan asks again; yolo builds it, with a message of its own.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        plan(&mut app);
         idle(&mut app);
         assert_eq!(app.plan_offer, Some(1));
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -8453,10 +9703,45 @@ mod tests {
         assert_eq!(app.plan_offer, None);
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "encore");
+        plan(&mut app);
         idle(&mut app);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.plan_offer.is_none() && !app.busy);
         assert_eq!(app.settings.mode, PLAN);
+        // A failed turn returns to idle too, even if a plan arrived before the error.
+        send_text(&mut app, "dernière proposition");
+        plan(&mut app);
+        let task = app.task.clone().unwrap();
+        app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+        app.event(&json!({ "type": "status", "taskId": task, "state": "idle", "error": "failed after plan" }));
+        assert!(app.plan_offer.is_none());
+    }
+
+    #[test]
+    fn a_plain_reply_does_not_offer_to_build_an_earlier_plan() {
+        for (engine, offer_without_plan) in [
+            ("claude", false),
+            ("codex", false),
+            ("acp:opencode", true),
+            ("openrouter", true),
+        ] {
+            let mut app = app();
+            send_text(&mut app, "start");
+            let task = app.task.clone().unwrap();
+            app.settings.engine = Some(engine.into());
+            app.settings.mode = PLAN.into();
+            let finish = |app: &mut App, block: Value| {
+                app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+                app.event(&json!({ "type": "entries", "taskId": task, "entries": [
+                    { "role": "assistant", "content": [block] }
+                ] }));
+                app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
+            };
+            finish(&mut app, json!({ "type": "plan", "text": "1. Lire" }));
+            send_text(&mut app, "why?");
+            finish(&mut app, json!({ "type": "text", "text": "To compare." }));
+            assert_eq!(app.plan_offer.is_some(), offer_without_plan, "{engine}");
+        }
     }
 
     #[test]
@@ -8491,12 +9776,18 @@ mod tests {
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         type_text(&mut app, "un CDN");
         assert!(app.editor.is_empty());
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.asking.at, 0);
+        assert_eq!(app.asking.draft(0).unwrap().selected, Some(1));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.asking.draft(1).unwrap().other, "un CDN");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.asking.at, 2);
+        assert_eq!(app.questions.len(), 1);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.questions.is_empty());
-        assert_eq!(
-            app.asking.answers.len() + app.asking.at + app.asking.other.len(),
-            0
-        );
+        assert_eq!(app.asking.at, 0);
+        assert!(app.asking.draft(0).is_none());
         assert_eq!(
             app.sent.borrow().last().unwrap(),
             &(
@@ -8508,7 +9799,7 @@ mod tests {
         // Typed straight away, the text is the answer; Esc skips; a closed one goes away.
         ask(&mut app, "q-2", &task);
         type_text(&mut app, "MySQL");
-        assert_eq!(app.asking.other, "MySQL");
+        assert_eq!(app.asking.draft(0).unwrap().other, "MySQL");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.questions.is_empty());
         assert_eq!(

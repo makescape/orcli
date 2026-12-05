@@ -21,6 +21,7 @@ mod catalog;
 pub(crate) mod chrome;
 mod code;
 mod dialog;
+mod diff;
 mod editor;
 mod files;
 mod find;
@@ -32,6 +33,7 @@ mod orb;
 mod paste;
 pub(crate) mod sessions;
 mod shrink;
+mod status;
 pub(crate) mod theme;
 mod transcript;
 pub(crate) use transcript::target_of;
@@ -573,6 +575,77 @@ mod tests {
         assert!(!has(&end, "harness        0.2.4"), "{end:#?}");
     }
 
+    #[test]
+    fn status_shows_reported_context_quotas_and_usage_by_period() {
+        use super::status::{StatusRead, DAY_MS, SLOT_MS};
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.engines[0]["provider"] = json!("chatgpt");
+        app.task = Some("desk-status".into());
+        app.activity.tokens = Some(12_000);
+        app.activity.window = Some(100_000);
+        app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
+        app.editor.set("/etat".into());
+        press(&mut app, KeyCode::Enter);
+        let now = sessions::now_ms();
+        let end = (now.div_euclid(SLOT_MS) + 1) * SLOT_MS;
+        app.update(Msg::Reply(
+            Call::StatusReport(1, StatusRead::Journal),
+            Ok(json!([
+                { "kind": "task.model_selected", "payload": {
+                    "model": "sol", "effort": "high", "fast": "priority"
+                } }
+            ])),
+        ));
+        app.update(Msg::Reply(
+            Call::StatusReport(1, StatusRead::Account),
+            Ok(json!({
+                "account": "cli", "plan": "Pro",
+                "windows": [
+                    { "limit": "five_hour", "used": 35, "resetsAtMs": now + 60 * 60_000 },
+                    { "limit": "expired", "used": 99, "resetsAtMs": now - 60 * 60_000 },
+                    { "limit": "unknown" }
+                ]
+            })),
+        ));
+        app.update(Msg::Reply(Call::StatusReport(1, StatusRead::Usage), Ok(json!({
+            "untilMs": end,
+            "buckets": [
+                { "slotStartMs": end - SLOT_MS, "provider": "openai", "model": "sol", "input": 12,
+                  "cacheRead": 2, "cacheWrite": 1, "cacheWriteLong": 1, "output": 4 },
+                { "slotStartMs": end - 2 * DAY_MS, "provider": "openai", "model": "sol", "input": 31,
+                  "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 6 },
+                { "slotStartMs": end - 21 * DAY_MS, "provider": "anthropic", "model": "opus", "input": 1,
+                  "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 2 }
+            ]
+        }))));
+        let report = screen(&mut app, 120, 55);
+        for row in [
+            "État de la session",
+            "Modèle  sol",
+            "Effort  high",
+            "Vitesse  Rapide",
+            "Jetons  12 000",
+            "Utilisé  12 %",
+            "Capacité  100 000",
+            "Compte  cli",
+            "65 % restants",
+            "réinitialisation dans",
+            "seven_day: allowed_warning",
+            "Usage · dernières 24 heures",
+            "sol  16 jetons entrants · 4 jetons sortants",
+            "Usage · 7 derniers jours",
+            "sol  47 jetons entrants · 10 jetons sortants",
+            "Usage · 30 derniers jours",
+            "opus  1 jetons entrants · 2 jetons sortants",
+        ] {
+            assert!(has(&report, row), "{row}: {report:#?}");
+        }
+        assert!(!has(&report, "1 % restants"));
+        assert!(!has(&report, "unknown"));
+    }
+
     fn press(app: &mut App, code: KeyCode) {
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             code,
@@ -812,7 +885,7 @@ mod tests {
             { "id": "x", "header": "", "question": "Et après ?", "multiSelect": false,
               "options": [] }] }),
         );
-        app.asking.checked.push(1);
+        app.asking.draft_mut().checked.push(1);
         let asked = screen(&mut app, 100, 30);
         assert!(has(&asked, "Question 1/2 · Base"), "{asked:#?}");
         assert!(has(&asked, "Quelle base ?"), "{asked:#?}");
@@ -821,6 +894,40 @@ mod tests {
         assert!(has(&asked, "Autre :"), "{asked:#?}");
         assert!(has(&asked, "en attente de ta réponse"), "{asked:#?}");
         assert!(!has(&asked, "Plan prêt"), "{asked:#?}");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        let review = screen(&mut app, 100, 30);
+        assert!(has(&review, "Relis tes réponses"), "{review:#?}");
+        assert!(has(&review, "Quelle base ? → SQLite"), "{review:#?}");
+        assert!(has(&review, "Et après ? → Sans réponse"), "{review:#?}");
+        press(&mut app, KeyCode::Enter);
+        let confirm = screen(&mut app, 100, 30);
+        assert!(
+            has(&confirm, "entrée à nouveau pour envoyer"),
+            "{confirm:#?}"
+        );
+        assert_eq!(app.questions.len(), 1);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.questions.len(), 1);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.questions.is_empty());
+    }
+
+    #[test]
+    fn a_single_model_question_sends_on_the_first_enter() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.questions.push_back(json!({ "id": "q", "questions": [
+            { "id": "db", "question": "Quelle base ?", "options": [{ "label": "SQLite" }] }
+        ] }));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.questions.is_empty());
+        assert_eq!(
+            app.transcript.items,
+            [Item::Info("Quelle base ? → SQLite".into())]
+        );
     }
 
     #[test]
@@ -917,11 +1024,13 @@ mod tests {
             { "kind": "turn.started", "taskId": "desk-a", "tsMs": now - 14 * 60_000,
               "payload": { "consigne": "Recenser les features" } },
         ]);
-        app.update(Msg::Reply(
-            Call::Created(app.sessions_asked.get()),
-            Ok(created),
+        app.update(Msg::SessionsPage(
+            app.sessions_asked.get(),
+            Ok(sessions::Page {
+                sessions: sessions::read(&created, &turns),
+                before: None,
+            }),
         ));
-        app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
         let screen_here = screen(&mut app, 100, 20);
         assert!(
             has(&screen_here, "Reprendre une session"),
@@ -939,6 +1048,95 @@ mod tests {
         assert!(
             has(&everywhere, "projet") && has(&everywhere, "1 / 2"),
             "{everywhere:#?}"
+        );
+    }
+
+    #[test]
+    fn resume_loads_older_rows_and_keeps_enter_available_with_a_preview() {
+        let mut app = App::new(
+            None,
+            channel().0,
+            Settings {
+                resume: Some(Resume::Pick { all: true }),
+                ..settings()
+            },
+        );
+        app.boot();
+        let page = |id: &str, before| sessions::Page {
+            sessions: sessions::read(
+                &json!([{
+                    "kind": "task.created", "taskId": id, "payload": { "repo": ".", "engine": "codex" }
+                }]),
+                &json!([]),
+            ),
+            before,
+        };
+        let asked = app.sessions_asked.get();
+        app.update(Msg::SessionsPage(asked, Ok(page("desk-new", Some(500)))));
+        press(&mut app, KeyCode::Down);
+        assert!(app.sessions_loading);
+        app.update(Msg::SessionsPage(asked, Ok(page("desk-old", None))));
+        press(&mut app, KeyCode::Down);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        ))));
+        app.update(Msg::Reply(
+            Call::SessionPreview("desk-old".into(), 1),
+            Ok(json!([
+                { "role": "user", "content": [{ "type": "text", "text": "Question ancienne" }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Réponse ancienne" }] }
+            ])),
+        ));
+        let rows = screen(&mut app, 110, 22);
+        assert!(has(&rows, "2 / 2"));
+        assert!(has(&rows, "Toi: Question ancienne") && has(&rows, "Assistant: Réponse ancienne"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.task.as_deref(), Some("desk-old"));
+    }
+
+    #[test]
+    fn rename_in_the_picker_and_from_the_composer_updates_the_title() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            channel().0,
+            Settings {
+                resume: Some(Resume::Pick { all: true }),
+                history: Some(directory.path().join("history.jsonl")),
+                ..settings()
+            },
+        );
+        app.boot();
+        app.update(Msg::SessionsPage(app.sessions_asked.get(), Ok(sessions::Page {
+            sessions: sessions::read(&json!([{
+                "kind": "task.created", "taskId": "desk-title", "payload": { "repo": ".", "engine": "codex" }
+            }]), &json!([{
+                "kind": "turn.started", "taskId": "desk-title", "payload": { "consigne": "Premier message" }
+            }])),
+            before: None,
+        })));
+        let ctrl = |app: &mut App, ch| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            ))))
+        };
+        ctrl(&mut app, 'r');
+        assert!(has(&screen(&mut app, 110, 22), "› Premier message"));
+        ctrl(&mut app, 'u');
+        type_text(&mut app, "Titre du sélecteur");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 110, 22), "Titre du sélecteur"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Titre du sélecteur"));
+        type_text(&mut app, "/renommer Le nouveau titre");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 120, 26), "Le nouveau titre"));
+        assert!(epilogue(&app).unwrap().contains("Le nouveau titre"));
+        assert_eq!(
+            sessions::titles(&directory.path().join("session-titles.json")).unwrap()["desk-title"],
+            "Le nouveau titre"
         );
     }
 
@@ -1765,6 +1963,232 @@ mod tests {
     }
 
     #[test]
+    fn fork_selects_an_earlier_checkpoint_and_prefills_its_prompt() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-source".into());
+        type_text(&mut app, "/bifurquer");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Reply(
+            app::Call::ForkPoints("desk-source".into()),
+            Ok(json!([
+                { "kind": "checkpoint.created", "turn": 2, "payload": { "commit": "2222222" } },
+                { "kind": "turn.started", "turn": 2, "payload": { "consigne": "suite" } },
+                { "kind": "checkpoint.created", "turn": 1, "payload": { "commit": "1111111" } },
+                { "kind": "turn.started", "turn": 1, "payload": { "truncated": "…" } }
+            ])),
+        ));
+        app.update(Msg::Reply(
+            app::Call::ForkPrompts("desk-source".into()),
+            Ok(json!([
+                { "role": "user", "turn": 1, "content": [{ "type": "text", "text": "revoir\nceci" }] }
+            ])),
+        ));
+        let rows = screen(&mut app, 100, 25);
+        assert!(has(&rows, "Dernier checkpoint"));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("Tour 1") && row.contains("revoir")));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let call = app
+            .sent
+            .borrow()
+            .iter()
+            .find(|(method, _)| *method == "harness_fork_task")
+            .map(|(_, params)| params.clone())
+            .unwrap();
+        assert_eq!(call["checkpoint"], "1");
+        assert_eq!(call["taskId"], "desk-source");
+        let id = call["forkId"].as_str().unwrap();
+        let past = sessions::read(
+            &json!([{
+                "taskId": id, "payload": { "repo": ".", "engine": "codex" }
+            }]),
+            &json!([]),
+        )
+        .remove(0);
+        app.update(Msg::Reply(
+            app::Call::Forked(
+                "desk-source".into(),
+                Box::new(past),
+                Some("revoir\nceci".into()),
+            ),
+            Ok(json!({ "taskId": id, "repo": ".", "worktree": true })),
+        ));
+        assert_eq!(app.task.as_deref(), Some(id));
+        assert_eq!(app.editor.text(), "revoir\nceci");
+    }
+
+    #[test]
+    fn the_agent_dialog_follows_only_the_selected_agent_and_escape_returns_to_the_list() {
+        let mut app = App::new(None, channel().0, settings());
+        app.task = Some("desk-agents".into());
+        let entries = |content| {
+            Msg::Daemon(Incoming::Event(json!({
+                "type": "entries", "taskId": "desk-agents", "entries": [
+                    { "role": "system", "content": content }
+                ]
+            })))
+        };
+        app.update(entries(json!([
+            { "type": "agent", "agentId": "one", "step": "started", "title": "Lecture",
+              "engine": "codex", "text": "Lire les fichiers" },
+            { "type": "agent", "agentId": "two", "step": "started", "title": "Vérification",
+              "engine": "claude", "text": "Observer le résultat" }
+        ])));
+        type_text(&mut app, "/agents");
+        press(&mut app, KeyCode::Enter);
+        let rows = screen(&mut app, 100, 25);
+        assert!(has(&rows, "Lecture · codex"));
+        assert!(has(&rows, "Vérification · claude"));
+        assert!(has(&rows, "en cours · démarré"));
+        press(&mut app, KeyCode::Enter);
+        app.update(entries(json!([
+            { "type": "agent", "agentId": "two", "step": "output", "text": "Autre sortie" },
+            { "type": "agent", "agentId": "one", "step": "output", "text": "Première ligne\nDeuxième ligne" },
+            { "type": "agent", "agentId": "one", "step": "finished", "ok": true, "text": "Lecture finie" }
+        ])));
+        let rows = screen(&mut app, 100, 25);
+        let body = &rows[6..21];
+        assert!(has(body, "Première ligne") && has(body, "Deuxième ligne"));
+        assert!(has(body, "Lecture finie") && !has(body, "Autre sortie"));
+        app.reduced_motion = true;
+        app.busy = true;
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "delta", "taskId": "desk-agents", "kind": "text", "text": "Suite immédiate"
+        }))));
+        assert!(!app.revealing());
+        let still = screen(&mut app, 100, 25);
+        app.update(Msg::Tick);
+        assert_eq!(app.motion_tick(), 0);
+        assert_eq!(screen(&mut app, 100, 25), still);
+        app.busy = false;
+        press(&mut app, KeyCode::Esc);
+        let rows = screen(&mut app, 100, 25);
+        assert!(has(&rows, "Sous-agents de la session") && has(&rows, "terminé"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn compactions_fold_the_journaled_summary_and_show_available_token_counts() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = App::new(None, channel().0, settings());
+        app.task = Some("desk-compact".into());
+        app.update(Msg::Daemon(crate::daemon::Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-compact", "entries": [
+                { "seq": 10, "role": "system", "content": [
+                    { "type": "notice", "kind": "runtime.compaction_started", "text": "Compaction du contexte en cours…" }
+                ] },
+                { "seq": 11, "role": "system", "content": [
+                    { "type": "notice", "kind": "runtime.compacted", "text": "Contexte résumé ; historique conservé." }
+                ] },
+                { "seq": 20, "role": "system", "content": [
+                    { "type": "notice", "kind": "engine.claude.compacted", "text": "Contexte compacté par Claude Code." }
+                ] }
+            ]
+        }))));
+        app.update(Msg::Reply(
+            Call::Compactions("desk-compact".into()),
+            Ok(json!([
+                { "seq": 20, "payload": { "preTokens": 18000, "postTokens": 6000 } },
+                { "seq": 11, "payload": { "summary": "Décisions et prochaines étapes" } }
+            ])),
+        ));
+        let rows = screen(&mut app, 100, 24);
+        assert!(has(&rows, "contexte compacté · 18000 → 6000 jetons"));
+        assert!(!has(&rows, "Décisions et prochaines étapes"));
+        assert!(!has(&rows, "historique conservé") && !has(&rows, "en cours"));
+        let (row, _) = app.drawn.borrow().opens[0];
+        click(&mut app, 5, row);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 5, row);
+        assert!(has(
+            &screen(&mut app, 100, 24),
+            "Décisions et prochaines étapes"
+        ));
+    }
+
+    #[test]
+    fn task_diff_shows_numbered_changes_and_moves_to_the_binary_file() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-diff".into());
+        type_text(&mut app, "/diff");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Reply(
+            app::Call::Diff("desk-diff".into()),
+            Ok(json!({
+                "state": "ready", "truncated": true, "files": [
+                    { "path": "main.rs", "add": 3, "del": 1, "binary": false, "lines": [
+                        { "a": 32, "b": null, "kind": "-", "text": "old()" },
+                        { "a": null, "b": 32, "kind": "+", "text": "new()" }
+                    ]},
+                    { "path": "image.png", "add": 0, "del": 0, "binary": true, "lines": [] }
+                ]
+            })),
+        ));
+        let rows = screen(&mut app, 120, 24);
+        assert!(has(&rows, "2 lignes modifiées omises"));
+        assert!(has(&rows, "main.rs  +3 −1"));
+        assert!(has(&rows, "32 + new()"));
+        press(&mut app, KeyCode::Down);
+        assert!(has(&screen(&mut app, 120, 24), "fichier binaire"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn task_diff_recolours_its_cached_patch_and_accepts_a_remapped_hunk_key() {
+        let mut settings = settings();
+        settings.chrome.keys.insert(
+            "diff_next_hunk".into(),
+            keymap::override_key("diff_next_hunk", "f8").unwrap(),
+        );
+        let mut app = App::new(None, channel().0, settings);
+        app.task = Some("desk-diff".into());
+        type_text(&mut app, "/diff");
+        press(&mut app, KeyCode::Enter);
+        let mut lines = vec![
+            json!({ "a": 1, "b": null, "kind": "-", "text": "fn earlier() {}" }),
+            json!({ "a": null, "b": 1, "kind": "+", "text": "fn replacement() {}" }),
+        ];
+        lines.extend(
+            (2..25).map(|row| json!({ "a": row, "b": row, "kind": " ", "text": "// context" })),
+        );
+        lines.extend(
+            (100..125)
+                .map(|row| json!({ "a": row, "b": row, "kind": " ", "text": "// later hunk" })),
+        );
+        app.update(Msg::Reply(
+            Call::Diff("desk-diff".into()),
+            Ok(json!({
+                "state": "ready", "truncated": false, "files": [
+                    { "path": "main.rs", "add": 1, "del": 1, "binary": false, "lines": lines }
+                ]
+            })),
+        ));
+        let dark = frame(&mut app, 120, 25);
+        let earlier = locate(&dark, "earlier").unwrap();
+        let replacement = locate(&dark, "replacement").unwrap();
+        assert_eq!(dark[earlier].bg, theme::DIFF_REMOVED);
+        assert_eq!(dark[replacement].bg, theme::DIFF_ADDED);
+        app.settings.chrome.theme = Some(theme::Preference::Light);
+        let light = frame(&mut app, 120, 25);
+        theme::with(theme::Palette::Light, || {
+            assert_eq!(light[earlier].bg, theme::color(theme::DIFF_REMOVED));
+            assert_eq!(light[replacement].bg, theme::color(theme::DIFF_ADDED));
+        });
+        assert_ne!(dark[replacement].fg, light[replacement].fg);
+        press(&mut app, KeyCode::Char(']'));
+        let rows = screen(&mut app, 120, 25);
+        assert!(has(&rows, "replacement") && has(&rows, "F8 bloc suivant"));
+        press(&mut app, KeyCode::F(8));
+        let rows = screen(&mut app, 120, 25);
+        assert!(!has(&rows, "replacement") && has(&rows, "later hunk"));
+    }
+
+    #[test]
     fn a_long_title_still_leaves_the_changed_files_a_row() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
@@ -2537,6 +2961,18 @@ mod tests {
             );
             press(&mut app, KeyCode::Esc);
         }
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([{ "id": "sol", "name": "Sol", "efforts": ["high"],
+                "defaultEffort": "high", "fast": { "id": "priority" } }])),
+        ));
+        let buffer = frame(&mut app, 100, 30);
+        assert!(locate(&buffer, "high ▾  Standard ▾").is_some());
+        let (x, y) = locate(&buffer, "Standard ▾").unwrap();
+        tap(&mut app, x + 1, y);
+        assert!(matches!(&app.dialog, Some(dialog::Dialog::Picker(picker))
+            if picker.kind == dialog::PickerKind::Speed));
+        press(&mut app, KeyCode::Esc);
         // The engine in its colour; the keys at the right.
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "Codex ▾").unwrap();

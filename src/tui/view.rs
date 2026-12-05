@@ -73,11 +73,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
+    if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
+        viewer.set_palette(theme::current());
+    }
     // Resuming is a screen of its own, as in Codex: nothing of a session behind it.
     if let Some(Dialog::Picker(picker)) = &app.dialog {
         if picker.kind == PickerKind::Session {
             return sessions_screen(frame, area, app, picker);
         }
+    }
+    if let Some(Dialog::Rename {
+        picker: Some(picker),
+        input,
+        error,
+        ..
+    }) = &app.dialog
+    {
+        sessions_screen(frame, area, app, picker);
+        rename_box(frame, area, input, error.as_deref(), &app.keys);
+        return;
     }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     if app.home() && !app.finding() {
@@ -129,12 +143,25 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             &app.drawn,
             &app.keys,
         ),
-        Some(Dialog::Report(report)) => report_box(frame, area, report, &app.keys),
+        Some(Dialog::Report(report)) => {
+            let scroll = report_box(frame, area, report, app);
+            if let Some(Dialog::Report(report)) = &mut app.dialog {
+                report.scroll = scroll;
+            }
+        }
+        Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer, &app.keys),
+        Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
+        Some(Dialog::Rename { input, error, .. }) => {
+            rename_box(frame, area, input, error.as_deref(), &app.keys)
+        }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
     if matches!(app.dialog, Some(Dialog::Help)) {
         help_box(frame, area, app);
+    }
+    if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
+        viewer.page = usize::from(area.height.saturating_sub(area.height / 5 + 9)).max(1);
     }
 }
 
@@ -406,6 +433,12 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
             "effort",
         ));
     }
+    if let Some(speed) = app.speed_name() {
+        parts.push((
+            vec![Span::styled(speed, theme::on_surface(MUTED)), arrow()],
+            "speed",
+        ));
+    }
     parts.push((
         vec![match app.settings.mode.as_str() {
             // No card and no sandbox: said where the eye goes before each message.
@@ -581,17 +614,81 @@ fn choice_row(mark: &str, label: &str, hint: &str, selected: bool, room: usize) 
 /// A question of the model: its options, then the free answer, one question at a time.
 fn question_lines(
     request: &Value,
-    asking: &dialog::Asking,
+    asking: &mut dialog::Asking,
     room: usize,
     waiting: usize,
+    review_rows: usize,
     keys: &Keys,
 ) -> Vec<Line<'static>> {
-    let list = request["questions"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+    let list = dialog::question_list(request);
     let Some(question) = list.get(asking.at) else {
-        return Vec::new();
+        let mut lines = vec![Line::styled(
+            tr!("Review your answers", "Relis tes réponses"),
+            theme::bold(ACCENT).bg(theme::color(SURFACE)),
+        )];
+        let mut rows = Vec::new();
+        for (at, question) in list.iter().enumerate() {
+            let answer = asking
+                .draft(at)
+                .map_or_else(Vec::new, |draft| draft.answer(question));
+            let label = question["question"].as_str().unwrap_or_default();
+            let answer = if answer.is_empty() {
+                tr!("Unanswered", "Sans réponse").to_owned()
+            } else {
+                answer.join(", ")
+            };
+            rows.extend(wrap(&format!("{label} → {answer}"), room));
+        }
+        asking.review_scroll = asking
+            .review_scroll
+            .min(rows.len().saturating_sub(review_rows));
+        lines.extend(
+            rows.iter()
+                .skip(asking.review_scroll)
+                .take(review_rows)
+                .map(|row| Line::styled(row.clone(), theme::on_surface(TEXT))),
+        );
+        let nav = vertical_keys(keys);
+        let mut hints = Vec::new();
+        if asking.confirm_blanks {
+            hints.push(tr!("Unanswered questions", "Questions sans réponse").to_owned());
+            hints.push(key_hints(
+                keys,
+                &[
+                    (
+                        KeyAction::Submit,
+                        tr!("again to send", "à nouveau pour envoyer"),
+                    ),
+                    (KeyAction::QuestionPrevious, tr!("edit", "modifier")),
+                ],
+            ));
+        } else {
+            if !nav.is_empty() {
+                hints.push(trf!("{nav} scroll", "{nav} défiler"));
+            }
+            hints.push(key_hints(
+                keys,
+                &[
+                    (KeyAction::Submit, tr!("send", "envoyer")),
+                    (KeyAction::QuestionPrevious, tr!("edit", "modifier")),
+                    (KeyAction::Cancel, tr!("skip", "passer")),
+                ],
+            ));
+        }
+        let hint = hints
+            .into_iter()
+            .filter(|hint| !hint.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        lines.extend(
+            wrap(&hint, room)
+                .into_iter()
+                .map(|line| Line::styled(line, theme::on_surface(FAINT))),
+        );
+        return lines;
     };
+    let empty = dialog::AnswerDraft::default();
+    let draft = asking.draft(asking.at).unwrap_or(&empty);
     let text = |key: &str| question[key].as_str().unwrap_or_default();
     let (number, count) = (asking.at + 1, list.len());
     let mut title = match count {
@@ -617,13 +714,13 @@ fn question_lines(
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let multi = question["multiSelect"].as_bool().unwrap_or(false);
-    let selected = asking.selected.min(options.len());
+    let selected = draft.selected.unwrap_or_default().min(options.len());
     let label_of = |option: &Value| option["label"].as_str().unwrap_or_default().to_owned();
     // The descriptions start on one column, while the labels leave them room.
     let widest = options.iter().map(|option| width(&label_of(option))).max();
     let widest = widest.unwrap_or(0).min(room / 2);
     for (at, option) in options.iter().enumerate() {
-        let mark = match (multi, asking.checked.contains(&at)) {
+        let mark = match (multi, draft.checked.contains(&at)) {
             (false, _) => " ",
             (true, true) => " [x] ",
             (true, false) => " [ ] ",
@@ -632,7 +729,7 @@ fn question_lines(
         let hint = option["description"].as_str().unwrap_or_default();
         lines.push(choice_row(mark, &label, hint, at == selected, room));
     }
-    let other = format!("{}{}", tr!("Other: ", "Autre : "), asking.other);
+    let other = format!("{}{}", tr!("Other: ", "Autre : "), draft.other);
     let cursor = if selected == options.len() {
         "▏"
     } else {
@@ -647,9 +744,15 @@ fn question_lines(
     ));
     lines.push(Line::default());
     let nav = vertical_keys(keys);
-    let mut hints = vec![trf!("{nav} choose", "{nav} choisir")];
+    let mut hints = Vec::new();
+    if !nav.is_empty() {
+        hints.push(trf!("{nav} choose", "{nav} choisir"));
+    }
     if multi {
-        hints.push(tr!("space check", "espace cocher").to_owned());
+        hints.push(key_hints(
+            keys,
+            &[(KeyAction::QuestionCheck, tr!("check", "cocher"))],
+        ));
     }
     hints.push(tr!("type your own answer", "écris ta propre réponse").to_owned());
     hints.push(key_hints(
@@ -660,9 +763,29 @@ fn question_lines(
         ],
     ));
     lines.push(Line::styled(
-        truncate(&hints.join(" · "), room),
+        truncate(
+            &hints
+                .into_iter()
+                .filter(|hint| !hint.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+            room,
+        ),
         theme::on_surface(FAINT),
     ));
+    if count > 1 {
+        let navigation = key_hints(
+            keys,
+            &[
+                (KeyAction::QuestionNext, tr!("next", "suivante")),
+                (KeyAction::QuestionPrevious, tr!("previous", "précédente")),
+            ],
+        );
+        lines.push(Line::styled(
+            truncate(&navigation, room),
+            theme::on_surface(FAINT),
+        ));
+    }
     lines
 }
 
@@ -1029,6 +1152,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     // permission first, then a question of the model, then what to do with a plan.
     let room = usize::from(area.width.saturating_sub(4)).max(1);
     let finding = app.finding();
+    let queue = queue_lines(app, usize::from(area.width));
     let card = match (
         app.cards.front(),
         app.questions.front(),
@@ -1037,9 +1161,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         (Some(card), _, _) => Some(card_lines(card, room, app.card_selected, app.cards.len())),
         (None, Some(request), _) => Some(question_lines(
             request,
-            &app.asking,
+            &mut app.asking,
             room,
             app.questions.len(),
+            usize::from(area.height)
+                .saturating_sub(queue.len() + 8)
+                .max(1),
             &app.keys,
         )),
         (None, None, Some(selected)) => Some(plan_lines(selected, room, &app.keys)),
@@ -1050,7 +1177,6 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         None if finding => 3,
         None => input_height(app, area.width),
     };
-    let queue = queue_lines(app, usize::from(area.width));
     // A blank row between the status line and the composer, so that neither touches.
     let [talk, waiting, status, activity, bottom] = Layout::vertical([
         Constraint::Min(1),
@@ -1462,6 +1588,15 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         false => rows.saturating_sub(1),
     };
     for change in app.changes.iter().take(shown) {
+        app.drawn.borrow_mut().changed_files.push((
+            Area {
+                x: inner.x,
+                y: inner.y + lines.len() as u16,
+                width: inner.width,
+                height: 1,
+            },
+            change.path.clone(),
+        ));
         let counts = format!(" +{} −{}", change.add, change.del);
         let color = match change.status.as_str() {
             "A" => GREEN,
@@ -1640,7 +1775,14 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
             room / 2
         };
         let hint = truncate(&choice.hint, hint_room);
-        let label = truncate(&choice.label, room.saturating_sub(width(&hint) + 3));
+        let marked;
+        let label = if choice.favorite {
+            marked = format!("◆ {}", choice.label);
+            &marked
+        } else {
+            &choice.label
+        };
+        let label = truncate(label, room.saturating_sub(width(&hint) + 3));
         let gap = room.saturating_sub(width(&label) + width(&hint) + 2);
         let (main, aside): (Style, Style) = match at == picker.selected {
             true => (theme::selected(), theme::selected()),
@@ -1653,20 +1795,21 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
     }
     // What leaves the list: back to the palette for a list it opened.
     let nav = vertical_keys(keys);
-    let choices = key_hints(
-        keys,
-        &[
-            (KeyAction::Submit, tr!("choose", "choisir")),
-            (
-                KeyAction::Cancel,
-                if picker.back {
-                    tr!("back", "retour")
-                } else {
-                    tr!("close", "fermer")
-                },
-            ),
-        ],
-    );
+    let mut hints = vec![
+        (KeyAction::Submit, tr!("choose", "choisir")),
+        (
+            KeyAction::Cancel,
+            if picker.back {
+                tr!("back", "retour")
+            } else {
+                tr!("close", "fermer")
+            },
+        ),
+    ];
+    if picker.kind == PickerKind::Model {
+        hints.insert(1, (KeyAction::ModelFavorite, tr!("favorite", "favori")));
+    }
+    let choices = key_hints(keys, &hints);
     let keys = [
         (!nav.is_empty()).then(|| trf!("{nav} move", "{nav} déplacer")),
         (!choices.is_empty()).then_some(choices),
@@ -1757,10 +1900,48 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let visible = picker.visible();
     let room = usize::from(list.width.saturating_sub(2));
     let rows = usize::from(list.height.saturating_sub(1)).max(1);
+    let preview_state = app.session_preview.as_ref().and_then(|(id, preview)| {
+        visible
+            .get(picker.selected)
+            .filter(|choice| &choice.id == id)
+            .map(|_| preview)
+    });
+    let preview = preview_state.map_or_else(Vec::new, |preview| {
+        let line = |text| Line::styled(text, theme::fg(MUTED));
+        match preview {
+            sessions::Preview::Loading => vec![line(
+                tr!(
+                    "  reading recent exchanges…",
+                    "  lecture des échanges récents…"
+                )
+                .to_owned(),
+            )],
+            sessions::Preview::Loaded(exchanges) if exchanges.is_empty() => {
+                vec![line(tr!("  no exchanges", "  aucun échange").to_owned())]
+            }
+            sessions::Preview::Loaded(exchanges) => exchanges
+                .iter()
+                .map(|(user, excerpt)| {
+                    let role = if *user {
+                        tr!("You", "Toi")
+                    } else {
+                        tr!("Assistant", "Assistant")
+                    };
+                    line(truncate(&format!("  {role}: {excerpt}"), room))
+                })
+                .collect(),
+            sessions::Preview::Error(error) => {
+                vec![Line::styled(truncate(error, room), theme::fg(RED))]
+            }
+        }
+    });
+    let preview_rows = preview.len().min(rows.saturating_sub(2));
+    let status_rows = usize::from(app.sessions_loading || app.sessions_error.is_some());
+    let rows = rows.saturating_sub(preview_rows + status_rows).max(1);
     let first = (picker.selected + 1).saturating_sub(rows);
     let now = sessions::now_ms();
     let mut lines = vec![Line::default()];
-    if visible.is_empty() {
+    if visible.is_empty() && status_rows == 0 {
         lines.push(Line::styled(
             match (app.sessions.is_empty(), app.sessions_all) {
                 (true, false) => tr!(
@@ -1796,6 +1977,21 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             Span::styled(format!("{title}{gap}"), main),
             Span::styled(format!("{folder} "), aside),
         ]));
+        if at == picker.selected {
+            lines.extend(preview.iter().skip(preview.len() - preview_rows).cloned());
+        }
+    }
+    if app.sessions_loading {
+        lines.push(Line::styled(
+            tr!(
+                " reading older sessions…",
+                " lecture des sessions précédentes…"
+            ),
+            theme::fg(FAINT),
+        ));
+    }
+    if let Some(error) = &app.sessions_error {
+        lines.push(Line::styled(truncate(error, room), theme::fg(RED)));
     }
     frame.render_widget(
         Paragraph::new(lines),
@@ -1814,9 +2010,11 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         &app.keys,
         &[
             (KeyAction::Submit, tr!("resume", "reprendre")),
-            (KeyAction::Cancel, tr!("new session", "nouvelle session")),
-            (KeyAction::Complete, tr!("folders", "dossiers")),
+            (KeyAction::SessionPreview, tr!("preview", "aperçu")),
+            (KeyAction::SessionRename, tr!("rename", "renommer")),
+            (KeyAction::SessionFolders, tr!("folders", "dossiers")),
             (KeyAction::SessionSort, tr!("sort", "tri")),
+            (KeyAction::Cancel, tr!("close", "fermer")),
             (KeyAction::Interrupt, tr!("quit", "quitter")),
         ],
     );
@@ -1843,6 +2041,66 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 
 /// A sign-in to a provider: its page in the browser and the code it may give, or the
 /// API key to paste, never shown.
+fn rename_box(
+    frame: &mut Frame,
+    area: Rect,
+    input: &super::editor::Editor,
+    error: Option<&str>,
+    keys: &Keys,
+) {
+    let inner = overlay(
+        frame,
+        area,
+        66,
+        6,
+        tr!("Rename session", "Renommer la session"),
+    );
+    let room = usize::from(inner.width.saturating_sub(2));
+    let before = input.split().0;
+    let skip = width(before).saturating_sub(room.saturating_sub(1));
+    let mut skipped = 0;
+    let start = input
+        .text()
+        .char_indices()
+        .find_map(|(at, ch)| {
+            if skipped >= skip {
+                return Some(at);
+            }
+            skipped += ch.width().unwrap_or(0);
+            None
+        })
+        .unwrap_or(input.text().len());
+    let shown = truncate(&input.text()[start..], room);
+    let cursor = width(before).saturating_sub(skipped) as u16;
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("› ", theme::on_surface(ACCENT)),
+            Span::styled(shown, theme::on_surface(TEXT)),
+        ]),
+        Line::styled(
+            truncate(error.unwrap_or_default(), room),
+            theme::on_surface(RED),
+        ),
+        Line::styled(
+            truncate(
+                &key_hints(
+                    keys,
+                    &[
+                        (KeyAction::Submit, tr!("save", "enregistrer")),
+                        (KeyAction::Cancel, tr!("cancel", "annuler")),
+                    ],
+                ),
+                room,
+            ),
+            theme::on_surface(FAINT),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+    if room > 0 {
+        frame.set_cursor_position(Position::new(inner.x + 2 + cursor, inner.y));
+    }
+}
+
 fn sign_in_box(
     frame: &mut Frame,
     area: Rect,
@@ -2064,19 +2322,258 @@ fn sign_in_box(
     }
 }
 
-/// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
-/// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
-fn report_box(frame: &mut Frame, area: Rect, report: &Report, keys: &Keys) {
-    let title = tr!("Diagnosis", "Diagnostic");
-    let text: Vec<String> = match &report.answers {
-        Some(answers) => {
+fn agent_box(frame: &mut Frame, area: Rect, app: &App, id: &str, offset: Option<usize>) {
+    let steps = app
+        .transcript
+        .agent_steps()
+        .filter(|step| step.id == id)
+        .collect::<Vec<_>>();
+    let Some(first) = steps.first() else { return };
+    let finished = steps
+        .iter()
+        .rev()
+        .copied()
+        .find(|step| step.step == "finished");
+    let height = area.height.saturating_sub(area.height / 5 + 2);
+    let title = truncate(
+        &first.name,
+        usize::from(area.width.saturating_sub(12)).min(90),
+    );
+    let inner = overlay(frame, area, REPORT_WIDTH, height, &title);
+    let [header, body, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let color = match finished.map(|step| step.ok) {
+        Some(Some(false)) => RED,
+        Some(_) => GREEN,
+        None => ACCENT,
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(&first.engine, theme::on_surface(BLUE)),
+            Span::styled("  ", theme::on_surface(MUTED)),
+            Span::styled(transcript::agent_state(finished), theme::on_surface(color)),
+        ])),
+        header,
+    );
+    let room = usize::from(body.width);
+    let mut lines = Vec::new();
+    for step in steps {
+        lines.push(Line::styled(
+            transcript::agent_step_label(step).to_owned(),
+            theme::on_surface(MUTED),
+        ));
+        lines.extend(
+            wrap(&step.text, room.saturating_sub(2))
+                .into_iter()
+                .map(|line| Line::styled(format!("  {line}"), theme::on_surface(TEXT))),
+        );
+    }
+    let page = usize::from(body.height);
+    let last = lines.len().saturating_sub(page);
+    let first = offset.unwrap_or(last).min(last);
+    app.drawn.borrow_mut().agent_scroll = (first, last, page);
+    frame.render_widget(
+        Paragraph::new(lines.into_iter().skip(first).take(page).collect::<Vec<_>>()),
+        body,
+    );
+    let nav = vertical_keys(&app.keys);
+    let hints = key_hints(
+        &app.keys,
+        &[
+            (KeyAction::End, tr!("follow", "suivre")),
+            (KeyAction::Cancel, tr!("back", "retour")),
+        ],
+    );
+    let first = (!nav.is_empty()).then(|| trf!("{nav} scroll", "{nav} défiler"));
+    let hint = first
+        .into_iter()
+        .chain((!hints.is_empty()).then_some(hints))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    frame.render_widget(
+        Paragraph::new(truncate(&hint, room)).style(theme::on_surface(FAINT)),
+        keys,
+    );
+}
+
+fn diff_box(frame: &mut Frame, area: Rect, viewer: &super::diff::Viewer, bindings: &Keys) {
+    let height = area.height.saturating_sub(area.height / 5 + 2);
+    let inner = overlay(
+        frame,
+        area,
+        140,
+        height,
+        tr!("Task changes", "Changements de la tâche"),
+    );
+    let [scope, status, body, keys] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .areas(inner);
+    let label = tr!(
+        "Changes since the task started, excluding the folder’s uncommitted work.",
+        "Changements depuis le début de la tâche, hors modifications non validées du dossier."
+    );
+    frame.render_widget(
+        Paragraph::new(label)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme::on_surface(MUTED)),
+        scope,
+    );
+    let hints = key_hints(
+        bindings,
+        &[
+            (
+                KeyAction::DiffPreviousHunk,
+                tr!("previous hunk", "bloc précédent"),
+            ),
+            (KeyAction::DiffNextHunk, tr!("next hunk", "bloc suivant")),
+            (KeyAction::PageUp, tr!("scroll up", "défiler vers le haut")),
+            (
+                KeyAction::PageDown,
+                tr!("scroll down", "défiler vers le bas"),
+            ),
+            (KeyAction::Cancel, tr!("close", "fermer")),
+        ],
+    );
+    let nav = vertical_keys(bindings);
+    let files = (!nav.is_empty()).then(|| trf!("{nav} file", "{nav} fichier"));
+    let hint = files
+        .into_iter()
+        .chain((!hints.is_empty()).then_some(hints))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    frame.render_widget(
+        Paragraph::new(hint)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme::on_surface(FAINT)),
+        keys,
+    );
+    let changes = match &viewer.answer {
+        Some(Ok(changes)) if changes.state == "folderMissing" => Err((
+            tr!(
+                "the task folder is missing",
+                "le dossier de la tâche a disparu"
+            ),
+            RED,
+        )),
+        Some(Ok(changes)) if changes.state == "starting" => {
+            Err((tr!("the task is starting…", "la tâche démarre…"), FAINT))
+        }
+        Some(Ok(changes)) if changes.files.is_empty() => Err((
+            tr!("no changes to show", "aucun changement à afficher"),
+            FAINT,
+        )),
+        Some(Ok(changes)) => Ok(changes),
+        Some(Err(error)) => Err((error.as_str(), RED)),
+        None => Err((tr!("reading changes…", "lecture des changements…"), FAINT)),
+    };
+    let changes = match changes {
+        Ok(changes) => changes,
+        Err((message, color)) => {
+            frame.render_widget(
+                Paragraph::new(message).style(theme::on_surface(color)),
+                body,
+            );
+            return;
+        }
+    };
+    if changes.truncated {
+        let omitted = changes.omitted_changes();
+        let message = if omitted == 0 {
+            tr!(
+                "truncated: context lines omitted",
+                "diff tronqué : lignes de contexte omises"
+            )
+            .to_owned()
+        } else {
+            trf!(
+                "truncated: {omitted} changed lines omitted",
+                "diff tronqué : {omitted} lignes modifiées omises"
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(message).style(theme::on_surface(YELLOW)),
+            status,
+        );
+    }
+    let [files, _, patch] = Layout::horizontal([
+        Constraint::Length((body.width / 3).min(42)),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(body);
+    let start = viewer
+        .selected
+        .saturating_sub(usize::from(files.height.saturating_sub(1)));
+    let rows = changes
+        .files
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(usize::from(files.height))
+        .map(|(index, file)| {
+            let counts = format!("+{} −{}", file.add, file.del);
+            let room = usize::from(files.width);
+            let label = truncate(&file.path, room.saturating_sub(width(&counts) + 2));
+            choice_row("", &label, &counts, index == viewer.selected, room)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(rows), files);
+    let Some(file) = changes.files.get(viewer.selected) else {
+        return;
+    };
+    let rows = if file.binary {
+        vec![Line::styled(
+            tr!("binary file", "fichier binaire"),
+            theme::on_surface(MUTED),
+        )]
+    } else if viewer.patch.is_empty() {
+        vec![Line::styled(
+            tr!("no patch lines", "aucune ligne de diff"),
+            theme::on_surface(MUTED),
+        )]
+    } else {
+        let shown = usize::from(patch.height);
+        let start = viewer.scroll.min(viewer.patch.len().saturating_sub(shown));
+        viewer
+            .patch
+            .iter()
+            .skip(start)
+            .take(shown)
+            .cloned()
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(rows), patch);
+}
+
+/// The diagnosis or session status, as tall as the terminal allows and scrollable.
+fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
+    let (title, text) = match (&report.status, &report.answers) {
+        (Some(status), _) => (
+            tr!("Session status", "État de la session"),
+            status.lines(app, sessions::now_ms()),
+        ),
+        (_, Some(answers)) => {
             let head: Vec<(String, String)> = crate::trace::path()
                 .map(|path| ("trace".to_owned(), path.display().to_string()))
                 .into_iter()
                 .collect();
-            crate::doctor::render(answers, &head)
+            (
+                tr!("Diagnosis", "Diagnostic"),
+                crate::doctor::render(answers, &head),
+            )
         }
-        None => vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
+        _ => (
+            tr!("Diagnosis", "Diagnostic"),
+            vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
+        ),
     };
     // The width `overlay` leaves inside its box: its borders and a column each side.
     let room = usize::from(
@@ -2097,7 +2594,7 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, keys: &Keys) {
             true if trimmed.starts_with(&usable) => theme::on_surface(GREEN),
             true => theme::on_surface(RED),
             // An engine's name, the head of its block.
-            false if !indented && trimmed.ends_with(')') => {
+            false if !indented && (report.status.is_some() || trimmed.ends_with(')')) => {
                 theme::on_surface(TEXT).add_modifier(Modifier::BOLD)
             }
             false => theme::on_surface(TEXT),
@@ -2123,11 +2620,12 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, keys: &Keys) {
     let mut lines: Vec<Line> = rows.into_iter().skip(scroll).take(shown).collect();
     lines.resize(shown, Line::default());
     lines.push(Line::default());
-    let nav = vertical_keys(keys);
-    let close = key_hints(keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
+    let nav = vertical_keys(&app.keys);
+    let close = key_hints(&app.keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
     let hint = trf!("{nav} scroll · {close}", "{nav} défiler · {close}");
     lines.push(Line::styled(hint, theme::on_surface(FAINT)));
     frame.render_widget(Paragraph::new(lines), inner);
+    scroll
 }
 
 fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {

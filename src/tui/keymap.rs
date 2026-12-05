@@ -11,6 +11,7 @@ pub enum Action {
     Details,
     Find,
     Editor,
+    CycleEffort,
     Command(&'static str),
     MoreOutput,
     Follow,
@@ -44,9 +45,63 @@ pub enum Action {
     PageUp,
     PageDown,
     SessionSort,
+    SessionPreview,
+    SessionRename,
+    SessionFolders,
+    ModelFavorite,
+    QuestionNext,
+    QuestionPrevious,
+    QuestionCheck,
+    DiffPreviousHunk,
+    DiffNextHunk,
+    ReportClose,
 }
 
 use Action::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Shared,
+    Session,
+    Model,
+    Question,
+    Diff,
+    Report,
+}
+
+impl Action {
+    fn scope(self) -> Scope {
+        match self {
+            SessionSort | SessionPreview | SessionRename | SessionFolders => Scope::Session,
+            ModelFavorite => Scope::Model,
+            QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
+            DiffPreviousHunk | DiffNextHunk => Scope::Diff,
+            ReportClose => Scope::Report,
+            _ => Scope::Shared,
+        }
+    }
+
+    fn conflicts_with(self, other: Self) -> bool {
+        let scopes = (self.scope(), other.scope());
+        if scopes.0 == scopes.1 {
+            return true;
+        }
+        let (shared, scoped) = match scopes {
+            (Scope::Shared, _) => (self, other),
+            (_, Scope::Shared) => (other, self),
+            _ => return false,
+        };
+        // These shared actions have no effect in the corresponding picker or card.
+        !matches!(
+            (shared, scoped),
+            (End, SessionPreview)
+                | (History, SessionRename)
+                | (Complete | Plan, SessionFolders)
+                | (Complete, QuestionNext)
+                | (Plan, QuestionPrevious)
+        )
+    }
+}
 
 type Binding = (
     &'static str,
@@ -73,6 +128,7 @@ bindings! {
     "more_output" => MoreOutput, ["ctrl+shift+o"], "Show the full tool output", "Afficher toute la sortie de l’outil";
     "find" => Find, ["f3"], "Find in session", "Chercher dans la session";
     "editor" => Editor, ["ctrl+g"], "Open the draft in an editor", "Ouvrir le brouillon dans un éditeur";
+    "cycle_effort" => CycleEffort, ["ctrl+t"], "Cycle reasoning effort", "Changer d’effort de raisonnement";
     "clipboard_image" => Clipboard, ["ctrl+v"], "Paste a clipboard image", "Coller une image du presse-papiers";
     "history" => History, ["ctrl+r"], "Search message history", "Chercher dans l’historique";
     "interrupt_or_quit" => Interrupt, ["ctrl+c"], "Interrupt, then twice to quit", "Interrompre, puis deux fois pour quitter";
@@ -100,19 +156,35 @@ bindings! {
     "delete" => Delete, ["delete"], "Delete the next character", "Effacer le caractère suivant";
     "complete" => Complete, ["tab"], "Complete a name / move to the next option", "Compléter un nom / passer à l’option suivante";
     "session_sort" => SessionSort, ["ctrl+s"], "Change session sort order", "Changer le tri des sessions";
+    "session_preview" => SessionPreview, ["ctrl+e"], "Preview the selected session", "Afficher l’aperçu de la session sélectionnée";
+    "session_rename" => SessionRename, ["ctrl+r"], "Rename the selected session", "Renommer la session sélectionnée";
+    "session_folders" => SessionFolders, ["tab", "shift+tab"], "Toggle the resume picker’s folders", "Alterner entre les dossiers dans la reprise";
+    "model_favorite" => ModelFavorite, ["ctrl+f"], "Toggle the selected model as a favorite", "Ajouter ou retirer le modèle des favoris";
+    "question_next" => QuestionNext, ["tab"], "Next question", "Question suivante";
+    "question_previous" => QuestionPrevious, ["shift+tab"], "Previous question / edit from review", "Question précédente / modifier depuis la relecture";
+    "question_check" => QuestionCheck, ["space"], "Check a question’s option", "Cocher une option de la question";
+    "diff_previous_hunk" => DiffPreviousHunk, ["["], "Previous diff hunk", "Bloc précédent du diff";
+    "diff_next_hunk" => DiffNextHunk, ["]"], "Next diff hunk", "Bloc suivant du diff";
     "new" => Command("new"), [], "New session", "Nouvelle session";
     "resume" => Command("resume"), [], "Resume a session", "Reprendre une session";
+    "fork" => Command("fork"), [], "Fork the session", "Bifurquer la session";
+    "rename" => Command("rename"), [], "Rename the current session", "Renommer la session en cours";
+    "diff" => Command("diff"), [], "Show task changes", "Voir les changements de la tâche";
     "engine" => Command("engine"), [], "Choose an engine", "Choisir un moteur";
     "model" => Command("model"), [], "Choose a model", "Choisir un modèle";
     "effort" => Command("effort"), [], "Choose reasoning effort", "Choisir l’effort de raisonnement";
+    "speed" => Command("speed"), [], "Choose model speed", "Choisir la vitesse du modèle";
     "mode" => Command("mode"), [], "Choose a permission mode", "Choisir un mode de permissions";
     "skills" => Command("skills"), [], "Skills and agents", "Compétences et agents";
+    "agents" => Command("agents"), [], "List the session’s sub-agents", "Lister les sous-agents de la session";
     "apply" => Command("apply"), [], "Apply the changes", "Appliquer les changements";
     "copy" => Command("copy"), [], "Copy the last answer", "Copier la dernière réponse";
     "login" => Command("login"), [], "Sign in to a provider", "Se connecter à un fournisseur";
     "lang" => Command("lang"), [], "Choose a language", "Choisir la langue";
     "theme" => Command("theme"), [], "Choose a theme", "Choisir le thème";
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";
+    "status" => Command("status"), [], "Show session status", "Afficher l’état de la session";
+    "report_close" => ReportClose, ["q"], "Close the status or diagnosis report", "Fermer le rapport d’état ou de diagnostic";
     "help" => Command("help"), [], "Help and shortcuts", "Aide et raccourcis";
     "quit" => Command("quit"), [], "Quit", "Quitter";
 }
@@ -331,6 +403,9 @@ impl Keys {
         for (at, entry) in self.entries.iter().enumerate() {
             for &key in &entry.active {
                 for other in &self.entries[at + 1..] {
+                    if !entry.binding.1.conflicts_with(other.binding.1) {
+                        continue;
+                    }
                     let same = |other_key: &Chord| {
                         *other_key == key
                             || (legacy
@@ -392,21 +467,35 @@ impl Keys {
     }
 
     pub fn action(&self, raw: KeyEvent) -> Option<Action> {
+        self.action_in(Scope::Shared, raw)
+    }
+
+    pub fn action_in(&self, scope: Scope, raw: KeyEvent) -> Option<Action> {
         if paste::altgr(&raw) {
             return None;
         }
         let key = Chord::of(raw);
-        self.entries
-            .iter()
-            .find(|entry| entry.active.contains(&key))
-            .map(|entry| entry.binding.1)
+        let find = |scope| {
+            self.entries
+                .iter()
+                .find(|entry| entry.binding.1.scope() == scope && entry.active.contains(&key))
+                .map(|entry| entry.binding.1)
+        };
+        find(scope).or_else(|| find(Scope::Shared))
     }
 
-    pub fn removed(&self, raw: KeyEvent) -> bool {
+    pub fn removed_in(&self, scope: Scope, raw: KeyEvent) -> bool {
         let key = Chord::of(raw);
-        self.entries
-            .iter()
-            .any(|entry| entry.custom && entry.defaults.contains(&key))
+        // A replaced bare character is still available for text entry in the question.
+        if matches!(key, Chord(KeyCode::Char(_), Mods::NONE)) {
+            return false;
+        }
+        self.entries.iter().any(|entry| {
+            let context = entry.binding.1.scope();
+            (context == scope || context == Scope::Shared)
+                && entry.custom
+                && entry.defaults.contains(&key)
+        })
     }
 
     /// Dialogs share navigation and editing bindings. Translate an override to the
@@ -486,6 +575,39 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_and_question_bindings_override_their_own_keys_only() {
+        let keys = Keys::new(&Overrides::from([
+            (
+                "session_preview".into(),
+                override_key("session_preview", "f7").unwrap(),
+            ),
+            (
+                "question_previous".into(),
+                override_key("question_previous", "f7").unwrap(),
+            ),
+            (
+                "question_check".into(),
+                override_key("question_check", "").unwrap(),
+            ),
+        ]));
+        keys.validate(false).unwrap();
+        let f7 = KeyEvent::new(KeyCode::F(7), Mods::NONE);
+        assert_eq!(keys.action(f7), None);
+        assert_eq!(keys.action_in(Scope::Session, f7), Some(SessionPreview));
+        assert_eq!(keys.action_in(Scope::Question, f7), Some(QuestionPrevious));
+        let ctrl_e = KeyEvent::new(KeyCode::Char('e'), Mods::CONTROL);
+        assert_eq!(keys.action(ctrl_e), Some(End));
+        let back_tab = KeyEvent::new(KeyCode::BackTab, Mods::SHIFT);
+        assert_eq!(keys.action(back_tab), Some(Plan));
+        let space = KeyEvent::new(KeyCode::Char(' '), Mods::NONE);
+        assert_eq!(keys.action_in(Scope::Question, space), None);
+        assert!(!keys.removed_in(Scope::Question, space));
+        assert!(keys
+            .help()
+            .any(|(key, what)| key == "F7" && what.contains("(session_preview)")));
+    }
 
     #[test]
     fn legacy_terminals_refuse_control_keys_that_alias_navigation() {

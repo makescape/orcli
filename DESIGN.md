@@ -106,7 +106,18 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
-  when all are shown), a separator, the keys and `n / N`.
+  when all are shown), a separator, the keys and `n / N`. Moving to the end or searching with
+  no matches reads older journal pages while keeping the selection. A session id can be opened
+  directly, regardless of its position in that list. `ctrl+e` toggles the selected session's
+  latest exchanges below its row. Enter always resumes the selected session.
+- **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
+  a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
+  The rename box starts with the existing title, Enter saves and Esc cancels. Termorcli
+  stores titles by task id in its own folder.
+- **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
+  checkpoints newest first, with the start of each prompt. Enter opens a new session there.
+  An earlier checkpoint puts its turn's prompt in the composer for editing. A running or
+  stopping turn prevents a fork, and the footer gives the reason.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
   `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than
@@ -139,6 +150,22 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
   usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
   the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
+- **Task changes** (`/diff` or a click on a changed file in the sidebar): a list of files
+  and their added and removed line counts beside the selected patch, with old and new line
+  numbers. Additions and removals use green and red markers and tinted backgrounds. Known languages use the
+  answer's code highlighting. The heading explains that it shows changes since the task
+  started, separate from the folder's uncommitted work. Binary files and empty patches have
+  their own labels. A truncated patch reports the omitted changed lines the harness counts.
+  `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
+  and `esc` closes the viewer.
+- **Session status** (`/status`, `/etat`): a scrollable report in the diagnosis box. It shows the
+  session's engine, model, effort, speed, mode, folder and placement, and the known context tokens,
+  share used and capacity. On opening it reads the session's account, with each known quota's
+  remaining percentage and time until reset, and shows the latest Claude rate-limit notice when
+  available. A past reset has no remaining percentage. Usage summarizes the daemon's last 24 hours,
+  7 days and 30 days by provider and model, including the current quarter-hour bucket. It shows
+  input tokens (including cache reads and writes) and output tokens. Unknown values and empty
+  sections are left out.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 
@@ -168,6 +195,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   Keys use names such as `enter`, `pageup`, `f2` and `ctrl+shift+z`. A conflicting pair
   names both actions at startup. A terminal without distinguishable key reporting can
   refuse a configured chord with its reason. `/help` and the footer show the effective keys.
+  The resume picker, model picker, question card and diff also have their own actions. This
+  lets a key such as `ctrl+e` preview a session in the picker and still move to the end of the
+  draft in the composer. The diff's added and removed backgrounds and syntax highlighting
+  follow the active colour palette. Reports, question review and the agent viewer use static
+  indicators and display received content immediately with reduced motion.
 
 ## Components
 
@@ -176,26 +208,43 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `Ask anything…` in `FAINT`. Then a blank row and the
   toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
   `TEXT` (with none chosen, the engine's default by its own name, `Opus 5.5`, never "default
-  model"; `…` while the list is read), the effort in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
+  model"; `…` while the list is read), the effort and speed in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
   `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
-  fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
+  fits. A click on the engine, the model, the effort, the speed or the mode opens its list, as its
+  command does. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
+  Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
+  the chosen speed per engine, independently of effort, and applies Fast only to models that offer it.
+  `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in the footer.
+  The model list puts favorites first, then recent models, then the remaining choices in catalog
+  order. `ctrl+f` toggles `◆` on the highlighted model and keeps it selected. Favorites and
+  recents are kept per engine, and a model becomes recent when a turn is sent with it.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
   (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
   and titled `Plan`, the last `FAINT`.
+- **Context compaction**: one muted row, `context compacted`, with the before and after
+  token counts when the journal has them. Click the row or use `ctrl+o` to show the journaled
+  summary. If the harness cut the journal payload, the opened row says the summary is unavailable.
 - **Question** (the model asks during a turn): in the composer's place, as a permission card is,
   and after any card. A title in `ACCENT` (`Question 2/3 · <header>`), the question, its options
   one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be
   checked), then the row `Other:` for a free answer; the row under the cursor is drawn as the
   selected row of a list. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
-  `Other:`, `enter` answers and moves to the next question of the request, `esc` skips the whole
-  request (the model goes on without an answer). The status line says `waiting for your answer`.
+  `Other:`. For a single question, `enter` sends the answer. For several, `tab` moves forward,
+  `shift+tab` returns to the previous question, and `enter` accepts the current answer and moves
+  forward. The selected rows, checked boxes and typed text stay when revisiting a question. After
+  the last question, `Review your answers` lists each question and its answer or `Unanswered`.
+  The arrows scroll the review, `shift+tab` goes back to edit, and `enter` sends. With blanks,
+  `enter` asks for confirmation and a second `enter` sends. `esc` skips the whole request
+  (the model goes on without an answer). The status line says `waiting for your answer`.
   Once answered or skipped, the conversation keeps one `·` row in `MUTED` per question:
   `<question> → <answer>`, or `→ skipped`.
 - **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the
   composer's place (never over the conversation: the plan stays readable above) a list titled
-  `Plan ready` in `BLUE`: `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
+  `Plan ready` in `BLUE`. Claude Code and Codex must have produced a plan block in that turn.
+  Engines without plan blocks offer the choice after any successful plan turn. The choices are
+  `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
   stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep
@@ -339,6 +388,10 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `delegate` call are rows under it, indented, each with its state and
   its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
   the turn gather under a `⑂ sub-agents` step of their own.
+- **Session sub-agents** (`/agents`): a list of the current session's sub-agents with their
+  name, engine, state and last step. Enter opens only that agent's steps and follows new
+  activity. Arrows and page keys read earlier steps, End returns to the live tail, and Esc
+  returns to the list. The `$` catalog still lists the skills and declared agents a prompt can name.
 - **Exploration**: three or more consecutive successful reads, searches or listings in one turn
   share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
   2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step
