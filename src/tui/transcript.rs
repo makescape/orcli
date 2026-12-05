@@ -942,6 +942,32 @@ impl Transcript {
                 let said = text("text");
                 self.limit = Some(said.strip_prefix("rate limit ").unwrap_or(&said).to_owned());
             }
+            // The harness names the mode by its id (`permission mode: full, kernel
+            // restarted`): said here in termorcli's words, `full` being `yolo`.
+            ("notice", _) if text("kind") == "task.mode_changed" => {
+                let said = text("text");
+                let rest = said.strip_prefix("permission mode: ").unwrap_or(&said);
+                let (mode, restarted) = match rest.strip_suffix(", kernel restarted") {
+                    Some(mode) => (mode, true),
+                    None => (rest, false),
+                };
+                let mode = match mode {
+                    "full" => "yolo",
+                    mode => mode,
+                };
+                let line = match (restarted, mode) {
+                    (false, _) => trf!("mode {mode}", "mode {mode}"),
+                    (true, "yolo") => trf!(
+                        "mode {mode}: the Python kernel restarted outside the sandbox, its variables are gone",
+                        "mode {mode} : le noyau Python a redémarré hors sandbox, ses variables sont perdues"
+                    ),
+                    (true, _) => trf!(
+                        "mode {mode}: the Python kernel restarted in the sandbox, its variables are gone",
+                        "mode {mode} : le noyau Python a redémarré dans le sandbox, ses variables sont perdues"
+                    ),
+                };
+                self.add(Item::Info(line), now);
+            }
             ("notice", _) => self.add(Item::Notice(text("text")), now),
             ("agent", _) => {
                 let what = [text("title"), text("text")]
@@ -2172,6 +2198,28 @@ mod tests {
 
     /// Claude Code's `TodoWrite` is its task list: a step that shows the list itself, each
     /// task by its state, and the last list is kept for the sidebar.
+    /// The harness says a change of mode by the mode's id; termorcli says `yolo` for
+    /// `full`, and why the kernel restarted, as information rather than a warning.
+    #[test]
+    fn a_change_of_mode_says_yolo_and_why_the_kernel_restarted() {
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "system", "content": [
+            { "type": "notice", "kind": "task.mode_changed",
+              "text": "permission mode: full, kernel restarted" },
+            { "type": "notice", "kind": "task.mode_changed", "text": "permission mode: plan" },
+        ] }]));
+        assert_eq!(
+            transcript.items,
+            [
+                Item::Info(
+                    "mode yolo : le noyau Python a redémarré hors sandbox, ses variables sont perdues"
+                        .into()
+                ),
+                Item::Info("mode plan".into()),
+            ]
+        );
+    }
+
     #[test]
     fn a_task_list_shows_each_task_by_its_state() {
         let mut transcript = Transcript::default();
