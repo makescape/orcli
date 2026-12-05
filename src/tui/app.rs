@@ -4401,20 +4401,28 @@ impl App {
     }
 
     fn submit(&mut self) {
-        let typed = self.editor.text().trim();
-        if typed.is_empty() {
+        let typed = self.editor.text().trim_start();
+        if typed.trim_end().is_empty() {
             return;
         }
         if !typed.contains('\n') && typed.starts_with('/') {
             let (name, args) = dialog::slash_parts(typed);
             if let Some(command) = dialog::command_of(name) {
-                if let Some(args) = args.filter(|_| dialog::value_kind(command).is_some()) {
-                    let args = args.to_owned();
+                if let Some(args) = args.filter(|args| {
+                    !args.trim_end().is_empty() && dialog::value_kind(command).is_some()
+                }) {
+                    let args = args.trim_end().to_owned();
                     return self.run_value(command, &args);
                 }
-                if args.is_none() {
+                if args.is_none_or(|args| args.trim_end().is_empty()) {
                     self.editor.take();
                     return self.command(command);
+                }
+            } else {
+                let name = name.trim_start_matches('/').to_lowercase();
+                let args = args.unwrap_or_default().to_owned();
+                if self.run_custom(&name, &args) {
+                    return;
                 }
             }
         }
@@ -4722,11 +4730,40 @@ impl App {
         }
     }
 
+    fn custom_commands(&self) -> std::collections::BTreeMap<String, super::custom::Custom> {
+        let user = self
+            .settings
+            .last
+            .as_deref()
+            .and_then(std::path::Path::parent);
+        super::custom::commands(user, &self.settings.folder)
+    }
+
+    fn run_custom(&mut self, name: &str, args: &str) -> bool {
+        if dialog::command_of(name).is_some() {
+            self.flash(tr!("built-in name reserved", "nom intégré réservé"));
+            return true;
+        }
+        let Some(command) = self.custom_commands().remove(name) else {
+            return false;
+        };
+        match command.expand(args) {
+            Ok(draft) => self.editor.set(draft),
+            Err(error) => self.flash(error),
+        }
+        true
+    }
+
     fn open_slash(&mut self, filter: String) {
-        let choices = dialog::slash_commands()
+        let mut choices: Vec<_> = dialog::slash_commands()
             .into_iter()
             .map(|(id, name, what)| Choice::new(id, &name, what))
             .collect();
+        choices.extend(
+            self.custom_commands()
+                .into_iter()
+                .map(|(name, command)| command.choice(&name)),
+        );
         let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
         picker.filter = filter;
         picker.inline = true;
@@ -4847,10 +4884,15 @@ impl App {
     }
 
     fn open_commands(&mut self, filter: String) {
-        let choices = dialog::commands()
+        let mut choices: Vec<_> = dialog::commands()
             .into_iter()
             .map(|(id, label, hint)| Choice::new(id, label, hint))
             .collect();
+        choices.extend(
+            self.custom_commands()
+                .into_iter()
+                .map(|(name, command)| command.choice(&name)),
+        );
         let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
         picker.filter = filter;
         self.dialog = Some(Dialog::Picker(picker));
@@ -5076,7 +5118,13 @@ impl App {
 
     fn pick(&mut self, kind: PickerKind, choice: Choice) {
         match kind {
-            PickerKind::Command => self.command(&choice.id),
+            PickerKind::Command => {
+                if let Some(name) = choice.id.strip_prefix("custom:") {
+                    self.run_custom(name, "");
+                } else {
+                    self.command(&choice.id);
+                }
+            }
             PickerKind::Copy => self.copied(choice.id),
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
@@ -5253,6 +5301,14 @@ impl App {
             // name (`$`, `@`) is taken, as Enter does.
             KeyCode::Tab if kind == PickerKind::Command => {
                 if let Some(choice) = chosen {
+                    if choice
+                        .id
+                        .strip_prefix("custom:")
+                        .is_some_and(|name| dialog::command_of(name).is_some())
+                    {
+                        self.flash(tr!("built-in name reserved", "nom intégré réservé"));
+                        return;
+                    }
                     self.dialog = None;
                     erase(self);
                     self.editor.insert_str(&format!("{} ", choice.label));
@@ -8717,6 +8773,46 @@ mod tests {
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
+    }
+
+    #[test]
+    fn custom_commands_list_origins_and_expand_quoted_arguments_to_a_draft() {
+        let user = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let local = user.path().join("commands");
+        let shared = project.path().join(".termorcli/commands");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(local.join("mode.md"), "Reserved").unwrap();
+        std::fs::write(local.join("check.md"), "User copy").unwrap();
+        std::fs::write(
+            shared.join("check.md"),
+            "---\ndescription: Check files\n---\nCheck $1 and $2 ($ARGUMENTS).",
+        )
+        .unwrap();
+        let mut app = app();
+        app.settings.last = Some(user.path().join("last.json"));
+        app.settings.folder = project.path().to_owned();
+        type_text(&mut app, "/");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing slash menu");
+        };
+        let choices = &picker.choices;
+        assert_eq!(choices[choices.len() - 2].hint, "Check files · projet");
+        assert_eq!(
+            choices.last().unwrap().hint,
+            "Reserved · nom intégré réservé"
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.set("/check \"two words\" src".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.editor.text(),
+            "Check two words and src (\"two words\" src)."
+        );
+        assert!(!app.busy);
+        assert!(app.run_custom("mode", ""));
+        assert_eq!(app.flash_text(), Some("nom intégré réservé"));
     }
 
     #[test]

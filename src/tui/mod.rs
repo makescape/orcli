@@ -19,6 +19,7 @@ mod app;
 pub(crate) use app::new_task_id;
 mod catalog;
 mod code;
+mod custom;
 mod dialog;
 mod editor;
 mod files;

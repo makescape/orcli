@@ -246,6 +246,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
   the valid values in the footer.
+- **Custom commands**: `commands/*.md` in termorcli's user folder and
+  `.termorcli/commands/*.md` in the session folder appear after built-in commands.
+  The filename names the command. Its hint is the front matter's `description:` or
+  the body's first line, with the origin of a project command. The project copy wins
+  when both folders define a name. A built-in name, including its aliases, reserves
+  that name and the custom command's row says so. Enter expands the Markdown into
+  a draft. `$ARGUMENTS` keeps the supplied text and `$1`, `$2` and so on take its
+  words, with single or double quotes grouping words. Enter again sends the draft.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
   language, diagnosis, help, quit). Each row's hint is its slash name in the language of the
