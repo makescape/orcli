@@ -48,7 +48,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         let side = if main.width >= WIDE { SIDEBAR } else { 0 };
         let [body, aside] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(side)]).areas(main);
-        session(frame, body, app);
+        session(frame, body, app, side > 0);
         if side > 0 {
             sidebar(frame, aside, app);
         }
@@ -497,7 +497,9 @@ fn phase_bar(phase: Phase, tick: usize) -> Vec<Span<'static>> {
     spans
 }
 
-fn status_line(app: &App) -> Line<'static> {
+/// `sidebar`: the side panel is shown, and says the engine's rate limit; without it, the
+/// status line says it while nothing else is said there.
+fn status_line(app: &App, sidebar: bool) -> Line<'static> {
     if !app.cards.is_empty() {
         return Line::styled(
             tr!("  waiting for your answer", "  en attente de ta réponse"),
@@ -556,10 +558,22 @@ fn status_line(app: &App) -> Line<'static> {
             theme::fg(FAINT),
         );
     }
-    Line::default()
+    match (&app.transcript.limit, sidebar) {
+        (Some(limit), false) => {
+            let color = match limit.contains("rejected") {
+                true => RED,
+                false => YELLOW,
+            };
+            Line::styled(
+                trf!("  limit {limit}", "  limite {limit}"),
+                theme::fg(color),
+            )
+        }
+        _ => Line::default(),
+    }
 }
 
-fn session(frame: &mut Frame, area: Rect, app: &mut App) {
+fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     let area = Rect {
         x: area.x + 1,
         y: area.y + 1,
@@ -586,7 +600,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App) {
     .areas(area);
     conversation(frame, talk, app);
     frame.render_widget(Paragraph::new(queue), waiting);
-    frame.render_widget(Paragraph::new(status_line(app)), status);
+    frame.render_widget(Paragraph::new(status_line(app, sidebar)), status);
     match card {
         Some(lines) => {
             let inner = panel(frame, bottom);

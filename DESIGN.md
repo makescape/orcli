@@ -60,7 +60,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   place isolated worktree `GREEN` and the folder itself `ACCENT`, state ready `GREEN`, running
   `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`. Under the state, the engine's last rate
   limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
-  conversation. A change of mode the harness reports (`permission mode: full, kernel restarted`)
+  conversation. Without the sidebar (under 110 columns), the status line says `limit …` in the
+  same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
   is said in termorcli's words as an information row in `MUTED`: `mode yolo : le noyau Python a
   redémarré hors sandbox, ses variables sont perdues`, `full` being `yolo` on screen. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite`),

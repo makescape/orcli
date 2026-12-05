@@ -64,9 +64,12 @@ pub enum TodoState {
     Done,
 }
 
+/// Claude Code's call that sets its task list.
+const TODO_WRITE: &str = "TodoWrite";
+
 /// The task list a `TodoWrite` call sets, empty for any other call.
 fn todos_of(name: &str, input: &Value) -> Vec<Todo> {
-    if name != "TodoWrite" {
+    if name != TODO_WRITE {
         return Vec::new();
     }
     let text = |todo: &Value, key: &str| todo[key].as_str().unwrap_or_default().to_owned();
@@ -871,14 +874,6 @@ impl Transcript {
                     None => (name, target_of(input)),
                 };
                 let todos = todos_of(&name, input);
-                let (name, target) = match todos.is_empty() {
-                    true => (name, target),
-                    false => {
-                        let done = todos.iter().filter(|todo| todo.state == TodoState::Done);
-                        let count = format!("{}/{}", done.count(), todos.len());
-                        (tr!("tasks", "tâches").to_owned(), count)
-                    }
-                };
                 self.add(
                     Item::Tool(Tool {
                         id: text("id"),
@@ -893,13 +888,10 @@ impl Transcript {
                         took: None,
                         agents: Vec::new(),
                         web,
-                        todos: todos.clone(),
+                        todos,
                     }),
                     now,
                 );
-                if !todos.is_empty() {
-                    self.todos = todos;
-                }
             }
             ("tool_result", _) => {
                 let id = text("toolUseId");
@@ -929,6 +921,11 @@ impl Transcript {
                     }
                 };
                 if let Item::Tool(tool) = &mut self.items[at] {
+                    // A task list the engine set, and only once it took it: a refused one,
+                    // an empty one included, is no list of the session.
+                    if tool.name == TODO_WRITE && text("status") == "ok" {
+                        self.todos = tool.todos.clone();
+                    }
                     tool.status = Some(text("status"));
                     tool.output = text("output");
                     tool.error = block["error"].as_str().map(str::to_owned);
@@ -1662,7 +1659,23 @@ fn tool_panel(
 }
 
 fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &mut Vec<Link>) {
-    let kind = Kind::of(&tool.name);
+    // A task list: `tasks 1/3`, named in the language of the moment.
+    let todo_list = tool.name == TODO_WRITE;
+    let kind = match todo_list {
+        true => Kind::Other,
+        false => Kind::of(&tool.name),
+    };
+    let (name, target) = match todo_list {
+        true => {
+            let done = tool
+                .todos
+                .iter()
+                .filter(|todo| todo.state == TodoState::Done);
+            let count = format!("{}/{}", done.count(), tool.todos.len());
+            (tr!("tasks", "tâches"), count)
+        }
+        false => (tool.name.as_str(), tool.target.clone()),
+    };
     let (icon_style, name_style) = match tool.web {
         true => (theme::bold(BLUE), theme::bold(BLUE)),
         false => (theme::fg(MUTED), theme::bold(TEXT)),
@@ -1673,14 +1686,14 @@ fn tool_lines(tool: &Tool, look: &Look, lines: &mut Vec<Line<'static>>, links: &
         2,
         mark(running, ok, look),
         Some((kind.icon(), icon_style)),
-        (&tool.name, name_style),
-        &tool.target,
+        (name, name_style),
+        &target,
         &step_tail(&web_note(tool), tool.took),
         look.width,
     ));
     agent_rows(&tool.agents, 6, look, lines);
     // A task list is shown as such, open or not: its input says nothing more.
-    if !tool.todos.is_empty() {
+    if todo_list {
         lines.extend(tool.todos.iter().map(|todo| todo_row(todo, 6, look.width)));
         return;
     }
@@ -2230,8 +2243,16 @@ mod tests {
                 { "content": "Lancer les vérifications", "activeForm": "Vérifications", "status": "pending" },
             ] } },
         ] }]));
+        // Not the session's list until the engine took it.
+        assert!(transcript.todos.is_empty());
+        transcript.entries(&json!([{ "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "t", "status": "ok", "output": "" },
+        ] }]));
         let shown = rows(&transcript, 60, false);
-        assert!(shown[0].starts_with("  └─ ⣾ • tâches  1/3"), "{shown:#?}");
+        assert!(shown[0].starts_with("  └─ ✓ • tâches  1/3"), "{shown:#?}");
+        with(Lang::En, || {
+            assert!(rows(&transcript, 60, false)[0].starts_with("  └─ ✓ • tasks  1/3"));
+        });
         assert_eq!(
             shown[1..],
             [
@@ -2246,11 +2267,21 @@ mod tests {
         assert_eq!(colour_of(&lines[2], "▸"), Some(ACCENT));
         assert_eq!(transcript.todos.len(), 3);
         assert_eq!(transcript.todos[1].state, TodoState::Doing);
-        // Another call leaves the list as it was.
+        // Another call leaves the list as it was, and so does a list refused.
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "r", "name": "run_code", "input": { "code": "1" } },
+            { "type": "tool_use", "id": "u", "name": "TodoWrite", "input": { "todos": [] } },
+        ] }, { "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "u", "status": "error", "output": "" },
         ] }]));
         assert_eq!(transcript.todos.len(), 3);
+        // An empty list taken empties it.
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "v", "name": "TodoWrite", "input": { "todos": [] } },
+        ] }, { "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "v", "status": "ok", "output": "" },
+        ] }]));
+        assert!(transcript.todos.is_empty());
     }
 
     #[test]

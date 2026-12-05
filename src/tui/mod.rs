@@ -165,8 +165,14 @@ fn epilogue(app: &App) -> Option<String> {
         format!("  {ACCENT}▌{RESET}{BOLD}termorcli{RESET}"),
         String::new(),
     ];
-    if let Some(title) = app.title.as_deref().filter(|title| !title.is_empty()) {
-        lines.push(row("Session", title));
+    // The title is the first line of a message: its control characters would reach the
+    // terminal as commands.
+    let title: Option<String> = app
+        .title
+        .as_deref()
+        .map(|title| title.chars().filter(|ch| !ch.is_control()).collect());
+    if let Some(title) = title.filter(|title| !title.is_empty()) {
+        lines.push(row("Session", &title));
     }
     lines.push(row(
         tr!("Continue", "Reprendre"),
@@ -1893,6 +1899,13 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("  Contexte  24"), "{said}");
+        // A title's control characters never reach the terminal.
+        app.title = Some("météo\x1b]52;c;bad\x07".into());
+        let raw = epilogue(&app).unwrap();
+        assert!(
+            raw.contains("météo]52;c;bad") && !raw.contains('\x07'),
+            "{raw:?}"
+        );
         crate::i18n::with(crate::i18n::Lang::En, || {
             let said = plain(epilogue(&app).unwrap());
             assert!(
@@ -1957,6 +1970,13 @@ mod tests {
         let buffer = frame(&mut app, 130, 30);
         let (x, y) = locate(&buffer, "Limite   seven_day: allowed_warning").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::YELLOW);
+        // Without the side panel (under 110 columns), the status line says it.
+        app.busy = false;
+        let narrow = screen(&mut app, 100, 30);
+        assert!(
+            has(&narrow, "limite seven_day: allowed_warning"),
+            "{narrow:#?}"
+        );
         assert!(locate(&buffer, "État").is_some_and(|(_, state)| state + 1 == y));
         // The engine's task list, kept in view under the context.
         app.transcript
@@ -1965,6 +1985,8 @@ mod tests {
                 { "content": "Lire", "activeForm": "Lecture", "status": "completed" },
                 { "content": "Tester", "activeForm": "Tests en cours", "status": "in_progress" },
             ] } },
+        ] }, { "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "t", "status": "ok", "output": "" },
         ] }]));
         let shown = screen(&mut app, 130, 30);
         assert!(has(&shown, "Tâches  1/2"), "{shown:#?}");
