@@ -26,20 +26,65 @@ pub enum PickerKind {
     Login,
 }
 
-/// How far the question that waits is answered: a request holds up to four of them, asked
-/// one after the other.
+/// The request's drafts and the current question (or the review after the last one).
 #[derive(Debug, Default)]
 pub struct Asking {
-    /// The question of the request being asked.
     pub at: usize,
-    /// The row under the cursor: an option, or the free answer after them.
-    pub selected: usize,
-    /// The options checked, when several may be.
+    drafts: Vec<AnswerDraft>,
+    pub confirm_blanks: bool,
+    pub review_scroll: usize,
+}
+
+impl Asking {
+    pub fn draft(&self, at: usize) -> Option<&AnswerDraft> {
+        self.drafts.get(at)
+    }
+
+    pub fn draft_mut(&mut self) -> &mut AnswerDraft {
+        if self.at >= self.drafts.len() {
+            self.drafts.resize_with(self.at + 1, AnswerDraft::default);
+        }
+        &mut self.drafts[self.at]
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AnswerDraft {
+    /// The first option is highlighted initially, but it takes an action to choose it.
+    pub selected: Option<usize>,
     pub checked: Vec<usize>,
-    /// The free answer typed.
     pub other: String,
-    /// The answers given so far, by question id.
-    pub answers: serde_json::Map<String, Value>,
+}
+
+pub fn question_list(request: &Value) -> &[Value] {
+    request["questions"].as_array().map_or(&[], Vec::as_slice)
+}
+
+impl AnswerDraft {
+    pub fn answer<'a>(&'a self, question: &'a Value) -> Vec<&'a str> {
+        let options = question["options"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let selected = self.selected.unwrap_or_default().min(options.len());
+        let multi = question["multiSelect"] == true;
+        let mut answer: Vec<_> = options
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| {
+                if multi {
+                    self.checked.contains(at)
+                } else {
+                    self.selected.is_some() && *at == selected
+                }
+            })
+            .filter_map(|(_, option)| option["label"].as_str())
+            .collect();
+        let other = self.other.trim();
+        if (multi || selected == options.len()) && !other.is_empty() {
+            answer.push(other);
+        }
+        answer
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

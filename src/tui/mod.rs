@@ -766,7 +766,7 @@ mod tests {
             { "id": "x", "header": "", "question": "Et après ?", "multiSelect": false,
               "options": [] }] }),
         );
-        app.asking.checked.push(1);
+        app.asking.draft_mut().checked.push(1);
         let asked = screen(&mut app, 100, 30);
         assert!(has(&asked, "Question 1/2 · Base"), "{asked:#?}");
         assert!(has(&asked, "Quelle base ?"), "{asked:#?}");
@@ -775,6 +775,40 @@ mod tests {
         assert!(has(&asked, "Autre :"), "{asked:#?}");
         assert!(has(&asked, "en attente de ta réponse"), "{asked:#?}");
         assert!(!has(&asked, "Plan prêt"), "{asked:#?}");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        let review = screen(&mut app, 100, 30);
+        assert!(has(&review, "Relis tes réponses"), "{review:#?}");
+        assert!(has(&review, "Quelle base ? → SQLite"), "{review:#?}");
+        assert!(has(&review, "Et après ? → Sans réponse"), "{review:#?}");
+        press(&mut app, KeyCode::Enter);
+        let confirm = screen(&mut app, 100, 30);
+        assert!(
+            has(&confirm, "entrée à nouveau pour envoyer"),
+            "{confirm:#?}"
+        );
+        assert_eq!(app.questions.len(), 1);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.questions.len(), 1);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.questions.is_empty());
+    }
+
+    #[test]
+    fn a_single_model_question_sends_on_the_first_enter() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.questions.push_back(json!({ "id": "q", "questions": [
+            { "id": "db", "question": "Quelle base ?", "options": [{ "label": "SQLite" }] }
+        ] }));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.questions.is_empty());
+        assert_eq!(
+            app.transcript.items,
+            [Item::Info("Quelle base ? → SQLite".into())]
+        );
     }
 
     #[test]

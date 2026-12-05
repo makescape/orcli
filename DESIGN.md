@@ -164,8 +164,13 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be
   checked), then the row `Other:` for a free answer; the row under the cursor is drawn as the
   selected row of a list. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
-  `Other:`, `enter` answers and moves to the next question of the request, `esc` skips the whole
-  request (the model goes on without an answer). The status line says `waiting for your answer`.
+  `Other:`. For a single question, `enter` sends the answer. For several, `tab` moves forward,
+  `shift+tab` returns to the previous question, and `enter` accepts the current answer and moves
+  forward. The selected rows, checked boxes and typed text stay when revisiting a question. After
+  the last question, `Review your answers` lists each question and its answer or `Unanswered`.
+  The arrows scroll the review, `shift+tab` goes back to edit, and `enter` sends. With blanks,
+  `enter` asks for confirmation and a second `enter` sends. `esc` skips the whole request
+  (the model goes on without an answer). The status line says `waiting for your answer`.
   Once answered or skipped, the conversation keeps one `·` row in `MUTED` per question:
   `<question> → <answer>`, or `→ skipped`.
 - **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the

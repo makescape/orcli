@@ -614,6 +614,12 @@ fn engine_locked() -> &'static str {
 }
 
 /// What a command that waits for the turn to end says meanwhile.
+fn question_id(question: &Value, at: usize) -> String {
+    question["id"]
+        .as_str()
+        .map_or_else(|| at.to_string(), str::to_owned)
+}
+
 fn busy() -> &'static str {
     tr!(
         "a turn is running: esc to interrupt it",
@@ -2074,8 +2080,11 @@ impl App {
             Msg::Term(Event::Paste(text))
                 if self.dialog.is_none() && self.cards.is_empty() && !self.questions.is_empty() =>
             {
-                self.asking.selected = usize::MAX;
-                self.asking.other.push_str(text.trim());
+                if self.asking.at < dialog::question_list(&self.questions[0]).len() {
+                    let draft = self.asking.draft_mut();
+                    draft.selected = Some(usize::MAX);
+                    draft.other.push_str(text.trim());
+                }
             }
             Msg::Term(Event::Paste(text)) if self.history_search.is_some() => {
                 if let Some(search) = &mut self.history_search {
@@ -3783,82 +3792,94 @@ impl App {
         self.plan_offer = None;
     }
 
-    /// A key on the question that waits: the arrows choose, space checks one of several,
-    /// text typed is the free answer, Enter answers and Esc skips the whole request.
+    /// The question card keeps every draft until the whole request is sent or skipped.
     fn question_key(&mut self, key: KeyEvent) {
         let Some(request) = self.questions.front().cloned() else {
             return;
         };
-        let list = request["questions"].as_array().cloned().unwrap_or_default();
-        let Some(question) = list.get(self.asking.at) else {
+        let list = dialog::question_list(&request);
+        if key.code == KeyCode::Esc || list.is_empty() {
             return self.answer_question(&request, None);
-        };
-        let labels: Vec<String> = question["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|option| option["label"].as_str().unwrap_or_default().to_owned())
-            .collect();
-        // The free answer is the row after the options.
-        let (free, rows) = (labels.len(), labels.len() + 1);
-        let multi = question["multiSelect"].as_bool().unwrap_or(false);
+        }
         let asking = &mut self.asking;
-        asking.selected = asking.selected.min(free);
-        match key.code {
-            KeyCode::Up => asking.selected = (asking.selected + rows - 1) % rows,
-            KeyCode::Down | KeyCode::Tab => asking.selected = (asking.selected + 1) % rows,
-            KeyCode::Esc => self.answer_question(&request, None),
-            KeyCode::Backspace if asking.selected == free => {
-                asking.other.pop();
+        if key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            asking.at = asking.at.saturating_sub(1);
+            asking.confirm_blanks = false;
+            asking.review_scroll = 0;
+            return;
+        }
+        if asking.at == list.len() {
+            match key.code {
+                KeyCode::Up => asking.review_scroll = asking.review_scroll.saturating_sub(1),
+                KeyCode::Down => asking.review_scroll = asking.review_scroll.saturating_add(1),
+                KeyCode::Enter => {
+                    let answers: serde_json::Map<String, Value> = list
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, question)| {
+                            let answer = asking.draft(at)?.answer(question);
+                            (!answer.is_empty()).then(|| (question_id(question, at), json!(answer)))
+                        })
+                        .collect();
+                    if answers.len() == list.len() || asking.confirm_blanks {
+                        self.answer_question(&request, Some(answers));
+                    } else {
+                        asking.confirm_blanks = true;
+                    }
+                }
+                _ => {}
             }
-            KeyCode::Char(' ') if multi && asking.selected < free => {
-                let at = asking.selected;
-                match asking.checked.iter().position(|checked| *checked == at) {
-                    Some(known) => drop(asking.checked.remove(known)),
-                    None => asking.checked.push(at),
+            return;
+        }
+        let at = asking.at;
+        let question = &list[at];
+        if key.code == KeyCode::Tab && list.len() > 1 {
+            asking.at += 1;
+            return;
+        }
+        let free = question["options"].as_array().map_or(0, Vec::len);
+        let rows = free + 1;
+        let multi = question["multiSelect"] == true;
+        let draft = asking.draft_mut();
+        let selected = draft.selected.unwrap_or_default().min(free);
+        match key.code {
+            KeyCode::Up => draft.selected = Some((selected + rows - 1) % rows),
+            KeyCode::Down | KeyCode::Tab => draft.selected = Some((selected + 1) % rows),
+            KeyCode::Backspace if selected == free => {
+                draft.other.pop();
+            }
+            KeyCode::Char(' ') if multi && selected < free => {
+                match draft
+                    .checked
+                    .iter()
+                    .position(|checked| *checked == selected)
+                {
+                    Some(known) => drop(draft.checked.remove(known)),
+                    None => draft.checked.push(selected),
                 }
             }
             KeyCode::Char(ch) => {
-                asking.selected = free;
-                asking.other.push(ch);
+                draft.selected = Some(free);
+                draft.other.push(ch);
             }
             KeyCode::Enter => {
-                let other = asking.other.trim().to_owned();
-                let mut chosen: Vec<String> = match multi {
-                    true => {
-                        asking.checked.sort_unstable();
-                        asking
-                            .checked
-                            .iter()
-                            .map(|at| labels[*at].clone())
-                            .collect()
-                    }
-                    false => labels.get(asking.selected).cloned().into_iter().collect(),
-                };
-                if (multi || asking.selected == free) && !other.is_empty() {
-                    chosen.push(other);
+                draft.selected = Some(selected);
+                if multi && selected < free && draft.answer(question).is_empty() {
+                    draft.checked.push(selected);
                 }
-                // Enter on a row with nothing checked takes that row.
-                if chosen.is_empty() {
-                    chosen.extend(labels.get(asking.selected).cloned());
-                }
-                if chosen.is_empty() {
-                    return;
-                }
-                let id = match question["id"].as_str() {
-                    Some(id) => id.to_owned(),
-                    None => asking.at.to_string(),
-                };
-                asking.answers.insert(id, json!(chosen));
-                let answers = std::mem::take(&mut asking.answers);
-                if asking.at + 1 < list.len() {
-                    *asking = dialog::Asking {
-                        at: asking.at + 1,
-                        answers,
-                        ..Default::default()
-                    };
+                if list.len() > 1 {
+                    asking.at += 1;
                 } else {
-                    self.answer_question(&request, Some(answers));
+                    let answer = draft.answer(question);
+                    if !answer.is_empty() {
+                        let answers = serde_json::Map::from_iter([(
+                            question_id(question, at),
+                            json!(answer),
+                        )]);
+                        self.answer_question(&request, Some(answers));
+                    }
                 }
             }
             _ => {}
@@ -3874,11 +3895,8 @@ impl App {
         self.questions.retain(|asked| asked["id"] != request["id"]);
         self.asking = dialog::Asking::default();
         // The panel goes: the conversation keeps what was asked and what was answered.
-        let asked = request["questions"].as_array().into_iter().flatten();
-        for (at, question) in asked.enumerate() {
-            let id = question["id"]
-                .as_str()
-                .map_or(at.to_string(), str::to_owned);
+        for (at, question) in dialog::question_list(request).iter().enumerate() {
+            let id = question_id(question, at);
             let given = answers.as_ref().and_then(|answers| answers.get(&id));
             let given: Vec<&str> = given
                 .and_then(Value::as_array)
@@ -8407,12 +8425,18 @@ mod tests {
         press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         type_text(&mut app, "un CDN");
         assert!(app.editor.is_empty());
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.asking.at, 0);
+        assert_eq!(app.asking.draft(0).unwrap().selected, Some(1));
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.asking.draft(1).unwrap().other, "un CDN");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.asking.at, 2);
+        assert_eq!(app.questions.len(), 1);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.questions.is_empty());
-        assert_eq!(
-            app.asking.answers.len() + app.asking.at + app.asking.other.len(),
-            0
-        );
+        assert_eq!(app.asking.at, 0);
+        assert!(app.asking.draft(0).is_none());
         assert_eq!(
             app.sent.borrow().last().unwrap(),
             &(
@@ -8424,7 +8448,7 @@ mod tests {
         // Typed straight away, the text is the answer; Esc skips; a closed one goes away.
         ask(&mut app, "q-2", &task);
         type_text(&mut app, "MySQL");
-        assert_eq!(app.asking.other, "MySQL");
+        assert_eq!(app.asking.draft(0).unwrap().other, "MySQL");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.questions.is_empty());
         assert_eq!(
