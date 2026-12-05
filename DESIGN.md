@@ -129,6 +129,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   fits. A click on the engine, the model, the effort or the mode opens its list, as its command does.
   `/plan` switches plan and build (the last other mode, `ask` at first) and the footer says which;
   no key does.
+- **Plan ready**: a turn sent in plan mode that ends well, with no message queued, opens a list
+  titled `Plan ready`: `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the last
+  build mode selected. A build row switches to that mode and sends `Carry out the plan.` as the
+  next turn. `keep planning`, `esc`, or any text typed (it goes to the composer) stay in plan mode:
+  the next message refines the plan and its turn asks again.
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
