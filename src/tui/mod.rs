@@ -30,6 +30,7 @@ mod orb;
 mod paste;
 pub(crate) mod sessions;
 mod shrink;
+mod status;
 mod theme;
 mod transcript;
 pub(crate) use transcript::target_of;
@@ -527,6 +528,77 @@ mod tests {
         assert!(!has(&end, "harness        0.2.4"), "{end:#?}");
     }
 
+    #[test]
+    fn status_shows_reported_context_quotas_and_usage_by_period() {
+        use super::status::{StatusRead, DAY_MS, SLOT_MS};
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.engines[0]["provider"] = json!("chatgpt");
+        app.task = Some("desk-status".into());
+        app.activity.tokens = Some(12_000);
+        app.activity.window = Some(100_000);
+        app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
+        app.editor.set("/etat".into());
+        press(&mut app, KeyCode::Enter);
+        let now = sessions::now_ms();
+        let end = (now.div_euclid(SLOT_MS) + 1) * SLOT_MS;
+        app.update(Msg::Reply(
+            Call::StatusReport(1, StatusRead::Journal),
+            Ok(json!([
+                { "kind": "task.model_selected", "payload": {
+                    "model": "sol", "effort": "high", "fast": "priority"
+                } }
+            ])),
+        ));
+        app.update(Msg::Reply(
+            Call::StatusReport(1, StatusRead::Account),
+            Ok(json!({
+                "account": "cli", "plan": "Pro",
+                "windows": [
+                    { "limit": "five_hour", "used": 35, "resetsAtMs": now + 60 * 60_000 },
+                    { "limit": "expired", "used": 99, "resetsAtMs": now - 60 * 60_000 },
+                    { "limit": "unknown" }
+                ]
+            })),
+        ));
+        app.update(Msg::Reply(Call::StatusReport(1, StatusRead::Usage), Ok(json!({
+            "untilMs": end,
+            "buckets": [
+                { "slotStartMs": end - SLOT_MS, "provider": "openai", "model": "sol", "input": 12,
+                  "cacheRead": 2, "cacheWrite": 1, "cacheWriteLong": 1, "output": 4 },
+                { "slotStartMs": end - 2 * DAY_MS, "provider": "openai", "model": "sol", "input": 31,
+                  "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 6 },
+                { "slotStartMs": end - 21 * DAY_MS, "provider": "anthropic", "model": "opus", "input": 1,
+                  "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 2 }
+            ]
+        }))));
+        let report = screen(&mut app, 120, 55);
+        for row in [
+            "État de la session",
+            "Modèle  sol",
+            "Effort  high",
+            "Vitesse  Rapide",
+            "Jetons  12 000",
+            "Utilisé  12 %",
+            "Capacité  100 000",
+            "Compte  cli",
+            "65 % restants",
+            "réinitialisation dans",
+            "seven_day: allowed_warning",
+            "Usage · dernières 24 heures",
+            "sol  16 jetons entrants · 4 jetons sortants",
+            "Usage · 7 derniers jours",
+            "sol  47 jetons entrants · 10 jetons sortants",
+            "Usage · 30 derniers jours",
+            "opus  1 jetons entrants · 2 jetons sortants",
+        ] {
+            assert!(has(&report, row), "{row}: {report:#?}");
+        }
+        assert!(!has(&report, "1 % restants"));
+        assert!(!has(&report, "unknown"));
+    }
+
     fn press(app: &mut App, code: KeyCode) {
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             code,
@@ -766,7 +838,7 @@ mod tests {
             { "id": "x", "header": "", "question": "Et après ?", "multiSelect": false,
               "options": [] }] }),
         );
-        app.asking.checked.push(1);
+        app.asking.draft_mut().checked.push(1);
         let asked = screen(&mut app, 100, 30);
         assert!(has(&asked, "Question 1/2 · Base"), "{asked:#?}");
         assert!(has(&asked, "Quelle base ?"), "{asked:#?}");
@@ -775,6 +847,40 @@ mod tests {
         assert!(has(&asked, "Autre :"), "{asked:#?}");
         assert!(has(&asked, "en attente de ta réponse"), "{asked:#?}");
         assert!(!has(&asked, "Plan prêt"), "{asked:#?}");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        let review = screen(&mut app, 100, 30);
+        assert!(has(&review, "Relis tes réponses"), "{review:#?}");
+        assert!(has(&review, "Quelle base ? → SQLite"), "{review:#?}");
+        assert!(has(&review, "Et après ? → Sans réponse"), "{review:#?}");
+        press(&mut app, KeyCode::Enter);
+        let confirm = screen(&mut app, 100, 30);
+        assert!(
+            has(&confirm, "entrée à nouveau pour envoyer"),
+            "{confirm:#?}"
+        );
+        assert_eq!(app.questions.len(), 1);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.questions.len(), 1);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.questions.is_empty());
+    }
+
+    #[test]
+    fn a_single_model_question_sends_on_the_first_enter() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.questions.push_back(json!({ "id": "q", "questions": [
+            { "id": "db", "question": "Quelle base ?", "options": [{ "label": "SQLite" }] }
+        ] }));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.questions.is_empty());
+        assert_eq!(
+            app.transcript.items,
+            [Item::Info("Quelle base ? → SQLite".into())]
+        );
     }
 
     #[test]
@@ -2369,6 +2475,18 @@ mod tests {
             );
             press(&mut app, KeyCode::Esc);
         }
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([{ "id": "sol", "name": "Sol", "efforts": ["high"],
+                "defaultEffort": "high", "fast": { "id": "priority" } }])),
+        ));
+        let buffer = frame(&mut app, 100, 30);
+        assert!(locate(&buffer, "high ▾  Standard ▾").is_some());
+        let (x, y) = locate(&buffer, "Standard ▾").unwrap();
+        tap(&mut app, x + 1, y);
+        assert!(matches!(&app.dialog, Some(dialog::Dialog::Picker(picker))
+            if picker.kind == dialog::PickerKind::Speed));
+        press(&mut app, KeyCode::Esc);
         // The engine in its colour; the keys at the right.
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "Codex ▾").unwrap();

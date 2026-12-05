@@ -63,7 +63,12 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         Some(Dialog::SignIn(sign_in)) => {
             sign_in_box(frame, area, sign_in, app.hover.as_ref(), &app.drawn)
         }
-        Some(Dialog::Report(report)) => report_box(frame, area, report),
+        Some(Dialog::Report(report)) => {
+            let scroll = report_box(frame, area, report, app);
+            if let Some(Dialog::Report(report)) = &mut app.dialog {
+                report.scroll = scroll;
+            }
+        }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
@@ -340,6 +345,12 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
             "effort",
         ));
     }
+    if let Some(speed) = app.speed_name() {
+        parts.push((
+            vec![Span::styled(speed, theme::on_surface(MUTED)), arrow()],
+            "speed",
+        ));
+    }
     parts.push((
         vec![match app.settings.mode.as_str() {
             // No card and no sandbox: said where the eye goes before each message.
@@ -502,16 +513,59 @@ fn choice_row(mark: &str, label: &str, hint: &str, selected: bool, room: usize) 
 /// A question of the model: its options, then the free answer, one question at a time.
 fn question_lines(
     request: &Value,
-    asking: &dialog::Asking,
+    asking: &mut dialog::Asking,
     room: usize,
     waiting: usize,
+    review_rows: usize,
 ) -> Vec<Line<'static>> {
-    let list = request["questions"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+    let list = dialog::question_list(request);
     let Some(question) = list.get(asking.at) else {
-        return Vec::new();
+        let mut lines = vec![Line::styled(
+            tr!("Review your answers", "Relis tes réponses"),
+            theme::bold(ACCENT).bg(SURFACE),
+        )];
+        let mut rows = Vec::new();
+        for (at, question) in list.iter().enumerate() {
+            let answer = asking
+                .draft(at)
+                .map_or_else(Vec::new, |draft| draft.answer(question));
+            let label = question["question"].as_str().unwrap_or_default();
+            let answer = if answer.is_empty() {
+                tr!("Unanswered", "Sans réponse").to_owned()
+            } else {
+                answer.join(", ")
+            };
+            rows.extend(wrap(&format!("{label} → {answer}"), room));
+        }
+        asking.review_scroll = asking
+            .review_scroll
+            .min(rows.len().saturating_sub(review_rows));
+        lines.extend(
+            rows.iter()
+                .skip(asking.review_scroll)
+                .take(review_rows)
+                .map(|row| Line::styled(row.clone(), theme::on_surface(TEXT))),
+        );
+        let hint = if asking.confirm_blanks {
+            tr!(
+                "Unanswered questions · enter again to send · shift+tab edit",
+                "Questions sans réponse · entrée à nouveau pour envoyer · shift+tab modifier"
+            )
+        } else {
+            tr!(
+                "↑↓ scroll · enter send · shift+tab edit · esc skip",
+                "↑↓ défiler · entrée envoyer · shift+tab modifier · esc passer"
+            )
+        };
+        lines.extend(
+            wrap(hint, room)
+                .into_iter()
+                .map(|line| Line::styled(line, theme::on_surface(FAINT))),
+        );
+        return lines;
     };
+    let empty = dialog::AnswerDraft::default();
+    let draft = asking.draft(asking.at).unwrap_or(&empty);
     let text = |key: &str| question[key].as_str().unwrap_or_default();
     let (number, count) = (asking.at + 1, list.len());
     let mut title = match count {
@@ -537,13 +591,13 @@ fn question_lines(
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let multi = question["multiSelect"].as_bool().unwrap_or(false);
-    let selected = asking.selected.min(options.len());
+    let selected = draft.selected.unwrap_or_default().min(options.len());
     let label_of = |option: &Value| option["label"].as_str().unwrap_or_default().to_owned();
     // The descriptions start on one column, while the labels leave them room.
     let widest = options.iter().map(|option| width(&label_of(option))).max();
     let widest = widest.unwrap_or(0).min(room / 2);
     for (at, option) in options.iter().enumerate() {
-        let mark = match (multi, asking.checked.contains(&at)) {
+        let mark = match (multi, draft.checked.contains(&at)) {
             (false, _) => " ",
             (true, true) => " [x] ",
             (true, false) => " [ ] ",
@@ -552,7 +606,7 @@ fn question_lines(
         let hint = option["description"].as_str().unwrap_or_default();
         lines.push(choice_row(mark, &label, hint, at == selected, room));
     }
-    let other = format!("{}{}", tr!("Other: ", "Autre : "), asking.other);
+    let other = format!("{}{}", tr!("Other: ", "Autre : "), draft.other);
     let cursor = if selected == options.len() {
         "▏"
     } else {
@@ -577,6 +631,16 @@ fn question_lines(
         ),
     };
     lines.push(Line::styled(truncate(hint, room), theme::on_surface(FAINT)));
+    if count > 1 {
+        let navigation = tr!(
+            "tab next · shift+tab previous",
+            "tab suivante · shift+tab précédente"
+        );
+        lines.push(Line::styled(
+            truncate(navigation, room),
+            theme::on_surface(FAINT),
+        ));
+    }
     lines
 }
 
@@ -910,6 +974,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     // permission first, then a question of the model, then what to do with a plan.
     let room = usize::from(area.width.saturating_sub(4)).max(1);
     let finding = app.finding();
+    let queue = queue_lines(app, usize::from(area.width));
     let card = match (
         app.cards.front(),
         app.questions.front(),
@@ -918,9 +983,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         (Some(card), _, _) => Some(card_lines(card, room, app.card_selected, app.cards.len())),
         (None, Some(request), _) => Some(question_lines(
             request,
-            &app.asking,
+            &mut app.asking,
             room,
             app.questions.len(),
+            usize::from(area.height)
+                .saturating_sub(queue.len() + 8)
+                .max(1),
         )),
         (None, None, Some(selected)) => Some(plan_lines(selected, room)),
         (None, None, None) => None,
@@ -930,7 +998,6 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         None if finding => 3,
         None => input_height(app, area.width),
     };
-    let queue = queue_lines(app, usize::from(area.width));
     // A blank row between the status line and the composer, so that neither touches.
     let [talk, waiting, status, activity, bottom] = Layout::vertical([
         Constraint::Min(1),
@@ -1477,7 +1544,14 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
     let first = (picker.selected + 1).saturating_sub(rows);
     for (at, choice) in visible.iter().enumerate().skip(first).take(rows) {
         let hint = truncate(&choice.hint, room / 2);
-        let label = truncate(&choice.label, room.saturating_sub(width(&hint) + 3));
+        let marked;
+        let label = if choice.favorite {
+            marked = format!("◆ {}", choice.label);
+            &marked
+        } else {
+            &choice.label
+        };
+        let label = truncate(label, room.saturating_sub(width(&hint) + 3));
         let gap = room.saturating_sub(width(&label) + width(&hint) + 2);
         let (main, aside): (Style, Style) = match at == picker.selected {
             true => (theme::selected(), theme::selected()),
@@ -1489,12 +1563,20 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
         ]));
     }
     // What leaves the list: back to the palette for a list it opened.
-    let keys = match picker.back {
-        true => tr!(
+    let keys = match (picker.kind, picker.back) {
+        (PickerKind::Model, true) => tr!(
+            "↑↓ move · enter choose · ctrl+f favorite · esc back",
+            "↑↓ déplacer · entrée choisir · ctrl+f favori · esc retour"
+        ),
+        (PickerKind::Model, false) => tr!(
+            "↑↓ move · enter choose · ctrl+f favorite · esc close",
+            "↑↓ déplacer · entrée choisir · ctrl+f favori · esc fermer"
+        ),
+        (_, true) => tr!(
             "↑↓ move · enter choose · esc back",
             "↑↓ déplacer · entrée choisir · échap retour"
         ),
-        false => tr!(
+        (_, false) => tr!(
             "↑↓ move · enter choose · esc close",
             "↑↓ déplacer · entrée choisir · échap fermer"
         ),
@@ -1854,17 +1936,26 @@ fn sign_in_box(
 
 /// The diagnosis: the report of `doctor::render`, as tall as the terminal allows and
 /// scrolled; an engine's name in bold, its verdict green when usable and red otherwise.
-fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
-    let title = tr!("Diagnosis", "Diagnostic");
-    let text: Vec<String> = match &report.answers {
-        Some(answers) => {
+fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
+    let (title, text) = match (&report.status, &report.answers) {
+        (Some(status), _) => (
+            tr!("Session status", "État de la session"),
+            status.lines(app, sessions::now_ms()),
+        ),
+        (_, Some(answers)) => {
             let head: Vec<(String, String)> = crate::trace::path()
                 .map(|path| ("trace".to_owned(), path.display().to_string()))
                 .into_iter()
                 .collect();
-            crate::doctor::render(answers, &head)
+            (
+                tr!("Diagnosis", "Diagnostic"),
+                crate::doctor::render(answers, &head),
+            )
         }
-        None => vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
+        _ => (
+            tr!("Diagnosis", "Diagnostic"),
+            vec![tr!("asking the harness…", "interrogation du harness…").to_owned()],
+        ),
     };
     // The width `overlay` leaves inside its box: its borders and a column each side.
     let room = usize::from(
@@ -1885,7 +1976,7 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
             true if trimmed.starts_with(&usable) => theme::on_surface(GREEN),
             true => theme::on_surface(RED),
             // An engine's name, the head of its block.
-            false if !indented && trimmed.ends_with(')') => {
+            false if !indented && (report.status.is_some() || trimmed.ends_with(')')) => {
                 theme::on_surface(TEXT).add_modifier(Modifier::BOLD)
             }
             false => theme::on_surface(TEXT),
@@ -1916,6 +2007,7 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report) {
         theme::on_surface(FAINT),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
+    scroll
 }
 
 fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {

@@ -51,21 +51,18 @@ impl Activity {
         let codex = last("engine.codex.usage").map(|event| &event["payload"]["tokenUsage"]);
         let claude = last("engine.claude.usage").map(|event| &event["payload"]);
         let tokens = codex
-            .and_then(|usage| {
-                usage["last"]["totalTokens"]
-                    .as_u64()
-                    .or_else(|| usage["total"]["totalTokens"].as_u64())
-            })
+            .and_then(|usage| usage["last"]["totalTokens"].as_u64())
             .or_else(|| budget.and_then(|budget| budget["added"]["tokens"].as_u64()));
         let window = codex
             .and_then(|usage| usage["modelContextWindow"].as_u64())
             .or_else(|| {
                 claude.and_then(|claude| {
-                    claude["modelUsage"]
+                    let mut windows = claude["modelUsage"]
                         .as_object()?
                         .values()
-                        .filter_map(|model| model["contextWindow"].as_u64())
-                        .max()
+                        .filter_map(|model| model["contextWindow"].as_u64());
+                    let window = windows.next()?;
+                    windows.all(|other| other == window).then_some(window)
                 })
             })
             .filter(|window| *window > 0);
@@ -171,6 +168,23 @@ mod tests {
             (None, None, None)
         );
         assert_eq!(empty.tools, Some(0));
+    }
+
+    #[test]
+    fn cumulative_tokens_and_conflicting_model_windows_leave_context_unknown() {
+        let activity = Activity::read(&json!([
+            { "kind": "engine.codex.usage", "payload": {
+                "tokenUsage": { "total": { "totalTokens": 21_530 } }
+            } },
+            { "kind": "engine.claude.usage", "payload": { "modelUsage": {
+                "first": { "contextWindow": 200_000 },
+                "second": { "contextWindow": 1_000_000 }
+            } } }
+        ]));
+        assert_eq!(
+            (activity.tokens, activity.window, activity.percent()),
+            (None, None, None)
+        );
     }
 
     #[test]

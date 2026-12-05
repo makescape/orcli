@@ -872,6 +872,12 @@ impl Transcript {
         self.turn_from = self.items.len();
     }
 
+    pub fn turn_has_plan(&self) -> bool {
+        self.items[self.turn_from..]
+            .iter()
+            .any(|item| matches!(item, Item::Plan(text) if !text.trim().is_empty()))
+    }
+
     /// The turn ended: nothing is being written any more, and its footer says how.
     pub fn end_turn(
         &mut self,

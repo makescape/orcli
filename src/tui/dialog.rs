@@ -2,6 +2,7 @@
 //! languages, skills and agents), a sign-in to a provider, the diagnosis and the help. A
 //! permission card is not one of them: it takes the place of the input.
 use super::files;
+use super::status::StatusReport;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -11,6 +12,7 @@ pub enum PickerKind {
     Model,
     /// The reasoning effort of the model, after it or with `/effort`.
     Effort,
+    Speed,
     Mode,
     /// A past session to resume (`termorcli resume`).
     Session,
@@ -26,20 +28,65 @@ pub enum PickerKind {
     Login,
 }
 
-/// How far the question that waits is answered: a request holds up to four of them, asked
-/// one after the other.
+/// The request's drafts and the current question (or the review after the last one).
 #[derive(Debug, Default)]
 pub struct Asking {
-    /// The question of the request being asked.
     pub at: usize,
-    /// The row under the cursor: an option, or the free answer after them.
-    pub selected: usize,
-    /// The options checked, when several may be.
+    drafts: Vec<AnswerDraft>,
+    pub confirm_blanks: bool,
+    pub review_scroll: usize,
+}
+
+impl Asking {
+    pub fn draft(&self, at: usize) -> Option<&AnswerDraft> {
+        self.drafts.get(at)
+    }
+
+    pub fn draft_mut(&mut self) -> &mut AnswerDraft {
+        if self.at >= self.drafts.len() {
+            self.drafts.resize_with(self.at + 1, AnswerDraft::default);
+        }
+        &mut self.drafts[self.at]
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct AnswerDraft {
+    /// The first option is highlighted initially, but it takes an action to choose it.
+    pub selected: Option<usize>,
     pub checked: Vec<usize>,
-    /// The free answer typed.
     pub other: String,
-    /// The answers given so far, by question id.
-    pub answers: serde_json::Map<String, Value>,
+}
+
+pub fn question_list(request: &Value) -> &[Value] {
+    request["questions"].as_array().map_or(&[], Vec::as_slice)
+}
+
+impl AnswerDraft {
+    pub fn answer<'a>(&'a self, question: &'a Value) -> Vec<&'a str> {
+        let options = question["options"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let selected = self.selected.unwrap_or_default().min(options.len());
+        let multi = question["multiSelect"] == true;
+        let mut answer: Vec<_> = options
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| {
+                if multi {
+                    self.checked.contains(at)
+                } else {
+                    self.selected.is_some() && *at == selected
+                }
+            })
+            .filter_map(|(_, option)| option["label"].as_str())
+            .collect();
+        let other = self.other.trim();
+        if (multi || selected == options.len()) && !other.is_empty() {
+            answer.push(other);
+        }
+        answer
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +94,7 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub hint: String,
+    pub favorite: bool,
 }
 
 impl Choice {
@@ -55,6 +103,7 @@ impl Choice {
             id: id.to_owned(),
             label: label.to_owned(),
             hint: hint.to_owned(),
+            favorite: false,
         }
     }
 }
@@ -139,7 +188,12 @@ impl Picker {
                     2
                 }
             };
-            kept.sort_by_key(rank);
+            kept.sort_by_key(|choice| {
+                (
+                    self.kind == PickerKind::Model && !choice.favorite,
+                    rank(choice),
+                )
+            });
         }
         kept
     }
@@ -191,12 +245,12 @@ pub enum Dialog {
     Help,
 }
 
-/// The diagnosis of `/doctor`: what the harness answered, read once, and how far down
-/// its text is scrolled.
+/// A report opened by `/doctor` or `/status`, with its current scroll position.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Report {
     /// The raw answers (`doctor::collect`); `None` while the harness is asked.
     pub answers: Option<Value>,
+    pub status: Option<StatusReport>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
 }
@@ -308,6 +362,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Reasoning effort", "Effort de raisonnement"),
             "/effort",
         ),
+        ("speed", tr!("Speed", "Vitesse"), tr!("/speed", "/vitesse")),
         (
             "mode",
             tr!("Permission mode", "Mode de permissions"),
@@ -361,6 +416,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/doctor", "/diagnostic"),
         ),
         (
+            "status",
+            tr!("Session status", "État de la session"),
+            tr!("/status", "/etat"),
+        ),
+        (
             "editor",
             tr!("Open draft in editor", "Ouvrir le brouillon dans l’éditeur"),
             tr!("/editor", "/editeur"),
@@ -395,6 +455,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("login", &["login", "connexion", "signin"]),
     ("model", &["model", "modele", "modèle"]),
     ("effort", &["effort"]),
+    ("speed", &["speed", "vitesse"]),
     ("mode", &["mode"]),
     ("plan", &["plan", "build", "construction"]),
     (
@@ -407,6 +468,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("copy", &["copy", "copier"]),
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
+    ("status", &["status", "etat", "état"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
     ("quit", &["quit", "quitter"]),
@@ -594,6 +656,10 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
             tr!("search message history", "chercher dans l’historique"),
         ),
         (
+            "ctrl+t",
+            tr!("cycle reasoning effort", "changer d’effort de raisonnement"),
+        ),
+        (
             tr!("ctrl+g or /editor", "ctrl+g ou /editeur"),
             tr!(
                 "open the draft in an editor",
@@ -741,8 +807,9 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "find", "copy", "login", "lang", "doctor", "editor", "help", "quit"
+                "new", "resume", "engine", "model", "effort", "speed", "mode", "plan", "skills",
+                "apply", "details", "find", "copy", "login", "lang", "doctor", "status", "editor",
+                "help", "quit"
             ]
         );
         let hint = |lang, id| {
