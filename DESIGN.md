@@ -162,6 +162,12 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
   file and options give no value, the last engine, model and effort are recalled before
   the built-in defaults. A configuration error says which file and key caused it.
+- **Keys**: the `keys` object overrides one action at a time, for example
+  `"keys": {"commands": "f2", "undo": "ctrl+u", "clear_draft": ""}`. An empty string unbinds
+  the action, including its default alternatives. A profile overrides individual actions.
+  Keys use names such as `enter`, `pageup`, `f2` and `ctrl+shift+z`. A conflicting pair
+  names both actions at startup. A terminal without distinguishable key reporting can
+  refuse a configured chord with its reason. `/help` and the footer show the effective keys.
 
 ## Components
 

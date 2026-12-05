@@ -1,5 +1,5 @@
 //! Terminal-side settings and effects.
-use super::theme;
+use super::{keymap, theme};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ pub struct Settings {
     pub theme: Option<theme::Preference>,
     pub reduced_motion: Option<bool>,
     pub mouse: Option<bool>,
+    pub keys: keymap::Overrides,
 }
 
 impl Settings {

@@ -26,6 +26,7 @@ mod files;
 mod find;
 mod history;
 mod icon;
+pub(crate) mod keymap;
 mod markdown;
 mod orb;
 mod paste;
@@ -96,7 +97,6 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         },
     )?);
     let mut app = App::new(Some(daemon), tx.clone(), settings);
-    app.boot();
 
     // `init` also restores the terminal if termorcli panics.
     let mut terminal = ratatui::init();
@@ -109,6 +109,12 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     let mut enhanced = !cfg!(windows)
         && matches!(supports_keyboard_enhancement(), Ok(true))
         && push_key_enhancement();
+    if let Err(why) = app.keys.set_terminal(!cfg!(windows) && !enhanced) {
+        disable_input(enhanced, mouse);
+        ratatui::restore();
+        return Err(trf!("keys: {why}", "keys : {why}"));
+    }
+    app.boot();
     let keys = tx.clone();
     for event in pending {
         let _ = keys.send(Msg::Term(event));
@@ -532,7 +538,7 @@ mod tests {
             has(&report, "→ inutilisable : ses modèles sont refusés"),
             "{report:#?}"
         );
-        assert!(has(&report, "↑↓ défiler · esc fermer"), "{report:#?}");
+        assert!(has(&report, "↑↓ défiler · échap fermer"), "{report:#?}");
         // The verdict that runs on to a second row keeps its red; the usable one is green.
         let colour = |text: &str| {
             let (y, row) = report
@@ -2101,6 +2107,54 @@ mod tests {
         let tight = screen(&mut app, 34, 30);
         let footer = tight.last().unwrap();
         assert!(footer.contains("mode ask") && !footer.contains("12 345"));
+    }
+
+    #[test]
+    fn configured_keys_drive_commands_editing_and_on_screen_hints() {
+        let (tx, _) = channel();
+        let mut settings = settings();
+        for (action, chord) in [
+            ("commands", "f2"),
+            ("submit", "f4"),
+            ("undo", "f6"),
+            ("clear_draft", ""),
+        ] {
+            settings.chrome.keys.insert(
+                action.to_owned(),
+                keymap::override_key(action, chord).unwrap(),
+            );
+        }
+        let mut app = App::new(None, tx, settings);
+        let home = screen(&mut app, 100, 25);
+        assert!(has(&home, "F2 commandes") && has(&home, "F4 envoyer"));
+        let ctrl = |app: &mut App, ch| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        ctrl(&mut app, 'p');
+        assert!(app.dialog.is_none());
+        press(&mut app, KeyCode::F(2));
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Picker(_))));
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "brouillon");
+        ctrl(&mut app, 'u');
+        assert_eq!(app.editor.text(), "brouillon");
+        press(&mut app, KeyCode::F(6));
+        assert!(app.editor.is_empty());
+        type_text(&mut app, "/help");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Picker(_))));
+        press(&mut app, KeyCode::F(4));
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Help)));
+        let help = screen(&mut app, 100, 60);
+        assert!(help
+            .iter()
+            .any(|row| row.contains("F6") && row.contains("(undo)")));
+        assert!(help
+            .iter()
+            .any(|row| row.contains("sans raccourci") && row.contains("(clear_draft)")));
     }
 
     #[test]

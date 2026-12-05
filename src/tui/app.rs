@@ -9,6 +9,7 @@ use super::dialog::{
 };
 use super::editor::Editor;
 use super::files;
+use super::keymap::{self, Action as KeyAction};
 use super::markdown;
 use super::paste::{self, Image};
 use super::sessions::{self, Past, Resume};
@@ -418,6 +419,7 @@ pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
     pub settings: Settings,
+    pub keys: keymap::Keys,
     /// The user chose the placement: what the harness says of the folder does not replace it.
     placement_given: bool,
     /// Why the harness would refuse a task in the folder, as it said it.
@@ -684,6 +686,7 @@ impl App {
         let history = super::history::History::open(settings.history.clone());
         let sidebar_hidden = crate::choices::read(settings.last.as_deref())["sidebar"] == false;
         let reduced_motion = settings.chrome.motion_reduced();
+        let keys = keymap::Keys::new(&settings.chrome.keys);
         let build_mode = match settings.mode.as_str() {
             PLAN => "ask".to_owned(),
             other => other.to_owned(),
@@ -694,6 +697,7 @@ impl App {
             placement_given: settings.placement.is_some(),
             folder_error: None,
             settings,
+            keys,
             engines: Vec::new(),
             logins: HashMap::new(),
             listing: None,
@@ -2232,23 +2236,22 @@ impl App {
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(key);
-                match key.code {
-                    KeyCode::Char('z') if key.modifiers == KeyModifiers::ALT => None,
-                    KeyCode::Char(_) if !ctrl => Some(true),
-                    KeyCode::Char('c') if !self.busy && self.dialog.is_none() => Some(false),
-                    KeyCode::Char('j' | 'k' | 'u' | 'w' | 'y')
-                    | KeyCode::Backspace
-                    | KeyCode::Delete
-                    | KeyCode::Tab => Some(false),
-                    KeyCode::Enter
-                        if !ctrl
-                            && (self.dialog.is_some()
-                                || key
-                                    .modifiers
-                                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)) =>
-                    {
+                match self.keys.action(*key) {
+                    None if matches!(key.code, KeyCode::Char(_)) && !ctrl => Some(true),
+                    Some(KeyAction::Interrupt) if !self.busy && self.dialog.is_none() => {
                         Some(false)
                     }
+                    Some(
+                        KeyAction::Newline
+                        | KeyAction::Kill
+                        | KeyAction::ClearDraft
+                        | KeyAction::DeleteWord
+                        | KeyAction::Yank
+                        | KeyAction::Backspace
+                        | KeyAction::Delete
+                        | KeyAction::Complete,
+                    ) => Some(false),
+                    Some(KeyAction::Submit) if self.dialog.is_some() => Some(false),
                     _ => None,
                 }
             }
@@ -3493,94 +3496,99 @@ impl App {
     }
 
     fn key(&mut self, key: KeyEvent) {
+        use KeyAction::*;
         self.screen_selection = None;
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+        let action = self.keys.action(key);
+        if action != Some(Interrupt) {
+            self.quit_armed = None;
+        }
+        if action.is_none() && self.keys.removed(key) {
+            return;
+        }
+        let dialog_key = self.keys.dialog(action, key);
         if self.sidebar_overlay {
-            if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('b')) {
+            if matches!(action, Some(Cancel | Sidebar)) {
                 self.sidebar_overlay = false;
             }
             return;
         }
-        if self.dialog.is_none() && ctrl && key.code == KeyCode::Char('b') {
+        if self.dialog.is_none() && action == Some(Sidebar) {
             return self.toggle_sidebar();
         }
         if self.history_search.is_some() && self.cards.is_empty() && self.questions.is_empty() {
-            return self.history_key(key, ctrl);
+            let ctrl =
+                dialog_key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&dialog_key);
+            return self.history_key(dialog_key, ctrl);
         }
-        if ctrl && key.code == KeyCode::Char('c') {
+        if action == Some(Interrupt) {
             if self.finding() {
                 return self.close_find();
             }
             return self.interrupt_or_quit();
         }
-        self.quit_armed = None;
         if self.typing()
             && self.cards.is_empty()
             && self.questions.is_empty()
-            && (matches!(key.code, KeyCode::Char('z' | 'Z')) && ctrl
-                || key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::ALT)
+            && matches!(action, Some(Undo | Redo))
         {
             self.dialog = None;
-            let redo = key
-                .modifiers
-                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
-            return self.undo_edit(redo);
+            return self.undo_edit(action == Some(Redo));
         }
         if self.dialog.is_some() {
-            return self.dialog_key(key);
+            return self.dialog_key(dialog_key, key);
         }
-        if ctrl && key.code == KeyCode::End {
+        if action == Some(Follow) {
             return self.follow_conversation();
         }
-        if ctrl
-            && key.modifiers.contains(KeyModifiers::SHIFT)
-            && matches!(key.code, KeyCode::Char('o' | 'O'))
-        {
+        if action == Some(MoreOutput) {
             if let Some(at) = self.drawn.borrow().more_output {
-                self.transcript.act(Action::Output(at));
+                self.transcript.act(super::transcript::Action::Output(at));
             }
             return;
         }
         if !self.cards.is_empty() {
-            // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
-            // the steps, and no key held with Ctrl or Alt answers the card (Ctrl+Enter,
-            // AltGr's Ctrl+Alt on Windows): the answers are plain keys.
-            let held = key
+            // Commands can unfold the tool, but only the confirm binding or a card's
+            // plain answer mnemonic can authorize it.
+            if action == Some(Details) {
+                self.expanded = !self.expanded;
+            } else if !dialog_key
                 .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            match (held, key.code) {
-                (true, KeyCode::Char('o')) if key.modifiers == KeyModifiers::CONTROL => {
-                    self.expanded = !self.expanded
-                }
-                (true, _) => {}
-                (false, _) => self.card_key(key),
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && (dialog_key.code != KeyCode::Enter || action == Some(Submit))
+            {
+                self.card_key(dialog_key);
             }
             return;
         }
         if !self.questions.is_empty() {
-            // As for a card: Ctrl+O still unfolds the steps, and text typed with AltGr
-            // (Ctrl+Alt on Windows) is text of the free answer.
-            match (ctrl, key.code) {
-                (true, KeyCode::Char('o')) => self.expanded = !self.expanded,
-                (true, _) => {}
-                (false, _) => self.question_key(key),
+            // AltGr is still text of the free answer.
+            if action == Some(Details) {
+                self.expanded = !self.expanded;
+            } else if (!dialog_key.modifiers.contains(KeyModifiers::CONTROL)
+                || paste::altgr(&dialog_key))
+                && (dialog_key.code != KeyCode::Enter || action == Some(Submit))
+            {
+                self.question_key(dialog_key);
             }
             return;
         }
         if self.find.is_some() {
-            return self.find_key(key, ctrl);
+            let ctrl =
+                dialog_key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&dialog_key);
+            return self.find_key(dialog_key, ctrl);
         }
-        if key.code == KeyCode::F(3) {
+        if action == Some(Find) {
             return self.open_find();
         }
-        if ctrl && key.code == KeyCode::Char('v') {
+        if action == Some(Clipboard) {
             return self.read_clipboard();
         }
-        if ctrl && key.code == KeyCode::Char('g') {
+        if action == Some(Editor) {
             return self.open_editor();
         }
-        if ctrl && key.code == KeyCode::Char('r') {
+        if action == Some(History) {
             self.plan_offer = None;
             self.clipboard_read = None;
             self.history_search = Some(HistorySearch {
@@ -3591,49 +3599,47 @@ impl App {
         }
         if let Some(selected) = self.plan_offer {
             let rows = dialog::plan_choices();
-            match key.code {
-                KeyCode::Up => {
+            match action {
+                Some(Up) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
                 }
-                KeyCode::Down | KeyCode::Tab => {
+                Some(Down | Complete) => {
                     return self.plan_offer = Some((selected + 1) % rows.len())
                 }
-                KeyCode::Enter => {
+                Some(Submit) => {
                     self.plan_offer = None;
                     return self.take_plan(rows[selected].0);
                 }
-                KeyCode::Esc => return self.plan_offer = None,
+                Some(Cancel) => return self.plan_offer = None,
                 // Text typed refines the plan: the choice closes and the key goes to the
                 // input, still in plan mode. Any other key keeps the choice and does its work.
-                KeyCode::Char(_) if !ctrl => self.plan_offer = None,
+                None if matches!(key.code, KeyCode::Char(_)) && !ctrl => self.plan_offer = None,
                 _ => {}
             }
         }
         // Text or a placeholder selected with the mouse: Backspace and Delete remove it,
         // typed text takes its place, any other key forgets the selection.
         if self.editor.selection().is_some() {
-            match key.code {
-                KeyCode::Backspace | KeyCode::Delete => {
+            match (action, key.code) {
+                (Some(Backspace | Delete), _) | (Some(DeleteWord), KeyCode::Backspace) => {
                     self.editor.delete_selection();
                     return;
                 }
-                KeyCode::Char(_) if !ctrl => {
+                (None, KeyCode::Char(_)) if !ctrl => {
                     self.editor.delete_selection();
                 }
                 _ => self.editor.forget_selection(),
             }
         }
-        let newline = key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
-        match key.code {
-            KeyCode::Esc if self.busy => self.stop(),
-            KeyCode::BackTab => self.toggle_plan(),
-            KeyCode::Char('p') if ctrl => self.open_commands(String::new()),
-            KeyCode::Char('o') if ctrl => self.expanded = !self.expanded,
-            KeyCode::Char('d') if ctrl && self.editor.is_empty() => self.quit = true,
-            KeyCode::Char('j') if ctrl => self.editor.insert('\n'),
-            KeyCode::Char('k') if ctrl => {
+        match action {
+            Some(Cancel) if self.busy => self.stop(),
+            Some(Plan) => self.toggle_plan(),
+            Some(Commands) => self.open_commands(String::new()),
+            Some(Details) => self.expanded = !self.expanded,
+            Some(Command(id)) => self.command(id),
+            Some(QuitEmpty) if self.editor.is_empty() => self.quit = true,
+            Some(Newline) => self.editor.insert('\n'),
+            Some(Kill) => {
                 if let Some(editor) = self.editor.kill_to_end() {
                     self.killed = Some(Draft {
                         editor,
@@ -3641,21 +3647,53 @@ impl App {
                     });
                 }
             }
-            KeyCode::Char('y') if ctrl => {
+            Some(Yank) => {
                 if let Some(Draft { mut editor, images }) = self.killed.clone() {
                     editor.rewrite(|text| shift_images(text, images.len(), self.images.len()));
                     self.editor.insert_fragment(editor);
                     self.images.extend(images);
                 }
             }
-            KeyCode::Char('u') if ctrl => {
+            Some(ClearDraft) => {
                 self.editor.take();
             }
-            KeyCode::Char('w') if ctrl => self.editor.delete_word(),
-            KeyCode::Char('a') if ctrl => self.editor.home(),
-            KeyCode::Char('e') if ctrl => self.editor.end(),
-            // At the start of the message: the commands, in a menu above the input.
-            KeyCode::Char('/') if self.editor.is_empty() => {
+            Some(DeleteWord) => self.editor.delete_word(),
+            Some(Force) => self.force(),
+            Some(Submit) => self.submit(),
+            Some(Backspace) => self.editor.backspace(),
+            Some(Delete) => self.editor.delete(),
+            Some(WordLeft) => self.editor.word_left(),
+            Some(WordRight) => self.editor.word_right(),
+            Some(Left) => self.editor.left(),
+            Some(Right) => self.editor.right(),
+            Some(Home) => self.editor.home(),
+            Some(End) => self.editor.end(),
+            Some(ScrollUp) => self.scroll_conversation(true, 1),
+            Some(ScrollDown) => self.scroll_conversation(false, 1),
+            // The last message in line comes back to be edited.
+            Some(Up) if self.editor.is_empty() && !self.queued.is_empty() => {
+                if let Some(message) = self.queued.pop_back() {
+                    self.editor.set(message.text);
+                    self.images = message.images;
+                }
+            }
+            Some(Up) => self.move_in_draft(false),
+            Some(Down) => self.move_in_draft(true),
+            Some(PageUp) => self.scroll_conversation(true, 10),
+            Some(PageDown) => self.scroll_conversation(false, 10),
+            None if !ctrl => {
+                if let KeyCode::Char(ch) = key.code {
+                    self.type_character(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn type_character(&mut self, ch: char) {
+        // The markup stays in the message while it opens a menu.
+        match ch {
+            '/' if self.editor.is_empty() => {
                 self.editor.insert('/');
                 let choices = dialog::slash_commands()
                     .into_iter()
@@ -3666,50 +3704,15 @@ impl App {
                 picker.inline = true;
                 self.dialog = Some(Dialog::Picker(picker));
             }
-            // At the start of the message or of a word: the skills and agents to name.
-            KeyCode::Char('$') if !ctrl && self.word_starts() => {
+            '$' if self.word_starts() => {
                 self.editor.insert('$');
                 self.open_skills(true);
             }
-            // At the start of a word: the files and folders of the session's folder.
-            KeyCode::Char('@') if !ctrl && self.word_starts() => {
+            '@' if self.word_starts() => {
                 self.editor.insert('@');
                 self.open_files();
             }
-            KeyCode::Char(ch) if !ctrl => self.editor.insert(ch),
-            // Before Shift/Alt+Enter: Ctrl+Shift+Enter forces too.
-            KeyCode::Enter if ctrl => self.force(),
-            KeyCode::Enter if newline => self.editor.insert('\n'),
-            KeyCode::Enter => self.submit(),
-            KeyCode::Backspace if ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
-                self.editor.delete_word()
-            }
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Left if ctrl => self.editor.word_left(),
-            KeyCode::Right if ctrl => self.editor.word_right(),
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Up if ctrl => self.scroll_conversation(true, 1),
-            KeyCode::Down if ctrl => self.scroll_conversation(false, 1),
-            // The last message in line comes back to be edited.
-            KeyCode::Up if self.editor.is_empty() && !self.queued.is_empty() => {
-                if let Some(message) = self.queued.pop_back() {
-                    self.editor.set(message.text);
-                    self.images = message.images;
-                }
-            }
-            KeyCode::Up => {
-                self.move_in_draft(false);
-            }
-            KeyCode::Down => {
-                self.move_in_draft(true);
-            }
-            KeyCode::PageUp => self.scroll_conversation(true, 10),
-            KeyCode::PageDown => self.scroll_conversation(false, 10),
-            _ => {}
+            _ => self.editor.insert(ch),
         }
     }
 
@@ -4120,10 +4123,12 @@ impl App {
             return;
         }
         self.quit_armed = Some(self.tick + FLASH_TICKS);
-        self.flash(tr!(
-            "ctrl+c again to quit",
-            "ctrl+c encore une fois pour quitter"
-        ));
+        if let Some(key) = self.keys.label(KeyAction::Interrupt) {
+            self.flash(trf!(
+                "{key} again to quit",
+                "{key} encore une fois pour quitter"
+            ));
+        }
     }
 
     /// Leaves a list: one opened from the palette goes back to it, on the row it came
@@ -4526,7 +4531,7 @@ impl App {
     fn open_commands(&mut self, filter: String) {
         let choices = dialog::commands()
             .into_iter()
-            .map(|(id, label, hint)| Choice::new(id, label, hint))
+            .map(|(id, label, hint)| Choice::new(id, label, &self.keys.command_hint(id, hint)))
             .collect();
         let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
         picker.filter = filter;
@@ -4701,7 +4706,7 @@ impl App {
         }
     }
 
-    fn dialog_key(&mut self, key: KeyEvent) {
+    fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent) {
         if self.sessions_key(key) {
             return;
         }
@@ -4712,7 +4717,7 @@ impl App {
             return self.report_key(key);
         }
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
-            return self.menu_key(key);
+            return self.menu_key(key, raw);
         }
         // In the list of skills and agents, or of files, Tab takes the one selected, as
         // Enter does.
@@ -4912,7 +4917,7 @@ impl App {
     /// A key while a menu the message opened (`/`, `$`, `@`) shows: what is typed goes to
     /// the input and filters the menu, the arrows choose, Tab completes, Enter takes the
     /// choice, Esc closes and leaves the text. A space ends the name: the menu closes.
-    fn menu_key(&mut self, key: KeyEvent) {
+    fn menu_key(&mut self, key: KeyEvent, raw: KeyEvent) {
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             return;
         };
@@ -4987,7 +4992,7 @@ impl App {
             // Any other key leaves the menu and does its work on the input.
             _ => {
                 self.dialog = None;
-                self.key(key);
+                self.key(raw);
             }
         }
     }
