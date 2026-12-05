@@ -44,7 +44,11 @@ Claude `ACCENT`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `
 colour is its name in the composer, in the sidebar and in the header of its turns, and the spinner of
 its reasoning.
 
-The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
+The dark palette uses the terminal as its canvas when its background is dark or unknown.
+The light palette gives the canvas and raised panels light backgrounds and takes matching
+foreground, accent and selection colours from the same table. Code highlighting also follows
+the palette. Set `"theme": "dark"`, `"light"` or `"auto"` (default), or choose in `/theme`.
+Automatic mode uses the terminal's answer to an OSC 11 background query, falling back to dark.
 
 ## Layout
 
@@ -71,6 +75,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   context, once the engine keeps a task list (Claude Code's `TodoWrite`),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
+- **Sidebar visibility**: `ctrl+b`, `/sidebar` or `/panneau` toggles the docked sidebar and keeps
+  that choice for the next launch. Below 110 columns the same actions open or close a right-hand
+  panel over the conversation. Esc dismisses it without changing the saved choice or the draft.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
   `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
   (French: `Outils utilisés  4`). The
@@ -80,8 +87,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
   the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
-- **Footer**: one row. The folder (or a message that goes after 5 s) on the left, the main keys on
-  the right, `shift+tab plan` first when the row leaves 40 columns for the folder.
+- **Footer**: one row. The folder (or a message that goes after 5 s) on the left. When space runs
+  out, queued messages and the current mode have priority over shortcuts. Below 110 columns,
+  known context usage appears as `6% · 12,345` if it fits beside the shortcuts.
+- **Alerts**: while the terminal is unfocused, a finished or failed turn or a new answer request
+  rings the bell and sends a desktop notification with the session title. Focus reporting is
+  requested from the terminal. Until it reports focus, only a turn of at least five seconds can
+  alert. A plan choice takes the place of the completion alert. Set `"alerts": "off"` to silence
+  alerts, or `"alerts": "bell"` for only the bell (default: `"desktop"`).
+- **Terminal title**: `termorcli` at the opening screen and `termorcli · <title>` in a session,
+  prefixed with `!` when a card, question or plan choice waits. The terminal's previous title is
+  restored on exit where its title stack is supported. Set `"terminal_title": false` to leave it alone.
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
   input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
   message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
@@ -123,6 +139,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   The engine list holds every engine the harness announces, its hint the provider then its state
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
   the footer says why. A model list the harness refused opens nothing: the footer gives its reason.
+  The mode list names the kernel's sandbox and what asks: code in ask, sensitive calls in auto,
+  code without approval in read-only plan, and approval for secrets in yolo. The choices after a
+  plan use the same build-mode hints.
 - **Sign-in** (`/login`, `/connexion`): the engine list again, titled for signing in, then a box
   `Sign in to <engine>` as wide as 70 columns. Claude and ChatGPT: one `TEXT` line saying a page opens
   in the browser, then its link in `BLUE`, cut at the width of the box: one link over every row it
@@ -181,6 +200,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
   file and options give no value, the last engine, model and effort are recalled before
   the built-in defaults. A configuration error says which file and key caused it.
+- **Keys**: the `keys` object overrides one action at a time, for example
+  `"keys": {"commands": "f2", "undo": "ctrl+u", "clear_draft": ""}`. An empty string unbinds
+  the action, including its default alternatives. A profile overrides individual actions.
+  Keys use names such as `enter`, `pageup`, `f2` and `ctrl+shift+z`. A conflicting pair
+  names both actions at startup. A terminal without distinguishable key reporting can
+  refuse a configured chord with its reason. `/help` and the footer show the effective keys.
+  The resume picker, model picker, question card and diff also have their own actions. This
+  lets a key such as `ctrl+e` preview a session in the picker and still move to the end of the
+  draft in the composer. The diff's added and removed backgrounds and syntax highlighting
+  follow the active colour palette. Reports, question review and the agent viewer use static
+  indicators and display received content immediately with reduced motion.
 
 ## Components
 
@@ -318,7 +348,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   input, the selection then goes with Backspace or Delete, or is replaced by typed text; a placeholder
   it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
-  stays at hand with shift held.
+  stays at hand with shift held. Set `"mouse": false` to leave all mouse events to the terminal.
+  In tmux with mouse off, termorcli also leaves them to the terminal.
 - **Reading position**: the conversation follows its end while the reader is at the bottom.
   Scrolling up keeps the first visible item's row in place as text streams, the terminal resizes,
   or a step opens or closes. When new activity arrives below, the row above the composer says
@@ -425,6 +456,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
   blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in
   `MUTED`. Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
+  With `"reduced_motion": true`, `NO_MOTION`, `TERMORCLI_SCREEN_READER` or `SCREEN_READER` set,
+  the indicators are static and streamed text appears as soon as it arrives.
 
 ## Icon
 

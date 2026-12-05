@@ -1,5 +1,9 @@
 //! The file's defaults and the selected profile, before explicit command-line options.
-use crate::{i18n, install, EFFORTS, MODES};
+use crate::{
+    i18n, install,
+    tui::{chrome, keymap, theme},
+    EFFORTS, MODES,
+};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,6 +15,7 @@ pub struct Defaults {
     pub effort: Option<String>,
     pub mode: Option<String>,
     pub lang: Option<i18n::Lang>,
+    pub chrome: chrome::Settings,
 }
 
 pub fn path() -> Result<PathBuf, String> {
@@ -39,7 +44,7 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
         }
     }
 
-    match (profile, selected) {
+    let defaults = match (profile, selected) {
         (None, _) => Ok(defaults),
         (_, Some(layer)) => Ok(Defaults {
             engine: layer.engine.or(defaults.engine),
@@ -47,13 +52,36 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
             effort: layer.effort.or(defaults.effort),
             mode: layer.mode.or(defaults.mode),
             lang: layer.lang.or(defaults.lang),
+            chrome: chrome::Settings {
+                alerts: layer.chrome.alerts.or(defaults.chrome.alerts),
+                terminal_title: layer
+                    .chrome
+                    .terminal_title
+                    .or(defaults.chrome.terminal_title),
+                theme: layer.chrome.theme.or(defaults.chrome.theme),
+                reduced_motion: layer
+                    .chrome
+                    .reduced_motion
+                    .or(defaults.chrome.reduced_motion),
+                mouse: layer.chrome.mouse.or(defaults.chrome.mouse),
+                keys: defaults
+                    .chrome
+                    .keys
+                    .into_iter()
+                    .chain(layer.chrome.keys)
+                    .collect(),
+            },
         }),
         (Some(name), None) => Err(invalid(
             path,
             &format!("profiles.{name}"),
             tr!("unknown profile", "profil inconnu"),
         )),
-    }
+    }?;
+    keymap::Keys::new(&defaults.chrome.keys)
+        .validate(false)
+        .map_err(|why| invalid(path, "keys", &why))?;
+    Ok(defaults)
 }
 
 fn object<'a>(value: &'a Value, path: &Path, key: &str) -> Result<&'a Map<String, Value>, String> {
@@ -95,6 +123,34 @@ fn read_layer(
             "model" => defaults.model = Some(text()?.to_owned()),
             "effort" => defaults.effort = Some(choice(&EFFORTS)?),
             "mode" => defaults.mode = Some(choice(&MODES)?),
+            "alerts" => {
+                defaults.chrome.alerts = match choice(&["desktop", "bell", "off"])?.as_str() {
+                    "desktop" => Some(chrome::Alerts::Desktop),
+                    "bell" => Some(chrome::Alerts::Bell),
+                    _ => Some(chrome::Alerts::Off),
+                };
+            }
+            "terminal_title" => defaults.chrome.terminal_title = Some(boolean(value, path, &key)?),
+            "theme" => {
+                defaults.chrome.theme = Some(match choice(&["auto", "dark", "light"])?.as_str() {
+                    "dark" => theme::Preference::Dark,
+                    "light" => theme::Preference::Light,
+                    _ => theme::Preference::Auto,
+                });
+            }
+            "reduced_motion" => defaults.chrome.reduced_motion = Some(boolean(value, path, &key)?),
+            "mouse" => defaults.chrome.mouse = Some(boolean(value, path, &key)?),
+            "keys" => {
+                for (action, value) in object(value, path, &key)? {
+                    let name = format!("{key}.{action}");
+                    let chord = value.as_str().ok_or_else(|| {
+                        invalid(path, &name, tr!("expected a string", "chaîne attendue"))
+                    })?;
+                    let binding = keymap::override_key(action, chord)
+                        .map_err(|why| invalid(path, &name, why))?;
+                    defaults.chrome.keys.insert(action.to_owned(), binding);
+                }
+            }
             "lang" => {
                 defaults.lang = Some(i18n::parse(text()?).ok_or_else(|| {
                     invalid(
@@ -110,7 +166,42 @@ fn read_layer(
     Ok(defaults)
 }
 
+fn boolean(value: &Value, path: &Path, key: &str) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| invalid(path, key, tr!("expected a boolean", "booléen attendu")))
+}
+
 fn invalid(path: &Path, key: &str, why: &str) -> String {
     let path = path.display();
     trf!("{path}: {key}: {why}", "{path} : {key} : {why}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_can_move_a_binding_between_actions_and_conflicts_name_both() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+            "keys": {"commands": "F2"},
+            "profiles": {
+                "moved": {"keys": {"commands": "", "find": "F2"}},
+                "conflict": {"keys": {"find": "f2"}}
+            }
+        }"#,
+        )
+        .unwrap();
+        let moved = keymap::Keys::new(&load(&path, Some("moved")).unwrap().chrome.keys);
+        assert_eq!(moved.label(keymap::Action::Commands), None);
+        assert_eq!(moved.label(keymap::Action::Find).as_deref(), Some("F2"));
+        let Err(conflict) = load(&path, Some("conflict")) else {
+            panic!("the same key was accepted for both actions");
+        };
+        assert!(conflict.contains("commands") && conflict.contains("find"));
+    }
 }

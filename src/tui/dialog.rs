@@ -20,6 +20,7 @@ pub enum PickerKind {
     Agents,
     /// The language of the interface.
     Lang,
+    Theme,
     /// A skill or an agent to name in the message (`$`).
     Skill,
     /// A file or a folder of the session's folder to name in the message (`@`).
@@ -443,6 +444,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "ctrl+o",
         ),
         (
+            "sidebar",
+            tr!("Show or hide the sidebar", "Afficher ou masquer le panneau"),
+            tr!("/sidebar", "/panneau"),
+        ),
+        (
             "find",
             tr!("Find in session", "Chercher dans la session"),
             tr!("/find", "/chercher"),
@@ -458,6 +464,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/login", "/connexion"),
         ),
         ("lang", "Language / Langue", tr!("/lang", "/langue")),
+        ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
             "doctor",
             tr!(
@@ -519,9 +526,11 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("agents", &["agents"]),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
+    ("sidebar", &["sidebar", "panneau"]),
     ("find", &["find", "chercher"]),
     ("copy", &["copy", "copier"]),
     ("lang", &["lang", "langue", "language"]),
+    ("theme", &["theme", "thème"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
     ("editor", &["editor", "editeur", "éditeur"]),
@@ -537,30 +546,33 @@ pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
             "ask",
             "ask",
             tr!(
-                "Ask before running code",
-                "Demande avant d’exécuter du code"
+                "Sandboxed · asks for code",
+                "En sandbox · demande pour le code"
             ),
         ),
         (
             "auto",
             "auto",
             tr!(
-                "Run without asking, always in the sandbox",
-                "Exécute sans demander, toujours en sandbox"
+                "Sandboxed · asks for sensitive calls",
+                "En sandbox · demande pour les appels sensibles"
             ),
         ),
         (
             "plan",
             "plan",
             tr!(
-                "Read and plan, change nothing",
-                "Lit et planifie, ne modifie rien"
+                "Read-only sandbox · code runs without asking",
+                "Sandbox en lecture seule · code sans demande"
             ),
         ),
         (
             "full",
             "yolo",
-            tr!("Kernel out of sandbox", "Noyau hors sandbox"),
+            tr!(
+                "Kernel outside sandbox · asks for secrets",
+                "Noyau hors sandbox · demande pour les secrets"
+            ),
         ),
     ]
 }
@@ -568,164 +580,17 @@ pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
 /// What follows a plan, as `(id, label, hint)`: the mode that builds it, or `plan` to keep
 /// planning.
 pub fn plan_choices() -> Vec<(&'static str, &'static str, &'static str)> {
+    let modes = modes();
     vec![
-        (
-            "ask",
-            tr!("build · ask", "construire · ask"),
-            tr!(
-                "Accept the plan, ask before running code",
-                "Accepte le plan, demande avant d’exécuter du code"
-            ),
-        ),
-        (
-            "auto",
-            tr!("build · auto", "construire · auto"),
-            tr!(
-                "Accept the plan, run without asking, in the sandbox",
-                "Accepte le plan, exécute sans demander, en sandbox"
-            ),
-        ),
-        (
-            "full",
-            tr!("build · yolo", "construire · yolo"),
-            tr!(
-                "Accept the plan, kernel out of sandbox",
-                "Accepte le plan, noyau hors sandbox"
-            ),
-        ),
+        ("ask", tr!("build · ask", "construire · ask"), modes[0].2),
+        ("auto", tr!("build · auto", "construire · auto"), modes[1].2),
+        ("full", tr!("build · yolo", "construire · yolo"), modes[3].2),
         (
             "plan",
             tr!("keep planning", "affiner le plan"),
             tr!(
                 "Stay in plan mode and type what to change",
                 "Reste en mode plan et écris ce qu’il faut changer"
-            ),
-        ),
-    ]
-}
-
-/// The keys the help lists, as `(keys, what they do)`.
-pub fn help() -> Vec<(&'static str, &'static str)> {
-    vec![
-        (
-            tr!("enter", "entrée"),
-            tr!("send, or queue during a turn", "envoyer, ou mettre en file"),
-        ),
-        (
-            tr!("ctrl+enter", "ctrl+entrée"),
-            tr!(
-                "interrupt the turn and send now",
-                "interrompre le tour et envoyer"
-            ),
-        ),
-        (
-            tr!("↑ on an empty input", "↑ dans une saisie vide"),
-            tr!(
-                "edit the last queued message",
-                "modifier le dernier en file"
-            ),
-        ),
-        (
-            tr!("paste an image path", "coller un chemin d’image"),
-            tr!(
-                "adds it to the message as [Image #N]",
-                "l’ajoute au message en [Image #N]"
-            ),
-        ),
-        (
-            tr!(
-                "shift+enter, alt+enter, ctrl+j",
-                "maj+entrée, alt+entrée, ctrl+j"
-            ),
-            tr!("new line", "nouvelle ligne"),
-        ),
-        (
-            tr!("esc", "échap"),
-            tr!("interrupt the current turn", "interrompre le tour en cours"),
-        ),
-        (
-            tr!("ctrl+p or /", "ctrl+p ou /"),
-            tr!("commands", "commandes"),
-        ),
-        (
-            tr!("shift+tab, /plan", "maj+tab, /plan"),
-            tr!(
-                "plan mode, or back to build",
-                "mode plan, ou retour à la construction"
-            ),
-        ),
-        (
-            tr!("$ at the start of a word", "$ en début de mot"),
-            tr!(
-                "name a skill or an agent",
-                "nommer une compétence ou un agent"
-            ),
-        ),
-        (
-            tr!("@ at the start of a word", "@ en début de mot"),
-            tr!("name a file or a folder", "nommer un fichier ou un dossier"),
-        ),
-        (
-            "ctrl+o",
-            tr!("expand or collapse tools", "déplier ou replier les outils"),
-        ),
-        (
-            tr!("ctrl+shift+o", "ctrl+maj+o"),
-            tr!(
-                "show the full tool output",
-                "afficher toute la sortie de l’outil"
-            ),
-        ),
-        (
-            tr!("pgup, pgdn", "pg préc, pg suiv"),
-            tr!("scroll the conversation", "défiler la conversation"),
-        ),
-        (
-            tr!("ctrl+end", "ctrl+fin"),
-            tr!("follow the conversation", "suivre la conversation"),
-        ),
-        (
-            tr!("F3, /find", "F3, /chercher"),
-            tr!("find in session", "chercher dans la session"),
-        ),
-        (
-            tr!("up, down", "haut, bas"),
-            tr!(
-                "move in the draft or history",
-                "se déplacer dans la saisie ou l’historique"
-            ),
-        ),
-        (
-            tr!("ctrl+z, ctrl+shift+z, alt+z", "ctrl+z, ctrl+maj+z, alt+z"),
-            tr!("undo or redo draft edits", "annuler ou rétablir la saisie"),
-        ),
-        (
-            "ctrl+k, ctrl+y",
-            tr!(
-                "cut to line end, paste it back",
-                "couper jusqu’à la fin de ligne, recoller"
-            ),
-        ),
-        (
-            "ctrl+r",
-            tr!("search message history", "chercher dans l’historique"),
-        ),
-        (
-            "ctrl+t",
-            tr!("cycle reasoning effort", "changer d’effort de raisonnement"),
-        ),
-        (
-            tr!("ctrl+g or /editor", "ctrl+g ou /editeur"),
-            tr!(
-                "open the draft in an editor",
-                "ouvrir le brouillon dans un éditeur"
-            ),
-        ),
-        (
-            "ctrl+c",
-            tr!(
-                "interrupt, clear the input, then twice to quit",
-                "interrompre, effacer la saisie, puis deux fois pour quitter"
             ),
         ),
     ]
@@ -875,7 +740,8 @@ mod tests {
             [
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
                 "model", "effort", "speed", "mode", "plan", "skills", "agents", "apply", "details",
-                "find", "copy", "login", "lang", "doctor", "status", "editor", "help", "quit"
+                "sidebar", "find", "copy", "login", "lang", "theme", "doctor", "status", "editor",
+                "help", "quit"
             ]
         );
         let hint = |lang, id| {
