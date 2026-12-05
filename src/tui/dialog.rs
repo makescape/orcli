@@ -21,8 +21,22 @@ pub enum PickerKind {
     File,
     /// The provider to sign in to (`/login`).
     Login,
-    /// What to do with the plan a turn just ended on: build it, or keep planning.
-    Plan,
+}
+
+/// How far the question that waits is answered: a request holds up to four of them, asked
+/// one after the other.
+#[derive(Debug, Default)]
+pub struct Asking {
+    /// The question of the request being asked.
+    pub at: usize,
+    /// The row under the cursor: an option, or the free answer after them.
+    pub selected: usize,
+    /// The options checked, when several may be.
+    pub checked: Vec<usize>,
+    /// The free answer typed.
+    pub other: String,
+    /// The answers given so far, by question id.
+    pub answers: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

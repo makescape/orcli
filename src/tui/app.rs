@@ -494,6 +494,12 @@ pub struct App {
     pub turns: u32,
     pub cards: VecDeque<Value>,
     pub card_selected: usize,
+    /// What the model asks during a turn (`question` events), oldest first, and how far
+    /// the first one is answered.
+    pub questions: VecDeque<Value>,
+    pub asking: dialog::Asking,
+    /// A plan turn just ended: the row selected among what to do with the plan.
+    pub plan_offer: Option<usize>,
     pub dialog: Option<Dialog>,
     pub changes: Vec<Change>,
     /// Lines scrolled up from the end of the conversation; 0 follows it.
@@ -691,6 +697,9 @@ impl App {
             turns: 0,
             cards: VecDeque::new(),
             card_selected: 0,
+            questions: VecDeque::new(),
+            asking: dialog::Asking::default(),
+            plan_offer: None,
             dialog: None,
             changes: Vec::new(),
             scroll: 0,
@@ -894,6 +903,7 @@ impl App {
         self.transcript = Transcript::default();
         self.changes.clear();
         self.cards.clear();
+        self.forget_asked();
         // The input keeps its text and its images together: a draft goes to this session.
         self.activity = Activity::default();
         self.activity_events.clear();
@@ -1988,7 +1998,16 @@ impl App {
                     }
                 }
             }
+            // Pasted over a question, the text is its free answer.
+            Msg::Term(Event::Paste(text))
+                if self.dialog.is_none() && self.cards.is_empty() && !self.questions.is_empty() =>
+            {
+                self.asking.selected = usize::MAX;
+                self.asking.other.push_str(text.trim());
+            }
             Msg::Term(Event::Paste(text)) if self.dialog.is_none() && self.cards.is_empty() => {
+                // Pasted over the choice that follows a plan, the text refines the plan.
+                self.plan_offer = None;
                 self.editor.delete_selection();
                 self.paste(&text);
                 self.absorb_images();
@@ -2435,6 +2454,30 @@ impl App {
             "cardClosed" => {
                 self.cards.retain(|card| card["id"] != event["cardId"]);
                 self.card_selected = 0;
+            }
+            "question" => {
+                let asked = &event["question"];
+                let mine = self.task.is_some() && self.task.as_deref() == asked["taskId"].as_str();
+                if mine
+                    && !self
+                        .questions
+                        .iter()
+                        .any(|known| known["id"] == asked["id"])
+                {
+                    self.questions.push_back(asked.clone());
+                }
+            }
+            // Answered here, timed out, or its turn stopped.
+            "questionClosed" => {
+                if self
+                    .questions
+                    .front()
+                    .is_some_and(|first| first["id"] == event["questionId"])
+                {
+                    self.asking = dialog::Asking::default();
+                }
+                self.questions
+                    .retain(|asked| asked["id"] != event["questionId"]);
             }
             _ => {}
         }
@@ -3026,14 +3069,6 @@ impl App {
             return self.interrupt_or_quit();
         }
         self.quit_armed = None;
-        // Text typed over the choice that follows a plan refines the plan: the choice
-        // closes and the key goes to the input, still in plan mode.
-        if matches!(key.code, KeyCode::Char(_))
-            && !ctrl
-            && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Plan)
-        {
-            self.dialog = None;
-        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -3052,6 +3087,36 @@ impl App {
                 (false, _) => self.card_key(key),
             }
             return;
+        }
+        if !self.questions.is_empty() {
+            // As for a card: Ctrl+O still unfolds the steps, and text typed with AltGr
+            // (Ctrl+Alt on Windows) is text of the free answer.
+            match (ctrl, key.code) {
+                (true, KeyCode::Char('o')) => self.expanded = !self.expanded,
+                (true, _) => {}
+                (false, _) => self.question_key(key),
+            }
+            return;
+        }
+        if let Some(selected) = self.plan_offer {
+            let rows = dialog::plan_choices();
+            match key.code {
+                KeyCode::Up => {
+                    return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    return self.plan_offer = Some((selected + 1) % rows.len())
+                }
+                KeyCode::Enter => {
+                    self.plan_offer = None;
+                    return self.take_plan(rows[selected].0);
+                }
+                KeyCode::Esc => return self.plan_offer = None,
+                // Text typed refines the plan: the choice closes and the key goes to the
+                // input, still in plan mode. Any other key keeps the choice and does its work.
+                KeyCode::Char(_) if !ctrl => self.plan_offer = None,
+                _ => {}
+            }
         }
         // Text or a placeholder selected with the mouse: Backspace and Delete remove it,
         // typed text takes its place, any other key forgets the selection.
@@ -3165,7 +3230,8 @@ impl App {
     }
 
     /// A plan turn just ended and nothing else waits: build it in a mode, or keep
-    /// planning. Once per turn, and only while the mode is still `plan`.
+    /// planning. Once per turn, and only while the mode is still `plan`. The choice takes
+    /// the place of the input, so the plan above it stays readable.
     fn offer_plan(&mut self) {
         if !std::mem::take(&mut self.plan_turn)
             || self.busy
@@ -3174,21 +3240,132 @@ impl App {
         {
             return;
         }
-        let mut picker = Picker::new(
-            PickerKind::Plan,
-            tr!("Plan ready", "Plan prêt"),
-            dialog::plan_choices()
-                .into_iter()
-                .map(|(id, label, hint)| Choice::new(id, label, hint))
-                .collect(),
-        );
         // The mode used before the plan comes first to hand.
-        picker.selected = picker
-            .choices
+        let at = dialog::plan_choices()
             .iter()
-            .position(|choice| choice.id == self.build_mode)
-            .unwrap_or(0);
-        self.dialog = Some(Dialog::Picker(picker));
+            .position(|(id, _, _)| *id == self.build_mode);
+        self.plan_offer = Some(at.unwrap_or(0));
+    }
+
+    /// What was chosen after a plan: a build mode carries it out from the next turn on,
+    /// `plan` keeps planning.
+    fn take_plan(&mut self, id: &str) {
+        if id == PLAN {
+            return self.flash(tr!(
+                "still in plan mode: say what to change",
+                "toujours en mode plan : dis ce qu’il faut changer"
+            ));
+        }
+        self.build_mode = id.to_owned();
+        self.settings.mode = id.to_owned();
+        let message = Outgoing {
+            text: tr!("Carry out the plan.", "Exécute le plan.").to_owned(),
+            images: Vec::new(),
+        };
+        if let Err(error) = self.send(message) {
+            self.flash(error);
+        }
+    }
+
+    /// No question of the model waits any more, nor the choice that follows a plan.
+    fn forget_asked(&mut self) {
+        self.questions.clear();
+        self.asking = dialog::Asking::default();
+        self.plan_offer = None;
+    }
+
+    /// A key on the question that waits: the arrows choose, space checks one of several,
+    /// text typed is the free answer, Enter answers and Esc skips the whole request.
+    fn question_key(&mut self, key: KeyEvent) {
+        let Some(request) = self.questions.front().cloned() else {
+            return;
+        };
+        let list = request["questions"].as_array().cloned().unwrap_or_default();
+        let Some(question) = list.get(self.asking.at) else {
+            return self.answer_question(&request, None);
+        };
+        let labels: Vec<String> = question["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|option| option["label"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        // The free answer is the row after the options.
+        let (free, rows) = (labels.len(), labels.len() + 1);
+        let multi = question["multiSelect"].as_bool().unwrap_or(false);
+        let asking = &mut self.asking;
+        asking.selected = asking.selected.min(free);
+        match key.code {
+            KeyCode::Up => asking.selected = (asking.selected + rows - 1) % rows,
+            KeyCode::Down | KeyCode::Tab => asking.selected = (asking.selected + 1) % rows,
+            KeyCode::Esc => self.answer_question(&request, None),
+            KeyCode::Backspace if asking.selected == free => {
+                asking.other.pop();
+            }
+            KeyCode::Char(' ') if multi && asking.selected < free => {
+                let at = asking.selected;
+                match asking.checked.iter().position(|checked| *checked == at) {
+                    Some(known) => drop(asking.checked.remove(known)),
+                    None => asking.checked.push(at),
+                }
+            }
+            KeyCode::Char(ch) => {
+                asking.selected = free;
+                asking.other.push(ch);
+            }
+            KeyCode::Enter => {
+                let other = asking.other.trim().to_owned();
+                let mut chosen: Vec<String> = match multi {
+                    true => {
+                        asking.checked.sort_unstable();
+                        asking
+                            .checked
+                            .iter()
+                            .map(|at| labels[*at].clone())
+                            .collect()
+                    }
+                    false => labels.get(asking.selected).cloned().into_iter().collect(),
+                };
+                if (multi || asking.selected == free) && !other.is_empty() {
+                    chosen.push(other);
+                }
+                // Enter on a row with nothing checked takes that row.
+                if chosen.is_empty() {
+                    chosen.extend(labels.get(asking.selected).cloned());
+                }
+                if chosen.is_empty() {
+                    return;
+                }
+                let id = match question["id"].as_str() {
+                    Some(id) => id.to_owned(),
+                    None => asking.at.to_string(),
+                };
+                asking.answers.insert(id, json!(chosen));
+                let answers = std::mem::take(&mut asking.answers);
+                if asking.at + 1 < list.len() {
+                    *asking = dialog::Asking {
+                        at: asking.at + 1,
+                        answers,
+                        ..Default::default()
+                    };
+                } else {
+                    self.answer_question(&request, Some(answers));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The answers go to the harness; `None`: skipped, the model goes on without them.
+    fn answer_question(
+        &mut self,
+        request: &Value,
+        answers: Option<serde_json::Map<String, Value>>,
+    ) {
+        self.questions.retain(|asked| asked["id"] != request["id"]);
+        self.asking = dialog::Asking::default();
+        let params = json!({ "questionId": request["id"], "answers": answers.unwrap_or_default() });
+        self.call(Call::Answer, "harness_answer_question", params);
     }
 
     /// The list of the skills and agents to name; `typed`: opened on a `$` of the input.
@@ -3357,9 +3534,7 @@ impl App {
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
-            PickerKind::Command | PickerKind::Session | PickerKind::File | PickerKind::Plan => {
-                return
-            }
+            PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
             let at = palette.choices.iter().position(|choice| choice.id == id);
@@ -3612,6 +3787,7 @@ impl App {
         }
         let params = self.message(&message)?;
         self.plan_turn = self.settings.mode == PLAN;
+        self.plan_offer = None;
         let text = message.text.clone();
         self.in_flight = Some(message);
         self.history.push(&text, &self.settings.folder);
@@ -3755,6 +3931,7 @@ impl App {
                 self.activity_events.clear();
                 self.changes.clear();
                 self.cards.clear();
+                self.forget_asked();
                 // The input keeps its text and its images together for the new session.
                 (self.past, self.closed) = (None, false);
                 (self.turns, self.scroll) = (0, 0);
@@ -3983,22 +4160,6 @@ impl App {
                 }
                 self.settings.mode = choice.id;
             }
-            // The plan is accepted: the mode chosen builds it, from the next turn on.
-            PickerKind::Plan if choice.id != PLAN => {
-                self.build_mode = choice.id.clone();
-                self.settings.mode = choice.id;
-                let message = Outgoing {
-                    text: tr!("Carry out the plan.", "Exécute le plan.").to_owned(),
-                    images: Vec::new(),
-                };
-                if let Err(error) = self.send(message) {
-                    self.flash(error);
-                }
-            }
-            PickerKind::Plan => self.flash(tr!(
-                "still in plan mode: say what to change",
-                "toujours en mode plan : dis ce qu’il faut changer"
-            )),
             PickerKind::Lang => {
                 i18n::set(if choice.id == "fr" {
                     Lang::Fr
@@ -7177,47 +7338,105 @@ mod tests {
             app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
             app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
         };
-        let plan = |app: &App| matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Plan);
         let mut app = app();
         // A build turn asks nothing.
         send_text(&mut app, "corrige");
         idle(&mut app);
-        assert!(app.dialog.is_none());
-        // A plan turn does, the last build mode selected; typing refines, in plan mode.
+        assert_eq!(app.plan_offer, None);
+        // A plan turn does, the last build mode selected, and never as a dialog over the
+        // plan; typing refines, in plan mode.
         app.pick(PickerKind::Mode, Choice::new("auto", "auto", ""));
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "propose");
         idle(&mut app);
-        let Some(Dialog::Picker(picker)) = &app.dialog else {
-            panic!("no choice after a plan");
-        };
-        assert_eq!(picker.title, "Plan prêt");
-        assert_eq!(picker.chosen().unwrap().id, "auto");
-        type_text(&mut app, "plus court");
+        assert_eq!(app.plan_offer, Some(1));
         assert!(app.dialog.is_none());
+        type_text(&mut app, "plus court");
+        assert_eq!(app.plan_offer, None);
         assert_eq!(app.editor.text(), "plus court");
         assert_eq!(app.settings.mode, PLAN);
         // The refined plan asks again; yolo builds it, with a message of its own.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         idle(&mut app);
-        assert!(plan(&app));
+        assert_eq!(app.plan_offer, Some(1));
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.mode, BYPASS);
-        assert!(app.busy);
+        assert!(app.busy && app.plan_offer.is_none());
         assert!(matches!(
             app.transcript.items.iter().rev().find(|item| matches!(item, Item::User(_))),
             Some(Item::User(text)) if text == "Exécute le plan."
         ));
-        // The build turn that follows asks nothing; `keep planning` and Esc stay in plan.
+        // The build turn that follows asks nothing; Esc stays in plan.
         idle(&mut app);
-        assert!(app.dialog.is_none());
+        assert_eq!(app.plan_offer, None);
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         send_text(&mut app, "encore");
         idle(&mut app);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(app.dialog.is_none() && !app.busy);
+        assert!(app.plan_offer.is_none() && !app.busy);
         assert_eq!(app.settings.mode, PLAN);
+    }
+
+    #[test]
+    fn a_question_of_the_model_is_answered_by_an_option_or_by_text() {
+        let mut app = app();
+        send_text(&mut app, "propose");
+        let task = app.task.clone().unwrap();
+        let ask = |app: &mut App, id: &str, task: &str| {
+            app.event(&json!({ "type": "question", "question": {
+                "id": id, "taskId": task, "turn": 1,
+                "questions": [
+                    { "id": "db", "header": "Base", "question": "Quelle base ?", "multiSelect": false,
+                      "options": [{ "label": "PostgreSQL", "description": "recommandé" },
+                                  { "label": "SQLite", "description": "plus simple" }] },
+                    { "id": "extras", "header": "Options", "question": "Quoi d’autre ?", "multiSelect": true,
+                      "options": [{ "label": "Cache", "description": "" },
+                                  { "label": "File", "description": "" }] },
+                ] } }));
+        };
+        // Another task's question is not this session's.
+        ask(&mut app, "q-0", "desk-autre");
+        assert!(app.questions.is_empty());
+        ask(&mut app, "q-1", &task);
+        ask(&mut app, "q-1", &task);
+        assert_eq!(app.questions.len(), 1);
+        // The second option, then both boxes of the next question and a free answer.
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.asking.at, 1);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        type_text(&mut app, "un CDN");
+        assert!(app.editor.is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.questions.is_empty());
+        assert_eq!(
+            app.asking.answers.len() + app.asking.at + app.asking.other.len(),
+            0
+        );
+        assert_eq!(
+            app.sent.borrow().last().unwrap(),
+            &(
+                "harness_answer_question",
+                json!({ "questionId": "q-1", "answers": {
+                    "db": ["SQLite"], "extras": ["Cache", "File", "un CDN"] } })
+            )
+        );
+        // Typed straight away, the text is the answer; Esc skips; a closed one goes away.
+        ask(&mut app, "q-2", &task);
+        type_text(&mut app, "MySQL");
+        assert_eq!(app.asking.other, "MySQL");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.questions.is_empty());
+        assert_eq!(
+            app.sent.borrow().last().unwrap().1,
+            json!({ "questionId": "q-2", "answers": {} })
+        );
+        ask(&mut app, "q-3", &task);
+        app.event(&json!({ "type": "questionClosed", "taskId": task, "questionId": "q-3" }));
+        assert!(app.questions.is_empty());
     }
 
     #[test]

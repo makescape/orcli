@@ -335,6 +335,127 @@ fn card_lines(card: &Value, room: usize, selected: usize, waiting: usize) -> Vec
     lines
 }
 
+/// A list row of the panel: its label, then its hint in the room left.
+fn choice_row(mark: &str, label: &str, hint: &str, selected: bool, room: usize) -> Line<'static> {
+    let label = truncate(&format!("{mark}{label}"), room);
+    let left = room.saturating_sub(width(&label) + 2);
+    let style = match selected {
+        true => theme::selected(),
+        false => theme::on_surface(TEXT),
+    };
+    let mut spans = vec![Span::styled(label, style)];
+    if left > 3 && !hint.is_empty() {
+        spans.push(Span::styled(
+            format!("  {}", truncate(hint, left)),
+            theme::on_surface(MUTED),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// A question of the model: its options, then the free answer, one question at a time.
+fn question_lines(
+    request: &Value,
+    asking: &dialog::Asking,
+    room: usize,
+    waiting: usize,
+) -> Vec<Line<'static>> {
+    let list = request["questions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let Some(question) = list.get(asking.at) else {
+        return Vec::new();
+    };
+    let text = |key: &str| question[key].as_str().unwrap_or_default();
+    let (number, count) = (asking.at + 1, list.len());
+    let mut title = match count {
+        1 => tr!("Question", "Question").to_owned(),
+        _ => trf!("Question {number}/{count}", "Question {number}/{count}"),
+    };
+    if !text("header").is_empty() {
+        title.push_str(&format!(" · {}", text("header")));
+    }
+    let more = match waiting {
+        0 | 1 => String::new(),
+        count => trf!("  ({count} waiting)", "  ({count} en attente)"),
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(title, theme::bold(ACCENT).bg(SURFACE)),
+        Span::styled(more, theme::on_surface(MUTED)),
+    ])];
+    for line in wrap(text("question"), room) {
+        lines.push(Line::styled(line, theme::on_surface(TEXT)));
+    }
+    lines.push(Line::default());
+    let options = question["options"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let multi = question["multiSelect"].as_bool().unwrap_or(false);
+    let selected = asking.selected.min(options.len());
+    let label_of = |option: &Value| option["label"].as_str().unwrap_or_default().to_owned();
+    // The descriptions start on one column, while the labels leave them room.
+    let widest = options.iter().map(|option| width(&label_of(option))).max();
+    let widest = widest.unwrap_or(0).min(room / 2);
+    for (at, option) in options.iter().enumerate() {
+        let mark = match (multi, asking.checked.contains(&at)) {
+            (false, _) => " ",
+            (true, true) => " [x] ",
+            (true, false) => " [ ] ",
+        };
+        let label = pad(&label_of(option), widest + 1);
+        let hint = option["description"].as_str().unwrap_or_default();
+        lines.push(choice_row(mark, &label, hint, at == selected, room));
+    }
+    let other = format!("{}{}", tr!("Other: ", "Autre : "), asking.other);
+    let cursor = if selected == options.len() {
+        "▏"
+    } else {
+        " "
+    };
+    lines.push(choice_row(
+        " ",
+        &format!("{other}{cursor}"),
+        "",
+        selected == options.len(),
+        room,
+    ));
+    lines.push(Line::default());
+    let hint = match multi {
+        true => tr!(
+            "↑↓ choose · space check · type your own answer · enter confirm · esc skip",
+            "↑↓ choisir · espace cocher · écris ta propre réponse · entrée valider · esc passer"
+        ),
+        false => tr!(
+            "↑↓ choose · type your own answer · enter confirm · esc skip",
+            "↑↓ choisir · écris ta propre réponse · entrée valider · esc passer"
+        ),
+    };
+    lines.push(Line::styled(truncate(hint, room), theme::on_surface(FAINT)));
+    lines
+}
+
+/// What to do with the plan a turn just ended on.
+fn plan_lines(selected: usize, room: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::styled(
+        tr!("Plan ready", "Plan prêt"),
+        theme::bold(BLUE).bg(SURFACE),
+    )];
+    let choices = dialog::plan_choices();
+    // The hints start on one column.
+    let widest = choices.iter().map(|(_, label, _)| width(label)).max();
+    for (at, (_, label, hint)) in choices.into_iter().enumerate() {
+        let label = pad(label, widest.unwrap_or(0) + 1);
+        lines.push(choice_row(" ", &label, hint, at == selected, room));
+    }
+    lines.push(Line::default());
+    let hint = tr!(
+        "↑↓ choose · enter confirm · esc or type to refine the plan",
+        "↑↓ choisir · entrée valider · esc ou écris pour affiner le plan"
+    );
+    lines.push(Line::styled(truncate(hint, room), theme::on_surface(FAINT)));
+    lines
+}
+
 fn conversation(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = usize::from(area.width);
     app.transcript.set_tick(app.tick);
@@ -500,7 +621,7 @@ fn phase_bar(phase: Phase, tick: usize) -> Vec<Span<'static>> {
 /// `sidebar`: the side panel is shown, and says the engine's rate limit; without it, the
 /// status line says it while nothing else is said there.
 fn status_line(app: &App, sidebar: bool) -> Line<'static> {
-    if !app.cards.is_empty() {
+    if !app.cards.is_empty() || !app.questions.is_empty() {
         return Line::styled(
             tr!("  waiting for your answer", "  en attente de ta réponse"),
             theme::fg(ACCENT),
@@ -580,10 +701,20 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         width: area.width.saturating_sub(3),
         height: area.height.saturating_sub(1),
     };
-    let card = app.cards.front().map(|card| {
-        let room = usize::from(area.width.saturating_sub(4)).max(1);
-        card_lines(card, room, app.card_selected, app.cards.len())
-    });
+    // What waits for an answer takes the place of the input, under the conversation: a
+    // permission first, then a question of the model, then what to do with a plan.
+    let room = usize::from(area.width.saturating_sub(4)).max(1);
+    let card = match (app.cards.front(), app.questions.front(), app.plan_offer) {
+        (Some(card), _, _) => Some(card_lines(card, room, app.card_selected, app.cards.len())),
+        (None, Some(request), _) => Some(question_lines(
+            request,
+            &app.asking,
+            room,
+            app.questions.len(),
+        )),
+        (None, None, Some(selected)) => Some(plan_lines(selected, room)),
+        (None, None, None) => None,
+    };
     let low = match &card {
         Some(lines) => lines.len() as u16 + 2,
         None => input_height(app, area.width),
@@ -783,7 +914,8 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         || app.settings.folder.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let (state, state_color) = match (app.lost, !app.cards.is_empty(), app.busy) {
+    let asked = !app.cards.is_empty() || !app.questions.is_empty();
+    let (state, state_color) = match (app.lost, asked, app.busy) {
         (true, _, _) => (tr!("stopped", "arrêté"), RED),
         (_, true, _) => (tr!("waiting for you", "attend ta réponse"), YELLOW),
         (_, _, true) => (tr!("running", "en cours"), ACCENT),

@@ -633,6 +633,46 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_a_question_and_the_choice_after_a_plan_are_drawn_under_the_conversation() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("propose".into()));
+        // The plan the harness sets apart is framed and titled, its Markdown drawn.
+        app.transcript
+            .entries(&json!([{ "role": "assistant", "content": [
+            { "type": "plan", "text": "## Contexte\n\n1. Ajouter `--version`" }] }]));
+        app.plan_offer = Some(0);
+        let planned = screen(&mut app, 100, 30);
+        assert!(has(&planned, "Plan ───"), "{planned:#?}");
+        assert!(has(&planned, "Ajouter --version"), "{planned:#?}");
+        // The choice takes the place of the input: the plan stays above it.
+        let at = |text: &str| planned.iter().position(|row| row.contains(text)).unwrap();
+        assert!(at("Ajouter --version") < at("Plan prêt"), "{planned:#?}");
+        assert!(has(&planned, "construire · ask"), "{planned:#?}");
+        assert!(has(&planned, "affiner le plan"), "{planned:#?}");
+        assert!(!has(&planned, "Ask anything"), "{planned:#?}");
+        // A question comes before that choice: its options, then the free answer.
+        app.questions.push_back(
+            json!({ "id": "q-1", "taskId": "t", "turn": 1, "questions": [
+            { "id": "db", "header": "Base", "question": "Quelle base ?", "multiSelect": true,
+              "options": [{ "label": "PostgreSQL", "description": "recommandé" },
+                          { "label": "SQLite", "description": "plus simple" }] },
+            { "id": "x", "header": "", "question": "Et après ?", "multiSelect": false,
+              "options": [] }] }),
+        );
+        app.asking.checked.push(1);
+        let asked = screen(&mut app, 100, 30);
+        assert!(has(&asked, "Question 1/2 · Base"), "{asked:#?}");
+        assert!(has(&asked, "Quelle base ?"), "{asked:#?}");
+        assert!(has(&asked, "[ ] PostgreSQL   recommandé"), "{asked:#?}");
+        assert!(has(&asked, "[x] SQLite"), "{asked:#?}");
+        assert!(has(&asked, "Autre :"), "{asked:#?}");
+        assert!(has(&asked, "en attente de ta réponse"), "{asked:#?}");
+        assert!(!has(&asked, "Plan prêt"), "{asked:#?}");
+    }
+
+    #[test]
     fn plan_mode_is_said_in_blue_under_the_input_and_in_the_sidebar() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

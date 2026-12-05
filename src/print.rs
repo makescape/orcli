@@ -134,6 +134,13 @@ pub fn run(
             daemon.call("harness_answer", answer)?;
             continue;
         }
+        // A question of the model: no one is here to answer, it goes on without waiting
+        // for the harness to give up on an answer.
+        if event["type"] == "question" {
+            let skipped = json!({ "questionId": event["question"]["id"], "answers": {} });
+            daemon.call("harness_answer_question", skipped)?;
+            continue;
+        }
         if event["taskId"].as_str() != Some(task.as_str()) {
             continue;
         }
@@ -278,7 +285,8 @@ fn assistant_text(entries: &Value) -> Vec<String> {
         .flatten()
         .filter(|entry| entry["role"] == "assistant")
         .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
-        .filter(|block| block["type"] == "text")
+        // A plan the harness sets apart is the model's answer too.
+        .filter(|block| block["type"] == "text" || block["type"] == "plan")
         .filter_map(|block| block["text"].as_str().map(str::to_owned))
         .collect()
 }
@@ -392,9 +400,10 @@ mod tests {
             { "role": "assistant", "content": [
                 { "type": "reasoning", "text": "je réfléchis" },
                 { "type": "text", "text": "bonjour" },
+                { "type": "plan", "text": "1. lire" },
             ] },
         ]);
-        assert_eq!(assistant_text(&entries), ["bonjour"]);
+        assert_eq!(assistant_text(&entries), ["bonjour", "1. lire"]);
     }
 
     #[test]
