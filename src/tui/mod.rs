@@ -4530,6 +4530,16 @@ mod tests {
         );
         assert!(app.editor.text().starts_with("[Image #1] "));
         press(&mut app, KeyCode::Enter);
+        // Enter sends once the engine's sign-in is read: pressed again until the turn runs.
+        while !app.busy {
+            app.update(
+                rx.recv_timeout(Duration::from_secs(180))
+                    .expect("the harness answers"),
+            );
+            if !app.editor.is_empty() {
+                press(&mut app, KeyCode::Enter);
+            }
+        }
         wait(&mut app, &|app| !app.busy);
         println!("{}", screen(&mut app, 130, 20).join("\n"));
         let answer = app
@@ -4585,6 +4595,16 @@ mod tests {
             "Retiens le mot ananas. Réponds seulement ok, sans outil.",
         );
         press(&mut first, KeyCode::Enter);
+        // Enter sends once the engine's sign-in is read: pressed again until the turn runs.
+        while !first.busy {
+            first.update(
+                rx.recv_timeout(Duration::from_secs(180))
+                    .expect("the harness answers"),
+            );
+            if !first.editor.is_empty() {
+                press(&mut first, KeyCode::Enter);
+            }
+        }
         wait(&mut first, &|app| !app.busy);
         let task = first.task.clone().expect("a task");
         // `/nouveau` closes the task, as leaving termorcli does; resumed once it is closed.
