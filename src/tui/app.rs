@@ -206,17 +206,19 @@ pub enum Call {
     Send,
     Stop,
     Answer,
-    Changes,
+    /// The files the task changed: an answer for another task than the one open drops.
+    Changes(String),
     Apply,
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
     /// `sessions_asked`-th reading: an older one answers for nobody.
     Created(u32),
     Turns(u32),
-    Transcript,
+    /// The conversation of a past task, for that task only.
+    Transcript(String),
     Resume,
-    /// What the task spent and the tools it called, from its journal.
-    Activity,
+    /// What the task spent and the tools it called, from its journal, for that task only.
+    Activity(String),
     /// The skills and agents of the folder (`harness_catalog`).
     Catalog,
     /// The same from the journal of the task, on a harness without `harness_catalog`.
@@ -729,7 +731,11 @@ impl App {
     /// Asks the journal what the task spent and the tools it called.
     fn read_activity(&self) {
         if let Some(task) = &self.task {
-            self.call(Call::Activity, "harness_journal", activity::params(task));
+            self.call(
+                Call::Activity(task.clone()),
+                "harness_journal",
+                activity::params(task),
+            );
         }
     }
 
@@ -904,12 +910,12 @@ impl App {
         self.closed = !matches!(state, Some("starting" | "running" | "idle"));
         self.sync_models();
         self.call(
-            Call::Transcript,
+            Call::Transcript(past.id.clone()),
             "harness_transcript",
             json!({ "taskId": past.id }),
         );
         self.call(
-            Call::Changes,
+            Call::Changes(past.id.clone()),
             "harness_changes",
             json!({ "taskId": past.id }),
         );
@@ -2440,7 +2446,11 @@ impl App {
         self.turns += u32::from(self.ran);
         self.close_turn(outcome);
         if let Some(task) = &self.task {
-            self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
+            self.call(
+                Call::Changes(task.clone()),
+                "harness_changes",
+                json!({ "taskId": task }),
+            );
         }
         self.read_activity();
         // On a harness without `harness_catalog`, the journal holds the list from now on.
@@ -2628,7 +2638,11 @@ impl App {
                 self.models.clear();
                 self.models_error = Some(error);
             }
-            (Call::Changes, Ok(changes)) => {
+            // An answer about a task left meanwhile (another session opened, `/new`): it
+            // tells nothing of the one on screen.
+            (Call::Changes(task) | Call::Transcript(task) | Call::Activity(task), _)
+                if self.task.as_ref() != Some(&task) => {}
+            (Call::Changes(_), Ok(changes)) => {
                 self.changes = changes["files"]
                     .as_array()
                     .into_iter()
@@ -2650,7 +2664,11 @@ impl App {
                     .to_owned(),
                 ));
                 if let Some(task) = &self.task {
-                    self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
+                    self.call(
+                        Call::Changes(task.clone()),
+                        "harness_changes",
+                        json!({ "taskId": task }),
+                    );
                 }
             }
             // An older reading of the sessions: a newer one was asked since.
@@ -2676,7 +2694,7 @@ impl App {
                     "sessions illisibles : {error}"
                 ));
             }
-            (Call::Transcript, Ok(entries)) => {
+            (Call::Transcript(_), Ok(entries)) => {
                 // What was sent meanwhile stays after the past conversation.
                 let typed = std::mem::take(&mut self.transcript);
                 let head = Head {
@@ -2688,11 +2706,11 @@ impl App {
                 self.transcript.history(&entries, Some(head));
                 self.transcript.append(typed);
             }
-            (Call::Transcript, Err(error)) => self.transcript.push(Item::Error(trf!(
+            (Call::Transcript(_), Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
-            (Call::Activity, Ok(events)) => {
+            (Call::Activity(_), Ok(events)) => {
                 self.activity_events = events.as_array().cloned().unwrap_or_default();
                 self.activity = Activity::read(&events);
                 self.activity_read();
@@ -3365,7 +3383,11 @@ impl App {
         }
         self.halting = false;
         if let Some(task) = &self.task {
-            self.call(Call::Changes, "harness_changes", json!({ "taskId": task }));
+            self.call(
+                Call::Changes(task.clone()),
+                "harness_changes",
+                json!({ "taskId": task }),
+            );
         }
         self.read_activity();
         self.drain();
@@ -6027,7 +6049,7 @@ mod tests {
         assert_eq!(app.settings.engine.as_deref(), Some("codex"));
         assert_eq!(app.settings.placement.as_deref(), Some("folder"));
         app.update(Msg::Reply(
-            Call::Transcript,
+            Call::Transcript("desk-old".into()),
             Ok(json!([{ "role": "user", "content": [{ "type": "text", "text": "ancien" }] }])),
         ));
         assert_eq!(app.transcript.items, [Item::User("ancien".into())]);
@@ -7216,13 +7238,42 @@ mod tests {
         assert!(picker_of(&app).empty.unwrap().contains("aucune compétence"));
     }
 
+    /// Session A opened, then B before A's answers came: A's conversation, changes and
+    /// activity never reach B's screen.
+    #[test]
+    fn late_answers_about_a_session_left_stay_out_of_the_one_open() {
+        let mut app = app();
+        app.task = Some("desk-b".into());
+        app.update(Msg::Reply(
+            Call::Transcript("desk-a".into()),
+            Ok(json!([{ "role": "user", "content": [{ "type": "text", "text": "de A" }] }])),
+        ));
+        app.update(Msg::Reply(
+            Call::Changes("desk-a".into()),
+            Ok(json!({ "files": [{ "status": "M", "path": "a.rs", "add": 1, "del": 0 }] })),
+        ));
+        app.update(Msg::Reply(
+            Call::Activity("desk-a".into()),
+            Ok(json!([{ "kind": "budget.usage", "seq": 1, "payload": { "usd": 9.0 } }])),
+        ));
+        assert!(app.transcript.items.is_empty());
+        assert!(app.changes.is_empty());
+        assert_eq!(app.activity, Activity::default());
+        // B's own answers are shown.
+        app.update(Msg::Reply(
+            Call::Changes("desk-b".into()),
+            Ok(json!({ "files": [{ "status": "A", "path": "b.rs", "add": 2, "del": 0 }] })),
+        ));
+        assert_eq!(app.changes.len(), 1);
+    }
+
     #[test]
     fn the_activity_is_read_from_the_journal_and_cleared_with_the_session() {
         let mut app = app();
         assert_eq!(app.activity, Activity::default());
         app.task = Some("desk-t".into());
         app.update(Msg::Reply(
-            Call::Activity,
+            Call::Activity("desk-t".into()),
             Ok(json!([
                 { "kind": "budget.usage", "seq": 2, "payload": { "added": { "tokens": 900 }, "usd": 0.5 } },
                 { "kind": "tool.requested", "seq": 1, "payload": { "name": "run_code" } },

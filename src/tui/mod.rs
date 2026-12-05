@@ -1577,7 +1577,7 @@ mod tests {
             json!({ "type": "status", "taskId": task, "state": "idle" }),
         )));
         app.update(Msg::Reply(
-            Call::Activity,
+            Call::Activity(task.clone()),
             Ok(json!([
                 { "kind": "engine.codex.usage", "seq": 5, "payload": { "tokenUsage": {
                     "last": { "totalTokens": 12345 }, "modelContextWindow": 200000 } } },
