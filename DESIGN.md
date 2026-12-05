@@ -101,6 +101,9 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   The engine list holds every engine the harness announces, its hint the provider then its state
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
   the footer says why. A model list the harness refused opens nothing: the footer gives its reason.
+  The mode list names the kernel's sandbox and what asks: code in ask, sensitive calls in auto,
+  code without approval in read-only plan, and approval for secrets in yolo. The choices after a
+  plan use the same build-mode hints.
 - **Sign-in** (`/login`, `/connexion`): the engine list again, titled for signing in, then a box
   `Sign in to <engine>` as wide as 70 columns. Claude and ChatGPT: one `TEXT` line saying a page opens
   in the browser, then its link in `BLUE`, cut at the width of the box: one link over every row it

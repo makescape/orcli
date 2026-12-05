@@ -420,30 +420,33 @@ pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
             "ask",
             "ask",
             tr!(
-                "Ask before running code",
-                "Demande avant d’exécuter du code"
+                "Sandboxed · asks for code",
+                "En sandbox · demande pour le code"
             ),
         ),
         (
             "auto",
             "auto",
             tr!(
-                "Run without asking, always in the sandbox",
-                "Exécute sans demander, toujours en sandbox"
+                "Sandboxed · asks for sensitive calls",
+                "En sandbox · demande pour les appels sensibles"
             ),
         ),
         (
             "plan",
             "plan",
             tr!(
-                "Read and plan, change nothing",
-                "Lit et planifie, ne modifie rien"
+                "Read-only sandbox · code runs without asking",
+                "Sandbox en lecture seule · code sans demande"
             ),
         ),
         (
             "full",
             "yolo",
-            tr!("Kernel out of sandbox", "Noyau hors sandbox"),
+            tr!(
+                "Kernel outside sandbox · asks for secrets",
+                "Noyau hors sandbox · demande pour les secrets"
+            ),
         ),
     ]
 }
@@ -451,31 +454,11 @@ pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
 /// What follows a plan, as `(id, label, hint)`: the mode that builds it, or `plan` to keep
 /// planning.
 pub fn plan_choices() -> Vec<(&'static str, &'static str, &'static str)> {
+    let modes = modes();
     vec![
-        (
-            "ask",
-            tr!("build · ask", "construire · ask"),
-            tr!(
-                "Accept the plan, ask before running code",
-                "Accepte le plan, demande avant d’exécuter du code"
-            ),
-        ),
-        (
-            "auto",
-            tr!("build · auto", "construire · auto"),
-            tr!(
-                "Accept the plan, run without asking, in the sandbox",
-                "Accepte le plan, exécute sans demander, en sandbox"
-            ),
-        ),
-        (
-            "full",
-            tr!("build · yolo", "construire · yolo"),
-            tr!(
-                "Accept the plan, kernel out of sandbox",
-                "Accepte le plan, noyau hors sandbox"
-            ),
-        ),
+        ("ask", tr!("build · ask", "construire · ask"), modes[0].2),
+        ("auto", tr!("build · auto", "construire · auto"), modes[1].2),
+        ("full", tr!("build · yolo", "construire · yolo"), modes[3].2),
         (
             "plan",
             tr!("keep planning", "affiner le plan"),
