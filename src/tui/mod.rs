@@ -18,6 +18,7 @@ pub(crate) mod activity;
 mod app;
 pub(crate) use app::new_task_id;
 mod catalog;
+pub(crate) mod chrome;
 mod code;
 mod dialog;
 mod diff;
@@ -26,13 +27,14 @@ mod files;
 mod find;
 mod history;
 mod icon;
+pub(crate) mod keymap;
 mod markdown;
 mod orb;
 mod paste;
 pub(crate) mod sessions;
 mod shrink;
 mod status;
-mod theme;
+pub(crate) mod theme;
 mod transcript;
 pub(crate) use transcript::target_of;
 mod view;
@@ -46,7 +48,8 @@ use app::{App, Msg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture,
 };
 use ratatui::crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -96,17 +99,28 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         },
     )?);
     let mut app = App::new(Some(daemon), tx.clone(), settings);
-    app.boot();
 
     // `init` also restores the terminal if termorcli panics.
     let mut terminal = ratatui::init();
     // Asked before the key reader starts: the reader would take the terminal's answer,
     // and crossterm would wait 2 s for it at every launch.
-    enable_input();
+    let mouse = app.settings.chrome.capture_mouse();
+    enable_input(mouse);
+    let (background, pending) = chrome::background();
+    app.detected_background = background;
     let mut enhanced = !cfg!(windows)
         && matches!(supports_keyboard_enhancement(), Ok(true))
         && push_key_enhancement();
+    if let Err(why) = app.keys.set_terminal(!cfg!(windows) && !enhanced) {
+        disable_input(enhanced, mouse);
+        ratatui::restore();
+        return Err(trf!("keys: {why}", "keys : {why}"));
+    }
+    app.boot();
     let keys = tx.clone();
+    for event in pending {
+        let _ = keys.send(Msg::Term(event));
+    }
     let (pause, requested) = channel::<PauseInput>();
     // What waits is read with what came first: a paste that arrives as keys (Windows)
     // is one burst, told apart from typing, and its chunks are waited for.
@@ -152,10 +166,10 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         }
     });
 
-    let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced);
+    let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced, mouse);
     drop(pause);
     app.leave();
-    disable_input(enhanced);
+    disable_input(enhanced, mouse);
     ratatui::restore();
     if let Some(epilogue) = epilogue(&app) {
         println!("{epilogue}");
@@ -163,25 +177,31 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     outcome
 }
 
-fn enable_input() {
+fn enable_input(mouse: bool) {
+    if mouse {
+        // Shift still gives selection to the terminal.
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
     let _ = execute!(
         std::io::stdout(),
         EnableBracketedPaste,
-        // Shift still gives selection to the terminal.
-        EnableMouseCapture,
+        EnableFocusChange,
         // A blinking cursor restarts its blink at each frame.
         SetCursorStyle::SteadyBar
     );
 }
 
-fn disable_input(enhanced: bool) {
+fn disable_input(enhanced: bool, mouse: bool) {
     if enhanced {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    if mouse {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
-        DisableMouseCapture,
+        DisableFocusChange,
         SetCursorStyle::DefaultUserShape,
         Show
     );
@@ -198,6 +218,7 @@ fn edit_draft(
     command: &std::ffi::OsStr,
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
+    mouse: bool,
 ) -> Result<(), String> {
     let (ready, paused) = channel();
     let (resume, wait) = channel();
@@ -218,7 +239,7 @@ fn edit_draft(
     }
     let terminal_error = |error| trf!("terminal: {error}", "terminal : {error}");
     let had_enhancement = std::mem::take(enhanced);
-    disable_input(had_enhancement);
+    disable_input(had_enhancement, mouse);
     let result = ratatui::try_restore()
         .map_err(terminal_error)
         .and_then(|()| editor::edit_externally(command, &app.editor.expanded()));
@@ -229,7 +250,7 @@ fn edit_draft(
         Clear(ClearType::All)
     )
     .map_err(terminal_error)?;
-    enable_input();
+    enable_input(mouse);
     *enhanced = had_enhancement && push_key_enhancement();
     // Both draw buffers belong to the previous screen. Recreate them without querying
     // the cursor, which a PTY or a terminal multiplexer may not report.
@@ -244,14 +265,18 @@ fn edit_draft(
 /// leave it: the name, the session's title, the command that takes it up again, and
 /// what it cost. Nothing when no message was sent.
 fn epilogue(app: &App) -> Option<String> {
-    const DIM: &str = "\x1b[90m";
     const BOLD: &str = "\x1b[1m";
-    const ACCENT: &str = "\x1b[38;2;232;163;61m";
     const RESET: &str = "\x1b[0m";
     let task = app.task.as_ref()?;
-    let row = |label: &str, value: &str| format!("  {DIM}{label:<10}{RESET}{BOLD}{value}{RESET}");
+    let (accent, muted) = theme::with(app.palette(), || {
+        (
+            theme::terminal_fg(theme::ACCENT),
+            theme::terminal_fg(theme::MUTED),
+        )
+    });
+    let row = |label: &str, value: &str| format!("  {muted}{label:<10}{RESET}{BOLD}{value}{RESET}");
     let mut lines = vec![
-        format!("  {ACCENT}▌{RESET}{BOLD}termorcli{RESET}"),
+        format!("  {accent}▌{RESET}{BOLD}termorcli{RESET}"),
         String::new(),
     ];
     // The title is the first line of a message: its control characters would reach the
@@ -328,15 +353,23 @@ fn pump(
     messages: &Receiver<Msg>,
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
+    mouse: bool,
 ) -> Result<(), String> {
     let mut redraw = true;
     let mut drawn_at = Instant::now();
+    let mut tab = chrome::TabTitle::default();
     while !app.quit {
         if let Some(command) = app.external_editor.take() {
-            edit_draft(terminal, app, &command, pause, enhanced)?;
+            tab.restore();
+            edit_draft(terminal, app, &command, pause, enhanced, mouse)?;
             redraw = true;
         }
         if redraw {
+            if app.settings.chrome.terminal_title != Some(false) {
+                let waiting =
+                    !app.cards.is_empty() || !app.questions.is_empty() || app.plan_offer.is_some();
+                tab.update(app.title.as_deref(), waiting);
+            }
             drawn_at = Instant::now();
             // One frame shown at once: without it the terminal shows its cursor going to
             // the spinner and back to the input, a flicker beside the spinner. Terminals that
@@ -361,6 +394,18 @@ fn pump(
             .into_iter()
             .chain(std::iter::from_fn(|| messages.try_recv().ok()));
         redraw = redraw_after(app, waiting);
+        if app.focus != Some(true) {
+            for (title, alert) in app.alerts.drain(..) {
+                let _ = chrome::write_alert(
+                    &mut std::io::stdout(),
+                    app.settings.chrome.alerts,
+                    &title,
+                    alert,
+                );
+            }
+        } else {
+            app.alerts.clear();
+        }
         // Text waiting to be shown moves on by one frame's share.
         redraw |= app.reveal(Instant::now());
     }
@@ -412,6 +457,7 @@ mod tests {
             effort: None,
             history: None,
             last: None,
+            chrome: Default::default(),
         }
     }
 
@@ -494,7 +540,7 @@ mod tests {
             has(&report, "→ inutilisable : ses modèles sont refusés"),
             "{report:#?}"
         );
-        assert!(has(&report, "↑↓ défiler · esc fermer"), "{report:#?}");
+        assert!(has(&report, "↑↓ défiler · échap fermer"), "{report:#?}");
         // The verdict that runs on to a second row keeps its red; the usable one is green.
         let colour = |text: &str| {
             let (y, row) = report
@@ -2007,6 +2053,17 @@ mod tests {
         let body = &rows[6..21];
         assert!(has(body, "Première ligne") && has(body, "Deuxième ligne"));
         assert!(has(body, "Lecture finie") && !has(body, "Autre sortie"));
+        app.reduced_motion = true;
+        app.busy = true;
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "delta", "taskId": "desk-agents", "kind": "text", "text": "Suite immédiate"
+        }))));
+        assert!(!app.revealing());
+        let still = screen(&mut app, 100, 25);
+        app.update(Msg::Tick);
+        assert_eq!(app.motion_tick(), 0);
+        assert_eq!(screen(&mut app, 100, 25), still);
+        app.busy = false;
         press(&mut app, KeyCode::Esc);
         let rows = screen(&mut app, 100, 25);
         assert!(has(&rows, "Sous-agents de la session") && has(&rows, "terminé"));
@@ -2079,6 +2136,56 @@ mod tests {
         assert!(has(&screen(&mut app, 120, 24), "fichier binaire"));
         press(&mut app, KeyCode::Esc);
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn task_diff_recolours_its_cached_patch_and_accepts_a_remapped_hunk_key() {
+        let mut settings = settings();
+        settings.chrome.keys.insert(
+            "diff_next_hunk".into(),
+            keymap::override_key("diff_next_hunk", "f8").unwrap(),
+        );
+        let mut app = App::new(None, channel().0, settings);
+        app.task = Some("desk-diff".into());
+        type_text(&mut app, "/diff");
+        press(&mut app, KeyCode::Enter);
+        let mut lines = vec![
+            json!({ "a": 1, "b": null, "kind": "-", "text": "fn earlier() {}" }),
+            json!({ "a": null, "b": 1, "kind": "+", "text": "fn replacement() {}" }),
+        ];
+        lines.extend(
+            (2..25).map(|row| json!({ "a": row, "b": row, "kind": " ", "text": "// context" })),
+        );
+        lines.extend(
+            (100..125)
+                .map(|row| json!({ "a": row, "b": row, "kind": " ", "text": "// later hunk" })),
+        );
+        app.update(Msg::Reply(
+            Call::Diff("desk-diff".into()),
+            Ok(json!({
+                "state": "ready", "truncated": false, "files": [
+                    { "path": "main.rs", "add": 1, "del": 1, "binary": false, "lines": lines }
+                ]
+            })),
+        ));
+        let dark = frame(&mut app, 120, 25);
+        let earlier = locate(&dark, "earlier").unwrap();
+        let replacement = locate(&dark, "replacement").unwrap();
+        assert_eq!(dark[earlier].bg, theme::DIFF_REMOVED);
+        assert_eq!(dark[replacement].bg, theme::DIFF_ADDED);
+        app.settings.chrome.theme = Some(theme::Preference::Light);
+        let light = frame(&mut app, 120, 25);
+        theme::with(theme::Palette::Light, || {
+            assert_eq!(light[earlier].bg, theme::color(theme::DIFF_REMOVED));
+            assert_eq!(light[replacement].bg, theme::color(theme::DIFF_ADDED));
+        });
+        assert_ne!(dark[replacement].fg, light[replacement].fg);
+        press(&mut app, KeyCode::Char(']'));
+        let rows = screen(&mut app, 120, 25);
+        assert!(has(&rows, "replacement") && has(&rows, "F8 bloc suivant"));
+        press(&mut app, KeyCode::F(8));
+        let rows = screen(&mut app, 120, 25);
+        assert!(!has(&rows, "replacement") && has(&rows, "later hunk"));
     }
 
     #[test]
@@ -2419,6 +2526,128 @@ mod tests {
         // Too narrow for the sidebar: the conversation keeps the whole width.
         let narrow = screen(&mut app, 80, 30);
         assert!(has(&narrow, "✓ ⌘ run_code") && !has(&narrow, "Changements"));
+        let with_context = screen(&mut app, 109, 30);
+        assert!(with_context.last().unwrap().contains("6 % · 12 345"));
+        let tight = screen(&mut app, 34, 30);
+        let footer = tight.last().unwrap();
+        assert!(footer.contains("mode ask") && !footer.contains("12 345"));
+    }
+
+    #[test]
+    fn configured_keys_drive_commands_editing_and_on_screen_hints() {
+        let (tx, _) = channel();
+        let mut settings = settings();
+        for (action, chord) in [
+            ("commands", "f2"),
+            ("submit", "f4"),
+            ("undo", "f6"),
+            ("clear_draft", ""),
+        ] {
+            settings.chrome.keys.insert(
+                action.to_owned(),
+                keymap::override_key(action, chord).unwrap(),
+            );
+        }
+        let mut app = App::new(None, tx, settings);
+        let home = screen(&mut app, 100, 25);
+        assert!(has(&home, "F2 commandes") && has(&home, "F4 envoyer"));
+        let ctrl = |app: &mut App, ch| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        ctrl(&mut app, 'p');
+        assert!(app.dialog.is_none());
+        press(&mut app, KeyCode::F(2));
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Picker(_))));
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "brouillon");
+        ctrl(&mut app, 'u');
+        assert_eq!(app.editor.text(), "brouillon");
+        press(&mut app, KeyCode::F(6));
+        assert!(app.editor.is_empty());
+        type_text(&mut app, "/help");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Picker(_))));
+        press(&mut app, KeyCode::F(4));
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Help)));
+        let help = screen(&mut app, 100, 60);
+        assert!(help
+            .iter()
+            .any(|row| row.contains("F6") && row.contains("(undo)")));
+        assert!(help
+            .iter()
+            .any(|row| row.contains("sans raccourci") && row.contains("(clear_draft)")));
+    }
+
+    #[test]
+    fn the_theme_picker_recolours_the_transcript_and_reduced_motion_shows_the_delta_at_once() {
+        let (tx, _) = channel();
+        let mut settings = settings();
+        settings.chrome.reduced_motion = Some(true);
+        let mut app = App::new(None, tx, settings);
+        app.task = Some("session".into());
+        app.transcript.push(Item::User("message à colorer".into()));
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "delta", "taskId": "session", "kind": "text",
+            "text": "texte reçu sans animation\n\n```rust\nfn main() {}\n```"
+        }))));
+        assert!(!app.revealing());
+        let dark = frame(&mut app, 100, 25);
+        let (x, y) = locate(&dark, "message à colorer").unwrap();
+        assert_eq!(dark[(x, y)].bg, theme::SURFACE);
+        assert!(locate(&dark, "texte reçu sans animation").is_some());
+        type_text(&mut app, "/theme");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.palette(), theme::Palette::Light);
+        let light = frame(&mut app, 100, 25);
+        assert_eq!(
+            light[(x, y)].bg,
+            theme::with(theme::Palette::Light, || theme::color(theme::SURFACE))
+        );
+        assert_ne!(light[(x, y)].fg, dark[(x, y)].fg);
+    }
+
+    #[test]
+    fn the_sidebar_preference_survives_launch_and_the_narrow_overlay_preserves_the_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("last.json");
+        let session = || {
+            let (tx, _) = channel();
+            let mut app = App::new(
+                None,
+                tx,
+                Settings {
+                    last: Some(path.clone()),
+                    ..settings()
+                },
+            );
+            app.transcript.push(Item::User("salut".into()));
+            app
+        };
+        let mut app = session();
+        let toggle = |app: &mut App| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('b'),
+                KeyModifiers::CONTROL,
+            ))));
+        };
+        assert!(has(&screen(&mut app, 120, 25), "Contexte"));
+        toggle(&mut app);
+        assert!(!has(&screen(&mut app, 120, 25), "Contexte"));
+        let mut next = session();
+        assert!(!has(&screen(&mut next, 120, 25), "Contexte"));
+        type_text(&mut next, "brouillon");
+        assert!(!has(&screen(&mut next, 80, 25), "Contexte"));
+        toggle(&mut next);
+        assert!(has(&screen(&mut next, 80, 25), "Contexte"));
+        press(&mut next, KeyCode::Esc);
+        assert!(!has(&screen(&mut next, 80, 25), "Contexte"));
+        assert_eq!(next.editor.text(), "brouillon");
+        assert!(!has(&screen(&mut next, 120, 25), "Contexte"));
     }
 
     #[test]
