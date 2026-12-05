@@ -2122,6 +2122,82 @@ mod tests {
         assert!(app.transcript.tools() >= 1);
     }
 
+    /// A plan turn through the real daemon: the model's question is answered on screen, its
+    /// plan comes framed, and the choice to build it follows. Run by hand as
+    /// [`a_real_turn_reaches_the_screen`], `TERMORCLI_E2E_ENGINE` (`claude`, `codex`) naming
+    /// the engine; it spends one turn.
+    #[test]
+    #[ignore]
+    fn a_real_plan_turn_asks_a_question_and_proposes_a_plan() {
+        let program =
+            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let data =
+            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("main.py"), "print('bonjour')\n").unwrap();
+        let (tx, rx) = channel();
+        let events = tx.clone();
+        let daemon = Arc::new(
+            Daemon::start(&program, &data, move |incoming| {
+                let _ = events.send(Msg::Daemon(incoming));
+            })
+            .unwrap(),
+        );
+        let mut app = App::new(
+            Some(daemon),
+            tx,
+            Settings {
+                folder: folder.path().to_owned(),
+                placement: Some("folder".into()),
+                mode: "plan".into(),
+                engine: std::env::var("TERMORCLI_E2E_ENGINE").ok(),
+                ..settings()
+            },
+        );
+        app.boot();
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let next = |app: &mut App| {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            app.update(rx.recv_timeout(left).expect("the harness answers in time"));
+        };
+        while app.settings.engine.is_none() || app.harness_version.is_none() {
+            next(&mut app);
+        }
+        type_text(
+            &mut app,
+            "Planifie l'ajout d'une option --version à main.py. Avant le plan, pose-moi une \
+             seule question à choix sur le format de sortie.",
+        );
+        press(&mut app, KeyCode::Enter);
+        // An engine named ahead is checked first: Enter sends once its sign-in is read.
+        while !app.busy {
+            next(&mut app);
+            if !app.editor.is_empty() {
+                press(&mut app, KeyCode::Enter);
+            }
+        }
+        // Each question is answered by its first option, as it comes.
+        let mut asked = 0;
+        while app.busy {
+            next(&mut app);
+            while !app.questions.is_empty() {
+                if asked == 0 {
+                    println!("{}", screen(&mut app, 130, 34).join("\n"));
+                }
+                asked += 1;
+                press(&mut app, KeyCode::Enter);
+            }
+        }
+        let _ = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map(|message| app.update(message));
+        println!("{}", screen(&mut app, 130, 50).join("\n"));
+        assert!(asked >= 1, "the model asked nothing");
+        let plans = app.transcript.items.iter();
+        assert!(plans.filter(|item| matches!(item, Item::Plan(_))).count() == 1);
+        assert!(app.plan_offer.is_some());
+    }
+
     /// A pasted image reaches the model through the real daemon: run by hand as
     /// [`a_real_turn_reaches_the_screen`]. It spends one small turn.
     #[test]
