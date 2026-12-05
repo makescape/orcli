@@ -18,6 +18,7 @@ pub(crate) mod activity;
 mod app;
 pub(crate) use app::new_task_id;
 mod catalog;
+pub(crate) mod chrome;
 mod code;
 mod dialog;
 mod editor;
@@ -44,7 +45,8 @@ use app::{App, Msg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture,
 };
 use ratatui::crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -165,6 +167,7 @@ fn enable_input() {
     let _ = execute!(
         std::io::stdout(),
         EnableBracketedPaste,
+        EnableFocusChange,
         // Shift still gives selection to the terminal.
         EnableMouseCapture,
         // A blinking cursor restarts its blink at each frame.
@@ -179,6 +182,7 @@ fn disable_input(enhanced: bool) {
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
+        DisableFocusChange,
         DisableMouseCapture,
         SetCursorStyle::DefaultUserShape,
         Show
@@ -359,6 +363,18 @@ fn pump(
             .into_iter()
             .chain(std::iter::from_fn(|| messages.try_recv().ok()));
         redraw = redraw_after(app, waiting);
+        if app.focus != Some(true) {
+            for (title, alert) in app.alerts.drain(..) {
+                let _ = chrome::write_alert(
+                    &mut std::io::stdout(),
+                    app.settings.chrome.alerts,
+                    &title,
+                    alert,
+                );
+            }
+        } else {
+            app.alerts.clear();
+        }
         // Text waiting to be shown moves on by one frame's share.
         redraw |= app.reveal(Instant::now());
     }
@@ -410,6 +426,7 @@ mod tests {
             effort: None,
             history: None,
             last: None,
+            chrome: Default::default(),
         }
     }
 

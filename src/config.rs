@@ -1,5 +1,5 @@
 //! The file's defaults and the selected profile, before explicit command-line options.
-use crate::{i18n, install, EFFORTS, MODES};
+use crate::{i18n, install, tui::chrome, EFFORTS, MODES};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ pub struct Defaults {
     pub effort: Option<String>,
     pub mode: Option<String>,
     pub lang: Option<i18n::Lang>,
+    pub chrome: chrome::Settings,
 }
 
 pub fn path() -> Result<PathBuf, String> {
@@ -47,6 +48,9 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
             effort: layer.effort.or(defaults.effort),
             mode: layer.mode.or(defaults.mode),
             lang: layer.lang.or(defaults.lang),
+            chrome: chrome::Settings {
+                alerts: layer.chrome.alerts.or(defaults.chrome.alerts),
+            },
         }),
         (Some(name), None) => Err(invalid(
             path,
@@ -95,6 +99,13 @@ fn read_layer(
             "model" => defaults.model = Some(text()?.to_owned()),
             "effort" => defaults.effort = Some(choice(&EFFORTS)?),
             "mode" => defaults.mode = Some(choice(&MODES)?),
+            "alerts" => {
+                defaults.chrome.alerts = match choice(&["desktop", "bell", "off"])?.as_str() {
+                    "desktop" => Some(chrome::Alerts::Desktop),
+                    "bell" => Some(chrome::Alerts::Bell),
+                    _ => Some(chrome::Alerts::Off),
+                };
+            }
             "lang" => {
                 defaults.lang = Some(i18n::parse(text()?).ok_or_else(|| {
                     invalid(

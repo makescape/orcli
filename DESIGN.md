@@ -82,6 +82,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
 - **Footer**: one row. The folder (or a message that goes after 5 s) on the left, the main keys on
   the right, `shift+tab plan` first when the row leaves 40 columns for the folder.
+- **Alerts**: while the terminal is unfocused, a finished or failed turn or a new answer request
+  rings the bell and sends a desktop notification with the session title. Focus reporting is
+  requested from the terminal. Until it reports focus, only a turn of at least five seconds can
+  alert. A plan choice takes the place of the completion alert. Set `"alerts": "off"` to silence
+  alerts, or `"alerts": "bell"` for only the bell (default: `"desktop"`).
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
   input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
   message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit

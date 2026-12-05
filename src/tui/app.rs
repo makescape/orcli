@@ -3,6 +3,7 @@
 //! message, so the screen never waits for the harness.
 use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
+use super::chrome::{self, Alert};
 use super::dialog::{
     self, Choice, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
 };
@@ -28,6 +29,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub struct Settings {
+    pub chrome: chrome::Settings,
     pub folder: PathBuf,
     pub engine: Option<String>,
     pub model: Option<String>,
@@ -517,6 +519,8 @@ pub struct App {
     pub task: Option<String>,
     /// The first line of the first message.
     pub title: Option<String>,
+    pub focus: Option<bool>,
+    pub alerts: Vec<(String, Alert)>,
     /// A turn was sent and has not ended.
     pub busy: bool,
     /// The harness said the turn runs: its next `idle` is the end of this turn.
@@ -733,6 +737,8 @@ impl App {
             history_search: None,
             task: None,
             title: None,
+            focus: None,
+            alerts: Vec::new(),
             busy: false,
             ran: false,
             stop_asked: false,
@@ -1881,12 +1887,27 @@ impl App {
 
     /// The turn is over on screen: its footer says how it ended.
     fn close_turn(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Done => self.alert(Alert::Done),
+            Outcome::Failed => self.alert(Alert::Failed),
+            Outcome::Stopped => {}
+        }
         let took = self
             .turn_started
             .map_or(std::time::Duration::ZERO, |at| at.elapsed());
         let (tokens, usd) = self.turn_spent();
         self.transcript.end_turn(outcome, took, tokens, usd);
         self.footer_open = outcome == Outcome::Done;
+    }
+
+    fn alert(&mut self, alert: Alert) {
+        if self.settings.chrome.alerts == Some(chrome::Alerts::Off)
+            || !chrome::unfocused(self.focus, self.turn_started.map(|at| at.elapsed()))
+        {
+            return;
+        }
+        let title = chrome::safe_text(self.title.as_deref().unwrap_or_default());
+        self.alerts.push((title, alert));
     }
 
     /// What the harness says of the model in use. Without a model chosen, the engine's
@@ -2061,6 +2082,11 @@ impl App {
                 }
             }
             Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
+            Msg::Term(Event::FocusGained) => {
+                self.focus = Some(true);
+                self.alerts.clear();
+            }
+            Msg::Term(Event::FocusLost) => self.focus = Some(false),
             // A code or a key pasted in a sign-in: one line, its spaces around dropped.
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::SignIn(_))) => {
                 if let Some(Dialog::SignIn(sign_in)) = &mut self.dialog {
@@ -2656,9 +2682,17 @@ impl App {
                     Some("running") => self.ran = true,
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran => {
+                        let before = self.alerts.len();
                         self.turn_ended(Outcome::Done);
                         self.drain();
                         self.offer_plan();
+                        if let Some((_, alert)) = self.alerts.get_mut(before) {
+                            if self.plan_offer.is_some() {
+                                *alert = Alert::Plan;
+                            } else if self.busy {
+                                self.alerts.truncate(before);
+                            }
+                        }
                     }
                     // A new task could not start: nothing of it is left to send to.
                     Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
@@ -2687,6 +2721,7 @@ impl App {
                 let card = &event["card"];
                 if !self.cards.iter().any(|known| known["id"] == card["id"]) {
                     self.cards.push_back(card.clone());
+                    self.alert(Alert::Permission);
                 }
             }
             "cardClosed" => {
@@ -2703,6 +2738,7 @@ impl App {
                         .any(|known| known["id"] == asked["id"])
                 {
                     self.questions.push_back(asked.clone());
+                    self.alert(Alert::Question);
                 }
             }
             // Answered here, timed out, or its turn stopped.
@@ -2751,12 +2787,12 @@ impl App {
         self.task_instance = None;
         // No task: no stopped turn of it to wait for, the queue moves on.
         self.halting = false;
-        self.title = None;
         self.restore_queue();
         match std::mem::take(&mut self.busy) {
             true => self.close_turn(Outcome::Failed),
             false => self.transcript.settle(),
         }
+        self.title = None;
         if !self.placement_given {
             self.settings.placement = None;
         }
@@ -4951,6 +4987,7 @@ mod tests {
                 effort: None,
                 history: None,
                 last: None,
+                chrome: Default::default(),
             },
         );
         app.update(Msg::Reply(
@@ -8453,6 +8490,7 @@ mod tests {
                 effort: None,
                 history: None,
                 last: None,
+                chrome: Default::default(),
             },
         );
         back_tab(&mut planned);
