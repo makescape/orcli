@@ -252,6 +252,7 @@ pub enum Dialog {
     SignIn(SignIn),
     Report(Report),
     Diff(super::diff::Viewer),
+    ConfirmUndo,
     Agent {
         id: String,
         picker: Picker,
@@ -262,6 +263,7 @@ pub enum Dialog {
         input: super::editor::Editor,
         picker: Option<Picker>,
         error: Option<String>,
+        saving: bool,
     },
     DenialNote {
         card: String,
@@ -397,6 +399,21 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "fork",
             tr!("Fork session", "Bifurquer la session"),
             tr!("/fork", "/bifurquer"),
+        ),
+        (
+            "undo",
+            tr!("Undo last turn", "Annuler le dernier tour"),
+            tr!("/undo", "/annuler"),
+        ),
+        (
+            "redo",
+            tr!("Restore an undone turn", "Rétablir un tour annulé"),
+            tr!("/redo", "/retablir"),
+        ),
+        (
+            "compact",
+            tr!("Compact context", "Compacter le contexte"),
+            tr!("/compact", "/compacter"),
         ),
         (
             "rename",
@@ -553,6 +570,9 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("resume", &["resume", "reprendre"]),
     ("fork", &["fork", "bifurquer"]),
+    ("undo", &["undo", "annuler"]),
+    ("redo", &["redo", "retablir", "rétablir"]),
+    ("compact", &["compact", "compacter"]),
     ("rename", &["rename", "renommer"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
@@ -815,10 +835,10 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "fork", "rename", "diff", "engine", "model", "effort", "speed",
-                "mode", "plan", "skills", "agents", "init", "review", "apply", "details",
-                "sidebar", "find", "copy", "export", "login", "lang", "theme", "doctor", "status",
-                "mcp", "rules", "ps", "editor", "help", "quit"
+                "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
+                "model", "effort", "speed", "mode", "plan", "skills", "agents", "init", "review",
+                "apply", "details", "sidebar", "find", "copy", "export", "login", "lang", "theme",
+                "doctor", "status", "mcp", "rules", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

@@ -158,6 +158,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             }
         }
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer, &app.keys),
+        Some(Dialog::ConfirmUndo) => confirm_undo_box(frame, area, &app.keys),
         Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
         Some(Dialog::Rename { input, error, .. }) => line_input_box(
             frame,
@@ -1216,6 +1217,22 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
             theme::fg(ACCENT),
         );
     }
+    if let Some(since) = app.compacting_since {
+        let seconds = since.elapsed().as_secs();
+        return Line::from(vec![
+            Span::styled(
+                format!("  {} ", SPINNER[app.motion_tick() % SPINNER.len()]),
+                theme::fg(ACCENT),
+            ),
+            Span::styled(
+                trf!(
+                    "compacting context · {seconds} s",
+                    "compaction du contexte · {seconds} s"
+                ),
+                theme::fg(MUTED),
+            ),
+        ]);
+    }
     if app.busy {
         let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
         let queued = match app.queued.len() {
@@ -1598,7 +1615,8 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         |name| name.to_string_lossy().into_owned(),
     );
     let asked = !app.cards.is_empty() || !app.questions.is_empty();
-    let (state, state_color) = match (app.lost, asked, app.busy) {
+    let running = app.busy || app.compacting_since.is_some();
+    let (state, state_color) = match (app.lost, asked, running) {
         (true, _, _) => (tr!("stopped", "arrêté"), RED),
         (_, true, _) => (tr!("waiting for you", "attend ta réponse"), YELLOW),
         (_, _, true) => (tr!("running", "en cours"), ACCENT),
@@ -1901,6 +1919,37 @@ fn overlay(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) -
     }
 }
 
+fn confirm_undo_box(frame: &mut Frame, area: Rect, keys: &Keys) {
+    let inner = overlay(
+        frame,
+        area,
+        66,
+        8,
+        tr!("Undo last turn", "Annuler le dernier tour"),
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(
+                tr!(
+                    "The task’s files go back to their state before this turn and the kernel restarts.",
+                    "Les fichiers de la tâche retrouvent leur état d’avant ce tour et le noyau redémarre."
+                ),
+                theme::on_surface(TEXT),
+            ),
+            Line::default(),
+            Line::styled(
+                key_hints(keys, &[
+                    (KeyAction::Submit, tr!("undo", "annuler le tour")),
+                    (KeyAction::Cancel, tr!("cancel", "fermer")),
+                ]),
+                theme::on_surface(FAINT),
+            ),
+        ])
+        .wrap(ratatui::widgets::Wrap { trim: true }),
+        inner,
+    );
+}
+
 fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     let keys = &app.keys;
     let visible = picker.visible();
@@ -2031,10 +2080,11 @@ fn options(label: &str, choices: &[&str], chosen: usize) -> Vec<Span<'static>> {
 /// The whole terminal for `termorcli resume`: the filters, what is typed, the sessions with
 /// how long ago they ran, and the keys.
 fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
+    let can_archive = app.daemon_session_metadata();
     let [head, list, foot] = Layout::vertical([
         Constraint::Length(5),
         Constraint::Min(1),
-        Constraint::Length(2),
+        Constraint::Length(2 + u16::from(can_archive)),
     ])
     .areas(area);
     let mut filters = options(
@@ -2050,6 +2100,13 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         ],
         usize::from(app.sessions_by_created),
     ));
+    if can_archive {
+        filters.extend(options(
+            tr!("Show:", "Afficher :"),
+            &[tr!("active", "actives"), tr!("archived", "archivées")],
+            usize::from(app.sessions_archived),
+        ));
+    }
     let typed = match picker.filter.is_empty() {
         true => Span::styled(
             tr!("type to search…", "tape pour chercher…"),
@@ -2121,7 +2178,9 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         }
     });
     let preview_rows = preview.len().min(rows.saturating_sub(2));
-    let status_rows = usize::from(app.sessions_loading || app.sessions_error.is_some());
+    let status_rows = usize::from(app.sessions_loading)
+        + usize::from(app.sessions_error.is_some())
+        + usize::from(app.flash_text().is_some());
     let rows = rows.saturating_sub(preview_rows + status_rows).max(1);
     let first = (picker.selected + 1).saturating_sub(rows);
     let now = sessions::now_ms();
@@ -2178,6 +2237,9 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     if let Some(error) = &app.sessions_error {
         lines.push(Line::styled(truncate(error, room), theme::fg(RED)));
     }
+    if let Some(message) = app.flash_text() {
+        lines.push(Line::styled(truncate(message, room), theme::fg(ACCENT)));
+    }
     frame.render_widget(
         Paragraph::new(lines),
         Rect {
@@ -2204,16 +2266,35 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         ],
     );
     let keys_room = usize::from(foot.width).saturating_sub(width(&count) + 4);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::styled("─".repeat(usize::from(foot.width)), theme::fg(FAINT)),
-            Line::from(vec![Span::styled(
-                format!(" {}", truncate(&keys, keys_room)),
-                theme::fg(MUTED),
-            )]),
-        ]),
-        foot,
-    );
+    let mut keys = vec![
+        Line::styled("─".repeat(usize::from(foot.width)), theme::fg(FAINT)),
+        Line::styled(format!(" {}", truncate(&keys, keys_room)), theme::fg(MUTED)),
+    ];
+    if can_archive {
+        let archive_keys = key_hints(
+            &app.keys,
+            &[
+                (
+                    KeyAction::SessionArchiveFilter,
+                    if app.sessions_archived {
+                        tr!("show active", "voir les actives")
+                    } else {
+                        tr!("show archived", "voir les archives")
+                    },
+                ),
+                (
+                    KeyAction::SessionArchiveToggle,
+                    if app.sessions_archived {
+                        tr!("restore", "restaurer")
+                    } else {
+                        tr!("archive", "archiver")
+                    },
+                ),
+            ],
+        );
+        keys.push(Line::styled(format!(" {archive_keys}"), theme::fg(MUTED)));
+    }
+    frame.render_widget(Paragraph::new(keys), foot);
     frame.render_widget(
         Paragraph::new(Line::styled(format!("{count} "), theme::fg(FAINT)).right_aligned()),
         Rect {

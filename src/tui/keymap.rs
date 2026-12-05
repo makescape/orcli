@@ -48,6 +48,8 @@ pub enum Action {
     SessionPreview,
     SessionRename,
     SessionFolders,
+    SessionArchiveFilter,
+    SessionArchiveToggle,
     ModelFavorite,
     QuestionNext,
     QuestionPrevious,
@@ -82,7 +84,8 @@ pub enum Scope {
 impl Action {
     fn scope(self) -> Scope {
         match self {
-            SessionSort | SessionPreview | SessionRename | SessionFolders => Scope::Session,
+            SessionSort | SessionPreview | SessionRename | SessionFolders
+            | SessionArchiveFilter | SessionArchiveToggle => Scope::Session,
             ModelFavorite => Scope::Model,
             QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
             DiffPreviousHunk | DiffNextHunk => Scope::Diff,
@@ -110,6 +113,8 @@ impl Action {
             (shared, scoped),
             (End, SessionPreview)
                 | (History, SessionRename)
+                | (CycleEffort, SessionArchiveFilter)
+                | (Home, SessionArchiveToggle)
                 | (Complete | Plan, SessionFolders)
                 | (Complete, QuestionNext)
                 | (Plan, QuestionPrevious)
@@ -175,6 +180,8 @@ bindings! {
     "session_preview" => SessionPreview, ["ctrl+e"], "Preview the selected session", "Afficher l’aperçu de la session sélectionnée";
     "session_rename" => SessionRename, ["ctrl+r"], "Rename the selected session", "Renommer la session sélectionnée";
     "session_folders" => SessionFolders, ["tab", "shift+tab"], "Toggle the resume picker’s folders", "Alterner entre les dossiers dans la reprise";
+    "session_archive_filter" => SessionArchiveFilter, ["ctrl+t"], "Switch between active and archived sessions", "Alterner entre les sessions actives et archivées";
+    "session_archive_toggle" => SessionArchiveToggle, ["ctrl+a"], "Archive or restore the selected session", "Archiver ou restaurer la session sélectionnée";
     "model_favorite" => ModelFavorite, ["ctrl+f"], "Toggle the selected model as a favorite", "Ajouter ou retirer le modèle des favoris";
     "card_details" => CardDetails, ["ctrl+f"], "Open full permission details", "Afficher les détails complets de l’autorisation";
     "card_deny_note" => CardDenyNote, ["ctrl+n"], "Deny with a note", "Refuser avec une note";
@@ -187,6 +194,9 @@ bindings! {
     "new" => Command("new"), [], "New session", "Nouvelle session";
     "resume" => Command("resume"), [], "Resume a session", "Reprendre une session";
     "fork" => Command("fork"), [], "Fork the session", "Bifurquer la session";
+    "turn_undo" => Command("undo"), [], "Undo the last turn", "Annuler le dernier tour";
+    "turn_redo" => Command("redo"), [], "Restore an undone turn", "Rétablir un tour annulé";
+    "compact" => Command("compact"), [], "Compact context", "Compacter le contexte";
     "rename" => Command("rename"), [], "Rename the current session", "Renommer la session en cours";
     "diff" => Command("diff"), [], "Show task changes", "Voir les changements de la tâche";
     "engine" => Command("engine"), [], "Choose an engine", "Choisir un moteur";
@@ -558,7 +568,11 @@ impl Keys {
     }
 
     pub fn command_hint(&self, id: &str, hint: &str) -> String {
-        let Some(entry) = self.entries.iter().find(|entry| entry.binding.0 == id) else {
+        let Some(entry) = self.entries.iter().find(|entry| match entry.binding.1 {
+            Command(command) => command == id,
+            Undo | Redo => false,
+            _ => entry.binding.0 == id,
+        }) else {
             return hint.to_owned();
         };
         match self.first_label(entry) {
