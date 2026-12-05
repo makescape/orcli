@@ -91,6 +91,10 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
   when all are shown), a separator, the keys and `n / N`.
+- **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
+  checkpoints newest first, with the start of each prompt. Enter opens a new session there.
+  An earlier checkpoint puts its turn's prompt in the composer for editing. A running or
+  stopping turn prevents a fork, and the footer gives the reason.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
   as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
   `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than

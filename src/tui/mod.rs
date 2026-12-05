@@ -1720,6 +1720,64 @@ mod tests {
     }
 
     #[test]
+    fn fork_selects_an_earlier_checkpoint_and_prefills_its_prompt() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-source".into());
+        type_text(&mut app, "/bifurquer");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Reply(
+            app::Call::ForkPoints("desk-source".into()),
+            Ok(json!([
+                { "kind": "checkpoint.created", "turn": 2, "payload": { "commit": "2222222" } },
+                { "kind": "turn.started", "turn": 2, "payload": { "consigne": "suite" } },
+                { "kind": "checkpoint.created", "turn": 1, "payload": { "commit": "1111111" } },
+                { "kind": "turn.started", "turn": 1, "payload": { "truncated": "…" } }
+            ])),
+        ));
+        app.update(Msg::Reply(
+            app::Call::ForkPrompts("desk-source".into()),
+            Ok(json!([
+                { "role": "user", "turn": 1, "content": [{ "type": "text", "text": "revoir\nceci" }] }
+            ])),
+        ));
+        let rows = screen(&mut app, 100, 25);
+        assert!(has(&rows, "Dernier checkpoint"));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("Tour 1") && row.contains("revoir")));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let call = app
+            .sent
+            .borrow()
+            .iter()
+            .find(|(method, _)| *method == "harness_fork_task")
+            .map(|(_, params)| params.clone())
+            .unwrap();
+        assert_eq!(call["checkpoint"], "1");
+        assert_eq!(call["taskId"], "desk-source");
+        let id = call["forkId"].as_str().unwrap();
+        let past = sessions::read(
+            &json!([{
+                "taskId": id, "payload": { "repo": ".", "engine": "codex" }
+            }]),
+            &json!([]),
+        )
+        .remove(0);
+        app.update(Msg::Reply(
+            app::Call::Forked(
+                "desk-source".into(),
+                Box::new(past),
+                Some("revoir\nceci".into()),
+            ),
+            Ok(json!({ "taskId": id, "repo": ".", "worktree": true })),
+        ));
+        assert_eq!(app.task.as_deref(), Some(id));
+        assert_eq!(app.editor.text(), "revoir\nceci");
+    }
+
+    #[test]
     fn task_diff_shows_numbered_changes_and_moves_to_the_binary_file() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

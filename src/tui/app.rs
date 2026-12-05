@@ -210,6 +210,9 @@ pub enum Call {
     /// The files the task changed: an answer for another task than the one open drops.
     Changes(String),
     Diff(String),
+    ForkPoints(String),
+    ForkPrompts(String),
+    Forked(String, Box<Past>, Option<String>),
     Apply,
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
@@ -549,6 +552,7 @@ pub struct App {
     /// Rows of the help scrolled past, when it is taller than the screen.
     pub help_scroll: usize,
     pub dialog: Option<Dialog>,
+    fork_points: Vec<sessions::ForkPoint>,
     pub changes: Vec<Change>,
     /// With no anchor, the conversation follows its end.
     pub reading: ReadingPosition,
@@ -759,6 +763,7 @@ impl App {
             plan_offer: None,
             help_scroll: 0,
             dialog: None,
+            fork_points: Vec::new(),
             changes: Vec::new(),
             reading: ReadingPosition::default(),
             find: None,
@@ -2929,6 +2934,57 @@ impl App {
                     }));
                 }
             }
+            (Call::ForkPoints(task), answer)
+                if self.task.as_ref() == Some(&task)
+                    && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Fork) =>
+            {
+                self.show_fork_points(task, answer);
+            }
+            (Call::ForkPrompts(task), answer)
+                if self.task.as_ref() == Some(&task)
+                    && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Fork) =>
+            {
+                if let Ok(entries) = answer {
+                    sessions::fill_fork_prompts(&mut self.fork_points, &entries);
+                }
+                self.fill_fork_picker();
+            }
+            (Call::Forked(source, mut past, prompt), answer) => {
+                match answer {
+                    Ok(fork)
+                        if self.task.as_ref() == Some(&source) && !self.busy && !self.halting =>
+                    {
+                        self.dialog = None;
+                        if let Some(repo) = fork["repo"].as_str() {
+                            past.repo = PathBuf::from(repo);
+                        }
+                        if fork["worktree"] == false {
+                            past.placement = "folder".into();
+                        }
+                        // The daemon opens forks closed. Its next turn receives the checkpoint recap.
+                        self.open_past(*past);
+                        if let Some(prompt) = prompt {
+                            let before = self.snapshot();
+                            self.editor.set(prompt);
+                            self.images.clear();
+                            self.clipboard_read = None;
+                            self.remember_edit(before);
+                        }
+                    }
+                    Ok(_) => self.flash(trf!(
+                        "fork created: termorcli resume {}",
+                        "bifurcation créée : termorcli resume {}",
+                        past.id
+                    )),
+                    Err(error) => {
+                        if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Fork)
+                        {
+                            self.dialog = None;
+                        }
+                        self.flash(error);
+                    }
+                }
+            }
             (Call::Changes(_), Ok(changes)) => {
                 self.changes = changes["files"]
                     .as_array()
@@ -4086,6 +4142,7 @@ impl App {
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
+            PickerKind::Fork => "fork",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -4482,6 +4539,126 @@ impl App {
         self.dialog = Some(Dialog::Diff(viewer));
     }
 
+    fn open_fork(&mut self) {
+        if self.busy || self.halting {
+            return self.flash(busy());
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "no task in this session",
+                "aucune tâche dans cette session"
+            ));
+        };
+        let mut picker = Picker::new(
+            PickerKind::Fork,
+            tr!("Fork session", "Bifurquer la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("reading checkpoints…", "lecture des checkpoints…"));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.fork_points.clear();
+        self.call(Call::ForkPoints(task.clone()), "harness_journal", json!({
+            "taskId": task, "limit": 2000,
+            "kinds": ["checkpoint.created", "checkpoint.restored", "task.rebased", "turn.started"]
+        }));
+    }
+
+    fn show_fork_points(&mut self, task: String, answer: Result<Value, String>) {
+        let events = match answer {
+            Ok(events) => events,
+            Err(error) => {
+                self.dialog = None;
+                return self.flash(error);
+            }
+        };
+        self.fork_points = sessions::fork_points(&events);
+        if self
+            .fork_points
+            .iter()
+            .any(|point| point.turn.is_some() && point.prompt.is_none())
+        {
+            self.call(
+                Call::ForkPrompts(task.clone()),
+                "harness_transcript",
+                json!({ "taskId": task }),
+            );
+        } else {
+            self.fill_fork_picker();
+        }
+    }
+
+    fn fill_fork_picker(&mut self) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        picker.empty = Some(tr!(
+            "no checkpoint available",
+            "aucun checkpoint disponible"
+        ));
+        picker.choices = self
+            .fork_points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| {
+                let label = match (index, point.turn) {
+                    (0, _) => tr!("Latest checkpoint", "Dernier checkpoint").to_owned(),
+                    (_, Some(turn)) => trf!("Turn {turn}", "Tour {turn}"),
+                    _ => String::new(),
+                };
+                let hint = point
+                    .prompt
+                    .as_deref()
+                    .map(sessions::first_line)
+                    .unwrap_or_default();
+                Choice::new(&index.to_string(), &label, &hint)
+            })
+            .collect();
+    }
+
+    fn fork(&mut self, choice: &Choice) {
+        if self.busy || self.halting {
+            return self.flash(busy());
+        }
+        let Some(source) = self.task.clone() else {
+            return;
+        };
+        let Some(index) = choice.id.parse::<usize>().ok() else {
+            return;
+        };
+        let Some(point) = self.fork_points.get(index) else {
+            return;
+        };
+        let id = new_task_id();
+        let past = Past {
+            id: id.clone(),
+            repo: self.settings.folder.clone(),
+            engine: self.settings.engine.clone().unwrap_or_default(),
+            engine_named: true,
+            instance: self.task_instance.clone().flatten(),
+            account: self.past.as_ref().and_then(|past| past.account.clone()),
+            placement: "worktree".into(),
+            at_ms: sessions::now_ms(),
+            created_ms: sessions::now_ms(),
+            title: self.title.clone().unwrap_or_default(),
+            turns: 0,
+        };
+        let prompt = (index != 0).then(|| point.prompt.clone()).flatten();
+        self.call(
+            Call::Forked(source.clone(), Box::new(past), prompt),
+            "harness_fork_task",
+            json!({
+                "taskId": source, "checkpoint": point.checkpoint, "forkId": id
+            }),
+        );
+        let mut picker = Picker::new(
+            PickerKind::Fork,
+            tr!("Fork session", "Bifurquer la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("creating the fork…", "création de la bifurcation…"));
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
     fn open_commands(&mut self, filter: String) {
         let choices = dialog::commands()
             .into_iter()
@@ -4614,6 +4791,7 @@ impl App {
             "editor" => self.open_editor(),
             "find" => self.open_find(),
             "diff" => self.open_diff(None),
+            "fork" => self.open_fork(),
             "copy" => self.copy_answer(),
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
@@ -4708,6 +4886,7 @@ impl App {
         match kind {
             PickerKind::Command => self.command(&choice.id),
             PickerKind::Copy => self.copied(choice.id),
+            PickerKind::Fork => self.fork(&choice),
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;

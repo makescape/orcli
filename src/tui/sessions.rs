@@ -51,6 +51,90 @@ pub fn first_line(consigne: &str) -> String {
     message.lines().next().unwrap_or_default().trim().to_owned()
 }
 
+pub struct ForkPoint {
+    pub checkpoint: String,
+    pub turn: Option<u64>,
+    pub prompt: Option<String>,
+}
+
+/// Checkpoints are journaled after a turn. A restore or rebase can move the latest one.
+pub fn fork_points(events: &Value) -> Vec<ForkPoint> {
+    let rows = events.as_array().map(Vec::as_slice).unwrap_or_default();
+    let prompts: std::collections::HashMap<_, _> = rows
+        .iter()
+        .filter(|event| event["kind"] == "turn.started")
+        .filter_map(|event| {
+            Some((
+                event["turn"].as_u64()?,
+                text(&event["payload"], "consigne")?,
+            ))
+        })
+        .collect();
+    let mut points = Vec::<ForkPoint>::new();
+    for event in rows {
+        let payload = &event["payload"];
+        let (checkpoint, turn) = match event["kind"].as_str() {
+            Some("checkpoint.created") => (text(payload, "commit"), event["turn"].as_u64()),
+            Some("checkpoint.restored" | "task.rebased") if points.is_empty() => {
+                (text(payload, "commit"), None)
+            }
+            _ => continue,
+        };
+        let Some(checkpoint) = checkpoint else {
+            continue;
+        };
+        if points
+            .iter()
+            .any(|point| point.turn == turn && turn.is_some())
+        {
+            continue;
+        }
+        points.push(ForkPoint {
+            checkpoint: turn.map_or_else(|| checkpoint.to_owned(), |turn| turn.to_string()),
+            turn,
+            prompt: turn.and_then(|turn| prompts.get(&turn)).map(|prompt| {
+                prompt
+                    .split("\n\nFiles attached by the user")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
+        });
+    }
+    points
+}
+
+/// The transcript carries longer prompts than the journal's event view.
+pub fn fill_fork_prompts(points: &mut [ForkPoint], entries: &Value) {
+    let prompts: std::collections::HashMap<_, _> = entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["role"] == "user")
+        .filter_map(|entry| {
+            let turn = entry["turn"].as_u64()?;
+            let prompt = entry["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "text")
+                .and_then(|block| text(block, "text"))?;
+            Some((turn, prompt))
+        })
+        .collect();
+    for point in points.iter_mut().filter(|point| point.prompt.is_none()) {
+        point.prompt = point
+            .turn
+            .and_then(|turn| prompts.get(&turn))
+            .map(|prompt| {
+                prompt
+                    .split("\n\nFiles attached by the user")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+    }
+}
+
 /// The sessions of the journal, the most recent first. `created`: the `task.created`
 /// events; `turns`: the `turn.started` ones. A worker's task is its coordinator's, not
 /// a session of its own.

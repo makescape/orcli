@@ -14,6 +14,7 @@ pub enum PickerKind {
     Mode,
     /// A past session to resume (`termorcli resume`).
     Session,
+    Fork,
     /// The language of the interface.
     Lang,
     /// A skill or an agent to name in the message (`$`).
@@ -295,6 +296,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/resume", "/reprendre"),
         ),
         (
+            "fork",
+            tr!("Fork session", "Bifurquer la session"),
+            tr!("/fork", "/bifurquer"),
+        ),
+        (
             "diff",
             tr!("Show task changes", "Voir les changements de la tâche"),
             "/diff",
@@ -397,6 +403,7 @@ pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
 const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("resume", &["resume", "reprendre"]),
+    ("fork", &["fork", "bifurquer"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
