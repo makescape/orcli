@@ -17,7 +17,9 @@ package, and its own update. It is a consumer of `makescape/termorcharness`, nev
   for a fixed text, `trf!` for one with values (`src/i18n.rs`). English is the default; `--lang fr` or
   `TERMORCLI_LANG=fr` switch to French, and `/lang` at runtime. Tests run in French by default and check
   English with `i18n::with(Lang::En, …)`. What the daemon says (its errors, its notices) is shown as
-  received. A slash command answers to its names in both languages.
+  received, except notices `DESIGN.md` lists by kind (`engine.claude.rate_limit` goes to the sidebar,
+  `task.mode_changed` is said in termorcli's words): match them on their `kind`, and show any text
+  that no longer parses as received. A slash command answers to its names in both languages.
 - termorcli runs on Windows, Linux and macOS. Platform-specific behaviour (AltGr as Ctrl+Alt, a paste
   that arrives as keys on Windows) stays behind `cfg!(windows)` with its reason in a comment, and the
   code builds and passes clippy for every target below.
