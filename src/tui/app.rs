@@ -3826,14 +3826,7 @@ impl App {
             // At the start of the message: the commands, in a menu above the input.
             KeyCode::Char('/') if self.editor.is_empty() => {
                 self.editor.insert('/');
-                let choices = dialog::slash_commands()
-                    .into_iter()
-                    .map(|(id, name, what)| Choice::new(id, &name, what))
-                    .collect();
-                let mut picker =
-                    Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
-                picker.inline = true;
-                self.dialog = Some(Dialog::Picker(picker));
+                self.open_slash(String::new());
             }
             // At the start of the message or of a word: the skills and agents to name.
             KeyCode::Char('$') if !ctrl && self.word_starts() => {
@@ -4255,11 +4248,11 @@ impl App {
 
     /// The language as a choice, the current one selected.
     fn open_languages(&mut self) {
-        let choices = vec![
-            Choice::new("en", "English", ""),
-            Choice::new("fr", "Français", ""),
-        ];
-        let mut picker = Picker::new(PickerKind::Lang, "Language / Langue", choices);
+        let mut picker = Picker::new(
+            PickerKind::Lang,
+            "Language / Langue",
+            self.value_choices(PickerKind::Lang),
+        );
         picker.selected = usize::from(i18n::lang() == Lang::Fr);
         self.dialog = Some(Dialog::Picker(picker));
     }
@@ -4413,9 +4406,16 @@ impl App {
             return;
         }
         if !typed.contains('\n') && typed.starts_with('/') {
-            if let Some(command) = dialog::command_of(typed) {
-                self.editor.take();
-                return self.command(command);
+            let (name, args) = dialog::slash_parts(typed);
+            if let Some(command) = dialog::command_of(name) {
+                if let Some(args) = args.filter(|_| dialog::value_kind(command).is_some()) {
+                    let args = args.to_owned();
+                    return self.run_value(command, &args);
+                }
+                if args.is_none() {
+                    self.editor.take();
+                    return self.command(command);
+                }
             }
         }
         if self.lost {
@@ -4722,6 +4722,130 @@ impl App {
         }
     }
 
+    fn open_slash(&mut self, filter: String) {
+        let choices = dialog::slash_commands()
+            .into_iter()
+            .map(|(id, name, what)| Choice::new(id, &name, what))
+            .collect();
+        let mut picker = Picker::new(PickerKind::Command, tr!("Commands", "Commandes"), choices);
+        picker.filter = filter;
+        picker.inline = true;
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn engine_choices(&self) -> Vec<Choice> {
+        self.engines
+            .iter()
+            .map(|engine| {
+                Choice::new(
+                    engine["id"].as_str().unwrap_or_default(),
+                    engine["name"].as_str().unwrap_or_default(),
+                    &self.engine_hint(engine),
+                )
+            })
+            .collect()
+    }
+
+    fn value_choices(&self, kind: PickerKind) -> Vec<Choice> {
+        match kind {
+            PickerKind::Engine => self.engine_choices(),
+            PickerKind::Model => self.model_choices(),
+            PickerKind::Effort => self
+                .efforts()
+                .iter()
+                .map(|effort| Choice::new(effort, effort, ""))
+                .collect(),
+            PickerKind::Mode => dialog::modes()
+                .into_iter()
+                .map(|(id, label, hint)| Choice::new(id, label, hint))
+                .collect(),
+            PickerKind::Lang => vec![
+                Choice::new("en", "English", ""),
+                Choice::new("fr", "Français", ""),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn open_values(&mut self, name: &str) {
+        let Some(kind) = dialog::command_of(name).and_then(dialog::value_kind) else {
+            return;
+        };
+        let choices = self
+            .value_choices(kind)
+            .into_iter()
+            .filter(|choice| !choice.id.is_empty())
+            .map(|choice| {
+                if kind == PickerKind::Mode {
+                    choice
+                } else {
+                    let hint = if choice.label == choice.id {
+                        &choice.hint
+                    } else {
+                        &choice.label
+                    };
+                    Choice::new(&choice.id, &choice.id, hint)
+                }
+            })
+            .collect();
+        let mut picker = Picker::new(kind, tr!("Values", "Valeurs"), choices);
+        picker.inline = true;
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn run_value(&mut self, command: &str, value: &str) {
+        let Some(kind) = dialog::value_kind(command) else {
+            return;
+        };
+        let choices = self.value_choices(kind);
+        // Prefer an identifier over a display name shared by more than one choice.
+        let choice = choices
+            .iter()
+            .find(|choice| !choice.id.is_empty() && choice.id.eq_ignore_ascii_case(value))
+            .or_else(|| {
+                choices.iter().find(|choice| {
+                    !choice.id.is_empty() && choice.label.to_lowercase() == value.to_lowercase()
+                })
+            });
+        if let Some(choice) = choice {
+            self.editor.take();
+            self.pick_value(kind, choice.clone());
+        } else {
+            let valid = choices
+                .iter()
+                .filter(|choice| !choice.id.is_empty())
+                .map(|choice| {
+                    if kind == PickerKind::Mode {
+                        choice.label.as_str()
+                    } else {
+                        choice.id.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.flash(if valid.is_empty() {
+                tr!(
+                    "no value available yet",
+                    "aucune valeur disponible pour le moment"
+                )
+                .into()
+            } else {
+                trf!(
+                    "Unknown value: {value}. Choose: {valid}",
+                    "Valeur inconnue : {value}. Choix : {valid}"
+                )
+            });
+        }
+    }
+
+    fn pick_value(&mut self, kind: PickerKind, choice: Choice) {
+        self.pick(kind, choice);
+        // A model named with an argument is already chosen. Its effort can be set separately.
+        if kind == PickerKind::Model {
+            self.dialog = None;
+        }
+    }
+
     fn open_commands(&mut self, filter: String) {
         let choices = dialog::commands()
             .into_iter()
@@ -4766,21 +4890,10 @@ impl App {
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
                 // says so, rather than missing from the list.
-                let choices = self
-                    .engines
-                    .iter()
-                    .map(|engine| {
-                        Choice::new(
-                            engine["id"].as_str().unwrap_or_default(),
-                            engine["name"].as_str().unwrap_or_default(),
-                            &self.engine_hint(engine),
-                        )
-                    })
-                    .collect();
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Engine,
                     tr!("Engine", "Moteur"),
-                    choices,
+                    self.engine_choices(),
                 )));
             }
             "model" => {
@@ -4826,14 +4939,10 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
             }
             "mode" => {
-                let choices = dialog::modes()
-                    .into_iter()
-                    .map(|(id, label, hint)| Choice::new(id, label, hint))
-                    .collect();
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Mode,
                     tr!("Permission mode", "Mode de permissions"),
-                    choices,
+                    self.value_choices(PickerKind::Mode),
                 )));
             }
             "apply" => match &self.task {
@@ -5113,6 +5222,10 @@ impl App {
         // The character that opened the menu, then its filter.
         let typed = picker.filter.chars().count() + 1;
         let kind = picker.kind;
+        let values = !matches!(
+            kind,
+            PickerKind::Command | PickerKind::Skill | PickerKind::File
+        );
         let chosen = matches!(key.code, KeyCode::Enter | KeyCode::Tab)
             .then(|| picker.chosen())
             .flatten();
@@ -5123,6 +5236,11 @@ impl App {
             KeyCode::Down => picker.step(true),
             KeyCode::PageUp => (0..8).for_each(|_| picker.step_within(false)),
             KeyCode::PageDown => (0..8).for_each(|_| picker.step_within(true)),
+            KeyCode::Backspace if values && picker.filter.is_empty() => {
+                self.editor.backspace();
+                let filter = self.editor.split().0.trim_start_matches('/').to_owned();
+                self.open_slash(filter);
+            }
             KeyCode::Backspace if picker.filter.is_empty() => {
                 self.dialog = None;
                 self.editor.backspace();
@@ -5138,6 +5256,26 @@ impl App {
                     self.dialog = None;
                     erase(self);
                     self.editor.insert_str(&format!("{} ", choice.label));
+                    self.open_values(&choice.label);
+                }
+            }
+            KeyCode::Tab if values => {
+                if let Some(choice) = chosen {
+                    for _ in 1..typed {
+                        self.editor.backspace();
+                    }
+                    self.editor.insert_str(&choice.label);
+                    picker.filter = choice.label;
+                    picker.selected = 0;
+                }
+            }
+            KeyCode::Enter if values => {
+                self.dialog = None;
+                if let Some(choice) = chosen {
+                    self.editor.take();
+                    self.pick_value(kind, choice);
+                } else {
+                    self.submit();
                 }
             }
             KeyCode::Tab
@@ -5171,9 +5309,14 @@ impl App {
                 }
             }
             KeyCode::Char(ch) if !ctrl => {
-                match ch {
-                    ' ' => self.dialog = None,
-                    ch => picker.type_char(ch),
+                if ch == ' ' && !values {
+                    self.dialog = None;
+                    if kind == PickerKind::Command {
+                        let name = self.editor.split().0.to_owned();
+                        self.open_values(&name);
+                    }
+                } else {
+                    picker.type_char(ch);
                 }
                 self.editor.insert(ch);
             }
@@ -8475,8 +8618,9 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert!(app.dialog.is_none());
+        assert!(matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.inline));
         assert_eq!(app.editor.text(), "/moteur ");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
             matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Engine)
@@ -8491,15 +8635,16 @@ mod tests {
         );
         assert!(app.editor.is_empty());
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        // Esc closes and keeps the text; a space ends the name; erasing the slash closes.
+        // Esc keeps the text; a space starts the values; erasing the slash closes.
         type_text(&mut app, "/ai");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
         assert_eq!(app.editor.text(), "/ai");
         app.editor.take();
         type_text(&mut app, "/mode ");
-        assert!(app.dialog.is_none());
+        assert_eq!(shown(&app), ["ask", "auto", "plan", "yolo"]);
         assert_eq!(app.editor.text(), "/mode ");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
         type_text(&mut app, "/");
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
@@ -8572,6 +8717,42 @@ mod tests {
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
+    }
+
+    #[test]
+    fn slash_values_apply_directly_and_complete_in_the_menu() {
+        let mut app = app();
+        with_models(&mut app);
+        for line in ["/modele gpt-sol", "/effort high", "/engine codex"] {
+            app.editor.set(line.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.editor.is_empty() && app.dialog.is_none(), "{line}");
+        }
+        // Switching engine recalls its settings, so choose the model and effort again.
+        app.editor.set("/model GPT-Luna".into());
+        with_models(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
+        app.editor.set("/effort medium".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.effort.as_deref(), Some("medium"));
+
+        type_text(&mut app, "/mode au");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/mode auto");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.mode, "auto");
+
+        type_text(&mut app, "/mode missing");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/mode missing");
+        assert!(app.flash_text().unwrap().contains("ask, auto, plan, yolo"));
+
+        i18n::with(Lang::En, || {
+            app.editor.set("/lang fr".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(i18n::lang(), Lang::Fr);
+        });
     }
 
     #[test]

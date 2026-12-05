@@ -241,7 +241,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
   completes `/name `, `enter` runs the command selected and takes its text out of the composer;
   with no command of that name, `enter` sends the line as a message. The lists a command then
-  opens (engine, model, mode) stay dialogs.
+  opens (engine, model, mode) stay dialogs. A value after `/mode`, `/model`, `/effort`,
+  `/engine` or `/lang` applies that choice directly. A space after one of these names
+  opens its values in the same menu, filtered as the value is typed. Tab completes the
+  highlighted value and Enter applies it. An unknown value leaves the draft and names
+  the valid values in the footer.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
   language, diagnosis, help, quit). Each row's hint is its slash name in the language of the

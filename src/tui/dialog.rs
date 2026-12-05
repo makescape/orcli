@@ -686,6 +686,24 @@ pub fn command_of(line: &str) -> Option<&'static str> {
         .map(|(id, _)| *id)
 }
 
+pub fn slash_parts(line: &str) -> (&str, Option<&str>) {
+    match line.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, Some(args.trim_start())),
+        None => (line, None),
+    }
+}
+
+pub fn value_kind(id: &str) -> Option<PickerKind> {
+    Some(match id {
+        "engine" => PickerKind::Engine,
+        "model" => PickerKind::Model,
+        "effort" => PickerKind::Effort,
+        "mode" => PickerKind::Mode,
+        "lang" => PickerKind::Lang,
+        _ => return None,
+    })
+}
+
 /// The answers a card offers, as `(label, key, decision, scope)`: the turn and the task
 /// only for a card that may be grouped.
 pub fn card_answers(card: &Value) -> Vec<(&'static str, char, &'static str, &'static str)> {
