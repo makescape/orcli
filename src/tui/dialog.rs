@@ -410,6 +410,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/copy", "/copier"),
         ),
         (
+            "export",
+            tr!("Export the session", "Exporter la session"),
+            tr!("/export", "/exporter"),
+        ),
+        (
             "login",
             tr!("Sign in to a provider", "Se connecter à un fournisseur"),
             tr!("/login", "/connexion"),
@@ -475,6 +480,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("details", &["details", "détails"]),
     ("find", &["find", "chercher"]),
     ("copy", &["copy", "copier"]),
+    ("export", &["export", "exporter"]),
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),

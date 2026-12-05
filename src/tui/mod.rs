@@ -22,6 +22,7 @@ mod code;
 mod custom;
 mod dialog;
 mod editor;
+mod export;
 mod files;
 mod find;
 mod history;

@@ -229,6 +229,7 @@ pub enum Call {
     Turns(u32),
     /// The conversation of a past task, for that task only.
     Transcript(String),
+    Export(super::export::Export),
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
     Activity(String),
@@ -3244,6 +3245,25 @@ impl App {
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
+            (Call::Export(export), result) => {
+                let path = export.path.display();
+                match result {
+                    Ok(entries) => match export.write(&entries) {
+                        Ok(()) => self.flash(trf!("Exported to {path}", "Exporté vers {path}")),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            self.flash(trf!(
+                                "{path} already exists. Use --force to overwrite it.",
+                                "{path} existe déjà. Utilise --force pour le remplacer."
+                            ));
+                        }
+                        Err(error) => self.flash(trf!(
+                            "Could not write {path}: {error}",
+                            "Impossible d’écrire {path} : {error}"
+                        )),
+                    },
+                    Err(error) => self.flash(error),
+                }
+            }
             (Call::Activity(_), Ok(events)) => {
                 self.activity_events = events.as_array().cloned().unwrap_or_default();
                 self.activity = Activity::read(&events);
@@ -4418,6 +4438,13 @@ impl App {
         if !typed.contains('\n') && typed.starts_with('/') {
             let (name, args) = dialog::slash_parts(typed);
             if let Some(command) = dialog::command_of(name) {
+                if command == "export" {
+                    let args = args.unwrap_or_default().to_owned();
+                    if self.export(&args) {
+                        self.editor.take();
+                    }
+                    return;
+                }
                 if let Some(args) = args.filter(|args| {
                     !args.trim_end().is_empty() && dialog::value_kind(command).is_some()
                 }) {
@@ -4930,6 +4957,27 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
     }
 
+    fn export(&mut self, args: &str) -> bool {
+        let Some(task) = &self.task else {
+            self.flash(tr!("no session to export", "aucune session à exporter"));
+            return false;
+        };
+        match super::export::Export::parse(args, task, &self.settings.folder) {
+            Ok(export) => {
+                self.call(
+                    Call::Export(export),
+                    "harness_transcript",
+                    json!({ "taskId": task }),
+                );
+                true
+            }
+            Err(error) => {
+                self.flash(error);
+                false
+            }
+        }
+    }
+
     fn command(&mut self, id: &str) {
         self.dialog = None;
         match id {
@@ -5050,6 +5098,9 @@ impl App {
             "editor" => self.open_editor(),
             "find" => self.open_find(),
             "copy" => self.copy_answer(),
+            "export" => {
+                self.export("");
+            }
             "help" => self.dialog = Some(Dialog::Help),
             "quit" => self.quit = true,
             _ => {}
@@ -8806,6 +8857,48 @@ mod tests {
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
+    }
+
+    #[test]
+    fn export_uses_the_daemon_transcript_and_requires_force_to_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.folder = dir.path().to_owned();
+        app.task = Some("desk-export".into());
+        let entries = json!([
+            { "role": "user", "content": [{ "type": "text", "text": "Question" }] },
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "step-1", "name": "read", "input": { "title": "Read notes" } },
+                { "type": "plan", "text": "Plan text" },
+                { "type": "text", "text": "Answer" }
+            ] },
+            { "role": "tool", "content": [{ "type": "tool_result", "toolUseId": "step-1", "status": "ok" }] }
+        ]);
+        let export = |app: &mut App, line: &str, args: &str| {
+            app.editor.set(line.into());
+            press(app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.editor.is_empty());
+            assert_eq!(app.sent.borrow().last().unwrap().0, "harness_transcript");
+            let request =
+                super::super::export::Export::parse(args, "desk-export", dir.path()).unwrap();
+            app.update(Msg::Reply(Call::Export(request), Ok(entries.clone())));
+        };
+        export(&mut app, "/exporter", "");
+        let path = dir.path().join("desk-export.md");
+        let markdown = std::fs::read_to_string(&path).unwrap();
+        for text in ["Question", "Answer", "Plan text", "Read notes (terminé)"] {
+            assert!(markdown.contains(text), "{text}");
+        }
+        export(&mut app, "/export", "");
+        assert!(app.flash_text().unwrap().contains("--force"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), markdown);
+        export(
+            &mut app,
+            "/export --json --force desk-export.md",
+            "--json --force desk-export.md",
+        );
+        let exported: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(exported, entries);
     }
 
     #[test]

@@ -376,6 +376,12 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `Copy to clipboard` offers `whole answer` first and then one choice per block, with its language
   and first line. Enter copies the chosen Markdown or bare code, and Esc closes the list.
   Until an answer has finished, the footer says `no answer to copy` (`aucune réponse à copier`).
+- **Export a session** (`/export`, `/exporter`): writes the daemon's transcript as Markdown
+  with user messages, answers, plans and one line per step with its title and state.
+  `--json` writes the transcript data as JSON. The default name is the session ID with
+  `.md` or `.json` in the session folder. Give a path to choose its location, with
+  quotes around a path containing spaces. An existing file needs `--force`. The footer
+  gives the path written or the reason the export failed.
 - **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
   `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`
   with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide
