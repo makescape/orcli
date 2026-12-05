@@ -55,10 +55,25 @@ fn now_ms() -> u64 {
 
 /// Whether a text under this name is a secret, whatever the call.
 fn secret_name(name: &str) -> bool {
-    let name = name.to_lowercase();
-    ["apikey", "token", "secret", "password", "authorization"]
-        .iter()
-        .any(|part| name.contains(part))
+    // `api_key`, `x-api-key` and `apiKey` are the same name.
+    let name: String = name
+        .to_lowercase()
+        .chars()
+        .filter(|ch| !matches!(ch, '_' | '-'))
+        .collect();
+    [
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "authorization",
+        "privatekey",
+        "cookie",
+        "devicecode",
+        "usercode",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
         || name == "key"
         || name == "code"
 }
@@ -204,6 +219,30 @@ mod tests {
         // A second run adds to the first.
         Trace::open(&path, json!({})).unwrap();
         assert_eq!(lines(&path).len(), 5);
+    }
+
+    /// However a call spells the name of a secret, its value is masked.
+    #[test]
+    fn every_spelling_of_a_secret_s_name_is_masked() {
+        for name in [
+            "api_key",
+            "x-api-key",
+            "apiKey",
+            "privateKey",
+            "private_key",
+            "device_code",
+            "userCode",
+            "cookie",
+            "Set-Cookie",
+            "refresh_token",
+            "key",
+            "code",
+        ] {
+            assert!(secret_name(name), "{name}");
+        }
+        for name in ["driver", "label", "endpoint", "model", "status"] {
+            assert!(!secret_name(name), "{name}");
+        }
     }
 
     #[test]

@@ -272,15 +272,24 @@ fn debug_asked(options: &Options, env: Option<&str>) -> bool {
 
 /// Turns the trace on. A trace that cannot be opened is said and the command goes on
 /// without it: a diagnosis must not fail for want of its own log.
+/// The command as the trace's header says it. The words of a prompt stay out; the trace
+/// holds its call anyway, its secrets masked. The parameters of `call` too: they may hold a
+/// key, and the header is written as it is.
+fn traced_command(options: &Options) -> Vec<String> {
+    match (
+        options.print,
+        options.positional.first().map(String::as_str),
+    ) {
+        (true, _) => Vec::new(),
+        (false, Some("call")) => options.positional.iter().take(2).cloned().collect(),
+        (false, _) => options.positional.clone(),
+    }
+}
+
 fn start_trace(options: &Options) {
-    // The words of a prompt stay out of the header; the trace holds its call anyway.
-    let positional = match options.print {
-        true => Vec::new(),
-        false => options.positional.clone(),
-    };
     let header = serde_json::json!({
         "termorcli": env!("CARGO_PKG_VERSION"),
-        "command": positional,
+        "command": traced_command(options),
         "print": options.print,
         "engine": options.engine,
         "model": options.model,
@@ -501,6 +510,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `termorcli --debug call <method> '{"apiKey":…}'`: the header of the trace names the
+    /// method, never its parameters, which are written unmasked there.
+    #[test]
+    fn the_trace_header_keeps_the_parameters_of_a_call_out() {
+        let options = parse(
+            [
+                "call",
+                "harness_provider_instance_add",
+                r#"{"apiKey":"sk-secret"}"#,
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            traced_command(&options),
+            ["call", "harness_provider_instance_add"]
+        );
+        let options = parse(["resume", "desk-1"].map(String::from)).unwrap();
+        assert_eq!(traced_command(&options), ["resume", "desk-1"]);
+    }
 
     /// `doctor` checks the protocol first: a daemon without one is refused before any
     /// diagnostic call reaches it. Unix: a shell script stands for the daemon.

@@ -867,6 +867,8 @@ impl App {
         if let Some(task) = self.task.take() {
             self.call(Call::Close, "harness_close", json!({ "taskId": task }));
         }
+        // As for `/new`: a turn stopped on the task left behind no longer holds messages.
+        self.halting = false;
         self.transcript = Transcript::default();
         self.changes.clear();
         self.cards.clear();
@@ -1624,7 +1626,7 @@ impl App {
             self.device_asked = false;
             // An older harness that does not know the method: a fact about the harness,
             // whichever box asked. The box open now shows its page instead of awaiting a code.
-            if matches!(&result, Err(error) if error.contains("méthode inconnue")) {
+            if matches!(&result, Err(error) if catalog::unknown_method(error)) {
                 self.device_code_unknown = true;
                 if let Some(Dialog::SignIn(open)) = &mut self.dialog {
                     open.device_expected = false;
@@ -2962,7 +2964,15 @@ impl App {
             return self.dialog_key(key);
         }
         if !self.cards.is_empty() {
-            return self.card_key(key);
+            // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
+            // the steps, and no other Ctrl or Alt letter answers the card.
+            let alt = key.modifiers.contains(KeyModifiers::ALT) && !paste::altgr(&key);
+            match (ctrl || alt, key.code) {
+                (true, KeyCode::Char('o')) if ctrl => self.expanded = !self.expanded,
+                (true, KeyCode::Char(_)) => {}
+                _ => self.card_key(key),
+            }
+            return;
         }
         // Text or a placeholder selected with the mouse: Backspace and Delete remove it,
         // typed text takes its place, any other key forgets the selection.
@@ -3554,6 +3564,9 @@ impl App {
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                 }
+                // A turn stopped on the task left behind ends there: its idle no longer
+                // concerns this session, whose messages go at once.
+                self.halting = false;
                 self.task_instance = None;
                 self.transcript = Transcript::default();
                 self.title = None;
@@ -4977,6 +4990,14 @@ mod tests {
         assert_eq!(app.flash_text(), None);
         tick(&mut app, 12);
         assert_eq!(calls_of(&app, "harness_login_device_code").len(), 1);
+        // A harness that answers in English is told apart the same way.
+        let mut app = chatgpt_sign_in();
+        tick(&mut app, 16);
+        device_reply(
+            &mut app,
+            Err("unknown method: harness_login_device_code".into()),
+        );
+        assert!(app.device_code_unknown);
     }
 
     #[test]
@@ -6176,6 +6197,25 @@ mod tests {
         assert_eq!(users(&app), ["premier"]);
     }
 
+    /// A turn stopped with Esc, then `/new` before the harness says the old task is idle:
+    /// the new session's message goes at once instead of waiting in line forever.
+    #[test]
+    fn a_new_session_after_a_stop_sends_at_once() {
+        let mut app = app();
+        running(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.halting);
+        app.editor.set("/new".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            app.queued.is_empty() && app.busy,
+            "the message waits in line"
+        );
+        assert_eq!(users(&app), ["bonjour"]);
+    }
+
     #[test]
     fn ctrl_enter_stops_the_turn_and_sends_its_message_first() {
         let mut app = app();
@@ -6562,6 +6602,12 @@ mod tests {
         // Typing goes to the card, not to the message.
         press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         assert!(app.editor.is_empty() && app.cards.len() == 2);
+        // A shortcut is no answer: Ctrl+O unfolds the steps, `o` being Allow in French.
+        let expanded = app.expanded;
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(app.cards.len(), 2);
+        assert_ne!(app.expanded, expanded);
         press(&mut app, KeyCode::Char('T'), KeyModifiers::SHIFT);
         assert_eq!(app.cards.len(), 1);
         pushed(

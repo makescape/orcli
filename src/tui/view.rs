@@ -395,7 +395,14 @@ fn selection(frame: &mut Frame, app: &App) {
     let Some(selection) = app.screen_selection else {
         return;
     };
-    let area = selection.area;
+    // A selection made before the terminal shrank keeps to what the frame still has.
+    let area = Rect::new(
+        selection.area.x,
+        selection.area.y,
+        selection.area.width,
+        selection.area.height,
+    )
+    .intersection(frame.area());
     let buffer = frame.buffer_mut();
     let mut rows = Vec::new();
     for y in area.y..area.y + area.height {

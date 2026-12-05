@@ -1840,6 +1840,27 @@ mod tests {
         assert_eq!(app.editor.text(), "[Image #1] lis $pdf");
     }
 
+    /// Text selected on a large terminal, then the terminal shrinks: the frame draws what
+    /// of the selection it still holds, and does not panic.
+    #[test]
+    fn a_selection_outlives_a_terminal_that_shrinks() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.screen_selection = Some(app::ScreenSelection {
+            area: app::Area {
+                x: 0,
+                y: 0,
+                width: 160,
+                height: 50,
+            },
+            from: (0, 0),
+            to: (159, 49),
+        });
+        let buffer = frame(&mut app, 60, 20);
+        assert_eq!(buffer[(59, 19)].bg, theme::SELECTION);
+    }
+
     /// Leaving a session leaves its title, the command that takes it up and its cost in
     /// the terminal, as OpenCode and Codex do; leaving before any message, nothing.
     #[test]
