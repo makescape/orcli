@@ -1914,7 +1914,7 @@ impl App {
             .as_str()
             .and_then(|description| description.split_once(" · "))
             .map(|(model, _)| model)
-            .filter(|_| self.settings.model.is_none() && entry["id"] == "default");
+            .filter(|_| entry["id"] == "default");
         described
             .or(entry["name"].as_str())
             .or(entry["id"].as_str())
@@ -2998,10 +2998,15 @@ impl App {
         }
         if !self.cards.is_empty() {
             // A shortcut is never an answer: Ctrl+O (`o` allows in French) still unfolds
-            // the steps, and no other Ctrl or Alt letter answers the card.
-            let alt = key.modifiers.contains(KeyModifiers::ALT) && !paste::altgr(&key);
-            match (ctrl || alt, key.code) {
-                (true, KeyCode::Char('o')) if ctrl => self.expanded = !self.expanded,
+            // the steps, and no other Ctrl or Alt letter answers the card, AltGr's
+            // Ctrl+Alt on Windows included: the answers are plain letters.
+            let held = key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match (held, key.code) {
+                (true, KeyCode::Char('o')) if key.modifiers == KeyModifiers::CONTROL => {
+                    self.expanded = !self.expanded
+                }
                 (true, KeyCode::Char(_)) => {}
                 _ => self.card_key(key),
             }
@@ -5824,6 +5829,10 @@ mod tests {
             json!({ "id": "haiku-4-5", "name": "Haiku 4.5" }),
         ];
         assert_eq!(app.effort_name().as_deref(), Some("medium"));
+        // Chosen by its id (`--model default`), the default model is the same Opus 5.5.
+        app.settings.model = Some("default".into());
+        assert_eq!(app.model_name(), "Opus 5.5");
+        assert_eq!(app.effort_name().as_deref(), Some("medium"));
         for (model, effort) in [
             ("claude-opus-4-7", Some("xhigh")),
             ("claude-opus-4-6", Some("high")),
@@ -6751,6 +6760,12 @@ mod tests {
         let expanded = app.expanded;
         press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+        // Ctrl+Alt+O, which Windows also gives for AltGr, answers nothing either.
+        press(
+            &mut app,
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
         assert_eq!(app.cards.len(), 2);
         assert_ne!(app.expanded, expanded);
         press(&mut app, KeyCode::Char('T'), KeyModifiers::SHIFT);
