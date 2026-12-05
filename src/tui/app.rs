@@ -541,6 +541,8 @@ pub struct App {
     catalog_from_journal: bool,
     /// The mode shift+tab comes back to from `plan`: the last other one used.
     build_mode: String,
+    /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
+    plan_turn: bool,
     /// The `$` picker opened on a `$` typed in the input, which its choice replaces.
     dollar_typed: bool,
     /// The list of files was opened by an `@` typed in the message, which the path chosen
@@ -710,6 +712,7 @@ impl App {
             catalog: Catalog::default(),
             catalog_from_journal: false,
             build_mode,
+            plan_turn: false,
             dollar_typed: false,
             at_typed: false,
             files_listing: None,
@@ -2398,6 +2401,7 @@ impl App {
                     Some("idle") if self.ran => {
                         self.turn_ended(Outcome::Done);
                         self.drain();
+                        self.offer_plan();
                     }
                     // A new task could not start: nothing of it is left to send to.
                     Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
@@ -3022,6 +3026,14 @@ impl App {
             return self.interrupt_or_quit();
         }
         self.quit_armed = None;
+        // Text typed over the choice that follows a plan refines the plan: the choice
+        // closes and the key goes to the input, still in plan mode.
+        if matches!(key.code, KeyCode::Char(_))
+            && !ctrl
+            && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Plan)
+        {
+            self.dialog = None;
+        }
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -3150,6 +3162,33 @@ impl App {
                 "mode plan : le prochain tour lit et planifie, sans rien modifier"
             ));
         }
+    }
+
+    /// A plan turn just ended and nothing else waits: build it in a mode, or keep
+    /// planning. Once per turn, and only while the mode is still `plan`.
+    fn offer_plan(&mut self) {
+        if !std::mem::take(&mut self.plan_turn)
+            || self.busy
+            || self.dialog.is_some()
+            || self.settings.mode != PLAN
+        {
+            return;
+        }
+        let mut picker = Picker::new(
+            PickerKind::Plan,
+            tr!("Plan ready", "Plan prêt"),
+            dialog::plan_choices()
+                .into_iter()
+                .map(|(id, label, hint)| Choice::new(id, label, hint))
+                .collect(),
+        );
+        // The mode used before the plan comes first to hand.
+        picker.selected = picker
+            .choices
+            .iter()
+            .position(|choice| choice.id == self.build_mode)
+            .unwrap_or(0);
+        self.dialog = Some(Dialog::Picker(picker));
     }
 
     /// The list of the skills and agents to name; `typed`: opened on a `$` of the input.
@@ -3318,7 +3357,9 @@ impl App {
             PickerKind::Lang => "lang",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
-            PickerKind::Command | PickerKind::Session | PickerKind::File => return,
+            PickerKind::Command | PickerKind::Session | PickerKind::File | PickerKind::Plan => {
+                return
+            }
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
             let at = palette.choices.iter().position(|choice| choice.id == id);
@@ -3570,6 +3611,7 @@ impl App {
             }
         }
         let params = self.message(&message)?;
+        self.plan_turn = self.settings.mode == PLAN;
         let text = message.text.clone();
         self.in_flight = Some(message);
         self.history.push(&text, &self.settings.folder);
@@ -3941,6 +3983,22 @@ impl App {
                 }
                 self.settings.mode = choice.id;
             }
+            // The plan is accepted: the mode chosen builds it, from the next turn on.
+            PickerKind::Plan if choice.id != PLAN => {
+                self.build_mode = choice.id.clone();
+                self.settings.mode = choice.id;
+                let message = Outgoing {
+                    text: tr!("Carry out the plan.", "Exécute le plan.").to_owned(),
+                    images: Vec::new(),
+                };
+                if let Err(error) = self.send(message) {
+                    self.flash(error);
+                }
+            }
+            PickerKind::Plan => self.flash(tr!(
+                "still in plan mode: say what to change",
+                "toujours en mode plan : dis ce qu’il faut changer"
+            )),
             PickerKind::Lang => {
                 i18n::set(if choice.id == "fr" {
                     Lang::Fr
@@ -7110,6 +7168,56 @@ mod tests {
             assert_eq!(i18n::lang(), Lang::Fr);
             assert_eq!(app.flash_text(), Some("Langue : français"));
         });
+    }
+
+    #[test]
+    fn a_plan_turn_ends_on_the_choice_to_build_it_or_keep_planning() {
+        let idle = |app: &mut App| {
+            let task = app.task.clone().unwrap();
+            app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
+            app.event(&json!({ "type": "status", "taskId": task, "state": "idle" }));
+        };
+        let plan = |app: &App| matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Plan);
+        let mut app = app();
+        // A build turn asks nothing.
+        send_text(&mut app, "corrige");
+        idle(&mut app);
+        assert!(app.dialog.is_none());
+        // A plan turn does, the last build mode selected; typing refines, in plan mode.
+        app.pick(PickerKind::Mode, Choice::new("auto", "auto", ""));
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        send_text(&mut app, "propose");
+        idle(&mut app);
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no choice after a plan");
+        };
+        assert_eq!(picker.title, "Plan prêt");
+        assert_eq!(picker.chosen().unwrap().id, "auto");
+        type_text(&mut app, "plus court");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "plus court");
+        assert_eq!(app.settings.mode, PLAN);
+        // The refined plan asks again; yolo builds it, with a message of its own.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        idle(&mut app);
+        assert!(plan(&app));
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.mode, BYPASS);
+        assert!(app.busy);
+        assert!(matches!(
+            app.transcript.items.iter().rev().find(|item| matches!(item, Item::User(_))),
+            Some(Item::User(text)) if text == "Exécute le plan."
+        ));
+        // The build turn that follows asks nothing; `keep planning` and Esc stay in plan.
+        idle(&mut app);
+        assert!(app.dialog.is_none());
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        send_text(&mut app, "encore");
+        idle(&mut app);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && !app.busy);
+        assert_eq!(app.settings.mode, PLAN);
     }
 
     #[test]

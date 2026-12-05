@@ -21,6 +21,8 @@ pub enum PickerKind {
     File,
     /// The provider to sign in to (`/login`).
     Login,
+    /// What to do with the plan a turn just ended on: build it, or keep planning.
+    Plan,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -362,6 +364,45 @@ pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
             "full",
             "yolo",
             tr!("Kernel out of sandbox", "Noyau hors sandbox"),
+        ),
+    ]
+}
+
+/// What follows a plan, as `(id, label, hint)`: the mode that builds it, or `plan` to keep
+/// planning.
+pub fn plan_choices() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "ask",
+            tr!("build · ask", "construire · ask"),
+            tr!(
+                "Accept the plan, ask before running code",
+                "Accepte le plan, demande avant d’exécuter du code"
+            ),
+        ),
+        (
+            "auto",
+            tr!("build · auto", "construire · auto"),
+            tr!(
+                "Accept the plan, run without asking, in the sandbox",
+                "Accepte le plan, exécute sans demander, en sandbox"
+            ),
+        ),
+        (
+            "full",
+            tr!("build · yolo", "construire · yolo"),
+            tr!(
+                "Accept the plan, kernel out of sandbox",
+                "Accepte le plan, noyau hors sandbox"
+            ),
+        ),
+        (
+            "plan",
+            tr!("keep planning", "affiner le plan"),
+            tr!(
+                "Stay in plan mode and type what to change",
+                "Reste en mode plan et écris ce qu’il faut changer"
+            ),
         ),
     ]
 }
