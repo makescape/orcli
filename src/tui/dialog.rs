@@ -190,6 +190,12 @@ pub enum Dialog {
     SignIn(SignIn),
     Report(Report),
     Diff(super::diff::Viewer),
+    Rename {
+        task: String,
+        input: super::editor::Editor,
+        picker: Option<Picker>,
+        error: Option<String>,
+    },
     Help,
 }
 
@@ -301,6 +307,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/fork", "/bifurquer"),
         ),
         (
+            "rename",
+            tr!("Rename session", "Renommer la session"),
+            tr!("/rename", "/renommer"),
+        ),
+        (
             "diff",
             tr!("Show task changes", "Voir les changements de la tâche"),
             "/diff",
@@ -404,6 +415,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("new", &["new", "nouveau"]),
     ("resume", &["resume", "reprendre"]),
     ("fork", &["fork", "bifurquer"]),
+    ("rename", &["rename", "renommer"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
     ("login", &["login", "connexion", "signin"]),
@@ -755,8 +767,9 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "find", "copy", "login", "lang", "doctor", "editor", "help", "quit"
+                "new", "resume", "fork", "rename", "diff", "engine", "model", "effort", "mode",
+                "plan", "skills", "apply", "details", "find", "copy", "login", "lang", "doctor",
+                "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

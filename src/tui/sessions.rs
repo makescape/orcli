@@ -1,7 +1,9 @@
 //! Past sessions, read from the harness's journal as a desktop window reads them: each
 //! `task.created` names a task, its folder and the instance it ran on; its first
 //! `turn.started` gives its title. A past task is closed: a message resumes it.
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Events read from the journal for each list (the harness caps one read at 500).
@@ -36,6 +38,156 @@ pub struct Past {
     pub created_ms: i64,
     pub title: String,
     pub turns: usize,
+}
+
+pub struct Page {
+    pub sessions: Vec<Past>,
+    pub before: Option<i64>,
+}
+
+pub enum Preview {
+    Loading,
+    Loaded(Vec<(bool, String)>),
+    Error(String),
+}
+
+/// Only the unfiltered global journal has a cursor that can reach every task. A task
+/// seen through an old session's new turn still needs its own creation and first prompt.
+pub fn page(
+    before: Option<i64>,
+    known: &HashSet<String>,
+    mut journal: impl FnMut(Value) -> Result<Value, String>,
+) -> Result<Page, String> {
+    let rows = journal(json!({ "limit": JOURNAL_LIMIT, "beforeSeq": before }))?;
+    let mut seen = HashSet::new();
+    let mut sessions = Vec::new();
+    for row in rows.as_array().into_iter().flatten() {
+        let Some(id) = text(row, "taskId") else {
+            continue;
+        };
+        if matches!(row["kind"].as_str(), Some("task.created" | "turn.started"))
+            && !known.contains(id)
+            && seen.insert(id)
+        {
+            sessions.extend(task(id, &mut journal)?);
+        }
+    }
+    let cursor = rows
+        .as_array()
+        .and_then(|rows| rows.last())
+        .and_then(|row| row["seq"].as_i64());
+    Ok(Page {
+        sessions,
+        before: cursor.filter(|seq| Some(*seq) != before),
+    })
+}
+
+/// Read a session independently of the global cursor. The kinds query gives metadata
+/// and prompts in one call for ordinary sessions. The scoped cursor can read older
+/// prompts when the result reaches the daemon's limit on that query.
+pub fn task(
+    id: &str,
+    mut journal: impl FnMut(Value) -> Result<Value, String>,
+) -> Result<Option<Past>, String> {
+    const LIMIT: usize = 2000;
+    let rows = journal(json!({
+        "taskId": id, "limit": LIMIT, "kinds": ["task.created", "turn.started"]
+    }))?;
+    let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut created = rows
+        .iter()
+        .filter(|row| row["kind"] == "task.created")
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut turns = rows
+        .iter()
+        .filter(|row| row["kind"] == "turn.started")
+        .cloned()
+        .collect::<Vec<_>>();
+    if rows.len() == LIMIT {
+        if created.is_empty() {
+            created = journal(json!({ "taskId": id, "limit": 1, "kind": "task.created" }))?
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        }
+        let mut cursor = rows.last().and_then(|row| row["seq"].as_i64());
+        while let Some(before) = cursor {
+            let batch = journal(json!({
+                "taskId": id, "limit": JOURNAL_LIMIT, "kind": "turn.started", "beforeSeq": before
+            }))?;
+            let Some(batch) = batch.as_array() else { break };
+            cursor = batch
+                .last()
+                .and_then(|row| row["seq"].as_i64())
+                .filter(|seq| *seq < before);
+            turns.extend(batch.iter().cloned());
+        }
+    }
+    Ok(read(&Value::Array(created), &Value::Array(turns)).pop())
+}
+
+pub fn titles(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn rename(path: &Path, id: &str, title: &str) -> io::Result<()> {
+    use std::io::Write;
+    super::history::with_lock(&path.with_extension("lock"), || {
+        let mut kept = titles(path)?;
+        kept.insert(id.to_owned(), title.to_owned());
+        let pending = path.with_extension(format!("pending-{}", super::new_task_id()));
+        let result = (|| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&pending)?;
+            serde_json::to_writer(&mut file, &kept)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&pending, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(pending);
+        }
+        result
+    })
+}
+
+/// The first line of the latest user and assistant messages, up to two exchanges.
+pub fn preview(entries: &Value) -> Vec<(bool, String)> {
+    let mut excerpts = Vec::<(bool, String)>::new();
+    for entry in entries.as_array().into_iter().flatten().rev() {
+        let user = match entry["role"].as_str() {
+            Some("user") => true,
+            Some("assistant") => false,
+            _ => continue,
+        };
+        for block in entry["content"].as_array().into_iter().flatten().rev() {
+            let Some(said) = text(block, "text").filter(|_| block["type"] == "text") else {
+                continue;
+            };
+            if excerpts.last().is_some_and(|(own, _)| *own == user) {
+                continue;
+            }
+            excerpts.push((user, first_line(said)));
+            if excerpts.len() == 4 {
+                excerpts.reverse();
+                return excerpts;
+            }
+        }
+    }
+    excerpts.reverse();
+    excerpts
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -268,6 +420,32 @@ mod tests {
             (sessions[1].engine.as_str(), sessions[1].placement.as_str()),
             ("codex", "folder")
         );
+    }
+
+    #[test]
+    fn a_global_page_uses_only_the_cursor_and_resolves_old_task_metadata_by_id() {
+        let mut asked = Vec::new();
+        let page = page(Some(700), &HashSet::new(), |params| {
+            asked.push(params.clone());
+            if params["taskId"] == "old" {
+                Ok(json!([
+                    turn("old", 600, "suite"),
+                    turn("old", 21, "début"),
+                    created("old", "/a", 20)
+                ]))
+            } else {
+                Ok(json!([
+                    { "seq": 650, "kind": "turn.started", "taskId": "old" },
+                    { "seq": 500, "kind": "tool.finished", "taskId": "other" },
+                ]))
+            }
+        })
+        .unwrap();
+        assert_eq!(asked[0], json!({ "limit": 500, "beforeSeq": 700 }));
+        assert_eq!(asked[1]["taskId"], "old");
+        assert_eq!(page.before, Some(500));
+        assert_eq!(page.sessions[0].title, "début");
+        assert_eq!(page.sessions[0].at_ms, 600);
     }
 
     #[test]

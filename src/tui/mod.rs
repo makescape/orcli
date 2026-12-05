@@ -872,11 +872,13 @@ mod tests {
             { "kind": "turn.started", "taskId": "desk-a", "tsMs": now - 14 * 60_000,
               "payload": { "consigne": "Recenser les features" } },
         ]);
-        app.update(Msg::Reply(
-            Call::Created(app.sessions_asked.get()),
-            Ok(created),
+        app.update(Msg::SessionsPage(
+            app.sessions_asked.get(),
+            Ok(sessions::Page {
+                sessions: sessions::read(&created, &turns),
+                before: None,
+            }),
         ));
-        app.update(Msg::Reply(Call::Turns(app.sessions_asked.get()), Ok(turns)));
         let screen_here = screen(&mut app, 100, 20);
         assert!(
             has(&screen_here, "Reprendre une session"),
@@ -894,6 +896,95 @@ mod tests {
         assert!(
             has(&everywhere, "projet") && has(&everywhere, "1 / 2"),
             "{everywhere:#?}"
+        );
+    }
+
+    #[test]
+    fn resume_loads_older_rows_and_keeps_enter_available_with_a_preview() {
+        let mut app = App::new(
+            None,
+            channel().0,
+            Settings {
+                resume: Some(Resume::Pick { all: true }),
+                ..settings()
+            },
+        );
+        app.boot();
+        let page = |id: &str, before| sessions::Page {
+            sessions: sessions::read(
+                &json!([{
+                    "kind": "task.created", "taskId": id, "payload": { "repo": ".", "engine": "codex" }
+                }]),
+                &json!([]),
+            ),
+            before,
+        };
+        let asked = app.sessions_asked.get();
+        app.update(Msg::SessionsPage(asked, Ok(page("desk-new", Some(500)))));
+        press(&mut app, KeyCode::Down);
+        assert!(app.sessions_loading);
+        app.update(Msg::SessionsPage(asked, Ok(page("desk-old", None))));
+        press(&mut app, KeyCode::Down);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        ))));
+        app.update(Msg::Reply(
+            Call::SessionPreview("desk-old".into(), 1),
+            Ok(json!([
+                { "role": "user", "content": [{ "type": "text", "text": "Question ancienne" }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Réponse ancienne" }] }
+            ])),
+        ));
+        let rows = screen(&mut app, 110, 22);
+        assert!(has(&rows, "2 / 2"));
+        assert!(has(&rows, "Toi: Question ancienne") && has(&rows, "Assistant: Réponse ancienne"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.task.as_deref(), Some("desk-old"));
+    }
+
+    #[test]
+    fn rename_in_the_picker_and_from_the_composer_updates_the_title() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            None,
+            channel().0,
+            Settings {
+                resume: Some(Resume::Pick { all: true }),
+                history: Some(directory.path().join("history.jsonl")),
+                ..settings()
+            },
+        );
+        app.boot();
+        app.update(Msg::SessionsPage(app.sessions_asked.get(), Ok(sessions::Page {
+            sessions: sessions::read(&json!([{
+                "kind": "task.created", "taskId": "desk-title", "payload": { "repo": ".", "engine": "codex" }
+            }]), &json!([{
+                "kind": "turn.started", "taskId": "desk-title", "payload": { "consigne": "Premier message" }
+            }])),
+            before: None,
+        })));
+        let ctrl = |app: &mut App, ch| {
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            ))))
+        };
+        ctrl(&mut app, 'r');
+        assert!(has(&screen(&mut app, 110, 22), "› Premier message"));
+        ctrl(&mut app, 'u');
+        type_text(&mut app, "Titre du sélecteur");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 110, 22), "Titre du sélecteur"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Titre du sélecteur"));
+        type_text(&mut app, "/renommer Le nouveau titre");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 120, 26), "Le nouveau titre"));
+        assert!(epilogue(&app).unwrap().contains("Le nouveau titre"));
+        assert_eq!(
+            sessions::titles(&directory.path().join("session-titles.json")).unwrap()["desk-title"],
+            "Le nouveau titre"
         );
     }
 

@@ -90,7 +90,14 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
-  when all are shown), a separator, the keys and `n / N`.
+  when all are shown), a separator, the keys and `n / N`. Moving to the end or searching with
+  no matches reads older journal pages while keeping the selection. A session id can be opened
+  directly, regardless of its position in that list. `ctrl+e` toggles the selected session's
+  latest exchanges below its row. Enter always resumes the selected session.
+- **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
+  a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
+  The rename box starts with the existing title, Enter saves and Esc cancels. Termorcli
+  stores titles by task id in its own folder.
 - **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
   checkpoints newest first, with the start of each prompt. Enter opens a new session there.
   An earlier checkpoint puts its turn's prompt in the composer for editing. A running or

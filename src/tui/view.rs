@@ -43,6 +43,17 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             return sessions_screen(frame, area, app, picker);
         }
     }
+    if let Some(Dialog::Rename {
+        picker: Some(picker),
+        input,
+        error,
+        ..
+    }) = &app.dialog
+    {
+        sessions_screen(frame, area, app, picker);
+        rename_box(frame, area, input, error.as_deref());
+        return;
+    }
     let [main, bottom] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     if app.home() && !app.finding() {
         home(frame, main, app);
@@ -65,6 +76,9 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         Some(Dialog::Report(report)) => report_box(frame, area, report),
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer),
+        Some(Dialog::Rename { input, error, .. }) => {
+            rename_box(frame, area, input, error.as_deref())
+        }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help) | None => {}
     }
@@ -1591,10 +1605,48 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let visible = picker.visible();
     let room = usize::from(list.width.saturating_sub(2));
     let rows = usize::from(list.height.saturating_sub(1)).max(1);
+    let preview_state = app.session_preview.as_ref().and_then(|(id, preview)| {
+        visible
+            .get(picker.selected)
+            .filter(|choice| &choice.id == id)
+            .map(|_| preview)
+    });
+    let preview = preview_state.map_or_else(Vec::new, |preview| {
+        let line = |text| Line::styled(text, theme::fg(MUTED));
+        match preview {
+            sessions::Preview::Loading => vec![line(
+                tr!(
+                    "  reading recent exchanges…",
+                    "  lecture des échanges récents…"
+                )
+                .to_owned(),
+            )],
+            sessions::Preview::Loaded(exchanges) if exchanges.is_empty() => {
+                vec![line(tr!("  no exchanges", "  aucun échange").to_owned())]
+            }
+            sessions::Preview::Loaded(exchanges) => exchanges
+                .iter()
+                .map(|(user, excerpt)| {
+                    let role = if *user {
+                        tr!("You", "Toi")
+                    } else {
+                        tr!("Assistant", "Assistant")
+                    };
+                    line(truncate(&format!("  {role}: {excerpt}"), room))
+                })
+                .collect(),
+            sessions::Preview::Error(error) => {
+                vec![Line::styled(truncate(error, room), theme::fg(RED))]
+            }
+        }
+    });
+    let preview_rows = preview.len().min(rows.saturating_sub(2));
+    let status_rows = usize::from(app.sessions_loading || app.sessions_error.is_some());
+    let rows = rows.saturating_sub(preview_rows + status_rows).max(1);
     let first = (picker.selected + 1).saturating_sub(rows);
     let now = sessions::now_ms();
     let mut lines = vec![Line::default()];
-    if visible.is_empty() {
+    if visible.is_empty() && status_rows == 0 {
         lines.push(Line::styled(
             match (app.sessions.is_empty(), app.sessions_all) {
                 (true, false) => tr!(
@@ -1630,6 +1682,21 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             Span::styled(format!("{title}{gap}"), main),
             Span::styled(format!("{folder} "), aside),
         ]));
+        if at == picker.selected {
+            lines.extend(preview.iter().skip(preview.len() - preview_rows).cloned());
+        }
+    }
+    if app.sessions_loading {
+        lines.push(Line::styled(
+            tr!(
+                " reading older sessions…",
+                " lecture des sessions précédentes…"
+            ),
+            theme::fg(FAINT),
+        ));
+    }
+    if let Some(error) = &app.sessions_error {
+        lines.push(Line::styled(truncate(error, room), theme::fg(RED)));
     }
     frame.render_widget(
         Paragraph::new(lines),
@@ -1645,8 +1712,8 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         total => format!("{} / {total}", picker.selected + 1),
     };
     let keys = tr!(
-        "enter resume · esc new session · tab folders · ctrl+s sort · ctrl+c quit",
-        "entrée reprendre · échap nouvelle session · tab dossiers · ctrl+s tri · ctrl+c quitter"
+        "enter resume · ctrl+e preview · ctrl+r rename · tab folders · ctrl+s sort · esc close",
+        "entrée reprendre · ctrl+e aperçu · ctrl+r renommer · tab dossiers · ctrl+s tri · échap fermer"
     );
     let keys_room = usize::from(foot.width).saturating_sub(width(&count) + 4);
     frame.render_widget(
@@ -1671,6 +1738,57 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
 
 /// A sign-in to a provider: its page in the browser and the code it may give, or the
 /// API key to paste, never shown.
+fn rename_box(frame: &mut Frame, area: Rect, input: &super::editor::Editor, error: Option<&str>) {
+    let inner = overlay(
+        frame,
+        area,
+        66,
+        6,
+        tr!("Rename session", "Renommer la session"),
+    );
+    let room = usize::from(inner.width.saturating_sub(2));
+    let before = input.split().0;
+    let skip = width(before).saturating_sub(room.saturating_sub(1));
+    let mut skipped = 0;
+    let start = input
+        .text()
+        .char_indices()
+        .find_map(|(at, ch)| {
+            if skipped >= skip {
+                return Some(at);
+            }
+            skipped += ch.width().unwrap_or(0);
+            None
+        })
+        .unwrap_or(input.text().len());
+    let shown = truncate(&input.text()[start..], room);
+    let cursor = width(before).saturating_sub(skipped) as u16;
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("› ", theme::on_surface(ACCENT)),
+            Span::styled(shown, theme::on_surface(TEXT)),
+        ]),
+        Line::styled(
+            truncate(error.unwrap_or_default(), room),
+            theme::on_surface(RED),
+        ),
+        Line::styled(
+            truncate(
+                tr!(
+                    "enter save · esc cancel",
+                    "entrée enregistrer · échap annuler"
+                ),
+                room,
+            ),
+            theme::on_surface(FAINT),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+    if room > 0 {
+        frame.set_cursor_position(Position::new(inner.x + 2 + cursor, inner.y));
+    }
+}
+
 fn sign_in_box(
     frame: &mut Frame,
     area: Rect,
