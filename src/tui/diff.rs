@@ -2,6 +2,7 @@ use super::{code, keymap::Action, theme};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
+use serde_json::Value;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +40,83 @@ struct Row {
     b: Option<u32>,
     kind: String,
     text: String,
+}
+
+/// The daemon's unified patch as rows for an approval card and its details box.
+pub fn approval_rows(diff: &Value, room: usize, limit: usize) -> Vec<Line<'static>> {
+    let style = theme::on_surface(theme::MUTED);
+    let mut rows = Vec::new();
+    if diff["truncated"] == true {
+        rows.push(Line::styled(
+            tr!(
+                "Diff truncated by the harness.",
+                "Diff tronqué par le harness."
+            ),
+            theme::on_surface(theme::YELLOW),
+        ));
+    }
+    let patch = match diff["status"].as_str() {
+        Some("binary") => tr!("Binary file", "Fichier binaire"),
+        Some("text") => diff["diff"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or(tr!("No visible changes", "Aucun changement visible")),
+        _ => tr!("Diff unavailable", "Diff indisponible"),
+    };
+    let mut old = None;
+    let mut new = None;
+    for line in patch.lines() {
+        if let Some(hunk) = line.strip_prefix("@@ ") {
+            let mut ranges = hunk.split_whitespace();
+            let start = |range: Option<&str>, sign| -> Option<u32> {
+                let range = range?.strip_prefix(sign)?;
+                range.split(',').next()?.parse().ok()
+            };
+            old = start(ranges.next(), '-');
+            new = start(ranges.next(), '+');
+        }
+        let (before, after, row_style) = match line.as_bytes().first() {
+            Some(b'-') if old.is_some() => (
+                old,
+                None,
+                theme::fg(theme::RED).bg(theme::color(theme::DIFF_REMOVED)),
+            ),
+            Some(b'+') if new.is_some() => (
+                None,
+                new,
+                theme::fg(theme::GREEN).bg(theme::color(theme::DIFF_ADDED)),
+            ),
+            Some(b' ') => (old, new, theme::on_surface(theme::TEXT)),
+            _ => (None, None, style),
+        };
+        let number = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+        let prefix = if before.is_some() || after.is_some() {
+            format!("{:>5} {:>5} ", number(before), number(after))
+        } else {
+            String::new()
+        };
+        let gutter = prefix.len().min(room.saturating_sub(1) / 2);
+        for (index, text) in super::wrap::wrap(line, room.saturating_sub(gutter))
+            .into_iter()
+            .enumerate()
+        {
+            if rows.len() >= limit {
+                return rows;
+            }
+            let number = if index == 0 {
+                super::wrap::truncate(prefix.trim_end(), gutter.saturating_sub(1))
+            } else {
+                String::new()
+            };
+            rows.push(Line::from(vec![
+                Span::styled(super::wrap::pad(&number, gutter), style),
+                Span::styled(text, row_style),
+            ]));
+        }
+        old = before.map(|n| n.saturating_add(1)).or(old);
+        new = after.map(|n| n.saturating_add(1)).or(new);
+    }
+    rows
 }
 
 #[derive(Debug, Default)]

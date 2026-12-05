@@ -2740,6 +2740,54 @@ mod tests {
     }
 
     #[test]
+    fn a_write_card_shows_the_numbered_patch_with_the_rest_in_details() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.transcript.push(Item::User("salut".into()));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({
+                "cardPayloadProtocol": 1, "cardWriteDiffProtocol": 1
+            })),
+        ));
+        let input = json!({ "path": "notes.txt", "text": "nouveau\n" });
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": { "id": "c1", "input": input }
+        }))));
+        let diff = "--- before\n+++ after\n@@ -12,1 +12,8 @@\n-ancien\n+nouveau\n".to_owned()
+            + &"+autre\n".repeat(6)
+            + "+dernière ligne";
+        app.update(Msg::Reply(
+            Call::CardPayload("c1".into()),
+            Ok(json!({
+                "payload": input.to_string(), "truncated": false,
+                "writeDiff": { "status": "text", "diff": diff, "truncated": false }
+            })),
+        ));
+        let preview = screen(&mut app, 100, 30);
+        assert!(has(&preview, "Destination : notes.txt"));
+        assert!(has(&preview, "12       -ancien"), "{preview:?}");
+        assert!(has(&preview, "12 +nouveau"));
+        assert!(!has(&preview, "dernière ligne"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL,
+        ))));
+        assert!(has(&screen(&mut app, 100, 30), "19 +dernière ligne"));
+        press(&mut app, KeyCode::Esc);
+        for (status, label) in [
+            ("binary", "Fichier binaire"),
+            ("unavailable", "Diff indisponible"),
+        ] {
+            app.update(Msg::Reply(Call::CardPayload("c1".into()), Ok(json!({
+                "payload": input.to_string(), "truncated": false, "writeDiff": { "status": status }
+            }))));
+            assert!(has(&screen(&mut app, 100, 30), label));
+        }
+    }
+
+    #[test]
     fn a_card_takes_the_place_of_the_input_and_the_palette_opens_over_the_screen() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());

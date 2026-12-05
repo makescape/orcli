@@ -549,7 +549,7 @@ fn input_row(
     Line::from(spans)
 }
 
-fn card_lines(card: &Value, room: usize, app: &App) -> Vec<Line<'static>> {
+fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'static>> {
     let text = |key: &str| card[key].as_str().unwrap_or_default();
     let more = match app.cards.len() {
         0 | 1 => String::new(),
@@ -570,10 +570,6 @@ fn card_lines(card: &Value, room: usize, app: &App) -> Vec<Line<'static>> {
         None if card["input"].is_null() => String::new(),
         None => card["input"].to_string(),
     };
-    let code = wrap(input.trim_end(), room.saturating_sub(2));
-    for line in code.iter().take(8).filter(|_| !input.is_empty()) {
-        lines.push(Line::styled(format!("│ {line}"), theme::on_surface(MUTED)));
-    }
     let payload = app.card_payload().and_then(|result| result.as_ref().ok());
     let daemon_cut = payload.is_some_and(|payload| {
         payload["truncated"] == true
@@ -582,7 +578,22 @@ fn card_lines(card: &Value, room: usize, app: &App) -> Vec<Line<'static>> {
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
                 .is_some_and(|full| full != card["input"])
     });
-    let details = app.supports("cardPayloadProtocol") && (code.len() > 8 || daemon_cut);
+    let diff = card_write_diff(app, payload);
+    let code = if let Some(diff) = diff {
+        lines.extend(card_destination(card, room));
+        // Leave the hint, taint, answers and conversation visible on short terminals.
+        let visible = height.saturating_sub(lines.len() + 5).min(8);
+        lines.extend(super::diff::approval_rows(diff, room, visible));
+        Vec::new()
+    } else {
+        let code = wrap(input.trim_end(), room.saturating_sub(2));
+        for line in code.iter().take(8).filter(|_| !input.is_empty()) {
+            lines.push(Line::styled(format!("│ {line}"), theme::on_surface(MUTED)));
+        }
+        code
+    };
+    let details =
+        app.supports("cardPayloadProtocol") && (code.len() > 8 || daemon_cut || diff.is_some());
     if let Some(key) = app.keys.label(KeyAction::CardDetails).filter(|_| details) {
         lines.push(Line::styled(
             trf!("│ … {key} full details", "│ … {key} détails complets"),
@@ -610,6 +621,21 @@ fn card_lines(card: &Value, room: usize, app: &App) -> Vec<Line<'static>> {
     }
     lines.push(Line::from(answers));
     lines
+}
+
+fn card_write_diff<'a>(app: &App, payload: Option<&'a Value>) -> Option<&'a Value> {
+    if app.supports("cardWriteDiffProtocol") {
+        payload.and_then(|payload| payload.get("writeDiff"))
+    } else {
+        None
+    }
+}
+
+fn card_destination(card: &Value, room: usize) -> impl Iterator<Item = Line<'static>> {
+    let path = card["input"]["path"].as_str().unwrap_or_default();
+    wrap(&trf!("Destination: {path}", "Destination : {path}"), room)
+        .into_iter()
+        .map(|line| Line::styled(line, theme::on_surface(TEXT)))
 }
 
 /// A list row of the panel: its label, then its hint in the room left.
@@ -1177,7 +1203,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         app.questions.front(),
         app.plan_offer.filter(|_| !finding),
     ) {
-        (Some(card), _, _) => Some(card_lines(card, room, app)),
+        (Some(card), _, _) => Some(card_lines(
+            card,
+            room,
+            usize::from(area.height).saturating_sub(queue.len() + 5),
+            app,
+        )),
         (None, Some(request), _) => Some(question_lines(
             request,
             &mut app.asking,
@@ -2679,6 +2710,13 @@ fn card_payload_lines(app: &App, room: usize) -> Vec<Line<'static>> {
         Some(Ok(payload)) => payload,
     };
     let mut rows = Vec::new();
+    if let Some(diff) = card_write_diff(app, Some(payload)) {
+        if let Some(card) = app.cards.front() {
+            rows.extend(card_destination(card, room));
+        }
+        rows.extend(super::diff::approval_rows(diff, room, usize::MAX));
+        rows.push(Line::default());
+    }
     if payload["truncated"] == true {
         rows.push(Line::styled(
             tr!(
