@@ -722,8 +722,10 @@ mod tests {
         ));
         press(&mut app, KeyCode::Char('$'));
         let list = screen(&mut app, 100, 30);
-        assert!(has(&list, "Compétences et agents"), "{list:#?}");
-        assert!(has(&list, "la liste vient avec le premier message"));
+        assert!(
+            has(&list, "la liste vient avec le premier message"),
+            "{list:#?}"
+        );
         assert_eq!(app.editor.text(), "$");
         app.update(Msg::Reply(
             Call::Catalog,
@@ -1667,7 +1669,10 @@ mod tests {
         ));
         assert!(!has(&screen_with_card, "Demande quelque chose…"));
         press(&mut app, KeyCode::Char('n'));
-        press(&mut app, KeyCode::Char('/'));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ))));
         type_text(&mut app, "mot");
         let palette = screen(&mut app, 100, 30);
         assert!(
@@ -1675,6 +1680,23 @@ mod tests {
             "{palette:#?}"
         );
         assert!(has(&palette, "Changer de moteur") && !has(&palette, "Quitter"));
+        // A slash typed in the input opens the commands as a menu against it, above: the
+        // slash stays in the input, and the conversation is not covered by a dialog.
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "/mo");
+        let menu = screen(&mut app, 100, 30);
+        let at = |text: &str| menu.iter().position(|row| row.contains(text)).unwrap();
+        assert!(has(&menu, "│ /mo"), "{menu:#?}");
+        assert!(has(&menu, "/moteur       Changer de moteur"), "{menu:#?}");
+        assert!(
+            at("/mode         Mode de permissions") < at("│ /mo "),
+            "{menu:#?}"
+        );
+        assert!(
+            !has(&menu, "Commandes") && !has(&menu, "filtrer"),
+            "{menu:#?}"
+        );
+        assert!(has(&menu, "▌ salut"), "{menu:#?}");
     }
 
     /// The frame `app` draws on a terminal `columns` × `rows`.

@@ -174,20 +174,33 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   came, at least 80 characters a second, and never more than 250 ms after it came. Characters are
   revealed whole. The committed message, or the end of the turn, shows it whole at once. Each item's
   lines are kept until it changes, so a frame wraps only the text that moved.
-- **Palette** (`ctrl+p` or `/`): the session (new, resume), what the next turn runs with (engine,
+- **Menus of the message** (`/`, `$`, `@`), as Codex and OpenCode show theirs: the character
+  typed stays in the composer with what follows it, and a list opens against the composer, above
+  it (under it when the screen leaves no room above), as wide as it, in the composer's rounded
+  `FAINT` border, at most 8 rows: a name in `TEXT`, then what it is in `MUTED`, the row selected
+  drawn as the selected row of a list. What is typed after the character filters the list: a name
+  typed whole first, then the names that start so, then a word of a description. `↑` `↓` choose,
+  `esc` closes and leaves the text, a space ends the name and closes, Backspace over the character
+  closes. `/` opens the commands at the start of an empty message, each by its slash name in the
+  language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
+  completes `/name `, `enter` runs the command selected and takes its text out of the composer;
+  with no command of that name, `enter` sends the line as a message. The lists a command then
+  opens (engine, model, mode) stay dialogs.
+- **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, language, diagnosis, help,
   quit). Each row's hint is its slash name in the language of the interface, or its key (`shift+tab`,
   `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
-- **Skills and agents** (`$` at the start of the message or after a space): a dialog of the folder's
+- **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
+  (a dialog when the palette opens it) of the folder's
   skills and declared agents, each named with its kind and description as the hint, filtered by what
-  is typed. Enter replaces the `$` by `$name `; Esc leaves the `$` as text. An empty list says why:
+  is typed. Enter or Tab replaces the `$` and what follows it by `$name `; Esc leaves them as text. An empty list says why:
   none for this folder, still loading, or (an older harness) that it comes with the first message.
-- **Files and folders** (`@` at the start of the message or after a space): a dialog of the session
+- **Files and folders** (`@` at the start of the message or after a space): a menu of the message, of the session
   folder's files and folders (what git tracks or would track, else a walk that skips hidden folders
   and build output; 20,000 at most, a name that is not UTF-8 left out), a folder ending with `/`
   and hinted `folder`, filtered by what is typed. It opens at once, `the list is loading…` until
   the listing, run off the interface's thread, comes back. Enter
-  or Tab replaces the `@` by `@path `, as Claude Code and Codex name a file; Esc leaves the `@`.
+  or Tab replaces the `@` and what follows it by `@path `, as Claude Code and Codex name a file; Esc leaves them.
   Inside a word (an email), `@` is text.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
   It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others

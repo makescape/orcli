@@ -55,6 +55,8 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     footer(frame, bottom, app);
     match &app.dialog {
+        // A menu the message opened is drawn with the input, above it.
+        Some(Dialog::Picker(picker)) if picker.inline => {}
         Some(Dialog::Picker(picker)) => picker_box(frame, area, picker),
         Some(Dialog::SignIn(sign_in)) => {
             sign_in_box(frame, area, sign_in, app.hover.as_ref(), &app.drawn)
@@ -137,7 +139,7 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
     };
     frame.render_widget(Paragraph::new(lines), text);
     // Where a click finds its character; not under a dialog, which draws over the input.
-    if app.dialog.is_none() {
+    if app.typing() {
         app.drawn.borrow_mut().input = Some(InputArea {
             x: text.x,
             y: text.y,
@@ -153,12 +155,77 @@ fn input(frame: &mut Frame, area: Rect, app: &App) {
         ..inner
     };
     toolbar(frame, bar, app);
-    if app.dialog.is_none() {
+    if app.typing() {
         frame.set_cursor_position(Position::new(
             text.x + column as u16,
             text.y + (row - first) as u16,
         ));
     }
+    if let Some(Dialog::Picker(picker)) = &app.dialog {
+        if picker.inline {
+            menu(frame, area, picker);
+        }
+    }
+}
+
+/// Rows a menu shows at most, as Codex's.
+const MENU_ROWS: usize = 8;
+
+/// The menu a character typed in the message opened (`/`, `$`, `@`): against the input,
+/// above it when the screen leaves room and under it otherwise, as wide as it. Each row
+/// is a name, then what it is in `MUTED`.
+fn menu(frame: &mut Frame, input: Rect, picker: &Picker) {
+    let visible = picker.visible();
+    let rows = visible.len().clamp(1, MENU_ROWS);
+    let height = rows as u16 + 2;
+    let screen = frame.area();
+    let y = match input.y.checked_sub(height) {
+        Some(above) => above,
+        None => input.y + input.height,
+    };
+    let area = Rect {
+        y,
+        height: height.min(screen.height.saturating_sub(y)),
+        ..input
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::on_surface(FAINT))
+        .style(theme::on_surface(TEXT));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let room = usize::from(inner.width);
+    let mut lines = Vec::new();
+    if visible.is_empty() {
+        let empty = match (picker.choices.is_empty(), picker.empty, picker.kind) {
+            (true, Some(empty), _) => empty,
+            (_, _, PickerKind::Command) => tr!(
+                "no command of that name: enter sends the line as a message",
+                "aucune commande de ce nom : entrée envoie la ligne comme un message"
+            ),
+            _ => tr!("no result", "aucun résultat"),
+        };
+        lines.push(Line::styled(
+            format!(" {}", truncate(empty, room.saturating_sub(1))),
+            theme::on_surface(FAINT),
+        ));
+    }
+    // The names end on one column, while they leave the descriptions room.
+    let widest = visible.iter().map(|choice| width(&choice.label)).max();
+    let widest = widest.unwrap_or(0).min(room / 2);
+    let first = (picker.selected + 1).saturating_sub(rows);
+    for (at, choice) in visible.iter().enumerate().skip(first).take(rows) {
+        let label = pad(&truncate(&choice.label, widest), widest + 1);
+        lines.push(choice_row(
+            " ",
+            &label,
+            &choice.hint,
+            at == picker.selected,
+            room,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a
