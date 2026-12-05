@@ -157,6 +157,17 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
   first; `esc` stops it and puts the queue back in the composer, before what is typed; `↑` on an
   empty composer takes the last queued message back to edit.
+- **Draft editing**: `ctrl+z` undoes, `ctrl+shift+z` or `alt+z` redoes. Consecutive typing
+  and a paste each take one step; the cursor, text and attachments come back together.
+  `↑` and `↓` move through wrapped rows before recalling history. `ctrl+k` cuts to the end of
+  the line and `ctrl+y` inserts that cut again.
+  `ctrl+r` opens a row below the composer, `history: <query>` (`historique : <requête>`).
+  The composer shows the newest match while the query is typed; `ctrl+r` or `↑` goes older,
+  `↓` newer, `enter` keeps the match for editing, and `esc` brings back the original draft.
+  `ctrl+g` or `/editor` (`/editeur`) hands the terminal to the editor set in `$VISUAL`
+  or `$EDITOR`, with collapsed text expanded. A successful edit replaces the draft and keeps
+  images whose markers remain. If the editor is missing or fails, the draft stays and the
+  footer says why.
 - **Status line** of a running turn, one blank row above the composer: the spinner in `ACCENT`, then in `MUTED`
   `<engine> is working · 4 s · esc to interrupt`. Until the turn shows anything (text, reasoning, a
   step), its first words say what it waits for, read from the task's journal twice a second:

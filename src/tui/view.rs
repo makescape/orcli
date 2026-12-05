@@ -75,7 +75,7 @@ fn input_text_width(outer: u16) -> usize {
 
 fn input_height(app: &App, outer: u16) -> u16 {
     let rows = app.editor.layout(input_text_width(outer)).0.len();
-    rows.min(INPUT_ROWS) as u16 + 4
+    rows.min(INPUT_ROWS) as u16 + 4 + u16::from(app.history_query().is_some())
 }
 
 /// A raised panel with the accent bar on its left: a card.
@@ -97,7 +97,22 @@ fn panel(frame: &mut Frame, area: Rect) -> Rect {
 
 /// The composer: a rounded panel on the surface; its text, then a toolbar (engine, model, effort, mode, each a click away from
 /// its list) and the keys.
-fn input(frame: &mut Frame, area: Rect, app: &App) {
+fn input(frame: &mut Frame, mut area: Rect, app: &App) {
+    if let Some(query) = app.history_query().filter(|_| area.height > 0) {
+        area.height -= 1;
+        let label = trf!("history: {query}", "historique : {query}");
+        let row = Rect::new(area.x, area.bottom(), area.width, 1);
+        frame.render_widget(
+            Paragraph::new(truncate(&label, usize::from(row.width))).style(theme::fg(MUTED)),
+            row,
+        );
+        if row.width > 0 {
+            frame.set_cursor_position(Position::new(
+                row.x + width(&label).min(usize::from(row.width - 1)) as u16,
+                row.y,
+            ));
+        }
+    }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::on_surface(FAINT))

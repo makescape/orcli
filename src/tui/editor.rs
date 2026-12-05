@@ -1,15 +1,19 @@
 //! The text being typed: a buffer of several lines and its cursor. An `[Image #N]` is one
 //! block: one key deletes it, the cursor crosses it whole and never stops inside.
 use super::paste::placeholders;
+use std::ffi::OsStr;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Editor {
     text: String,
     /// Collapsed text, in display order, bound to its exact occurrence in the draft.
-    pastes: Vec<(Range<usize>, String)>,
+    pastes: Vec<(Range<usize>, Arc<str>)>,
     /// Byte index in `text`, always on a character boundary.
     cursor: usize,
     /// A placeholder selected with a click: the next Backspace, Delete or typed text
@@ -60,6 +64,7 @@ impl Editor {
             }
         }
         self.cursor = head.clamp(start, end);
+        self.out_of_blocks(head >= anchor);
         self.selection = (start < end).then_some(start..end);
     }
 
@@ -149,8 +154,7 @@ impl Editor {
         let at = self
             .pastes
             .partition_point(|(range, _)| range.start < start);
-        self.pastes
-            .insert(at, (start..self.cursor, text.to_owned()));
+        self.pastes.insert(at, (start..self.cursor, text.into()));
     }
 
     pub fn expand_paste_at(&mut self, at: usize) -> bool {
@@ -311,41 +315,64 @@ impl Editor {
         self.cursor = self.line_end();
     }
 
-    /// Up or down may land inside a placeholder: the cursor goes to its end.
-    pub fn settle(&mut self) {
-        self.out_of_blocks(true);
-    }
-
-    /// The byte index `column` characters into the line that starts at `start`.
-    fn at_column(&self, start: usize, column: usize) -> usize {
-        let line = self.text[start..].split('\n').next().unwrap_or_default();
-        line.char_indices()
-            .nth(column)
-            .map_or(start + line.len(), |(at, _)| start + at)
-    }
-
-    /// One line up, same column; false on the first line.
-    pub fn up(&mut self) -> bool {
-        let start = self.line_start();
-        if start == 0 {
-            return false;
-        }
-        let column = self.text[start..self.cursor].chars().count();
-        let previous = self.text[..start - 1].rfind('\n').map_or(0, |at| at + 1);
-        self.cursor = self.at_column(previous, column);
-        self.settle();
-        true
-    }
-
-    /// One line down, same column; false on the last line.
-    pub fn down(&mut self) -> bool {
+    pub fn kill_to_end(&mut self) -> Option<Self> {
+        let start = self.cursor;
         let end = self.line_end();
-        if end == self.text.len() {
-            return false;
+        if start == end {
+            return None;
         }
-        let column = self.text[self.line_start()..self.cursor].chars().count();
-        self.cursor = self.at_column(end + 1, column);
-        self.settle();
+        let killed = Self {
+            text: self.text[start..end].to_owned(),
+            cursor: end - start,
+            pastes: self
+                .pastes
+                .iter()
+                .filter(|(range, _)| start <= range.start && range.end <= end)
+                .map(|(range, text)| (range.start - start..range.end - start, text.clone()))
+                .collect(),
+            ..Self::default()
+        };
+        self.edit(start..end, "");
+        Some(killed)
+    }
+
+    pub fn insert_fragment(&mut self, fragment: Self) {
+        let start = self.cursor;
+        self.edit(start..start, &fragment.text);
+        self.cursor += fragment.text.len();
+        let at = self
+            .pastes
+            .partition_point(|(range, _)| range.start < start);
+        self.pastes.splice(
+            at..at,
+            fragment
+                .pastes
+                .into_iter()
+                .map(|(range, text)| (range.start + start..range.end + start, text)),
+        );
+    }
+
+    /// One screen row up or down. The cursor on a soft wrap belongs to the next row.
+    pub fn vertical(&mut self, width: usize, down: bool) -> bool {
+        let (rows, (row, column)) = self.layout(width);
+        let next = if down {
+            row.checked_add(1)
+        } else {
+            row.checked_sub(1)
+        };
+        let Some(next) = next.filter(|&row| row < rows.len()) else {
+            return false;
+        };
+        let mut at = self.index_at(width, next, column);
+        let starts = self.row_starts(width);
+        if starts.get(next + 1) == Some(&at) && at > starts[next] {
+            at = self.text[..at]
+                .char_indices()
+                .next_back()
+                .map_or(at, |(at, _)| at);
+        }
+        self.cursor = at;
+        self.out_of_blocks(down);
         true
     }
 
@@ -440,6 +467,88 @@ impl Editor {
         }
         rows.push(row);
         (rows, cursor)
+    }
+}
+
+/// Open a private temporary file on the caller's terminal, then read the saved draft.
+pub fn edit_externally(editor: &OsStr, draft: &str) -> Result<String, String> {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(super::app::new_task_id());
+    let directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut directory = directory;
+        directory.mode(0o700);
+        directory
+    };
+    directory.create(&path).map_err(|error| {
+        trf!(
+            "cannot prepare draft for the editor: {error}",
+            "impossible de préparer le brouillon pour l’éditeur : {error}"
+        )
+    })?;
+    let scratch = Scratch(path);
+    let path = scratch.0.join("draft.txt");
+    std::fs::write(&path, draft).map_err(|error| {
+        trf!(
+            "cannot write the draft: {error}",
+            "impossible d’écrire le brouillon : {error}"
+        )
+    })?;
+    let result = editor_command(editor, &path).status().map_err(|error| {
+        trf!(
+            "cannot open the editor: {error}",
+            "impossible d’ouvrir l’éditeur : {error}"
+        )
+    })?;
+    if !result.success() {
+        return Err(trf!(
+            "the editor failed ({result})",
+            "l’éditeur a échoué ({result})"
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|error| {
+        trf!(
+            "cannot read the edited draft: {error}",
+            "impossible de lire le brouillon modifié : {error}"
+        )
+    })
+}
+
+fn editor_command(editor: &OsStr, path: &Path) -> Command {
+    if Path::new(editor).is_file() {
+        let mut command = Command::new(editor);
+        command.arg(path);
+        return command;
+    }
+    // The user's editor setting may contain arguments. Pass the file independently.
+    let editor = editor.to_string_lossy();
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("exec {editor} \"$1\""))
+            .arg("termorcli")
+            .arg(path);
+        command
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{editor} \"%TERMORCLI_EDITOR_FILE%\"\""))
+            .env("TERMORCLI_EDITOR_FILE", path);
+        command
     }
 }
 
@@ -539,14 +648,14 @@ mod tests {
     #[test]
     fn up_and_down_keep_the_column_and_stop_at_the_ends() {
         let mut editor = typed("abcdef\nxy\n123456");
-        assert!(!editor.down());
-        assert!(editor.up());
+        assert!(!editor.vertical(100, true));
+        assert!(editor.vertical(100, false));
         editor.insert('|');
         assert_eq!(editor.text(), "abcdef\nxy|\n123456");
-        assert!(editor.up());
+        assert!(editor.vertical(100, false));
         editor.insert('|');
         assert_eq!(editor.text(), "abc|def\nxy|\n123456");
-        assert!(!editor.up());
+        assert!(!editor.vertical(100, false));
     }
 
     #[test]
@@ -556,7 +665,7 @@ mod tests {
             editor.layout(4),
             (vec!["abcd".into(), "efgh".into(), "z".into()], (2, 1))
         );
-        editor.up();
+        editor.vertical(100, false);
         editor.end();
         // At the end of a full row inside the text: just after its last character.
         assert_eq!(editor.layout(4).1, (1, 4));
@@ -571,5 +680,26 @@ mod tests {
     #[test]
     fn pasted_line_ends_become_newlines() {
         assert_eq!(typed("a\r\nb\rc").text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn vertical_movement_uses_wrapped_columns() {
+        let mut editor = typed("a日bcdé\n123456");
+        editor.place(7);
+        assert_eq!(editor.layout(4).1, (1, 2));
+        assert!(editor.vertical(4, false));
+        assert_eq!(editor.layout(4).1, (0, 1));
+        assert!(!editor.vertical(4, false));
+        assert!(editor.vertical(4, true));
+        assert_eq!(editor.layout(4).1, (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_external_editor_returns_the_saved_draft_or_its_failure() {
+        let ok = OsStr::new("sh -c 'printf \"new text\\n\" > \"$1\"' sh");
+        assert_eq!(edit_externally(ok, "old text").unwrap(), "new text\n");
+        let fail = OsStr::new("sh -c 'exit 7' sh");
+        assert!(edit_externally(fail, "old text").unwrap_err().contains('7'));
     }
 }

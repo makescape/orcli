@@ -327,6 +327,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/doctor", "/diagnostic"),
         ),
         (
+            "editor",
+            tr!("Open draft in editor", "Ouvrir le brouillon dans l’éditeur"),
+            tr!("/editor", "/editeur"),
+        ),
+        (
             "help",
             tr!("Help and shortcuts", "Aide et raccourcis"),
             tr!("/help", "/aide"),
@@ -366,6 +371,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("details", &["details", "détails"]),
     ("lang", &["lang", "langue", "language"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
+    ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
     ("quit", &["quit", "quitter"]),
 ];
@@ -516,7 +522,32 @@ pub fn help() -> Vec<(&'static str, &'static str)> {
         ),
         (
             tr!("up, down", "haut, bas"),
-            tr!("previous messages", "messages précédents"),
+            tr!(
+                "move in the draft or history",
+                "se déplacer dans la saisie ou l’historique"
+            ),
+        ),
+        (
+            tr!("ctrl+z, ctrl+shift+z, alt+z", "ctrl+z, ctrl+maj+z, alt+z"),
+            tr!("undo or redo draft edits", "annuler ou rétablir la saisie"),
+        ),
+        (
+            "ctrl+k, ctrl+y",
+            tr!(
+                "cut to line end, paste it back",
+                "couper jusqu’à la fin de ligne, recoller"
+            ),
+        ),
+        (
+            "ctrl+r",
+            tr!("search message history", "chercher dans l’historique"),
+        ),
+        (
+            tr!("ctrl+g or /editor", "ctrl+g ou /editeur"),
+            tr!(
+                "open the draft in an editor",
+                "ouvrir le brouillon dans un éditeur"
+            ),
         ),
         (
             "ctrl+c",
@@ -660,7 +691,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "engine", "model", "effort", "mode", "plan", "skills", "apply",
-                "details", "login", "lang", "doctor", "help", "quit"
+                "details", "login", "lang", "doctor", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {
