@@ -8,6 +8,7 @@
 #[macro_use]
 mod i18n;
 mod client;
+mod completions;
 mod daemon;
 mod doctor;
 mod install;
@@ -31,6 +32,7 @@ termorcli <command> [options]
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
+  completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <folder> Whether this termorcli can run the harness package in that folder (installers)
   help, --help, -h       This help
 
@@ -64,6 +66,7 @@ termorcli <commande> [options]
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
+  completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Si ce termorcli peut lancer le paquet harness de ce dossier (installeurs)
   help, --help, -h       Cette aide
 
@@ -575,6 +578,7 @@ fn main() -> ExitCode {
         ["doctor"] => doctor(&options),
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
+        ["completions", shell] => completions::script(shell).map(say),
         ["check-package", folder] => check_package(Path::new(folder)),
         ["help"] => {
             say(usage());

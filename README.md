@@ -37,6 +37,7 @@ termorcli -p --resume <id> <prompt>
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
+termorcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
 termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
 ```
@@ -54,6 +55,16 @@ A write error goes to stderr and exits nonzero after the turn.
 
 With `git diff | termorcli -p "review this"`, the diff follows the prompt in a `<stdin>`
 block. With `termorcli -p` and no prompt argument, stdin provides the whole prompt.
+
+Enable completions with the command for your shell.
+
+```bash
+source <(termorcli completions bash)         # Bash
+autoload -Uz compinit && compinit           # Zsh, if not already initialized
+source <(termorcli completions zsh)          # Zsh
+termorcli completions fish | source          # Fish
+termorcli completions powershell | Out-String | Invoke-Expression  # PowerShell
+```
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
 line, the composer, and on a wide terminal a sidebar with the session (its values in colour), its

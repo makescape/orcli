@@ -134,6 +134,8 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
   as plain text to the file as well. A write error goes to standard error and fails the command.
 - **Piped input**: with a print prompt on the command line, text read from a pipe follows it
   between `<stdin>` and `</stdin>`. With no argument, the pipe supplies the whole prompt.
+- **Completions** (`termorcli completions <shell>`): writes a script for Bash, Zsh, Fish or
+  PowerShell to standard output. Its commands and options come from a single table.
 
 ## Components
 
