@@ -62,6 +62,10 @@ important boundaries, verified setup, lint and test commands (including running 
 test where supported), and conventions that are hard to infer from the code. Fold in
 applicable rules from existing project guidance and avoid generic advice. Edit only AGENTS.md.";
 
+const REVIEW_PROMPT: &str = "Review only the scope below. Inspect the changes and relevant
+surrounding code without modifying files. Report actionable findings from most to least
+severe, with the file and line, what can go wrong, and when. If you find no issues, say so.";
+
 /// The images one message may join, and the size of each, as the harness takes them
 /// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorcharness-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
@@ -230,6 +234,7 @@ pub enum Call {
     /// The conversation of a past task, for that task only.
     Transcript(String),
     Export(super::export::Export),
+    ReviewChoices(u64, PickerKind),
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
     Activity(String),
@@ -493,6 +498,7 @@ pub struct App {
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
     status_reports: u64,
+    review_reads: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
     pub transcript: Transcript,
@@ -739,6 +745,7 @@ impl App {
             sent: RefCell::default(),
             models_asked: 0,
             status_reports: 0,
+            review_reads: 0,
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
@@ -2316,6 +2323,13 @@ impl App {
                 }
                 self.preview_match(None);
             }
+            Msg::Term(Event::Paste(text)) if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::ReviewCustom) => {
+                if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                    picker
+                        .filter
+                        .push_str(&text.lines().collect::<Vec<_>>().join(" "));
+                }
+            }
             Msg::Term(Event::Paste(text))
                 if self.find.is_some() && self.dialog.is_none() && self.cards.is_empty() =>
             {
@@ -3262,6 +3276,42 @@ impl App {
                         )),
                     },
                     Err(error) => self.flash(error),
+                }
+            }
+            (Call::ReviewChoices(read, kind), result) if read == self.review_reads => {
+                let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+                    return;
+                };
+                if picker.kind != kind {
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        picker.choices = rows
+                            .as_str()
+                            .unwrap_or_default()
+                            .lines()
+                            .map(|line| {
+                                if kind == PickerKind::ReviewBase {
+                                    Choice::new(line, line, "")
+                                } else {
+                                    let mut fields = line.splitn(3, '\t');
+                                    let id = fields.next().unwrap_or_default();
+                                    let short = fields.next().unwrap_or(id);
+                                    let subject = fields.next().unwrap_or_default();
+                                    Choice::new(id, &format!("{short} {subject}"), "")
+                                }
+                            })
+                            .collect();
+                        picker.empty = Some(tr!(
+                            "no Git references found",
+                            "aucune référence Git trouvée"
+                        ));
+                    }
+                    Err(error) => {
+                        self.leave_picker();
+                        self.flash(error);
+                    }
                 }
             }
             (Call::Activity(_), Ok(events)) => {
@@ -4326,6 +4376,25 @@ impl App {
     /// Leaves a list: one opened from the palette goes back to it, on the row it came
     /// from; any other closes.
     fn leave_picker(&mut self) {
+        if let Some(Dialog::Picker(picker)) = &self.dialog {
+            if matches!(
+                picker.kind,
+                PickerKind::ReviewBase | PickerKind::ReviewCommit | PickerKind::ReviewCustom
+            ) {
+                let back = picker.back;
+                let scope = match picker.kind {
+                    PickerKind::ReviewBase => 1,
+                    PickerKind::ReviewCommit => 2,
+                    _ => 3,
+                };
+                self.open_review();
+                if let Some(Dialog::Picker(review)) = &mut self.dialog {
+                    review.back = back;
+                    review.selected = scope;
+                }
+                return;
+            }
+        }
         let back = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.back => Some(picker.kind),
             _ => None,
@@ -4345,6 +4414,10 @@ impl App {
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
+            PickerKind::Review
+            | PickerKind::ReviewBase
+            | PickerKind::ReviewCommit
+            | PickerKind::ReviewCustom => "review",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
@@ -4540,7 +4613,7 @@ impl App {
         }
     }
 
-    fn send_command_prompt(&mut self, text: String) {
+    fn send_command_prompt(&mut self, text: String, mode: Option<&str>) {
         if self.busy || self.halting {
             return self.flash(busy());
         }
@@ -4557,7 +4630,7 @@ impl App {
             text,
             images: Vec::new(),
         };
-        if let Err(error) = self.send(message) {
+        if let Err(error) = self.send_with_mode(message, mode) {
             self.flash(error);
         }
     }
@@ -4602,6 +4675,10 @@ impl App {
 
     /// Sends a message, or says why it cannot go yet, having sent nothing.
     fn send(&mut self, message: Outgoing) -> Result<(), String> {
+        self.send_with_mode(message, None)
+    }
+
+    fn send_with_mode(&mut self, message: Outgoing, mode: Option<&str>) -> Result<(), String> {
         let Some(engine) = self.settings.engine.clone() else {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
@@ -4646,7 +4723,10 @@ impl App {
                 ));
             }
         }
-        let params = self.message(&message)?;
+        let mut params = self.message(&message)?;
+        if let Some(mode) = mode {
+            params["permissionMode"] = json!(mode);
+        }
         let model = params["model"].as_str().or_else(|| {
             self.past
                 .is_none()
@@ -4661,10 +4741,11 @@ impl App {
                 self.remember_model_order(&engine);
             }
         }
-        self.plan_turn = self.settings.mode == PLAN;
+        self.plan_turn = mode.is_none() && self.settings.mode == PLAN;
         self.plan_offer = None;
         let text = message.text.clone();
-        self.in_flight = Some(message);
+        // A scoped review can be retried from its picker with the same permissions.
+        self.in_flight = mode.is_none().then_some(message);
         self.history.push(&text, &self.settings.folder);
         self.history_at = None;
         self.draft = None;
@@ -4978,6 +5059,84 @@ impl App {
         }
     }
 
+    fn open_review(&mut self) {
+        let choices = vec![
+            Choice::new(
+                "working",
+                tr!("Uncommitted changes", "Changements non commités"),
+                "",
+            ),
+            Choice::new(
+                "base",
+                tr!(
+                    "Changes against a base branch",
+                    "Changements par rapport à une branche"
+                ),
+                "",
+            ),
+            Choice::new("commit", tr!("One commit", "Un commit"), ""),
+            Choice::new(
+                "custom",
+                tr!("Custom instructions", "Consignes personnalisées"),
+                "",
+            ),
+        ];
+        self.dialog = Some(Dialog::Picker(Picker::new(
+            PickerKind::Review,
+            tr!("Select a review scope", "Choisir le périmètre de la revue"),
+            choices,
+        )));
+    }
+
+    fn review_refs(&mut self, kind: PickerKind) {
+        let (title, args): (_, &[_]) = match kind {
+            PickerKind::ReviewBase => (
+                tr!("Base branch", "Branche de base"),
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    "refs/heads",
+                    "refs/remotes",
+                ],
+            ),
+            _ => (
+                tr!("Recent commits", "Commits récents"),
+                &["log", "-50", "--format=%H%x09%h%x09%s"],
+            ),
+        };
+        let mut picker = Picker::new(kind, title, Vec::new());
+        picker.empty = Some(tr!(
+            "reading Git references…",
+            "lecture des références Git…"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.review_reads += 1;
+        let read = self.review_reads;
+        let folder = self.settings.folder.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(folder)
+                .output()
+                .map_err(|error| error.to_string())
+                .and_then(|output| {
+                    if output.status.success() {
+                        Ok(json!(String::from_utf8_lossy(&output.stdout)))
+                    } else {
+                        Err(String::from_utf8_lossy(&output.stderr)
+                            .trim_end()
+                            .to_owned())
+                    }
+                });
+            let _ = tx.send(Msg::Reply(Call::ReviewChoices(read, kind), result));
+        });
+    }
+
+    fn run_review(&mut self, scope: &str) {
+        self.send_command_prompt(format!("{REVIEW_PROMPT}\n\nScope: {scope}"), Some(PLAN));
+    }
+
     fn command(&mut self, id: &str) {
         self.dialog = None;
         match id {
@@ -5090,7 +5249,8 @@ impl App {
             "details" => self.expanded = !self.expanded,
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
-            "init" => self.send_command_prompt(INIT_PROMPT.into()),
+            "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
+            "review" => self.open_review(),
             "lang" => self.open_languages(),
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
@@ -5171,7 +5331,17 @@ impl App {
         };
         match key.code {
             KeyCode::Esc => self.leave_picker(),
-            KeyCode::Left if picker.back => self.leave_picker(),
+            KeyCode::Left
+                if picker.back
+                    || matches!(
+                        picker.kind,
+                        PickerKind::ReviewBase
+                            | PickerKind::ReviewCommit
+                            | PickerKind::ReviewCustom
+                    ) =>
+            {
+                self.leave_picker()
+            }
             KeyCode::Up => picker.step(false),
             KeyCode::Down | KeyCode::Tab => picker.step(true),
             KeyCode::PageUp => (0..10).for_each(|_| picker.step_within(false)),
@@ -5183,8 +5353,20 @@ impl App {
             {
                 picker.type_char(ch)
             }
+            KeyCode::Enter if picker.kind == PickerKind::ReviewCustom => {
+                let scope = picker.filter.trim().to_owned();
+                if !scope.is_empty() {
+                    self.dialog = None;
+                    self.run_review(&scope);
+                }
+            }
             KeyCode::Enter => {
                 let (kind, chosen, back) = (picker.kind, picker.chosen(), picker.back);
+                if chosen.is_none()
+                    && matches!(kind, PickerKind::ReviewBase | PickerKind::ReviewCommit)
+                {
+                    return;
+                }
                 self.dialog = None;
                 if let Some(choice) = chosen {
                     self.pick(kind, choice);
@@ -5210,6 +5392,28 @@ impl App {
                 }
             }
             PickerKind::Copy => self.copied(choice.id),
+            PickerKind::Review => match choice.id.as_str() {
+                "working" => {
+                    self.run_review("Uncommitted changes: staged, unstaged and untracked files.")
+                }
+                "base" => self.review_refs(PickerKind::ReviewBase),
+                "commit" => self.review_refs(PickerKind::ReviewCommit),
+                _ => {
+                    let mut picker = Picker::new(
+                        PickerKind::ReviewCustom,
+                        tr!("Custom instructions", "Consignes personnalisées"),
+                        Vec::new(),
+                    );
+                    picker.empty = Some(tr!("What should be reviewed?", "Que faut-il examiner ?"));
+                    self.dialog = Some(Dialog::Picker(picker));
+                }
+            },
+            PickerKind::ReviewBase => self.run_review(&format!(
+                "Changes from the merge base with Git branch `{}` to HEAD.",
+                choice.id
+            )),
+            PickerKind::ReviewCommit => self.run_review(&format!("Git commit {}.", choice.id)),
+            PickerKind::ReviewCustom => {}
             // A newer choice replaces one still waiting for its read.
             PickerKind::Login => {
                 self.login_after_check = None;
@@ -8857,6 +9061,36 @@ mod tests {
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
+    }
+
+    #[test]
+    fn review_uses_the_selected_scope_in_plan_mode_and_keeps_the_draft() {
+        let mut app = app();
+        app.settings.mode = "auto".into();
+        app.command("review");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let read = app.review_reads;
+        app.update(Msg::Reply(
+            Call::ReviewChoices(read, PickerKind::ReviewBase),
+            Ok(json!("main\nrelease\n")),
+        ));
+        type_text(&mut app, "release");
+        app.editor.set("unfinished draft".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let calls = app.sent.borrow();
+        let (_, start) = calls
+            .iter()
+            .find(|(method, _)| *method == "harness_start")
+            .unwrap();
+        assert_eq!(start["permissionMode"], "plan");
+        assert!(start["consigne"]
+            .as_str()
+            .unwrap()
+            .ends_with("Git branch `release` to HEAD."));
+        assert!(!app.plan_turn);
+        assert_eq!(app.settings.mode, "auto");
+        assert_eq!(app.editor.text(), "unfinished draft");
     }
 
     #[test]

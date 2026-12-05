@@ -1525,6 +1525,9 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
         Line::from(vec![
             Span::styled("› ", theme::on_surface(ACCENT)),
             match picker.filter.is_empty() {
+                true if picker.kind == PickerKind::ReviewCustom => {
+                    Span::styled(tr!("instructions…", "consignes…"), theme::on_surface(FAINT))
+                }
                 true => Span::styled(tr!("filter…", "filtrer…"), theme::on_surface(FAINT)),
                 false => Span::styled(picker.filter.clone(), theme::on_surface(TEXT)),
             },
@@ -1564,6 +1567,14 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker) {
     }
     // What leaves the list: back to the palette for a list it opened.
     let keys = match (picker.kind, picker.back) {
+        (PickerKind::ReviewCustom, _) => tr!(
+            "enter review · esc back",
+            "entrée lancer la revue · échap retour"
+        ),
+        (PickerKind::ReviewBase | PickerKind::ReviewCommit, _) => tr!(
+            "↑↓ move · enter review · esc back",
+            "↑↓ déplacer · entrée lancer la revue · échap retour"
+        ),
         (PickerKind::Model, true) => tr!(
             "↑↓ move · enter choose · ctrl+f favorite · esc back",
             "↑↓ déplacer · entrée choisir · ctrl+f favori · esc retour"

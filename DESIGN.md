@@ -257,6 +257,11 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Project instructions** (`/init`): sends the engine a prompt to inspect the project
   and write or update its `AGENTS.md`, preserving existing guidance. Any draft stays
   in the composer.
+- **Review** (`/review`, `/revue`): choose uncommitted changes, a Git base branch, a
+  recent commit or custom instructions. Branches and commits open searchable lists.
+  Esc returns to the scope list. Enter sends the review in the daemon's read-only plan
+  mode and asks for findings by severity, with file and line references. The composer
+  keeps its draft and the review ends without the choice to build a plan.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
   language, diagnosis, help, quit). Each row's hint is its slash name in the language of the

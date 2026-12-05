@@ -26,6 +26,10 @@ pub enum PickerKind {
     Copy,
     /// The provider to sign in to (`/login`).
     Login,
+    Review,
+    ReviewBase,
+    ReviewCommit,
+    ReviewCustom,
 }
 
 /// The request's drafts and the current question (or the review after the last one).
@@ -387,6 +391,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/init",
         ),
         (
+            "review",
+            tr!("Review changes", "Examiner les changements"),
+            tr!("/review", "/revue"),
+        ),
+        (
             "apply",
             tr!(
                 "Apply the changes to the folder",
@@ -476,6 +485,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
         &["skills", "agents", "competences", "compétences"],
     ),
     ("init", &["init"]),
+    ("review", &["review", "revue"]),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
     ("find", &["find", "chercher"]),
