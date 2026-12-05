@@ -2,6 +2,7 @@
 //! (its ignored files left out), else a walk of the folder that skips hidden folders and
 //! build output. A name that is not UTF-8 is left out: written back as text, it would name
 //! another file.
+use std::cmp::Reverse;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,6 +17,84 @@ const SKIPPED: &[&str] = &[
     "__pycache__",
     "venv",
 ];
+
+pub struct PathMatch {
+    pub rank: (bool, bool, Reverse<usize>, usize),
+    pub letters: Vec<usize>,
+}
+
+/// Match inside a completed folder, preferring the basename when it fits the query.
+pub fn fuzzy(path: &str, filter: &str, folder: &str) -> Option<PathMatch> {
+    let relative = path.strip_prefix(folder)?;
+    if relative.is_empty() {
+        return None;
+    }
+    let query = filter.strip_prefix(folder)?;
+    if query.is_empty() && !folder.is_empty() && relative.trim_end_matches('/').contains('/') {
+        return None;
+    }
+    let basename = relative
+        .trim_end_matches('/')
+        .rfind('/')
+        .map_or(0, |at| at + 1);
+    let (offset, (mut letters, starts)) = match subsequence(&relative[basename..], query) {
+        Some(found) => (basename, found),
+        None => (0, subsequence(relative, query)?),
+    };
+    for at in &mut letters {
+        *at += folder.len() + offset;
+    }
+    let exact = relative.len() == query.len() && letters.len() == relative.chars().count();
+    Some(PathMatch {
+        rank: (
+            !exact,
+            offset != basename,
+            Reverse(starts),
+            path.chars().count(),
+        ),
+        letters,
+    })
+}
+
+/// Match each letter as early as possible at a word start, within the latest feasible
+/// position of that letter. The backward pass leaves enough room for every later letter.
+fn subsequence(path: &str, query: &str) -> Option<(Vec<usize>, usize)> {
+    let same = |left: char, right: char| left.to_lowercase().eq(right.to_lowercase());
+    let mut reverse = path.char_indices().rev();
+    let limits = query
+        .chars()
+        .rev()
+        .map(|wanted| reverse.find(|&(_, ch)| same(ch, wanted)).map(|(at, _)| at))
+        .collect::<Option<Vec<_>>>()?;
+
+    let mut letters = Vec::with_capacity(limits.len());
+    let mut from = 0;
+    let mut starts = 0;
+    for (wanted, last) in query.chars().zip(limits.into_iter().rev()) {
+        let mut candidates = path[from..]
+            .char_indices()
+            .map(|(at, ch)| (at + from, ch))
+            .take_while(|&(at, _)| at <= last)
+            .filter(|&(_, ch)| same(ch, wanted));
+        let word_start = |(at, ch): (usize, char)| {
+            path[..at].chars().next_back().is_none_or(|before| {
+                !before.is_alphanumeric() || (before.is_lowercase() && ch.is_uppercase())
+            })
+        };
+        let first = candidates.next()?;
+        let (at, ch) = if word_start(first) {
+            first
+        } else {
+            candidates
+                .find(|&letter| word_start(letter))
+                .unwrap_or(first)
+        };
+        starts += usize::from(word_start((at, ch)));
+        letters.push(at);
+        from = at + ch.len_utf8();
+    }
+    Some((letters, starts))
+}
 
 /// The relative paths of `folder`, `/` between their parts; a folder's ends with `/`.
 /// In the order of their names, `MOST` at most.
@@ -111,6 +190,21 @@ fn walked(folder: &Path, most: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzzy_paths_rank_basename_word_start_and_length_and_return_matching_bytes() {
+        let parent = fuzzy("src/tui/app.rs", "tapp", "").unwrap();
+        let basename = fuzzy("other/tab_app.rs", "tapp", "").unwrap();
+        assert_eq!(parent.letters, [4, 8, 9, 10]);
+        assert!(basename.rank < parent.rank);
+        let start = fuzzy("foo/dupa_app.rs", "APP", "").unwrap();
+        let middle = fuzzy("foo/dupaapp.rs", "APP", "").unwrap();
+        assert_eq!(start.letters, [9, 10, 11]);
+        assert!(start.rank < middle.rank);
+        let long = fuzzy("long/folder/dupa_app.rs", "app", "").unwrap();
+        assert!(start.rank < long.rank);
+        assert!(fuzzy("src/tui/app.rs", "appa", "").is_none());
+    }
 
     #[test]
     fn a_folder_lists_its_files_and_folders_but_not_what_it_builds() {

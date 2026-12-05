@@ -4604,7 +4604,10 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         // The character that opened the menu, then its filter.
         let typed = picker.filter.chars().count() + 1;
-        let (kind, chosen) = (picker.kind, picker.chosen());
+        let kind = picker.kind;
+        let chosen = matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+            .then(|| picker.chosen())
+            .flatten();
         let erase = |app: &mut Self| (0..typed).for_each(|_| app.editor.backspace());
         match key.code {
             KeyCode::Esc => self.dialog = None,
@@ -4627,6 +4630,22 @@ impl App {
                     self.dialog = None;
                     erase(self);
                     self.editor.insert_str(&format!("{} ", choice.label));
+                }
+            }
+            KeyCode::Tab
+                if kind == PickerKind::File
+                    && chosen
+                        .as_ref()
+                        .is_some_and(|choice| choice.id.ends_with('/')) =>
+            {
+                if let Some(choice) = chosen {
+                    for _ in 1..typed {
+                        self.editor.backspace();
+                    }
+                    self.editor.insert_str(&choice.id);
+                    picker.filter = choice.id.clone();
+                    picker.file_folder = choice.id;
+                    picker.selected = 0;
                 }
             }
             KeyCode::Enter | KeyCode::Tab => {
@@ -7703,6 +7722,42 @@ mod tests {
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
         assert!(app.dialog.is_none());
         assert_eq!(app.editor.text(), "kev@");
+    }
+
+    #[test]
+    fn tab_on_a_folder_filters_inside_it_until_a_file_is_taken() {
+        let mut app = app();
+        app.settings.folder = PathBuf::from("src");
+        type_text(&mut app, "@");
+        app.listed_files(
+            app.settings.folder.clone(),
+            &json!([
+                "docs/",
+                "docs/src/",
+                "docs/src/app.rs",
+                "docs/index.md",
+                "other/",
+                "other/app.rs"
+            ]),
+        );
+        type_text(&mut app, "dcs");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "@docs/");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no file menu")
+        };
+        assert_eq!(
+            picker
+                .visible()
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["docs/src/", "docs/index.md"]
+        );
+        type_text(&mut app, "apr");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "@docs/src/app.rs ");
+        assert!(app.dialog.is_none());
     }
 
     #[test]

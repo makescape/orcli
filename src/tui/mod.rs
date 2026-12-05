@@ -1952,6 +1952,25 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_file_menu_keeps_the_basename_and_highlights_the_matching_letters() {
+        let mut app = App::new(None, channel().0, settings());
+        type_text(&mut app, "@af");
+        let path = "long_parent_name/another_long_parent/useful_name/app_file.rs";
+        app.update(Msg::Reply(
+            Call::Files(app.settings.folder.clone()),
+            Ok(json!([path])),
+        ));
+        let buffer = frame(&mut app, 28, 30);
+        let (x, y) = locate(&buffer, "app_file.rs").unwrap();
+        assert!(locate(&buffer, "…").is_some());
+        assert!(locate(&buffer, "long_parent_name").is_none());
+        let underlined = ratatui::style::Modifier::UNDERLINED;
+        assert!(buffer[(x, y)].modifier.contains(underlined));
+        assert!(buffer[(x + 4, y)].modifier.contains(underlined));
+        assert!(!buffer[(x + 1, y)].modifier.contains(underlined));
+    }
+
+    #[test]
     fn history_search_draws_its_query_just_under_the_composer() {
         let mut app = App::new(None, channel().0, settings());
         app.update(engines());

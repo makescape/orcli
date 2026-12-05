@@ -209,9 +209,13 @@ The terminal's own background is the canvas (`#0B0B0B` in the brand pictures).
 - **Files and folders** (`@` at the start of the message or after a space): a menu of the message, of the session
   folder's files and folders (what git tracks or would track, else a walk that skips hidden folders
   and build output; 20,000 at most, a name that is not UTF-8 left out), a folder ending with `/`
-  and hinted `folder`, filtered by what is typed. It opens at once, `the list is loading…` until
-  the listing, run off the interface's thread, comes back. Enter
-  or Tab replaces the `@` and what follows it by `@path `, as Claude Code and Codex name a file; Esc leaves them.
+  and hinted `folder`. The typed letters match the path in order, ignoring case. Whole paths
+  come first, then matches in the file name, at word starts and in shorter paths. Matched
+  letters are highlighted; long paths lose their beginning so the file name stays visible.
+  It opens at once, `the list is loading…` until the listing, run off the interface's thread,
+  comes back. Tab on a folder completes `@folder/` and keeps the list open inside it.
+  Enter or Tab on a file inserts `@path `, as Claude Code and Codex name a file. Enter on a
+  folder inserts its path and a space. Esc leaves what is typed.
   Inside a word (an email), `@` is text.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
   `ctrl+v` or a terminal paste with no text reads an image from the local clipboard; ordinary

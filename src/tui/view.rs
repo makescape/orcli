@@ -3,6 +3,7 @@
 use super::activity;
 use super::app::{App, Area, InputArea, LinkArea, Phase, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
+use super::files;
 use super::icon;
 use super::paste;
 use super::sessions;
@@ -16,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use serde_json::Value;
+use unicode_width::UnicodeWidthChar;
 
 /// Rows of text the input shows before it scrolls.
 const INPUT_ROWS: usize = 8;
@@ -232,6 +234,10 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker) {
     let widest = widest.unwrap_or(0).min(room / 2);
     let first = (picker.selected + 1).saturating_sub(rows);
     for (at, choice) in visible.iter().enumerate().skip(first).take(rows) {
+        if picker.kind == PickerKind::File {
+            lines.push(file_row(picker, choice, at == picker.selected, room));
+            continue;
+        }
         let label = pad(&truncate(&choice.label, widest), widest + 1);
         lines.push(choice_row(
             " ",
@@ -242,6 +248,64 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker) {
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn file_row(
+    picker: &Picker,
+    choice: &dialog::Choice,
+    selected: bool,
+    room: usize,
+) -> Line<'static> {
+    let path = choice.label.as_str();
+    let path_room = room.saturating_sub(1);
+    if path_room == 0 {
+        return Line::default();
+    }
+    let show_hint = !choice.hint.is_empty() && width(path) + width(&choice.hint) + 2 <= path_room;
+    let base = if selected {
+        theme::selected()
+    } else {
+        theme::on_surface(TEXT)
+    };
+    let letters = files::fuzzy(path, &picker.filter, &picker.file_folder)
+        .map_or_else(Vec::new, |matched| matched.letters);
+    let mut spans = vec![Span::styled(" ", base)];
+    let mut start = 0;
+    if width(path) > path_room {
+        spans.push(Span::styled("…", base));
+        let mut left = path_room - 1;
+        start = path.len();
+        for (at, ch) in path.char_indices().rev() {
+            let columns = ch.width().unwrap_or(0);
+            if columns > left {
+                break;
+            }
+            left -= columns;
+            start = at;
+        }
+    }
+    let matched = if selected {
+        base.add_modifier(Modifier::UNDERLINED)
+    } else {
+        base.fg(ACCENT).add_modifier(Modifier::BOLD)
+    };
+    spans.extend(path[start..].char_indices().map(|(at, ch)| {
+        Span::styled(
+            ch.to_string(),
+            if letters.binary_search(&(start + at)).is_ok() {
+                matched
+            } else {
+                base
+            },
+        )
+    }));
+    if show_hint {
+        spans.push(Span::styled(
+            format!("  {}", choice.hint),
+            theme::on_surface(MUTED),
+        ));
+    }
+    Line::from(spans)
 }
 
 /// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a

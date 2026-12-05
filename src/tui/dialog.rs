@@ -1,6 +1,7 @@
 //! What opens over the session: a list to pick from (commands, engines, models, modes,
 //! languages, skills and agents), a sign-in to a provider, the diagnosis and the help. A
 //! permission card is not one of them: it takes the place of the input.
+use super::files;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +61,8 @@ pub struct Picker {
     pub kind: PickerKind,
     pub title: &'static str,
     pub filter: String,
+    /// Path already completed by Tab in a file menu, including its trailing slash.
+    pub file_folder: String,
     pub choices: Vec<Choice>,
     pub selected: usize,
     /// What the list says when it has no choice at all; `None`: "no result".
@@ -77,6 +80,7 @@ impl Picker {
             kind,
             title,
             filter: String::new(),
+            file_folder: String::new(),
             choices,
             selected: 0,
             empty: None,
@@ -90,6 +94,20 @@ impl Picker {
     /// a name typed exactly comes first (`mode` before `modele`). A command is also found
     /// by its slash name of the other language (`nouveau` in English).
     pub fn visible(&self) -> Vec<&Choice> {
+        if self.kind == PickerKind::File {
+            let mut kept = self
+                .choices
+                .iter()
+                .filter_map(|choice| {
+                    let matched = files::fuzzy(&choice.id, &self.filter, &self.file_folder)?;
+                    Some((choice, matched.rank))
+                })
+                .collect::<Vec<_>>();
+            if self.filter != self.file_folder {
+                kept.sort_by_key(|(_, rank)| *rank);
+            }
+            return kept.into_iter().map(|(choice, _)| choice).collect();
+        }
         let wanted = self.filter.to_lowercase();
         let named = match self.kind {
             PickerKind::Command if !wanted.is_empty() => command_of(&wanted),
@@ -131,6 +149,10 @@ impl Picker {
 
     pub fn erase(&mut self) {
         self.filter.pop();
+        if !self.filter.starts_with(&self.file_folder) {
+            let parent = self.filter.rfind('/').map_or(0, |at| at + 1);
+            self.file_folder.truncate(parent);
+        }
         self.selected = 0;
     }
 
