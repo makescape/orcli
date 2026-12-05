@@ -2,6 +2,7 @@
 //! languages, skills and agents), a sign-in to a provider, the diagnosis and the help. A
 //! permission card is not one of them: it takes the place of the input.
 use super::files;
+use super::reports::CommandReport;
 use super::status::StatusReport;
 use serde_json::Value;
 
@@ -29,6 +30,10 @@ pub enum PickerKind {
     Copy,
     /// The provider to sign in to (`/login`).
     Login,
+    Review,
+    ReviewBase,
+    ReviewCommit,
+    ReviewCustom,
 }
 
 /// The request's drafts and the current question (or the review after the last one).
@@ -266,6 +271,7 @@ pub struct Report {
     /// The raw answers (`doctor::collect`); `None` while the harness is asked.
     pub answers: Option<Value>,
     pub status: Option<StatusReport>,
+    pub command: Option<CommandReport>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
 }
@@ -414,6 +420,19 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/agents",
         ),
         (
+            "init",
+            tr!(
+                "Write project instructions",
+                "Écrire les consignes du projet"
+            ),
+            "/init",
+        ),
+        (
+            "review",
+            tr!("Review changes", "Examiner les changements"),
+            tr!("/review", "/revue"),
+        ),
+        (
             "apply",
             tr!(
                 "Apply the changes to the folder",
@@ -442,6 +461,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("/copy", "/copier"),
         ),
         (
+            "export",
+            tr!("Export the session", "Exporter la session"),
+            tr!("/export", "/exporter"),
+        ),
+        (
             "login",
             tr!("Sign in to a provider", "Se connecter à un fournisseur"),
             tr!("/login", "/connexion"),
@@ -460,6 +484,12 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "status",
             tr!("Session status", "État de la session"),
             tr!("/status", "/etat"),
+        ),
+        ("mcp", tr!("MCP servers", "Serveurs MCP"), "/mcp"),
+        (
+            "ps",
+            tr!("Background jobs", "Tâches en arrière-plan"),
+            tr!("/ps", "/taches"),
         ),
         (
             "editor",
@@ -504,15 +534,20 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("plan", &["plan", "build", "construction"]),
     ("skills", &["skills", "competences", "compétences"]),
     ("agents", &["agents"]),
+    ("init", &["init"]),
+    ("review", &["review", "revue"]),
     ("apply", &["apply", "appliquer"]),
     ("details", &["details", "détails"]),
     ("sidebar", &["sidebar", "panneau"]),
     ("find", &["find", "chercher"]),
     ("copy", &["copy", "copier"]),
+    ("export", &["export", "exporter"]),
     ("lang", &["lang", "langue", "language"]),
     ("theme", &["theme", "thème"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
+    ("mcp", &["mcp"]),
+    ("ps", &["ps", "taches", "tâches"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
     ("quit", &["quit", "quitter"]),
@@ -584,6 +619,24 @@ pub fn command_of(line: &str) -> Option<&'static str> {
         .iter()
         .find(|(_, names)| names.contains(&name.as_str()))
         .map(|(id, _)| *id)
+}
+
+pub fn slash_parts(line: &str) -> (&str, Option<&str>) {
+    match line.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, Some(args.trim_start())),
+        None => (line, None),
+    }
+}
+
+pub fn value_kind(id: &str) -> Option<PickerKind> {
+    Some(match id {
+        "engine" => PickerKind::Engine,
+        "model" => PickerKind::Model,
+        "effort" => PickerKind::Effort,
+        "mode" => PickerKind::Mode,
+        "lang" => PickerKind::Lang,
+        _ => return None,
+    })
 }
 
 /// The answers a card offers, as `(label, key, decision, scope)`: the turn and the task
@@ -702,6 +755,19 @@ mod tests {
                     ("/agents", "agents"),
                     ("/competences", "skills"),
                     ("/compétences", "skills"),
+                    ("/init", "init"),
+                    ("/review", "review"),
+                    ("/revue", "review"),
+                    ("/export", "export"),
+                    ("/exporter", "export"),
+                    ("/mcp", "mcp"),
+                    ("/ps", "ps"),
+                    ("/taches", "ps"),
+                    ("/tâches", "ps"),
+                    ("/sidebar", "sidebar"),
+                    ("/panneau", "sidebar"),
+                    ("/theme", "theme"),
+                    ("/thème", "theme"),
                 ] {
                     assert_eq!(command_of(alias), Some(id), "{alias}");
                 }
@@ -719,8 +785,9 @@ mod tests {
             ids,
             [
                 "new", "resume", "fork", "rename", "diff", "engine", "model", "effort", "speed",
-                "mode", "plan", "skills", "agents", "apply", "details", "sidebar", "find", "copy",
-                "login", "lang", "theme", "doctor", "status", "editor", "help", "quit"
+                "mode", "plan", "skills", "agents", "init", "review", "apply", "details",
+                "sidebar", "find", "copy", "export", "login", "lang", "theme", "doctor", "status",
+                "mcp", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

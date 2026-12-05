@@ -166,6 +166,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   7 days and 30 days by provider and model, including the current quarter-hour bucket. It shows
   input tokens (including cache reads and writes) and output tokens. Unknown values and empty
   sections are left out.
+- **MCP servers** (`/mcp`): a scrollable report of the folder's MCP declarations and the
+  session's journaled servers. Each server has its state and source, and the known tool
+  names from the daemon. Opening the report does not start or probe servers.
+- **Background jobs** (`/ps`, `/taches`): a scrollable report of the session's kernel jobs,
+  with each command, state and last output line when the daemon includes it.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
   folder line, cut at the width of the terminal. Nothing else changes on screen.
 
@@ -293,7 +298,27 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
   completes `/name `, `enter` runs the command selected and takes its text out of the composer;
   with no command of that name, `enter` sends the line as a message. The lists a command then
-  opens (engine, model, mode) stay dialogs.
+  opens (engine, model, mode) stay dialogs. A value after `/mode`, `/model`, `/effort`,
+  `/engine` or `/lang` applies that choice directly. A space after one of these names
+  opens its values in the same menu, filtered as the value is typed. Tab completes the
+  highlighted value and Enter applies it. An unknown value leaves the draft and names
+  the valid values in the footer.
+- **Custom commands**: `commands/*.md` in termorcli's user folder and
+  `.termorcli/commands/*.md` in the session folder appear after built-in commands.
+  The filename names the command. Its hint is the front matter's `description:` or
+  the body's first line, with the origin of a project command. The project copy wins
+  when both folders define a name. A built-in name, including its aliases, reserves
+  that name and the custom command's row says so. Enter expands the Markdown into
+  a draft. `$ARGUMENTS` keeps the supplied text and `$1`, `$2` and so on take its
+  words, with single or double quotes grouping words. Enter again sends the draft.
+- **Project instructions** (`/init`): sends the engine a prompt to inspect the project
+  and write or update its `AGENTS.md`, preserving existing guidance. Any draft stays
+  in the composer.
+- **Review** (`/review`, `/revue`): choose uncommitted changes, a Git base branch, a
+  recent commit or custom instructions. Branches and commits open searchable lists.
+  Esc returns to the scope list. Enter sends the review in the daemon's read-only plan
+  mode and asks for findings by severity, with file and line references. The composer
+  keeps its draft and the review ends without the choice to build a plan.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
   language, diagnosis, help, quit). Each row's hint is its slash name in the language of the
@@ -314,6 +339,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   comes back. Tab on a folder completes `@folder/` and keeps the list open inside it.
   Enter or Tab on a file inserts `@path `, as Claude Code and Codex name a file. Enter on a
   folder inserts its path and a space. Esc leaves what is typed.
+  Typing `#` (the `file_range` shortcut) after choosing a file replaces the inserted space, so `@path#10` names
+  one line and `@path#10-20` names an inclusive range. Paths that contain spaces or a
+  hash are quoted. On send, the daemon reads the file in the task's folder and the
+  message includes a titled block of the named lines. A range that is invalid or
+  unavailable, or a binary or missing file, keeps the draft for editing.
   Inside a word (an email), `@` is text.
 - **Image placeholder**: a pasted image path becomes `[Image #N]` in `BLUE`, followed by one space.
   `ctrl+v` or a terminal paste with no text reads an image from the local clipboard; ordinary
@@ -418,6 +448,12 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `Copy to clipboard` offers `whole answer` first and then one choice per block, with its language
   and first line. Enter copies the chosen Markdown or bare code, and Esc closes the list.
   Until an answer has finished, the footer says `no answer to copy` (`aucune réponse à copier`).
+- **Export a session** (`/export`, `/exporter`): writes the daemon's transcript as Markdown
+  with user messages, answers, plans and one line per step with its title and state.
+  `--json` writes the transcript data as JSON. The default name is the session ID with
+  `.md` or `.json` in the session folder. Give a path to choose its location, with
+  quotes around a path containing spaces. An existing file needs `--force`. The footer
+  gives the path written or the reason the export failed.
 - **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
   `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`
   with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide

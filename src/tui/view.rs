@@ -277,7 +277,7 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     if let Some(Dialog::Picker(picker)) = &app.dialog {
         if picker.inline {
-            menu(frame, area, picker);
+            menu(frame, area, picker, &app.keys);
         }
     }
 }
@@ -288,7 +288,7 @@ const MENU_ROWS: usize = 8;
 /// The menu a character typed in the message opened (`/`, `$`, `@`): against the input,
 /// above it when the screen leaves room and under it otherwise, as wide as it. Each row
 /// is a name, then what it is in `MUTED`.
-fn menu(frame: &mut Frame, input: Rect, picker: &Picker) {
+fn menu(frame: &mut Frame, input: Rect, picker: &Picker, keys: &Keys) {
     let visible = picker.visible();
     let rows = visible.len().clamp(1, MENU_ROWS);
     let height = rows as u16 + 2;
@@ -313,15 +313,20 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker) {
     let mut lines = Vec::new();
     if visible.is_empty() {
         let empty = match (picker.choices.is_empty(), picker.empty, picker.kind) {
-            (true, Some(empty), _) => empty,
-            (_, _, PickerKind::Command) => tr!(
-                "no command of that name: enter sends the line as a message",
-                "aucune commande de ce nom : entrée envoie la ligne comme un message"
+            (true, Some(empty), _) => empty.to_owned(),
+            (_, _, PickerKind::Command) => keys.label(KeyAction::Submit).map_or_else(
+                || tr!("no command of that name", "aucune commande de ce nom").to_owned(),
+                |key| {
+                    trf!(
+                        "no command of that name: {key} sends the line as a message",
+                        "aucune commande de ce nom : {key} envoie la ligne comme un message"
+                    )
+                },
             ),
-            _ => tr!("no result", "aucun résultat"),
+            _ => tr!("no result", "aucun résultat").to_owned(),
         };
         lines.push(Line::styled(
-            format!(" {}", truncate(empty, room.saturating_sub(1))),
+            format!(" {}", truncate(&empty, room.saturating_sub(1))),
             theme::on_surface(FAINT),
         ));
     }
@@ -1751,6 +1756,9 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
         Line::from(vec![
             Span::styled("› ", theme::on_surface(ACCENT)),
             match picker.filter.is_empty() {
+                true if picker.kind == PickerKind::ReviewCustom => {
+                    Span::styled(tr!("instructions…", "consignes…"), theme::on_surface(FAINT))
+                }
                 true => Span::styled(tr!("filter…", "filtrer…"), theme::on_surface(FAINT)),
                 false => Span::styled(picker.filter.clone(), theme::on_surface(TEXT)),
             },
@@ -1794,12 +1802,27 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, keys: &Keys) {
         ]));
     }
     // What leaves the list: back to the palette for a list it opened.
-    let nav = vertical_keys(keys);
+    let review = matches!(
+        picker.kind,
+        PickerKind::ReviewCustom | PickerKind::ReviewBase | PickerKind::ReviewCommit
+    );
+    let nav = if picker.kind == PickerKind::ReviewCustom {
+        String::new()
+    } else {
+        vertical_keys(keys)
+    };
     let mut hints = vec![
-        (KeyAction::Submit, tr!("choose", "choisir")),
+        (
+            KeyAction::Submit,
+            if review {
+                tr!("review", "lancer la revue")
+            } else {
+                tr!("choose", "choisir")
+            },
+        ),
         (
             KeyAction::Cancel,
-            if picker.back {
+            if picker.back || review {
                 tr!("back", "retour")
             } else {
                 tr!("close", "fermer")
@@ -2555,12 +2578,13 @@ fn diff_box(frame: &mut Frame, area: Rect, viewer: &super::diff::Viewer, binding
 
 /// The diagnosis or session status, as tall as the terminal allows and scrollable.
 fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usize {
-    let (title, text) = match (&report.status, &report.answers) {
-        (Some(status), _) => (
+    let (title, text) = match (&report.command, &report.status, &report.answers) {
+        (Some(command), _, _) => (command.kind.title(), command.lines()),
+        (_, Some(status), _) => (
             tr!("Session status", "État de la session"),
             status.lines(app, sessions::now_ms()),
         ),
-        (_, Some(answers)) => {
+        (_, _, Some(answers)) => {
             let head: Vec<(String, String)> = crate::trace::path()
                 .map(|path| ("trace".to_owned(), path.display().to_string()))
                 .into_iter()

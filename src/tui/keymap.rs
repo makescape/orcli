@@ -55,6 +55,7 @@ pub enum Action {
     DiffPreviousHunk,
     DiffNextHunk,
     ReportClose,
+    FileRange,
 }
 
 use Action::*;
@@ -67,6 +68,7 @@ pub enum Scope {
     Question,
     Diff,
     Report,
+    FileMention,
 }
 
 impl Action {
@@ -77,6 +79,7 @@ impl Action {
             QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
             DiffPreviousHunk | DiffNextHunk => Scope::Diff,
             ReportClose => Scope::Report,
+            FileRange => Scope::FileMention,
             _ => Scope::Shared,
         }
     }
@@ -155,6 +158,7 @@ bindings! {
     "backspace" => Backspace, ["backspace"], "Delete the preceding character", "Effacer le caractère précédent";
     "delete" => Delete, ["delete"], "Delete the next character", "Effacer le caractère suivant";
     "complete" => Complete, ["tab"], "Complete a name / move to the next option", "Compléter un nom / passer à l’option suivante";
+    "file_range" => FileRange, ["#", "shift+#"], "Append a line range to the selected file", "Ajouter des lignes au fichier sélectionné";
     "session_sort" => SessionSort, ["ctrl+s"], "Change session sort order", "Changer le tri des sessions";
     "session_preview" => SessionPreview, ["ctrl+e"], "Preview the selected session", "Afficher l’aperçu de la session sélectionnée";
     "session_rename" => SessionRename, ["ctrl+r"], "Rename the selected session", "Renommer la session sélectionnée";
@@ -177,13 +181,18 @@ bindings! {
     "mode" => Command("mode"), [], "Choose a permission mode", "Choisir un mode de permissions";
     "skills" => Command("skills"), [], "Skills and agents", "Compétences et agents";
     "agents" => Command("agents"), [], "List the session’s sub-agents", "Lister les sous-agents de la session";
+    "init" => Command("init"), [], "Write project instructions", "Écrire les consignes du projet";
+    "review" => Command("review"), [], "Review changes", "Examiner les changements";
     "apply" => Command("apply"), [], "Apply the changes", "Appliquer les changements";
     "copy" => Command("copy"), [], "Copy the last answer", "Copier la dernière réponse";
+    "export" => Command("export"), [], "Export the session", "Exporter la session";
     "login" => Command("login"), [], "Sign in to a provider", "Se connecter à un fournisseur";
     "lang" => Command("lang"), [], "Choose a language", "Choisir la langue";
     "theme" => Command("theme"), [], "Choose a theme", "Choisir le thème";
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";
     "status" => Command("status"), [], "Show session status", "Afficher l’état de la session";
+    "mcp" => Command("mcp"), [], "Show MCP servers", "Afficher les serveurs MCP";
+    "ps" => Command("ps"), [], "Show background jobs", "Afficher les tâches en arrière-plan";
     "report_close" => ReportClose, ["q"], "Close the status or diagnosis report", "Fermer le rapport d’état ou de diagnostic";
     "help" => Command("help"), [], "Help and shortcuts", "Aide et raccourcis";
     "quit" => Command("quit"), [], "Quit", "Quitter";
@@ -471,10 +480,16 @@ impl Keys {
     }
 
     pub fn action_in(&self, scope: Scope, raw: KeyEvent) -> Option<Action> {
-        if paste::altgr(&raw) {
-            return None;
-        }
-        let key = Chord::of(raw);
+        let key = if paste::altgr(&raw) {
+            // Windows can produce the literal range marker through AltGr.
+            if scope == Scope::FileMention && raw.code == KeyCode::Char('#') {
+                Chord(KeyCode::Char('#'), Mods::NONE)
+            } else {
+                return None;
+            }
+        } else {
+            Chord::of(raw)
+        };
         let find = |scope| {
             self.entries
                 .iter()

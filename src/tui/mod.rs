@@ -20,9 +20,11 @@ pub(crate) use app::new_task_id;
 mod catalog;
 pub(crate) mod chrome;
 mod code;
+mod custom;
 mod dialog;
 mod diff;
 mod editor;
+mod export;
 mod files;
 mod find;
 mod history;
@@ -31,6 +33,8 @@ pub(crate) mod keymap;
 mod markdown;
 mod orb;
 mod paste;
+mod ranges;
+mod reports;
 pub(crate) mod sessions;
 mod shrink;
 mod status;
@@ -2579,6 +2583,48 @@ mod tests {
         assert!(help
             .iter()
             .any(|row| row.contains("sans raccourci") && row.contains("(clear_draft)")));
+    }
+
+    #[test]
+    fn review_and_file_ranges_follow_configured_keys_in_the_light_theme() {
+        let mut settings = settings();
+        settings.chrome.theme = Some(theme::Preference::Light);
+        settings.chrome.reduced_motion = Some(true);
+        for (action, chord) in [
+            ("review", "f6"),
+            ("file_range", "f7"),
+            ("submit", "f8"),
+            ("cancel", "f9"),
+        ] {
+            settings.chrome.keys.insert(
+                action.to_owned(),
+                keymap::override_key(action, chord).unwrap(),
+            );
+        }
+        let mut app = App::new(None, channel().0, settings);
+        press(&mut app, KeyCode::F(6));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::F(8));
+        let review = screen(&mut app, 100, 25);
+        assert!(has(&review, "Consignes personnalisées"));
+        assert!(has(&review, "F8 lancer la revue") && has(&review, "F9 retour"));
+        app.update(Msg::Tick);
+        assert_eq!(screen(&mut app, 100, 25), review);
+        press(&mut app, KeyCode::F(9));
+        press(&mut app, KeyCode::F(9));
+        assert!(app.dialog.is_none());
+
+        press(&mut app, KeyCode::F(7));
+        assert!(app.editor.is_empty());
+        type_text(&mut app, "Lire @");
+        app.update(Msg::Reply(
+            app::Call::Files(app.settings.folder.clone()),
+            Ok(json!(["notes.md"])),
+        ));
+        press(&mut app, KeyCode::F(8));
+        press(&mut app, KeyCode::F(7));
+        type_text(&mut app, "10-20");
+        assert_eq!(app.editor.text(), "Lire @notes.md#10-20");
     }
 
     #[test]
