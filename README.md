@@ -155,8 +155,15 @@ keeps its engine and account. Invalid settings and unknown profiles report the f
 announces: whether it is enabled, its account, the sign-in of its own CLI when the harness sees one,
 its program, its provider instances and its models. Each engine ends with a verdict: usable, or the
 first check that fails and what to do. What the harness says is shown as received; `--json` gives
-every raw answer. One harness holds a data folder: while a session is open, `termorcli doctor` cannot
-start its own and says so, and `/doctor` (`/diagnostic`) gives the same report from inside the session.
+every raw answer. `/doctor` (`/diagnostic`) gives the same report from inside a session.
+
+One harness holds a data folder. On Linux and macOS every termorcli on it (sessions in several
+terminals, `-p`, `status`, `call`, `doctor`) shares one daemon, reached on `<data>/termorcharnessd.sock`
+and started in the background by the first command that finds none. Closing termorcli leaves it
+running with its agents; a daemon of another harness package than the active one is replaced at the
+next start unless it is at work, and `termorcli call server_shutdown` stops it. On Windows each command
+starts its own `--stdio` daemon, so one at a time per data folder. Several sessions at once need harness 0.2.15 or later: an older daemon
+sends its updates to the newest session only.
 
 `--debug` (or `TERMORCLI_DEBUG=1`), on any command, appends every line exchanged with the daemon to
 `<termorcli folder>/debug.log`, one JSON object per line: its time (`t`, milliseconds), its direction

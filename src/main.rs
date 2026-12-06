@@ -382,15 +382,18 @@ fn keyboard_enhancement() -> Option<bool> {
     ratatui::crossterm::terminal::supports_keyboard_enhancement().ok()
 }
 
-/// `termorcli doctor`: the diagnosis on a daemon of its own. While a session holds the data
-/// folder that daemon stops at once: its log says why, and `/doctor` there gives the report.
+/// `termorcli doctor`: the diagnosis on the data folder's daemon (on Windows, one of its own:
+/// while a session holds the data folder that one stops at once, its log says why, and
+/// `/doctor` there gives the report).
 fn doctor(options: &Options) -> Result<(), String> {
     let harness = harness(options)?;
     let data = data_dir(options)?;
-    let mut daemon = daemon::Daemon::spawn(&harness.program, &data, |_| {})?;
+    let mut daemon = daemon::Daemon::open(&harness.program, &data, |_| {})?;
     // The protocol first, within its 5 s: nothing is asked of a daemon termorcli refuses.
     if let Err(refusal) = daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {}) {
-        if !client::says_lost(&refusal) {
+        // A shared daemon that stops is said by `Daemon::open`; only Windows' own one is
+        // explained here.
+        if cfg!(unix) || !client::says_lost(&refusal) {
             return Err(refusal);
         }
         let last = daemon::log_tail(&data, 1).pop().unwrap_or_default();
@@ -711,40 +714,25 @@ mod tests {
     }
 
     /// `doctor` checks the protocol first: a daemon without one is refused before any
-    /// diagnostic call reaches it. Unix: a shell script stands for the daemon.
+    /// diagnostic call reaches it. Unix: a fake shared daemon answers on the data folder.
     #[cfg(unix)]
     #[test]
     fn the_doctor_asks_nothing_of_a_daemon_it_refuses() {
         let dir = tempfile::tempdir().unwrap();
-        let calls = dir.path().join("calls");
-        let program = crate::daemon::tests::script(
-            dir.path(),
-            &format!(
-                "while read line; do printf '%s\\n' \"$line\" >> '{}'; \
-                 printf '%s\\n' '{{\"id\":1,\"result\":{{\"sandbox\":\"x\"}}}}'; done\n",
-                calls.display()
-            ),
-        );
+        let data = dir.path().join("data");
+        let asked =
+            crate::daemon::tests::socket_daemon(&data, serde_json::json!({ "sandbox": "x" }));
         let options = Options {
-            harness: Some(program),
-            data: Some(dir.path().join("data")),
+            harness: Some(dir.path().join("missing-termorcharnessd")),
+            data: Some(data),
             ..Options::default()
         };
-        let mut error = doctor(&options).unwrap_err();
-        for _ in 0..50 {
-            if !error.contains("Text file busy") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            error = doctor(&options).unwrap_err();
-        }
+        let error = doctor(&options).unwrap_err();
         assert!(
             error.contains("harness_status n’a pas de rpcProtocol"),
             "{error}"
         );
-        let asked = std::fs::read_to_string(&calls).unwrap();
-        assert_eq!(asked.lines().count(), 1, "{asked}");
-        assert!(asked.contains("harness_status"), "{asked}");
+        assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["harness_status"]);
     }
 
     #[test]

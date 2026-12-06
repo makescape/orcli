@@ -3,8 +3,11 @@
 This repository owns the terminal product: the command line, the installer and updater of the harness
 package, and its own update. It is a consumer of `makescape/termorcharness`, never a fork of it.
 
-- The harness is not linked in. termorcli starts the installed `termorcharnessd` with `--stdio` and speaks the
-  RPC of `termorcharness-rpc`, pinned to an immutable Git revision in `Cargo.toml`.
+- The harness is not linked in. termorcli reaches the installed `termorcharnessd` and speaks the RPC of
+  `termorcharness-rpc`, pinned to an immutable Git revision in `Cargo.toml`. On Linux and macOS every
+  termorcli on a data folder shares one daemon on its socket `<data>/termorcharnessd.sock`, started in the
+  background when none answers and left running when termorcli closes; on Windows, which has no socket,
+  each command starts its own with `--stdio` (`src/daemon.rs`).
 - Never change termorcharness to make this repository compile or pass its tests; raise the pin instead.
   A harness bug is fixed in `makescape/termorcharness` itself, with its own tests, then reaches termorcli
   through a new package (and a new pin if the RPC changed).

@@ -1,5 +1,6 @@
 //! The binary as a shell runs it. Unix only: these tests use Unix pipes and bytes,
-//! and a shell script that stands for the daemon.
+//! and a shell script that stands for the daemon, one per connection to the data folder's
+//! socket, where termorcli looks for its shared daemon.
 #![cfg(unix)]
 
 use std::process::{Command, Stdio};
@@ -51,6 +52,7 @@ done
 "#;
     std::fs::write(&daemon, script).unwrap();
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+    serve(&dir.join("data"), &daemon);
     let mut cli = Command::new(env!("CARGO_BIN_EXE_termorcli"));
     cli.current_dir(dir)
         .env("TERMORCLI_HOME", dir)
@@ -59,6 +61,29 @@ done
         .arg("--harness")
         .arg(daemon);
     cli
+}
+
+/// The shared daemon of `data`, once per folder: each connection to its socket gets its own
+/// `script`, the connection as its standard streams.
+fn serve(data: &Path, script: &Path) {
+    let socket = data.join("termorcharnessd.sock");
+    if socket.exists() {
+        return;
+    }
+    std::fs::create_dir_all(data).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (script, folder) = (script.to_owned(), data.parent().unwrap().to_owned());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let input = stream.try_clone().unwrap();
+            let _ = Command::new(&script)
+                .current_dir(&folder)
+                .stdin(std::os::fd::OwnedFd::from(input))
+                .stdout(std::os::fd::OwnedFd::from(stream))
+                .spawn();
+        }
+    });
 }
 
 fn print_cli(dir: &Path) -> Command {
@@ -190,6 +215,8 @@ fn configuration_errors_name_the_path_and_key_shown_by_help_and_doctor() {
     let offline_doctor = cli_with_daemon(dir.path())
         .args(["doctor", "--harness"])
         .arg(dir.path().join("missing"))
+        .arg("--data")
+        .arg(dir.path().join("offline"))
         .output()
         .unwrap();
     assert!(!offline_doctor.status.success());
