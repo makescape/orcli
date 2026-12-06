@@ -390,6 +390,8 @@ pub struct Drawn {
     pub conversation: Option<Area>,
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
+    /// The first row /status shows, once kept within its text.
+    pub status_scroll: Option<usize>,
     pub changed_files: Vec<(Area, String)>,
     /// First row, last possible first row, and rows per page in the agent dialog.
     pub agent_scroll: (usize, usize, usize),
