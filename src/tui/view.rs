@@ -2975,14 +2975,20 @@ fn status_panel(app: &App, room: usize, most: usize) -> Option<Vec<Line<'static>
     let keys = &app.keys;
     let sides = [KeyAction::Left, KeyAction::Right].map(|side| keys.label(side));
     let sides = match (sides[0].as_deref(), sides[1].as_deref()) {
-        (Some("←"), Some("→")) => "←→".to_owned(),
-        _ => sides.into_iter().flatten().collect::<Vec<_>>().join(" "),
+        (Some("←"), Some("→")) => Some("←→".to_owned()),
+        _ => None,
     };
-    let mut hints = vec![trf!("{sides} tabs", "{sides} onglets")];
+    let switch: Vec<String> = keys
+        .label(KeyAction::Complete)
+        .into_iter()
+        .chain(sides)
+        .collect();
+    let switch = switch.join(" ");
+    let mut hints = vec![trf!("{switch} tabs", "{switch} onglets")];
     if status.on_stats() {
         hints.push(key_hints(
             keys,
-            &[(KeyAction::Complete, tr!("period", "période"))],
+            &[(KeyAction::Submit, tr!("period", "période"))],
         ));
     }
     let nav = vertical_keys(keys);

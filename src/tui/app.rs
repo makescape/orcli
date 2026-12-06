@@ -2151,22 +2151,26 @@ impl App {
             return;
         };
         match action {
+            // Enter closes a report, and goes to the next period on the Stats tab of /status.
+            Some(Submit)
+                if report.shows_status()
+                    && report.status.as_ref().is_some_and(StatusReport::on_stats) =>
+            {
+                if let Some(status) = &mut report.status {
+                    status.next_period();
+                }
+            }
             Some(Cancel | Submit | ReportClose) => self.dialog = None,
             Some(Up) => report.scroll = report.scroll.saturating_sub(1),
             Some(Down) => report.scroll += 1,
             Some(PageUp) => report.scroll = report.scroll.saturating_sub(10),
             Some(PageDown) => report.scroll += 10,
             Some(Home) => report.scroll = 0,
-            // The tabs of /status, and the period of its Stats tab.
-            Some(side @ (Left | Right)) => {
+            // The tabs of /status: tab and shift+tab as in Claude Code, and the arrows.
+            Some(side @ (Left | Right | Complete | Plan)) => {
                 if let Some(status) = &mut report.status {
-                    status.turn(side == Right);
+                    status.turn(matches!(side, Right | Complete));
                     report.scroll = 0;
-                }
-            }
-            Some(Complete) => {
-                if let Some(status) = &mut report.status {
-                    status.next_period();
                 }
             }
             _ => {}

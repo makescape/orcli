@@ -26,6 +26,10 @@ pub struct Activity {
     pub usd: Option<f64>,
     /// Tool calls the task made (`tool.requested`).
     pub tools: Option<usize>,
+    /// The model that answered the last turn, as the engine itself reported it: the one
+    /// of its `modelUsage` that wrote the most. A name chosen in a list (`default`) may
+    /// run another one.
+    pub ran: Option<String>,
 }
 
 /// The parameters of `harness_journal` for the activity of `task`.
@@ -71,11 +75,18 @@ impl Activity {
             .iter()
             .filter(|event| event["kind"] == "tool.requested")
             .count();
+        let ran = claude.and_then(|claude| {
+            let models = claude["modelUsage"].as_object()?;
+            let wrote = |usage: &Value| usage["outputTokens"].as_u64().unwrap_or(0);
+            let (model, _) = models.iter().max_by_key(|(_, usage)| wrote(usage))?;
+            Some(model.clone())
+        });
         Self {
             tokens,
             window,
             usd,
             tools: Some(tools),
+            ran,
         }
     }
 
@@ -144,6 +155,7 @@ mod tests {
                 window: Some(475000),
                 usd: Some(0.0236104),
                 tools: Some(2),
+                ran: None,
             }
         );
         assert_eq!(activity.percent(), Some(2));
@@ -153,10 +165,14 @@ mod tests {
     fn without_codex_the_budget_gives_the_tokens_and_claude_the_window() {
         let events = json!([
             { "kind": "engine.claude.usage", "seq": 3, "payload": {
-                "modelUsage": { "claude-x": { "contextWindow": 200000 } } } },
+                "modelUsage": {
+                    "claude-small": { "contextWindow": 200000, "outputTokens": 300 },
+                    "claude-x": { "contextWindow": 200000, "outputTokens": 632 } } } },
             { "kind": "budget.usage", "seq": 4, "payload": { "added": { "tokens": 50000 }, "usd": 1.5 } },
         ]);
         let activity = Activity::read(&events);
+        // The model that wrote the most answered the turn; the other one helped it.
+        assert_eq!(activity.ran.as_deref(), Some("claude-x"));
         assert_eq!(
             (activity.tokens, activity.window, activity.percent()),
             (Some(50000), Some(200000), Some(25))
