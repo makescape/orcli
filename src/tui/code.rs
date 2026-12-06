@@ -1,6 +1,8 @@
 //! Code in an answer: a fenced block on the code panel with its syntax highlighted (syntect,
-//! the grammars `bat` uses, our own theme after Tokyo Night), its language in its first row.
+//! the grammars `bat` uses, our own theme after Tokyo Night), and the labelled panels of a
+//! step's input and of the details of a permission.
 use super::find::{self, Matcher};
+use super::markdown::MEASURE;
 use super::theme::{self, FAINT, PANEL, TEXT};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -16,7 +18,7 @@ use unicode_width::UnicodeWidthChar;
 /// The narrowest a code panel is, in columns of code.
 const MIN_PANEL: usize = 24;
 
-/// Columns of the conversation before a block's panel.
+/// Columns of the conversation before a block's panel: those of the answer's prose.
 const INDENT: usize = 2;
 
 fn syntaxes() -> &'static SyntaxSet {
@@ -223,10 +225,25 @@ pub fn highlight(code: &[&str], language: &str, plain: Color) -> Vec<Vec<(String
         .collect()
 }
 
-/// `pieces` cut into rows `room` columns wide, each piece keeping its colour.
-fn wrap_pieces(pieces: &[(String, Color)], room: usize) -> Vec<Vec<(String, Color)>> {
+/// Columns of the indentation `line` opens with, a tab being four.
+fn indentation(line: &str) -> usize {
+    line.chars()
+        .take_while(|ch| ch.is_whitespace())
+        .map(|ch| if ch == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// `pieces` cut into rows `room` columns wide, each piece keeping its colour. A row a long
+/// line wraps onto starts under the line's indentation (`hang` columns, kept apart so that
+/// a search does not take them for the code's), when that leaves room for the code.
+fn wrap_pieces(
+    pieces: &[(String, Color)],
+    room: usize,
+    hang: usize,
+) -> Vec<(usize, Vec<(String, Color)>)> {
     let room = room.max(1);
-    let mut rows = vec![Vec::new()];
+    let hang = if hang * 2 < room { hang } else { 0 };
+    let mut rows = vec![(0, Vec::new())];
     let mut used = 0;
     for (text, colour) in pieces {
         let mut current = String::new();
@@ -236,27 +253,81 @@ fn wrap_pieces(pieces: &[(String, Color)], room: usize) -> Vec<Vec<(String, Colo
                 '\t' => ("    ".to_owned(), 4),
                 _ => (ch.to_string(), ch.width().unwrap_or(0)),
             };
-            if used + width > room && used > 0 {
+            if used + width > room && used > hang {
                 if !current.is_empty() {
                     rows.last_mut()
                         .unwrap()
+                        .1
                         .push((std::mem::take(&mut current), *colour));
                 }
-                rows.push(Vec::new());
-                used = 0;
+                rows.push((hang, Vec::new()));
+                used = hang;
+                // The spaces at a cut are the wrap's, not the code's.
+                if shown == " " {
+                    continue;
+                }
             }
             current.push_str(&shown);
             used += width;
         }
         if !current.is_empty() {
-            rows.last_mut().unwrap().push((current, *colour));
+            rows.last_mut().unwrap().1.push((current, *colour));
         }
     }
     rows
 }
 
-/// A row of the panel: `indent` columns, its margins and `content` on the panel, filled
-/// to `inner`.
+/// Each line of `code` highlighted by `language` (in `plain` when it is not known) and cut
+/// into rows `room` columns wide, its pieces on `background` when there is one: for each
+/// line, its rows, a row that wraps starting with the spaces of its indentation.
+pub fn line_rows(
+    code: &[&str],
+    language: &str,
+    plain: Color,
+    room: usize,
+    background: Option<Color>,
+) -> Vec<Vec<Vec<Span<'static>>>> {
+    hung_rows(code, language, plain, room, background)
+        .into_iter()
+        .map(|rows| rows.into_iter().map(|(_, spans)| spans).collect())
+        .collect()
+}
+
+/// As [`line_rows`], each row with the number of its first spans that are the hang.
+fn hung_rows(
+    code: &[&str],
+    language: &str,
+    plain: Color,
+    room: usize,
+    background: Option<Color>,
+) -> Vec<Vec<(usize, Vec<Span<'static>>)>> {
+    let style = |colour: Color| match background {
+        Some(background) => Style::new().fg(colour).bg(theme::color(background)),
+        None => Style::new().fg(colour),
+    };
+    code.iter()
+        .zip(highlight(code, language, plain))
+        .map(|(raw, pieces)| {
+            wrap_pieces(&pieces, room, indentation(raw))
+                .into_iter()
+                .map(|(hang, row)| {
+                    let mut spans = Vec::new();
+                    if hang > 0 {
+                        spans.push(Span::styled(" ".repeat(hang), style(theme::color(plain))));
+                    }
+                    spans.extend(
+                        row.into_iter()
+                            .map(|(text, colour)| Span::styled(text, style(colour))),
+                    );
+                    (usize::from(hang > 0), spans)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A row of a labelled panel: `indent` columns, its margins and `content` on the panel,
+/// filled to `inner`.
 fn panel_row(content: Vec<Span<'static>>, inner: usize, indent: usize) -> Line<'static> {
     let used: usize = content.iter().map(Span::width).sum();
     let mut spans = vec![
@@ -271,17 +342,75 @@ fn panel_row(content: Vec<Span<'static>>, inner: usize, indent: usize) -> Line<'
     Line::from(spans)
 }
 
-/// A fenced block of an answer `width` columns wide: its language, then its code, on the
-/// panel colour from the indent to the right edge.
+/// A fenced block of an answer `width` columns wide, as Grok draws one: its code on the
+/// panel colour without a frame or a label, from the indent across the reading column (or
+/// further when a row of code is longer, never past the conversation). The footer that
+/// names its language comes after it, drawn by the answer.
 pub fn block(
     language: &str,
     code: &[&str],
     width: usize,
     lines: &mut Vec<Line<'static>>,
-    search: Option<&mut Matcher<'_>>,
+    mut search: Option<&mut Matcher<'_>>,
 ) {
-    let label = language.trim();
-    render_panel(label, label, code, width, INDENT, TEXT, (lines, search));
+    let room = width.saturating_sub(INDENT).max(1);
+    let longest = code.iter().map(|row| columns(row)).max().unwrap_or(0);
+    let inner = longest.max(MEASURE).min(room);
+    let language = language.trim();
+    for (raw, rows) in code
+        .iter()
+        .zip(hung_rows(code, language, TEXT, inner, Some(PANEL)))
+    {
+        let start = lines.len();
+        let mut hangs = Vec::new();
+        for (hang, row) in rows {
+            let used: usize = row.iter().map(Span::width).sum();
+            let mut spans = vec![Span::raw(" ".repeat(INDENT))];
+            spans.extend(row);
+            spans.push(Span::styled(
+                " ".repeat(inner.saturating_sub(used)),
+                theme::on_panel(TEXT),
+            ));
+            lines.push(Line::from(spans));
+            hangs.push(hang);
+        }
+        if let Some(search) = search.as_deref_mut() {
+            search.record(
+                &raw.replace('\t', "    "),
+                lines[start..]
+                    .iter()
+                    .zip(hangs)
+                    .enumerate()
+                    .flat_map(|(row, (line, hang))| {
+                        // The indent, and the spaces a wrapped row hangs on, are not the code's.
+                        let content = &line.spans[1 + hang..line.spans.len() - 1];
+                        let column = INDENT
+                            + line.spans[1..1 + hang]
+                                .iter()
+                                .map(Span::width)
+                                .sum::<usize>();
+                        find::pieces(content, start + row, column)
+                    }),
+            );
+        }
+    }
+    // An empty block still shows where it is.
+    if code.is_empty() {
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat(INDENT)),
+            Span::styled(" ".repeat(inner), theme::on_panel(TEXT)),
+        ]));
+    }
+}
+
+/// Columns `row` takes, a tab being four.
+fn columns(row: &str) -> usize {
+    row.chars()
+        .map(|ch| match ch {
+            '\t' => 4,
+            other => other.width().unwrap_or(0),
+        })
+        .sum()
 }
 
 /// A panel `width` columns wide from `indent` on: `label` in its first row, then `code`
@@ -295,32 +424,13 @@ pub fn panel(
     plain: Color,
     lines: &mut Vec<Line<'static>>,
 ) {
-    render_panel(label, language, code, width, indent, plain, (lines, None));
-}
-
-fn render_panel(
-    label: &str,
-    language: &str,
-    code: &[&str],
-    width: usize,
-    indent: usize,
-    plain: Color,
-    (lines, mut search): (&mut Vec<Line<'static>>, Option<&mut Matcher<'_>>),
-) {
     // The indent, then one column of margin on each side of the code. The panel is as
     // wide as its longest row (a tab is four columns), at least MIN_PANEL, and never
     // wider than the conversation: a short block is not a wide box.
     let room = width.saturating_sub(indent + 2).max(1);
     let longest = code
         .iter()
-        .map(|row| {
-            row.chars()
-                .map(|ch| match ch {
-                    '\t' => 4,
-                    other => other.width().unwrap_or(0),
-                })
-                .sum::<usize>()
-        })
+        .map(|row| columns(row))
         .chain([label.chars().count(), MIN_PANEL])
         .max()
         .unwrap_or(0);
@@ -330,28 +440,9 @@ fn render_panel(
         inner,
         indent,
     ));
-    for (raw, pieces) in code.iter().zip(highlight(code, language, plain)) {
-        let start = lines.len();
-        for row in wrap_pieces(&pieces, inner) {
-            let content = row
-                .into_iter()
-                .map(|(text, colour)| {
-                    Span::styled(text, Style::new().fg(colour).bg(theme::color(PANEL)))
-                })
-                .collect();
-            lines.push(panel_row(content, inner, indent));
-        }
-        if let Some(search) = search.as_deref_mut() {
-            search.record(
-                &raw.replace('\t', "    "),
-                lines[start..].iter().enumerate().flat_map(|(row, line)| {
-                    find::pieces(
-                        &line.spans[2..line.spans.len() - 1],
-                        start + row,
-                        indent + 1,
-                    )
-                }),
-            );
+    for rows in line_rows(code, language, plain, inner, Some(PANEL)) {
+        for row in rows {
+            lines.push(panel_row(row, inner, indent));
         }
     }
     lines.push(panel_row(Vec::new(), inner, indent));
@@ -369,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rust_block_is_highlighted_on_the_panel_with_its_language() {
+    fn a_rust_block_is_highlighted_on_the_panel_without_a_frame() {
         let mut lines = Vec::new();
         block(
             "rust",
@@ -378,20 +469,19 @@ mod tests {
             &mut lines,
             None,
         );
-        // The language, the three rows of code, a closing margin row.
-        assert_eq!(lines.len(), 5);
-        assert!(text(&lines[0]).starts_with("   rust"));
-        assert!(text(&lines[1]).starts_with("   fn main() {"));
-        // A short block is as wide as its longest row, at least MIN_PANEL columns: the
-        // indent, a margin, the code, a margin.
+        // The three rows of code, no label and no margin row: the footer that names the
+        // language is the answer's.
+        assert_eq!(lines.len(), 3);
+        assert!(text(&lines[0]).starts_with("  fn main() {"));
+        // Across the conversation from the indent (narrower than the reading column here).
         for line in &lines {
-            assert_eq!(line.width(), INDENT + 1 + MIN_PANEL + 1);
+            assert_eq!(line.width(), 40);
             assert!(line.spans[1..]
                 .iter()
                 .all(|span| span.style.bg == Some(PANEL)));
         }
         // `fn` and the string are coloured apart from the plain text.
-        let fn_colour = lines[1]
+        let fn_colour = lines[0]
             .spans
             .iter()
             .find(|span| span.content == "fn")
@@ -399,26 +489,35 @@ mod tests {
             .style
             .fg;
         assert!(fn_colour.is_some_and(|colour| colour != TEXT));
-        let quoted = lines[2]
+        let quoted = lines[1]
             .spans
             .iter()
             .find(|span| span.content.contains("Hello"))
             .unwrap();
         assert_ne!(quoted.style.fg, fn_colour);
+        // On a wide screen, the panel spans the reading column, not the whole width.
+        let mut wide = Vec::new();
+        block("rust", &["fn main() {}"], 300, &mut wide, None);
+        assert_eq!(wide[0].width(), INDENT + MEASURE);
     }
 
     #[test]
-    fn an_unknown_language_is_plain_and_long_rows_wrap_in_colour() {
+    fn an_unknown_language_is_plain_and_long_rows_wrap_under_their_indentation() {
         let mut lines = Vec::new();
-        block("", &["abcdefghij"], 10, &mut lines, None);
+        block("", &["abcdefghij"], 8, &mut lines, None);
         // 6 columns of code a row: `abcdef`, `ghij`.
-        assert_eq!(text(&lines[1]).trim(), "abcdef");
-        assert_eq!(text(&lines[2]).trim(), "ghij");
-        assert!(lines[1]
+        assert_eq!(text(&lines[0]).trim(), "abcdef");
+        assert_eq!(text(&lines[1]).trim(), "ghij");
+        assert!(lines[0]
             .spans
             .iter()
             .any(|span| span.style.fg == Some(TEXT)));
         assert!(syntax("tsx").is_some() && syntax("klingon").is_none());
+        // A long row of indented code goes on under its indentation, not at the edge.
+        let mut lines = Vec::new();
+        block("", &["    raise ValueError"], 16, &mut lines, None);
+        assert_eq!(text(&lines[0]), "      raise Valu");
+        assert_eq!(text(&lines[1]).trim_end(), "      eError");
     }
 
     /// The colour `piece` is highlighted in, on a line of `language`.
@@ -455,7 +554,7 @@ mod tests {
         theme::with(theme::Palette::Light, || {
             let mut lines = Vec::new();
             block("rust", &["fn main() {}"], 40, &mut lines, None);
-            assert!(lines[1].spans[1..]
+            assert!(lines[0].spans[1..]
                 .iter()
                 .all(|span| span.style.bg == Some(theme::color(PANEL))));
         });

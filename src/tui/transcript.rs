@@ -1,8 +1,9 @@
 //! The conversation as the screen shows it: what the daemon pushes (text as it is written,
-//! then the journal's entries) reduced to items, and those items drawn as lines, as a chat:
-//! the user's messages in bubbles on the right, each turn of the model under a header that
-//! names its engine, its reasoning in one row, its tool calls as a timeline of steps, and a
-//! footer that says how the turn ended.
+//! then the journal's entries) reduced to items, and those items drawn as lines, as Grok
+//! draws them: the user's messages on a raised block, each turn of the model under a header
+//! that names its engine, its reasoning in one row, its tool calls as `◆` steps (grouped
+//! under one `◈` row when several succeed in a row), and a footer that says how the turn
+//! ended. A message carries the time it was written, when the journal gives it.
 //!
 //! Everything is read from the JSON as the daemon wrote it: an unknown block or field is
 //! skipped, so a newer harness never breaks the display.
@@ -12,17 +13,17 @@
 //! frame (see [`Transcript::advance`]). Each item's lines are kept until it changes, so a
 //! frame wraps only the text that moved.
 use super::find::{Cells, Hit, Matcher};
-use super::markdown::{self, Link, MEASURE};
+use super::markdown::{self, Button, Link, MEASURE};
 use super::theme::{
-    self, Family, BLUE, FAINT, GREEN, HINT, LINK, MUTED, PLAN, RED, STRONG, TEXT, YELLOW,
+    self, Family, BLUE, FAINT, GREEN, HINT, LINK, MUTED, ORANGE, PLAN, RED, STRONG, TEXT, YELLOW,
 };
-use super::wrap::{pad, truncate, width as text_width, wrap};
+use super::wrap::{truncate, width as text_width, wrap};
 use crate::i18n::{self, Lang};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,14 @@ const THINKING_LINES: usize = 3;
 /// Lines of a tool's input, error or reasoning shown once expanded: a transcript stays
 /// scrollable whatever a tool printed.
 const EXPANDED: usize = 200;
-/// Lines retained in the preview of a tool's output, split between its start and end.
-const OUTPUT_ROWS: usize = 20;
+/// Lines of a long output shown at its start and at its end, around `… +N lines`, as Grok
+/// shows them.
+const OUTPUT_HEAD: usize = 2;
+const OUTPUT_TAIL: usize = 3;
+/// Rows of an edit's diff shown under its step until it is opened.
+const DIFF_ROWS: usize = 12;
+/// Rows of a failed command shown under its step until it is opened.
+const COMMAND_ROWS: usize = 4;
 /// Rows of what a web step brought back shown once expanded: a page is long, and the
 /// answer says what was read in it.
 const WEB_ROWS: usize = 12;
@@ -200,7 +207,7 @@ pub enum Item {
 }
 
 impl Item {
-    /// A step of the timeline: two of them in a row are joined by a rule.
+    /// A step: two of them in a row follow each other without a blank row.
     fn is_step(&self) -> bool {
         matches!(self, Item::Tool(_) | Item::Agents(_))
     }
@@ -248,6 +255,8 @@ struct Key {
     flags: u64,
     /// What moves with time: the spinner's frame, the seconds of a reasoning.
     clock: u64,
+    /// When the message was written (milliseconds since the epoch), and whether times show.
+    stamp: Option<i64>,
 }
 
 /// An item's lines, what in them leads to a page, and what they were drawn from.
@@ -255,6 +264,7 @@ struct Drawn {
     key: Key,
     lines: Vec<Line<'static>>,
     links: Vec<Link>,
+    buttons: Vec<Button>,
     more_output: Option<usize>,
     hits: Vec<Hit>,
 }
@@ -271,6 +281,8 @@ pub struct Window {
     pub lines: Vec<Line<'static>>,
     pub actions: Vec<Option<Action>>,
     pub links: Vec<Link>,
+    /// The buttons of the blocks' footers on screen (`[Copy]`).
+    pub buttons: Vec<Button>,
     /// The last visible opened step whose output can still expand.
     pub more_output: Option<usize>,
 }
@@ -292,7 +304,7 @@ pub struct Rows {
 struct ItemRows {
     range: Range<usize>,
     blank: bool,
-    exploration: Option<Exploration>,
+    exploration: Option<Group>,
     hidden_by: Option<usize>,
 }
 
@@ -350,6 +362,34 @@ pub struct Transcript {
     /// The last rate limit the engine reported (`seven_day: allowed_warning`): the sidebar
     /// says it, not the conversation.
     pub limit: Option<String>,
+    /// When each message was written, by its item, as the journal says it (`tsMs`): a time
+    /// is shown only when it is known.
+    stamps: HashMap<usize, i64>,
+    /// `"timestamps": false`: no message shows its time.
+    hide_times: bool,
+    /// The lines each edit added and removed, by its item, once read.
+    edit_counts: RefCell<HashMap<usize, (usize, usize)>>,
+}
+
+/// `12:26 PM` (`12:26` in French): the local time of `ms`, milliseconds since the epoch.
+fn clock(ms: i64) -> Option<String> {
+    use chrono::{Local, TimeZone, Timelike};
+    let at = Local.timestamp_millis_opt(ms).single()?;
+    Some(clock_text(at.hour(), at.minute()))
+}
+
+fn clock_text(hour: u32, minute: u32) -> String {
+    match i18n::lang() {
+        Lang::Fr => format!("{hour:02}:{minute:02}"),
+        Lang::En => {
+            let half = match hour % 12 {
+                0 => 12,
+                half => half,
+            };
+            let noon = if hour >= 12 { "PM" } else { "AM" };
+            format!("{half}:{minute:02} {noon}")
+        }
+    }
 }
 
 /// The code of a tool call when it has one, else its input as compact JSON.
@@ -692,71 +732,150 @@ impl Kind {
             Self::Other
         }
     }
-
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::Delegate => "⑂",
-            Self::Web => "◍",
-            Self::Search => "⌕",
-            Self::Write => "✎",
-            Self::Read | Self::List => "▤",
-            Self::Run => "⌘",
-            Self::Other => "•",
-        }
-    }
 }
 
+/// Steps that succeeded in a row, read, searched, listed, edited or ran, shown on one row
+/// as Grok's default density does: `◈ Edited 2 files, explored 1 directory, 1 file, ran 1
+/// command +16`.
 #[derive(Debug, Default)]
-struct Exploration {
+struct Group {
     reads: usize,
     searches: usize,
     listings: usize,
+    edits: usize,
+    runs: usize,
+    added: usize,
+    removed: usize,
     open: bool,
 }
 
-impl Exploration {
-    fn count(&mut self, item: &Item) -> bool {
+impl Group {
+    /// Whether `item` joins the run; an edit adds the lines it added and removed, given by
+    /// `changed` (read once from its input, then kept).
+    fn count(&mut self, item: &Item, changed: impl FnOnce() -> (usize, usize)) -> bool {
         let Item::Tool(tool) = item else {
             return false;
         };
-        if tool.status.as_deref() != Some("ok") {
+        if tool.status.as_deref() != Some("ok")
+            || tool.web
+            || tool.name == USER_SHELL
+            || tool.name == TODO_WRITE
+            || !tool.agents.is_empty()
+        {
             return false;
         }
         match Kind::of(&tool.name) {
             Kind::Read => self.reads += 1,
             Kind::Search => self.searches += 1,
             Kind::List => self.listings += 1,
+            Kind::Write => {
+                self.edits += 1;
+                let (added, removed) = changed();
+                self.added += added;
+                self.removed += removed;
+            }
+            Kind::Run => self.runs += 1,
             _ => return false,
         }
         true
     }
 
     fn line(&self, width: usize) -> Line<'static> {
-        let counts = [
-            (self.reads, tr!("read", "lecture"), tr!("reads", "lectures")),
-            (
+        let count = |count: usize, one: &str, many: &str| match count {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            count => Some(format!("{count} {many}")),
+        };
+        let explored: Vec<String> = [
+            count(
+                self.listings,
+                tr!("directory", "dossier"),
+                tr!("directories", "dossiers"),
+            ),
+            count(self.reads, tr!("file", "fichier"), tr!("files", "fichiers")),
+            count(
                 self.searches,
                 tr!("search", "recherche"),
                 tr!("searches", "recherches"),
             ),
-            (
-                self.listings,
-                tr!("listing", "listage"),
-                tr!("listings", "listages"),
-            ),
-        ];
-        let counts = counts
-            .into_iter()
-            .filter(|(count, _, _)| *count != 0)
-            .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let name = tr!("explored", "exploration");
-        let arrow = if self.open { "▾" } else { "▸" };
-        Line::styled(
-            truncate(&format!("  {arrow} {name} · {counts}"), width),
-            theme::fg(MUTED),
-        )
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut parts: Vec<(&str, String)> = Vec::new();
+        if let Some(edited) = count(self.edits, tr!("file", "fichier"), tr!("files", "fichiers")) {
+            parts.push((tr!("edited", "modifié"), edited));
+        }
+        if !explored.is_empty() {
+            parts.push((tr!("explored", "exploré"), explored.join(", ")));
+        }
+        if let Some(ran) = count(
+            self.runs,
+            tr!("command", "commande"),
+            tr!("commands", "commandes"),
+        ) {
+            parts.push((tr!("ran", "lancé"), ran));
+        }
+        let mut spans = vec![Span::styled("  ◈ ", theme::fg(HINT))];
+        for (at, (verb, what)) in parts.into_iter().enumerate() {
+            let verb = match at {
+                0 => capitalized(verb),
+                _ => {
+                    spans.push(Span::styled(", ", theme::fg(MUTED)));
+                    verb.to_owned()
+                }
+            };
+            spans.push(Span::styled(verb, theme::bold(MUTED)));
+            spans.push(Span::styled(format!(" {what}"), theme::fg(MUTED)));
+        }
+        if self.added > 0 {
+            spans.push(Span::styled(format!(" +{}", self.added), theme::fg(GREEN)));
+        }
+        if self.removed > 0 {
+            spans.push(Span::styled(format!(" -{}", self.removed), theme::fg(RED)));
+        }
+        let arrow = if self.open { " ▾" } else { " ›" };
+        spans.push(Span::styled(arrow, theme::fg(FAINT)));
+        fit(spans, width)
+    }
+}
+
+/// `word` with its first letter in capital.
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// `spans` cut to `width` columns, the last piece that does not fit ending with `…`.
+fn fit(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let mut used = 0;
+    let mut out = Vec::new();
+    for span in spans {
+        let span_width = span.width();
+        if used + span_width <= width {
+            used += span_width;
+            out.push(span);
+            continue;
+        }
+        let room = width.saturating_sub(used);
+        if room > 0 {
+            out.push(Span::styled(truncate(&span.content, room), span.style));
+        }
+        break;
+    }
+    Line::from(out)
+}
+
+/// What a step that edits files changed, read from its input.
+fn edits(tool: &Tool) -> Vec<super::diff::Edit> {
+    match Kind::of(&tool.name) {
+        Kind::Write => serde_json::from_str::<Value>(&tool.input)
+            .map(|input| super::diff::edits_of(&input))
+            .unwrap_or_default(),
+        _ => Vec::new(),
     }
 }
 
@@ -872,6 +991,8 @@ impl Transcript {
     pub fn append(&mut self, later: Transcript) {
         let from = self.items.len();
         self.items.extend(later.items);
+        self.stamps
+            .extend(later.stamps.into_iter().map(|(at, ms)| (from + at, ms)));
         for at in from..self.items.len() {
             self.mark_activity(at);
         }
@@ -964,6 +1085,38 @@ impl Transcript {
     /// The spinner's frame the next drawing shows.
     pub fn set_tick(&self, tick: usize) {
         self.tick.set(tick);
+    }
+
+    /// The lines the edit at `at` added and removed, read from its input the first time:
+    /// the rows of the conversation are counted at each frame.
+    fn changed_lines(&self, at: usize) -> (usize, usize) {
+        if let Some(counts) = self.edit_counts.borrow().get(&at) {
+            return *counts;
+        }
+        let counts = match self.items.get(at) {
+            Some(Item::Tool(tool)) => edits(tool).iter().fold((0, 0), |(added, removed), edit| {
+                (added + edit.added(), removed + edit.removed())
+            }),
+            _ => (0, 0),
+        };
+        self.edit_counts.borrow_mut().insert(at, counts);
+        counts
+    }
+
+    /// Whether the messages show the time they were written (`"timestamps"`).
+    pub fn show_times(&mut self, shown: bool) {
+        self.hide_times = !shown;
+    }
+
+    /// The item at `at` was written at `ms` (the journal's `tsMs`), unless a time is
+    /// already known for it.
+    fn stamp(&mut self, at: usize, ms: Option<i64>) {
+        if let Some(ms) = ms {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.stamps.entry(at) {
+                slot.insert(ms);
+                self.forget_lines(at);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1109,6 +1262,7 @@ impl Transcript {
         if let Some(slot) = self.cache.get_mut().get_mut(at) {
             *slot = None;
         }
+        self.edit_counts.get_mut().remove(&at);
         self.mark_activity(at);
     }
 
@@ -1219,6 +1373,7 @@ impl Transcript {
                         // The list of attached files is the harness's, not the user's words.
                         let said = text.split("\n\nFiles attached by the user").next();
                         self.push(Item::User(said.unwrap_or_default().trim_end().to_owned()));
+                        self.stamp(self.items.len() - 1, entry["tsMs"].as_i64());
                         let turn = entry["turn"].as_u64();
                         if turn.is_none() || turn != last_turn {
                             if let Some(head) = &head {
@@ -1237,27 +1392,41 @@ impl Transcript {
     fn block(&mut self, role: &str, block: &Value, entry: &Value, now: Instant) {
         let text = |key: &str| block[key].as_str().unwrap_or_default().to_owned();
         match (block["type"].as_str().unwrap_or_default(), role) {
-            // The user's own message is on the screen since they sent it.
-            ("text", "user") => {}
+            // The user's own message is on the screen since they sent it: the journal
+            // gives it its time.
+            ("text", "user") => {
+                if let Some(at) = self
+                    .items
+                    .iter()
+                    .rposition(|item| matches!(item, Item::User(_)))
+                {
+                    self.stamp(at, entry["tsMs"].as_i64());
+                }
+            }
             ("text", "system") => self.add(Item::Notice(text("text")), now),
             ("text", _) => {
                 let live = |item: &Item| matches!(item, Item::Assistant { live: true, .. });
-                match self.items.iter().rposition(live) {
+                let at = match self.items.iter().rposition(live) {
                     Some(at) => {
                         self.items[at] = Item::Assistant {
                             text: text("text"),
                             live: false,
                         };
                         self.changed(at);
+                        at
                     }
-                    None => self.add(
-                        Item::Assistant {
-                            text: text("text"),
-                            live: false,
-                        },
-                        now,
-                    ),
-                }
+                    None => {
+                        self.add(
+                            Item::Assistant {
+                                text: text("text"),
+                                live: false,
+                            },
+                            now,
+                        );
+                        self.items.len() - 1
+                    }
+                };
+                self.stamp(at, entry["tsMs"].as_i64());
             }
             // The plan was previewed as the text being written: it takes its place.
             ("plan", _) => {
@@ -1619,14 +1788,15 @@ impl Transcript {
                         Some("ok") => 1,
                         Some(_) => 2,
                     } | (millis(tool.took) << 2),
-                    if running { tick + 1 } else { 0 },
+                    // Nothing of a step moves while it runs: the status line spins.
+                    u64::from(running),
                 )
             }
             Item::Agents(steps) => (
                 steps.len() as u64,
                 steps_len(steps),
                 0,
-                if agents_running(steps) { tick + 1 } else { 0 },
+                u64::from(agents_running(steps)),
             ),
             Item::Footer(footer) => (
                 footer.tokens.map_or(0, |tokens| tokens + 1),
@@ -1650,6 +1820,7 @@ impl Transcript {
             more,
             flags,
             clock,
+            stamp: self.stamps.get(&at).copied().filter(|_| !self.hide_times),
         }
     }
 
@@ -1664,19 +1835,16 @@ impl Transcript {
                 continue;
             }
             let mut lines = Vec::new();
-            // A step leaves room for the guide of the tree it hangs in.
-            let guide = match self.items[at].is_step() {
-                true => GUIDE,
-                false => 0,
-            };
             let look = Look {
-                width: width.max(8 + guide) - guide,
+                width: width.max(8),
                 open: key.open,
                 full_output: key.full_output,
                 tick,
                 mentions: &self.mentions,
+                time: key.stamp.and_then(clock),
             };
             let mut links = Vec::new();
+            let mut buttons = Vec::new();
             let mut search = Matcher {
                 needle: &self.needle,
                 hits: Vec::new(),
@@ -1687,13 +1855,14 @@ impl Transcript {
                 key.shown,
                 &look,
                 &mut lines,
-                &mut links,
+                (&mut links, &mut buttons),
                 matcher,
             );
             *slot = Some(Drawn {
                 key,
                 lines,
                 links,
+                buttons,
                 more_output,
                 hits: search.hits,
             });
@@ -1710,16 +1879,28 @@ impl Transcript {
         for (at, item) in self.items.iter().enumerate() {
             let start = rows.total;
             let previous = at.checked_sub(1).map(|before| &self.items[before]);
-            let blank = separated(previous, item);
+            // Steps in a row follow each other, unless one of them shows more than its row.
+            let tall = |at: usize| {
+                cache[at]
+                    .as_ref()
+                    .is_some_and(|drawn| drawn.lines.len() > 1)
+            };
+            let blank = separated(previous, item)
+                || (item.is_step()
+                    && previous.is_some_and(Item::is_step)
+                    && (tall(at) || tall(at - 1)));
             let mut exploration = None;
             let mut hidden_by = collapsed;
             if at >= group_end {
                 collapsed = None;
                 hidden_by = None;
-                let mut run = Exploration::default();
+                let mut run = Group::default();
                 let len = self.items[at..]
                     .iter()
-                    .take_while(|item| run.count(item))
+                    .enumerate()
+                    .take_while(|(offset, item)| {
+                        run.count(item, || self.changed_lines(at + offset))
+                    })
                     .count();
                 if len >= 3 {
                     group_end = at + len;
@@ -1744,8 +1925,7 @@ impl Transcript {
         rows
     }
 
-    /// The visible rows with their click actions and links. The guide between adjacent
-    /// steps replaces each step's first two columns.
+    /// The visible rows with their click actions, links and the buttons of their blocks.
     pub fn window(&self, rows: &Rows, first: usize, take: usize) -> Window {
         let mut window = Window::default();
         let cache = self.cache.borrow();
@@ -1783,8 +1963,6 @@ impl Transcript {
             let opens = step
                 || matches!(&self.items[at], Item::Reasoning(r) if !r.thinking())
                 || matches!(&self.items[at], Item::Compacted { .. });
-            let last = !self.items.get(at + 1).is_some_and(Item::is_step);
-            let shift = if step { GUIDE } else { 0 };
             let from = first.saturating_sub(body);
             let to = end.saturating_sub(body).min(drawn.lines.len());
             if from < to && drawn.more_output.is_some() {
@@ -1801,22 +1979,14 @@ impl Transcript {
                 let here = drawn.links.iter().filter(|link| link.row == row);
                 window.links.extend(here.map(|link| Link {
                     row: body + row - first,
-                    from: link.from + shift,
-                    to: link.to + shift,
                     ..link.clone()
                 }));
-                let line = if step {
-                    let guide = match (row == 0, last) {
-                        (true, false) => "├─ ",
-                        (true, true) => "└─ ",
-                        (false, false) => "│  ",
-                        (false, true) => "   ",
-                    };
-                    guided(line, guide)
-                } else {
-                    line.clone()
-                };
-                window.lines.push(line);
+                let here = drawn.buttons.iter().filter(|button| button.row == row);
+                window.buttons.extend(here.map(|button| Button {
+                    row: body + row - first,
+                    ..button.clone()
+                }));
+                window.lines.push(line.clone());
                 window.actions.push(action);
             }
         }
@@ -1833,28 +2003,6 @@ impl Transcript {
 
 /// The columns of the thinking orb.
 const ORB_COLUMNS: usize = 4;
-
-/// The columns a step's guide adds: `├─ ` in place of the step's own two-column indent.
-const GUIDE: usize = 3;
-
-/// `line` of a step behind its guide in the tree, in `FAINT`: the guide takes the place of
-/// the line's two-column indent, then pushes it `GUIDE` columns right.
-fn guided(line: &Line<'static>, guide: &'static str) -> Line<'static> {
-    let mut spans = vec![Span::styled(format!("  {guide}"), theme::fg(FAINT))];
-    let mut rest = line.spans.iter().cloned();
-    if let Some(first) = rest.next() {
-        let content = first
-            .content
-            .strip_prefix("  ")
-            .unwrap_or(&first.content)
-            .to_owned();
-        if !content.is_empty() {
-            spans.push(Span::styled(content, first.style));
-        }
-    }
-    spans.extend(rest);
-    Line::from(spans).style(line.style)
-}
 
 /// Whether one of the sub-agents of `steps` has not finished.
 fn agents_running(steps: &[AgentStep]) -> bool {
@@ -1875,12 +2023,8 @@ struct Look<'a> {
     full_output: bool,
     tick: usize,
     mentions: &'a [String],
-}
-
-impl Look<'_> {
-    fn spinner(&self) -> &'static str {
-        SPINNER[self.tick % SPINNER.len()]
-    }
+    /// When the message was written, as it reads (`12:26 PM`), when it is known and shown.
+    time: Option<String>,
 }
 
 /// `text` wrapped, each line after `prefix`; at most `limit` lines, then the count left out.
@@ -1920,16 +2064,48 @@ fn excerpt(
     }
 }
 
-/// The user's message, its placeholders and mentions in blue.
+/// Columns before the text of a user's message: the block's margin, then `❯ `.
+const PROMPT: usize = 5;
+
+/// The time of a message at the right of its first row: two columns before the edge, as
+/// Grok's, when the row leaves room for it.
+fn with_time(line: &mut Line<'static>, time: &str, width: usize, style: Style) {
+    let used = line.width();
+    let end = used + 2 + text_width(time) + 2;
+    if end > width {
+        return;
+    }
+    line.spans
+        .push(Span::styled(" ".repeat(width - end + 2), style));
+    line.spans
+        .push(Span::styled(time.to_owned(), style.fg(theme::color(HINT))));
+    line.spans.push(Span::styled("  ", style));
+}
+
+/// The user's message, as Grok shows it: a raised block across the conversation, a blank
+/// row above and below it, `❯ ` then the text in `STRONG` (its placeholders and mentions in
+/// blue) within the reading column, and the time it was sent at the right of its first row.
 fn bubble(
     text: &str,
     look: &Look,
     lines: &mut Vec<Line<'static>>,
     mut search: Option<&mut Matcher<'_>>,
 ) {
-    // On the left, as the thread always read: the accent bar, the message on the surface
-    // across the reading column.
-    let room = look.width.min(MEASURE + 3).saturating_sub(3);
+    let width = look.width;
+    let surface = theme::on_surface(STRONG);
+    let time = look.time.as_deref().unwrap_or_default();
+    let tail = match time.is_empty() {
+        true => 0,
+        false => text_width(time) + 4,
+    };
+    let room = width.saturating_sub(PROMPT + tail).clamp(1, MEASURE);
+    let filled = |mut line: Line<'static>| {
+        let free = width.saturating_sub(line.width());
+        line.spans.push(Span::styled(" ".repeat(free), surface));
+        line
+    };
+    lines.push(filled(Line::default()));
+    let mut first = true;
     for raw in text.split('\n') {
         let wrapped = wrap(raw, room);
         if let Some(search) = search.as_deref_mut() {
@@ -1938,21 +2114,28 @@ fn bubble(
                 &raw.trim_end_matches('\r').replace('\t', "    "),
                 wrapped.iter().enumerate().map(|(row, part)| {
                     let body = part.trim_start_matches(' ');
-                    (start + row, 2 + part.len() - body.len(), body)
+                    (start + row, PROMPT + part.len() - body.len(), body)
                 }),
             );
         }
         for row in wrapped {
-            let mut spans = vec![Span::styled("▌ ", theme::on_surface(TEXT))];
+            let lead = if first { "   ❯ " } else { "     " };
+            let mut spans = vec![Span::styled(lead, theme::on_surface(TEXT))];
             spans.extend(super::paste::spans(
-                &pad(&row, room + 1),
-                theme::on_surface(STRONG),
+                &row,
+                surface,
                 theme::on_surface(BLUE),
                 look.mentions,
             ));
-            lines.push(Line::from(spans));
+            let mut line = Line::from(spans);
+            if first && !time.is_empty() {
+                with_time(&mut line, time, width, surface);
+            }
+            lines.push(filled(line));
+            first = false;
         }
     }
+    lines.push(filled(Line::default()));
 }
 
 /// `◆ Codex · GPT-6.2-Sol · high`: the mark and the engine in the engine's colour.
@@ -1977,29 +2160,33 @@ fn head_line(head: &Head, width: usize) -> Line<'static> {
     ])
 }
 
-/// The word of a reasoning: Codex reasons, the others think.
-fn reasoning_label(reasoning: &Reasoning) -> String {
+/// The word of a reasoning and what follows it: Codex reasons, the others think;
+/// `Thought` then ` for 2.5s` once it is done.
+fn reasoning_label(reasoning: &Reasoning) -> (String, String) {
     let codex = reasoning.family == Family::Codex;
     if reasoning.thinking() {
-        return match codex {
+        let word = match codex {
             true => tr!("Reasoning…", "Raisonnement…"),
             false => tr!("Thinking…", "Réflexion…"),
-        }
-        .to_owned();
+        };
+        return (word.to_owned(), String::new());
     }
-    match (reasoning.took.map(|took| duration(took, false)), codex) {
-        (Some(took), true) => trf!("Reasoned for {took}", "Raisonnement : {took}"),
-        (Some(took), false) => trf!("Thought for {took}", "Réflexion : {took}"),
-        (None, true) => tr!("Reasoning", "Raisonnement").to_owned(),
-        (None, false) => tr!("Thought", "Réflexion").to_owned(),
-    }
+    let word = match codex {
+        true => tr!("Reasoned", "Raisonnement"),
+        false => tr!("Thought", "Réflexion"),
+    };
+    let rest = match reasoning.took.map(|took| duration(took, true)) {
+        Some(took) => trf!(" for {took}", " : {took}"),
+        None => String::new(),
+    };
+    (word.to_owned(), rest)
 }
 
-/// While the model reasons, `⣾ Thinking… 4s` and its last lines; then one row,
-/// `▸ Thought for 6s`, that opens on its text.
+/// While the model reasons, as Grok's live block: behind a `┃` bar, the orb then `◆
+/// Thinking… 4s`, then the last lines of what it thinks (`…` before them when earlier
+/// ones are left out); then one row, `◆ Thought for 2.5s`, that opens on its text.
 fn reasoning_lines(reasoning: &Reasoning, text: &str, look: &Look, lines: &mut Vec<Line<'static>>) {
-    let style = theme::fg(MUTED).add_modifier(Modifier::ITALIC);
-    let label = reasoning_label(reasoning);
+    let (word, rest) = reasoning_label(reasoning);
     if reasoning.thinking() {
         let seconds = reasoning
             .since
@@ -2008,89 +2195,105 @@ fn reasoning_lines(reasoning: &Reasoning, text: &str, look: &Look, lines: &mut V
         // the other lines keep its indent.
         let orb = super::orb::rows(look.tick, ORB_COLUMNS, 2);
         let color = theme::fg(reasoning.family.color());
+        let bar = || Span::styled("┃ ", theme::fg(FAINT));
         let beside = |at: usize| match orb.get(at) {
-            Some(row) => Span::styled(format!("  {row}  "), color),
-            None => Span::raw(" ".repeat(ORB_COLUMNS + 4)),
+            Some(row) => Span::styled(format!("{row}  "), color),
+            None => Span::raw(" ".repeat(ORB_COLUMNS + 2)),
         };
         lines.push(Line::from(vec![
+            bar(),
             beside(0),
-            Span::styled(
-                format!("{label} {}", duration(seconds, false)),
-                theme::fg(MUTED),
-            ),
+            Span::styled("◆ ", theme::fg(HINT)),
+            Span::styled(word, theme::bold(HINT)),
+            Span::styled(format!(" {}", duration(seconds, false)), theme::fg(HINT)),
         ]));
-        let wrapped = wrap(text.trim_end(), look.width.saturating_sub(ORB_COLUMNS + 6));
+        let room = look.width.saturating_sub(ORB_COLUMNS + 4);
+        let wrapped = wrap(text.trim_end(), room);
         let wrapped: Vec<&String> = wrapped.iter().filter(|line| !line.is_empty()).collect();
         let from = wrapped.len().saturating_sub(THINKING_LINES);
-        for (at, line) in wrapped[from..].iter().enumerate() {
-            lines.push(Line::from(vec![
-                beside(at + 1),
-                Span::styled("│ ", theme::fg(FAINT)),
-                Span::styled((*line).clone(), style),
-            ]));
+        let mut rows: Vec<Span<'static>> = Vec::new();
+        if from > 0 {
+            rows.push(Span::styled("…", theme::fg(HINT)));
         }
-        if wrapped.len() == from {
-            lines.push(Line::from(beside(1)));
+        rows.extend(
+            wrapped[from..]
+                .iter()
+                .map(|line| Span::styled((*line).clone(), theme::fg(MUTED))),
+        );
+        if rows.is_empty() {
+            rows.push(Span::raw(""));
+        }
+        for (at, row) in rows.into_iter().enumerate() {
+            lines.push(Line::from(vec![bar(), beside(at + 1), row]));
         }
         return;
     }
-    let arrow = if look.open { "▾" } else { "▸" };
+    let arrow = if look.open { " ▾" } else { " ›" };
     lines.push(Line::from(vec![
-        Span::styled(format!("  {arrow} "), theme::fg(FAINT)),
-        Span::styled(label, theme::fg(MUTED)),
+        Span::styled("  ◆ ", theme::fg(HINT)),
+        Span::styled(word, theme::bold(HINT)),
+        Span::styled(rest, theme::fg(HINT)),
+        Span::styled(arrow, theme::fg(FAINT)),
     ]));
     if look.open {
-        excerpt(text, "  │ ", look.width, EXPANDED, style, lines);
+        let style = theme::fg(MUTED).add_modifier(Modifier::ITALIC);
+        excerpt(text, "    │ ", look.width, EXPANDED, style, lines);
     }
 }
 
-/// The state of a step: its spinner while it runs, `✓` or `✗` once it ended.
-fn mark(running: bool, ok: bool, look: &Look) -> (&'static str, ratatui::style::Color) {
-    match (running, ok) {
-        (true, _) => (look.spinner(), TEXT),
-        (false, true) => ("✓", GREEN),
-        (false, false) => ("✗", RED),
+/// The colour of a step's `◆`: `TEXT` while it runs, `RED` once it failed, `GREEN` for a
+/// command that succeeded (Grok's `Ran`), `MUTED` for any other step that did.
+fn mark_color(running: bool, ok: bool, kind: Kind) -> ratatui::style::Color {
+    match (running, ok, kind) {
+        (true, _, _) => TEXT,
+        (false, false, _) => RED,
+        (false, true, Kind::Run) => GREEN,
+        (false, true, _) => MUTED,
     }
 }
 
-/// One row of the timeline: `  ✓ ⌘ run_code  print(1)        0.4s`, the target cut to
-/// what fits and the duration at the right edge.
+/// One step, as Grok's: `◆ name target` with the duration at the right edge, the target
+/// cut to what fits; while it runs, `◆ Running name `target``.
 fn step_row(
     indent: usize,
-    state: (&'static str, ratatui::style::Color),
-    icon: Option<(&'static str, Style)>,
+    mark: ratatui::style::Color,
+    running: bool,
     name: (&str, Style),
-    target: &str,
+    target: (&str, Style),
     tail: &str,
     width: usize,
 ) -> Line<'static> {
-    let took = tail.to_owned();
     let mut spans = vec![
         Span::raw(" ".repeat(indent)),
-        Span::styled(format!("{} ", state.0), theme::fg(state.1)),
+        Span::styled("◆ ", theme::fg(mark)),
     ];
     let mut used = indent + 2;
-    if let Some((icon, style)) = icon {
-        spans.push(Span::styled(format!("{icon} "), style));
-        used += 2;
+    if running {
+        let word = format!("{} ", tr!("Running", "Exécution de"));
+        used += text_width(&word);
+        spans.push(Span::styled(word, theme::fg(MUTED)));
     }
     let name_text = truncate(name.0, width.saturating_sub(used + 1));
     used += text_width(&name_text);
     spans.push(Span::styled(name_text, name.1));
-    let tail = match took.is_empty() {
+    let tail_width = match tail.is_empty() {
         true => 0,
-        false => text_width(&took) + 2,
+        false => text_width(tail) + 2,
     };
-    let room = width.saturating_sub(used + 2 + tail);
-    if !target.is_empty() && room >= 4 {
-        let target = truncate(target, room);
-        used += 2 + text_width(&target);
-        spans.push(Span::styled(format!("  {target}"), theme::fg(MUTED)));
+    let room = width.saturating_sub(used + 1 + tail_width);
+    if !target.0.is_empty() && room >= 4 {
+        let shown = match running {
+            true => format!("`{}`", target.0),
+            false => target.0.to_owned(),
+        };
+        let shown = truncate(&shown, room);
+        used += 1 + text_width(&shown);
+        spans.push(Span::styled(format!(" {shown}"), target.1));
     }
-    if !took.is_empty() && used + tail <= width {
-        let gap = width - used - text_width(&took);
+    if !tail.is_empty() && used + tail_width <= width {
+        let gap = width - used - text_width(tail);
         spans.push(Span::styled(
-            format!("{}{took}", " ".repeat(gap)),
+            format!("{}{tail}", " ".repeat(gap)),
             theme::fg(FAINT),
         ));
     }
@@ -2119,10 +2322,10 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
     for id in ids {
         let own: Vec<&AgentStep> = steps.iter().filter(|step| step.id == id).collect();
         let finished = own.iter().find(|step| step.step == "finished");
-        let state = mark(
+        let mark = mark_color(
             finished.is_none(),
             finished.is_none_or(|step| step.ok != Some(false)),
-            look,
+            Kind::Delegate,
         );
         let last = own.last().map(|step| step_said(step)).unwrap_or_default();
         let name = own
@@ -2131,10 +2334,10 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
             .unwrap_or_default();
         lines.push(step_row(
             indent,
-            state,
-            None,
+            mark,
+            false,
             (name, theme::fg(TEXT)),
-            &last,
+            (&last, theme::fg(MUTED)),
             "",
             look.width,
         ));
@@ -2211,16 +2414,17 @@ fn result_rows(
     }
 }
 
-/// `text` on a panel under a step, at most `limit` of its lines.
+/// `text` on a labelled panel `indent` columns in, at most [`EXPANDED`] of its lines.
 fn tool_panel(
     label: &str,
     language: &str,
     text: &str,
     plain: ratatui::style::Color,
     width: usize,
-    limit: usize,
+    indent: usize,
     lines: &mut Vec<Line<'static>>,
 ) {
+    let limit = EXPANDED;
     let text = text.trim_end();
     if text.is_empty() {
         return;
@@ -2230,52 +2434,223 @@ fn tool_panel(
         .map(|row| row.trim_end_matches('\r'))
         .collect();
     let shown = &rows[..rows.len().min(limit)];
-    super::code::panel(label, language, shown, width, 4, plain, lines);
+    super::code::panel(label, language, shown, width, indent, plain, lines);
     if rows.len() > shown.len() {
-        let left = rows.len() - shown.len();
-        lines.push(Line::styled(
-            trf!("    … {left} more line(s)", "    … {left} ligne(s) de plus"),
-            theme::fg(FAINT),
-        ));
+        lines.push(gap_row(rows.len() - shown.len(), width, indent, None));
     }
 }
 
-fn output_gap(hidden: usize, width: usize, lines: &mut Vec<Line<'static>>) -> usize {
-    let row = lines.len();
+/// `… +12 lines`, `indent` columns in, in `HINT` (on `background` across the rest of the
+/// row when there is one).
+fn gap_row(
+    hidden: usize,
+    width: usize,
+    indent: usize,
+    background: Option<ratatui::style::Color>,
+) -> Line<'static> {
     let label = match hidden {
-        1 => tr!("    … 1 line hidden", "    … 1 ligne masquée").to_owned(),
-        _ => trf!(
-            "    … {hidden} lines hidden",
-            "    … {hidden} lignes masquées"
-        ),
+        1 => tr!("… +1 line", "… +1 ligne").to_owned(),
+        _ => trf!("… +{hidden} lines", "… +{hidden} lignes"),
     };
-    lines.push(Line::styled(truncate(&label, width), theme::fg(HINT)));
-    row
+    let room = width.saturating_sub(indent);
+    let label = truncate(&label, room);
+    let style = match background {
+        Some(background) => theme::fg(HINT).bg(theme::color(background)),
+        None => theme::fg(HINT),
+    };
+    let label = match background {
+        Some(_) => super::wrap::pad(&label, room),
+        None => label,
+    };
+    Line::from(vec![
+        Span::raw(" ".repeat(indent)),
+        Span::styled(label, style),
+    ])
 }
 
-fn output_panel(
+/// A step's output on the code panel from `indent` on, across the rest of the row, in
+/// `STRONG`: when it is long and not `full`, its first `head` and last `tail` lines around
+/// `… +N lines`, whose row comes back (a click on it shows the whole output).
+fn output_rows(
     rows: &[&str],
     width: usize,
-    limit: usize,
+    indent: usize,
     full: bool,
+    (head, tail): (usize, usize),
     lines: &mut Vec<Line<'static>>,
 ) -> Option<usize> {
     if rows.is_empty() {
         return None;
     }
-    let label = tr!("output", "sortie");
-    if full || rows.len() <= limit {
-        super::code::panel(label, "", rows, width, 4, TEXT, lines);
+    let room = width.saturating_sub(indent).max(1);
+    let draw = |part: &[&str], lines: &mut Vec<Line<'static>>| {
+        for rows in super::code::line_rows(part, "", STRONG, room, Some(theme::PANEL)) {
+            for row in rows {
+                let used: usize = row.iter().map(Span::width).sum();
+                let mut spans = vec![Span::raw(" ".repeat(indent))];
+                spans.extend(row);
+                spans.push(Span::styled(
+                    " ".repeat(room.saturating_sub(used)),
+                    theme::on_panel(STRONG),
+                ));
+                lines.push(Line::from(spans));
+            }
+        }
+    };
+    if full || rows.len() <= head + tail + 1 {
+        draw(rows, lines);
         return None;
     }
-    let half = limit / 2;
-    super::code::panel(label, "", &rows[..half], width, 4, TEXT, lines);
-    lines.pop(); // The gap takes the place of the first panel's closing margin.
-    let gap = output_gap(rows.len() - limit, width, lines);
-    let tail = lines.len();
-    super::code::panel("", "", &rows[rows.len() - half..], width, 4, TEXT, lines);
-    lines.remove(tail); // The panel has its label above the first line.
+    draw(&rows[..head], lines);
+    let gap = lines.len();
+    lines.push(gap_row(
+        rows.len() - head - tail,
+        width,
+        indent,
+        Some(theme::PANEL),
+    ));
+    draw(&rows[rows.len() - tail..], lines);
     Some(gap)
+}
+
+/// The exit code a failed command reports in its error or its output (`exit code 1`,
+/// `Exit status 2`, `exited with code 3`).
+fn exit_code(tool: &Tool) -> Option<i64> {
+    let texts = [
+        tool.error.as_deref().unwrap_or_default(),
+        tool.output.as_str(),
+    ];
+    texts.iter().flat_map(|text| text.lines()).find_map(|line| {
+        let line = line.to_ascii_lowercase();
+        [
+            "exit code ",
+            "exit status ",
+            "exited with code ",
+            "exit code: ",
+        ]
+        .iter()
+        .find_map(|mark| {
+            let rest = &line[line.find(mark)? + mark.len()..];
+            let digits: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
+                .collect();
+            digits.parse().ok()
+        })
+    })
+}
+
+/// Why a step failed, in words, when it says nothing itself.
+fn failure(status: &str) -> String {
+    match status {
+        "denied" => tr!("refused", "refusé").to_owned(),
+        "timed_out" => tr!("timed out", "délai dépassé").to_owned(),
+        "interrupted" => tr!("interrupted", "interrompu").to_owned(),
+        "no_result" => tr!("no result", "sans résultat").to_owned(),
+        "memory_limit" => tr!("memory limit", "limite de mémoire").to_owned(),
+        "cpu_limit" => tr!("CPU limit", "limite de CPU").to_owned(),
+        "crashed" => tr!("crashed", "plantage").to_owned(),
+        "error" => tr!("failed", "échec").to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// What a command shows behind its bar, `width` columns wide: `$ command` (or its code,
+/// highlighted), its output on the panel and, once it failed, its exit code or why in
+/// `RED`. The row of the gap in its output, when there is one.
+fn command_rows(
+    tool: &Tool,
+    kind: Kind,
+    ok: bool,
+    look: &Look,
+    width: usize,
+    lines: &mut Vec<Line<'static>>,
+) -> Option<usize> {
+    // An engine's own shell call gives its command in its input (`{"command": …}`).
+    let command = match tool.language {
+        "json" => serde_json::from_str::<Value>(&tool.input)
+            .ok()
+            .and_then(|input| match &input["command"] {
+                Value::String(command) => Some(command.clone()),
+                Value::Array(words) => Some(
+                    words
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                _ => None,
+            }),
+        _ => None,
+    };
+    let shell = tool.language == "sh" || command.is_some();
+    let language = if shell { "sh" } else { tool.language };
+    let input = command
+        .as_deref()
+        .unwrap_or(&tool.input)
+        .trim_start_matches(['\n', '\r'])
+        .trim_end();
+    if !input.is_empty() && (shell || look.open) {
+        if kind == Kind::Run {
+            let code: Vec<&str> = input.lines().collect();
+            let limit = if look.open { EXPANDED } else { COMMAND_ROWS };
+            let shown = &code[..code.len().min(limit)];
+            let room = width.saturating_sub(2).max(1);
+            let rows = super::code::line_rows(shown, language, TEXT, room, None);
+            for (at, row) in rows.into_iter().flatten().enumerate() {
+                let lead = match (shell, at) {
+                    (true, 0) => Span::styled("$ ", theme::fg(FAINT)),
+                    _ => Span::raw("  "),
+                };
+                let mut spans = vec![lead];
+                spans.extend(row);
+                lines.push(Line::from(spans));
+            }
+            if code.len() > shown.len() {
+                lines.push(gap_row(code.len() - shown.len(), width, 2, None));
+            }
+        } else {
+            let label = match tool.language {
+                "" | "json" => tr!("input", "entrée"),
+                language => language,
+            };
+            tool_panel(label, tool.language, input, TEXT, width, 0, lines);
+        }
+    }
+    let output: Vec<&str> = tool.output.trim_end().lines().collect();
+    let mut more = None;
+    if !output.is_empty() {
+        lines.push(Line::default());
+        more = output_rows(
+            &output,
+            width,
+            0,
+            look.full_output,
+            (OUTPUT_HEAD, OUTPUT_TAIL),
+            lines,
+        );
+    }
+    if !ok {
+        let why: Vec<String> = match exit_code(tool) {
+            Some(code) => vec![trf!("exit code {code}", "code de sortie {code}")],
+            None => {
+                let error = tool.error.as_deref().unwrap_or_default().trim();
+                match error.is_empty() {
+                    true => vec![failure(tool.status.as_deref().unwrap_or_default())],
+                    false => {
+                        let limit = if look.open { EXPANDED } else { COMMAND_ROWS };
+                        wrap(error, width).into_iter().take(limit).collect()
+                    }
+                }
+            }
+        };
+        lines.push(Line::default());
+        lines.extend(
+            why.into_iter()
+                .map(|line| Line::styled(line, theme::fg(RED))),
+        );
+    }
+    more
 }
 
 fn tool_lines(
@@ -2302,42 +2677,108 @@ fn tool_lines(
         false if tool.name == USER_SHELL => (tr!("Shell", "Shell"), tool.target.clone()),
         false => (tool.name.as_str(), tool.target.clone()),
     };
-    let (icon_style, name_style) = match tool.web {
-        true => (theme::bold(BLUE), theme::bold(BLUE)),
-        false => (theme::fg(MUTED), theme::bold(STRONG)),
+    let name_style = match tool.web {
+        true => theme::bold(BLUE),
+        false => theme::bold(STRONG),
+    };
+    let target_style = match kind {
+        Kind::Write => theme::fg(ORANGE),
+        _ => theme::fg(MUTED),
     };
     let running = tool.status.is_none();
     let ok = matches!(tool.status.as_deref(), None | Some("ok"));
+    let mark = mark_color(running, ok, kind);
+    let tail = step_tail(&web_note(tool), tool.took);
+    let width = look.width;
+    // A command opened, and any step that failed, stand behind a bar, as Grok's: red
+    // once failed, green once it succeeded, faint while it runs.
+    if !todo_list && (!ok || (kind == Kind::Run && look.open)) {
+        let inner = width.saturating_sub(2).max(8);
+        let start = lines.len();
+        let mut block = vec![step_row(
+            0,
+            mark,
+            running,
+            (name, name_style),
+            (&target, target_style),
+            &tail,
+            inner,
+        )];
+        let narrower = Look {
+            width: inner,
+            open: look.open,
+            full_output: look.full_output,
+            tick: look.tick,
+            mentions: look.mentions,
+            time: None,
+        };
+        agent_rows(&tool.agents, 2, &narrower, &mut block);
+        let more = command_rows(tool, kind, ok, &narrower, inner, &mut block);
+        let bar = match (ok, running) {
+            (false, _) => RED,
+            (true, true) => FAINT,
+            (true, false) => GREEN,
+        };
+        lines.extend(block.into_iter().map(|line| {
+            let mut spans = vec![Span::styled("┃ ", theme::fg(bar))];
+            spans.extend(line.spans);
+            Line::from(spans).style(line.style)
+        }));
+        return more.map(|row| start + row);
+    }
     lines.push(step_row(
         2,
-        mark(running, ok, look),
-        Some((kind.icon(), icon_style)),
+        mark,
+        running,
         (name, name_style),
-        &target,
-        &step_tail(&web_note(tool), tool.took),
-        look.width,
+        (&target, target_style),
+        &tail,
+        width,
     ));
-    agent_rows(&tool.agents, 6, look, lines);
+    agent_rows(&tool.agents, 4, look, lines);
     // A task list is shown as such, open or not: its input says nothing more.
-    // A refused one still says why below its tasks.
     if todo_list {
-        lines.extend(tool.todos.iter().map(|todo| todo_row(todo, 6, look.width)));
-        if ok {
-            return None;
+        lines.extend(tool.todos.iter().map(|todo| todo_row(todo, 4, width)));
+        // A refused one still says why below its tasks.
+        let why = tool.error.as_deref().unwrap_or(&tool.output);
+        if let Some(first) = why.lines().map(str::trim).find(|line| !line.is_empty()) {
+            lines.push(Line::styled(
+                truncate(&format!("    {first}"), width),
+                theme::fg(RED),
+            ));
         }
-    } else if look.open {
-        let width = look.width;
+        return None;
+    }
+    // What an edit changed, under its step, as Grok shows it.
+    let edits = edits(tool);
+    let mut more = None;
+    if !edits.is_empty() {
+        let mut left = match look.open || look.full_output {
+            true => usize::MAX,
+            false => DIFF_ROWS,
+        };
+        let mut hidden = 0;
+        lines.push(Line::default());
+        for edit in &edits {
+            if edits.len() > 1 && left > 0 {
+                lines.push(Line::styled(
+                    truncate(&format!("    {}", edit.path), width),
+                    theme::fg(ORANGE),
+                ));
+            }
+            let before = lines.len();
+            hidden += super::diff::edit_lines(edit, width, 4, left, lines);
+            left = left.saturating_sub(lines.len() - before);
+        }
+        if hidden > 0 {
+            more = Some(lines.len());
+            lines.push(gap_row(hidden, width, 4, None));
+        }
+    }
+    if look.open {
         let error = |lines: &mut Vec<Line<'static>>| {
             if let Some(error) = &tool.error {
-                tool_panel(
-                    tr!("error", "erreur"),
-                    "",
-                    error,
-                    RED,
-                    width,
-                    EXPANDED,
-                    lines,
-                );
+                tool_panel(tr!("error", "erreur"), "", error, RED, width, 4, lines);
             }
         };
         // A web search keeps the clickable results, with the printed output available
@@ -2351,40 +2792,32 @@ fn tool_lines(
                 let half = WEB_ROWS / 2;
                 let tail = found.len() - half;
                 result_rows(&found[..half], 0, width, lines, links);
-                let gap = output_gap(found.len() - WEB_ROWS, width, lines);
+                let gap = lines.len();
+                lines.push(gap_row(found.len() - WEB_ROWS, width, 4, None));
                 result_rows(&found[tail..], tail, width, lines, links);
                 Some(gap)
             } else {
                 result_rows(&found, 0, width, lines, links);
                 let output: Vec<_> = tool.output.lines().collect();
-                if output.len() > OUTPUT_ROWS {
-                    output_panel(&output, width.min(MEASURE + 6), OUTPUT_ROWS, false, lines)
-                } else {
-                    None
-                }
+                let column = width.min(MEASURE + 6);
+                output_rows(&output, column, 4, false, (OUTPUT_HEAD, OUTPUT_TAIL), lines)
             };
             error(lines);
             return more;
         }
-        let label = match tool.language {
-            "" | "json" => tr!("input", "entrée"),
-            language => language,
-        };
-        tool_panel(
-            label,
-            tool.language,
-            &tool.input,
-            TEXT,
-            width,
-            EXPANDED,
-            lines,
-        );
-        let more = match kind {
+        if edits.is_empty() {
+            let label = match tool.language {
+                "" | "json" => tr!("input", "entrée"),
+                language => language,
+            };
+            tool_panel(label, tool.language, &tool.input, TEXT, width, 4, lines);
+        }
+        let output_more = match kind {
             Kind::Web if !look.full_output && !tool.output.trim().is_empty() => {
                 let column = width.min(MEASURE + 6);
                 let wrapped = wrap(tool.output.trim_end(), column.saturating_sub(6).max(1));
                 let rows: Vec<_> = wrapped.iter().map(String::as_str).collect();
-                output_panel(&rows, column, WEB_ROWS, false, lines)
+                output_rows(&rows, column, 4, false, (WEB_ROWS / 2, WEB_ROWS / 2), lines)
             }
             _ => {
                 let column = if kind == Kind::Web {
@@ -2392,30 +2825,24 @@ fn tool_lines(
                 } else {
                     width
                 };
-                let rows: Vec<_> = tool.output.lines().collect();
-                output_panel(&rows, column, OUTPUT_ROWS, look.full_output, lines)
+                let rows: Vec<_> = tool.output.trim_end().lines().collect();
+                output_rows(
+                    &rows,
+                    column,
+                    4,
+                    look.full_output,
+                    (OUTPUT_HEAD, OUTPUT_TAIL),
+                    lines,
+                )
             }
         };
         if !found.is_empty() {
             result_rows(&found, 0, width, lines, links);
         }
         error(lines);
-        return more;
+        return more.or(output_more);
     }
-    // A step that failed says why without being opened.
-    if !ok {
-        let why = tool.error.as_deref().unwrap_or(&tool.output);
-        if let Some(first) = why.lines().map(str::trim).find(|line| !line.is_empty()) {
-            lines.push(Line::from(vec![
-                Span::styled("    ╰ ", theme::fg(FAINT)),
-                Span::styled(
-                    truncate(first, look.width.saturating_sub(6)),
-                    theme::fg(RED),
-                ),
-            ]));
-        }
-    }
-    None
+    more
 }
 
 /// A task of a list, `indent` columns in: `✓` done in `GREEN` and its text `FAINT` crossed
@@ -2448,16 +2875,30 @@ pub fn todo_row(todo: &Todo, indent: usize, width: usize) -> Line<'static> {
     ])
 }
 
+/// The end of a turn, as Grok says it: `Worked for 12s` then what the turn called and
+/// cost, `Turn cancelled by user in 5.0s.`, or its failure in `RED`.
 fn footer_line(footer: &Footer) -> Line<'static> {
-    let took = duration(footer.took, false);
     let (text, color) = match footer.outcome {
-        Outcome::Stopped => (
-            trf!("■ stopped after {took}", "■ arrêté après {took}"),
-            FAINT,
-        ),
-        Outcome::Failed => (trf!("✗ failed after {took}", "✗ échec après {took}"), RED),
+        Outcome::Stopped => {
+            let took = duration(footer.took, true);
+            (
+                trf!(
+                    "Turn cancelled by user in {took}.",
+                    "Tour annulé par l’utilisateur en {took}."
+                ),
+                HINT,
+            )
+        }
+        Outcome::Failed => {
+            let took = duration(footer.took, false);
+            (
+                trf!("Turn failed after {took}.", "Échec du tour après {took}."),
+                RED,
+            )
+        }
         Outcome::Done => {
-            let mut parts = vec![trf!("✓ done in {took}", "✓ terminé en {took}")];
+            let took = duration(footer.took, false);
+            let mut parts = vec![trf!("Worked for {took}", "A travaillé {took}")];
             match footer.tools {
                 0 => {}
                 1 => parts.push(tr!("1 tool", "1 outil").to_owned()),
@@ -2470,7 +2911,7 @@ fn footer_line(footer: &Footer) -> Line<'static> {
             if let Some(usd) = footer.usd.filter(|usd| *usd > 0.0) {
                 parts.push(super::activity::dollars(usd));
             }
-            (parts.join(" · "), FAINT)
+            (parts.join(" · "), HINT)
         }
     };
     Line::styled(format!("  {text}"), theme::fg(color))
@@ -2482,7 +2923,7 @@ fn item_lines(
     shown: Option<usize>,
     look: &Look,
     lines: &mut Vec<Line<'static>>,
-    links: &mut Vec<Link>,
+    (links, buttons): (&mut Vec<Link>, &mut Vec<Button>),
     search: Option<&mut Matcher<'_>>,
 ) -> Option<usize> {
     let width = look.width;
@@ -2493,12 +2934,19 @@ fn item_lines(
     match item {
         Item::User(text) => bubble(text, look, lines, search),
         Item::Head(head) => lines.push(head_line(head, width)),
-        Item::Assistant { text, .. } => links.extend(markdown::answer_with_find(
-            &part(text),
-            width,
-            lines,
-            search,
-        )),
+        Item::Assistant { text, .. } => {
+            let start = lines.len();
+            links.extend(markdown::answer_with_find(
+                &part(text),
+                width,
+                lines,
+                search,
+                buttons,
+            ));
+            if let (Some(time), Some(first)) = (&look.time, lines.get_mut(start)) {
+                with_time(first, time, width, Style::new());
+            }
+        }
         Item::Reasoning(reasoning) => {
             reasoning_lines(reasoning, &part(&reasoning.text), look, lines)
         }
@@ -2509,7 +2957,19 @@ fn item_lines(
                 format!("  {text}{}", "─".repeat(rest))
             };
             lines.push(Line::styled(rule(&format!("{title} ")), theme::bold(PLAN)));
-            links.extend(markdown::answer(text, width, lines));
+            let start = lines.len();
+            let first = buttons.len();
+            links.extend(
+                markdown::answer_with_find(text, width, lines, None, buttons)
+                    .into_iter()
+                    .map(|link| Link {
+                        row: link.row + start,
+                        ..link
+                    }),
+            );
+            for button in &mut buttons[first..] {
+                button.row += start;
+            }
             lines.push(Line::styled(rule(""), theme::fg(FAINT)));
         }
         Item::Tool(tool) => return tool_lines(tool, look, lines, links),
@@ -2526,14 +2986,14 @@ fn item_lines(
             }
             lines.push(step_row(
                 2,
-                mark(running, ok, look),
-                Some((Kind::Delegate.icon(), theme::fg(MUTED))),
-                (tr!("sub-agents", "sous-agents"), theme::bold(TEXT)),
-                &names.join(", "),
+                mark_color(running, ok, Kind::Delegate),
+                false,
+                (tr!("sub-agents", "sous-agents"), theme::bold(STRONG)),
+                (&names.join(", "), theme::fg(MUTED)),
                 "",
                 width,
             ));
-            agent_rows(steps, 6, look, lines);
+            agent_rows(steps, 4, look, lines);
         }
         Item::Notice(text) => excerpt(text, "  ! ", width, EXPANDED, theme::fg(YELLOW), lines),
         Item::Compacted {
@@ -2721,7 +3181,7 @@ mod tests {
         // The reasoning ended when the text began: one row that says how long it took.
         assert_eq!(
             rows(&transcript, 40, false),
-            ["  ▸ Réflexion : 3 s", "", "  Bonjour, voici tout."]
+            ["  ◆ Réflexion : 3,0 s ›", "", "  Bonjour, voici tout."]
         );
         // The reasoning is still being revealed until the turn ends.
         assert!(transcript.pending());
@@ -2747,19 +3207,17 @@ mod tests {
         ] }]));
         assert_eq!(
             plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines),
-            ["  └─ ⣾ ⌘ run_code"]
+            ["  ◆ Exécution de run_code"]
         );
-        // The spinner turns with the ticks.
+        // Nothing of a running step moves: the ticks leave its lines as they are.
+        let before = transcript.rows(40, false);
         transcript.set_tick(1);
-        assert_eq!(
-            plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines),
-            ["  └─ ⣽ ⌘ run_code"]
-        );
+        assert_eq!(transcript.rows(40, false).total, before.total);
         transcript.entries(&json!([{ "role": "tool", "content": [
             { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "" },
         ] }]));
         let done = plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines);
-        assert!(done[0].starts_with("  └─ ✓ ⌘ run_code "), "{done:?}");
+        assert!(done[0].starts_with("  ◆ run_code "), "{done:?}");
         // Its duration at the right edge.
         assert!(
             done[0].ends_with(" s") && done[0].chars().count() == 40,
@@ -2798,33 +3256,36 @@ mod tests {
         assert!(tool.took.is_some());
         let collapsed = rows(&transcript, 40, false);
         assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].starts_with("  └─ ✓ ⌘ run_code  print(1)"));
-        // A click on its row opens it: its code, highlighted as Python, then its output.
+        assert!(collapsed[0].starts_with("  ◆ run_code print(1)"));
+        let lines = transcript.lines(40, false);
+        // A command that succeeded: its mark green, its name bold `STRONG`.
+        assert_eq!(colour_of(&lines[0], "◆"), Some(GREEN));
+        assert_eq!(colour_of(&lines[0], "run_code"), Some(STRONG));
+        // A click on its row opens it, as Grok shows a command: behind a green bar, its
+        // code highlighted as Python, then its output on the panel.
         let window = transcript.window(&transcript.rows(40, false), 0, 10);
         assert_eq!(window.actions, [Some(Action::Item(0))]);
         transcript.toggle(0);
         let open = rows(&transcript, 40, false);
-        assert_eq!(
-            open[1..],
-            [
-                "        python",
-                "",
-                "        print(1)",
-                "        print(2)",
-                "",
-                "        sortie",
-                "        1",
-                "        2",
-                ""
-            ]
-        );
+        assert!(open[0].starts_with("┃ ◆ run_code print(1)"), "{open:#?}");
+        assert_eq!(open[1..4], ["┃   print(1)", "┃   print(2)", "┃"]);
+        assert_eq!(open[4].trim_end(), "┃ 1");
+        assert_eq!(open[5].trim_end(), "┃ 2");
         let lines = transcript.lines(40, false);
-        let print = lines[3].spans.iter().find(|span| span.content == "print");
+        assert_eq!(colour_of(&lines[0], "┃"), Some(GREEN));
+        let print = lines[1].spans.iter().find(|span| span.content == "print");
         assert!(print.is_some_and(|span| span.style.fg != Some(TEXT)));
+        let output = lines[4]
+            .spans
+            .iter()
+            .find(|span| span.content == "1")
+            .unwrap();
+        assert_eq!(output.style.bg, Some(theme::PANEL));
+        assert_eq!(output.style.fg, Some(STRONG));
         // ctrl+o expands all, and the one clicked open closes then.
         assert_eq!(rows(&transcript, 40, true).len(), 1);
         transcript.toggle(0);
-        assert_eq!(rows(&transcript, 40, true).len(), 10);
+        assert_eq!(rows(&transcript, 40, true).len(), 6);
     }
 
     #[test]
@@ -2843,49 +3304,54 @@ mod tests {
         ] }]));
         let lines = transcript.lines(60, false);
         let shown = rows(&transcript, 60, false);
-        // A tree: each step on a branch, the last one closing it, what a step says
-        // hanging from its branch; no blank row between them.
-        assert!(
-            shown[0].starts_with("  ├─ ✓ ▤ Read  src/main.rs"),
-            "{shown:#?}"
-        );
-        assert!(shown[1].starts_with("  ├─ ✗ ⌕ Grep  fn main"));
-        assert_eq!(shown[2], "  │    ╰ motif invalide");
-        assert!(shown[3].starts_with("  ├─ ⣾ ◍ WebFetch  https://x.dev"));
-        assert!(shown[4].starts_with("  ├─ ⣾ ✎ apply_patch"));
-        assert_eq!(shown[5], "  └─ ⣾ • mystery");
-        assert_eq!(colour_of(&lines[0], "├─"), Some(FAINT));
-        assert_eq!(colour_of(&lines[0], "✓"), Some(GREEN));
-        assert_eq!(colour_of(&lines[1], "✗"), Some(RED));
-        assert_eq!(colour_of(&lines[2], "motif"), Some(RED));
-        assert_eq!(colour_of(&lines[3], "⣾"), Some(TEXT));
-        // Text after the steps closes the tree: the last step is on `└─`.
+        // Each step a `◆` row; a failed one stands behind a red bar that says why, apart
+        // from the others; steps of one row follow each other.
+        assert!(shown[0].starts_with("  ◆ Read src/main.rs"), "{shown:#?}");
+        assert_eq!(shown[1], "");
+        assert!(shown[2].starts_with("┃ ◆ Grep fn main"), "{shown:#?}");
+        assert_eq!(shown[3..6], ["┃", "┃ motif invalide", "┃ détails"]);
+        assert_eq!(shown[6], "");
+        assert_eq!(shown[7], "  ◆ Exécution de WebFetch `https://x.dev`");
+        assert_eq!(shown[8], "  ◆ Exécution de apply_patch");
+        assert_eq!(shown[9], "  ◆ Exécution de mystery");
+        assert_eq!(colour_of(&lines[0], "◆"), Some(MUTED));
+        assert_eq!(colour_of(&lines[0], "Read"), Some(STRONG));
+        assert_eq!(colour_of(&lines[2], "┃"), Some(RED));
+        assert_eq!(colour_of(&lines[2], "◆"), Some(RED));
+        assert_eq!(colour_of(&lines[4], "motif"), Some(RED));
+        assert_eq!(colour_of(&lines[7], "◆"), Some(TEXT));
+        assert_eq!(colour_of(&lines[7], "Exécution de"), Some(MUTED));
         transcript.push(Item::Assistant {
             text: "Voilà.".into(),
             live: false,
         });
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[5..], ["  └─ ⣾ • mystery", "", "  Voilà."]);
+        assert_eq!(shown[9..], ["  ◆ Exécution de mystery", "", "  Voilà."]);
+        // In English, a running step says so.
+        with(Lang::En, || {
+            let shown = rows(&transcript, 60, false);
+            assert_eq!(shown[7], "  ◆ Running WebFetch `https://x.dev`");
+        });
     }
 
     #[test]
     fn a_tool_s_kind_and_target_are_read_from_its_name_and_input() {
         let kinds = [
-            ("run_code", "⌘"),
-            ("shell", "⌘"),
-            ("Bash", "⌘"),
-            ("read_file", "▤"),
-            ("Write", "✎"),
-            ("apply_patch", "✎"),
-            ("Glob", "⌕"),
-            ("web_search", "◍"),
-            ("WebFetch", "◍"),
-            ("delegate", "⑂"),
-            ("Task", "⑂"),
-            ("todo", "•"),
+            ("run_code", Kind::Run),
+            ("shell", Kind::Run),
+            ("Bash", Kind::Run),
+            ("read_file", Kind::Read),
+            ("Write", Kind::Write),
+            ("apply_patch", Kind::Write),
+            ("Glob", Kind::Search),
+            ("web_search", Kind::Web),
+            ("WebFetch", Kind::Web),
+            ("delegate", Kind::Delegate),
+            ("Task", Kind::Delegate),
+            ("todo", Kind::Other),
         ];
-        for (name, icon) in kinds {
-            assert_eq!(Kind::of(name).icon(), icon, "{name}");
+        for (name, kind) in kinds {
+            assert_eq!(Kind::of(name), kind, "{name}");
         }
         assert_eq!(
             target_of(&json!({ "command": ["git", "status"] })),
@@ -3040,16 +3506,16 @@ mod tests {
             { "type": "tool_result", "toolUseId": "t", "status": "ok", "output": "" },
         ] }]));
         let shown = rows(&transcript, 60, false);
-        assert!(shown[0].starts_with("  └─ ✓ • tâches  1/3"), "{shown:#?}");
+        assert!(shown[0].starts_with("  ◆ tâches 1/3"), "{shown:#?}");
         with(Lang::En, || {
-            assert!(rows(&transcript, 60, false)[0].starts_with("  └─ ✓ • tasks  1/3"));
+            assert!(rows(&transcript, 60, false)[0].starts_with("  ◆ tasks 1/3"));
         });
         assert_eq!(
             shown[1..],
             [
-                "         ✓ Lire le code",
-                "         ▸ Écriture du test",
-                "         ○ Lancer les vérifications"
+                "    ✓ Lire le code",
+                "    ▸ Écriture du test",
+                "    ○ Lancer les vérifications"
             ]
         );
         let lines = transcript.lines(60, false);
@@ -3075,7 +3541,7 @@ mod tests {
         ] }]));
         assert!(rows(&transcript, 60, false)
             .iter()
-            .any(|row| row.contains("╰ liste invalide")));
+            .any(|row| row == "    liste invalide"));
         // An empty list taken empties it.
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "v", "name": "TodoWrite", "input": { "todos": [] } },
@@ -3117,12 +3583,13 @@ mod tests {
             transcript.settle();
             let lines = transcript.lines(60, false);
             let shown = rows(&transcript, 60, false);
-            assert_eq!(shown[2], format!("  ◆ {engine} · GPT-6.2-Sol · high"));
+            // The message's block takes three rows, a blank one parts it from the turn.
+            assert_eq!(shown[4], format!("  ◆ {engine} · GPT-6.2-Sol · high"));
             // The answer right under it.
-            assert_eq!(shown[3], "  Bonjour");
-            assert_eq!(colour_of(&lines[2], "◆"), Some(colour));
-            assert_eq!(colour_of(&lines[2], engine), Some(colour));
-            assert_eq!(colour_of(&lines[2], "GPT"), Some(MUTED));
+            assert_eq!(shown[5], "  Bonjour");
+            assert_eq!(colour_of(&lines[4], "◆"), Some(colour));
+            assert_eq!(colour_of(&lines[4], engine), Some(colour));
+            assert_eq!(colour_of(&lines[4], "GPT"), Some(MUTED));
         }
     }
 
@@ -3134,45 +3601,58 @@ mod tests {
         transcript.delta_at("reasoning", "un\ndeux\ntrois\nquatre", start);
         // All of it shown, as the frames would.
         while transcript.advance(start + Duration::from_secs(1)) {}
-        // While it reasons: the orb turning beside the seconds and the first of its last
-        // three lines, behind a rule.
+        // While it reasons, as Grok's live block: behind a bar, the orb turning beside
+        // `◆ Thinking…` and its seconds, then `…` for what came before its last three lines.
         let orb = crate::tui::orb::rows(0, ORB_COLUMNS, 2);
         let live = rows(&transcript, 40, false);
         assert_eq!(live[0], "  ◆ Claude Code · GPT-6.2-Sol · high");
         assert!(
-            live[1].starts_with(&format!("  {}  Réflexion… ", orb[0])),
+            live[1].starts_with(&format!("┃ {}  ◆ Réflexion… ", orb[0])),
             "{live:#?}"
         );
         assert_eq!(
             live[2..],
             [
-                format!("  {}  │ deux", orb[1]),
-                "        │ trois".into(),
-                "        │ quatre".into()
+                format!("┃ {}  …", orb[1]),
+                "┃       deux".into(),
+                "┃       trois".into(),
+                "┃       quatre".into()
             ]
         );
         let lines = transcript.lines(40, false);
         assert_eq!(colour_of(&lines[1], &orb[0]), Some(theme::ORANGE));
+        assert_eq!(colour_of(&lines[1], "┃"), Some(FAINT));
+        let label = lines[1]
+            .spans
+            .iter()
+            .find(|span| span.content == "Réflexion…");
+        assert!(label
+            .is_some_and(|span| span.style.fg == Some(HINT)
+                && span.style.add_modifier.contains(Modifier::BOLD)));
         // A frame later the orb turned.
         transcript.set_tick(3);
         assert_ne!(rows(&transcript, 40, false)[1], live[1]);
         transcript.set_tick(0);
-        let italic = lines[2].spans[2].style;
-        assert_eq!(italic.fg, Some(MUTED));
-        assert!(italic.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(colour_of(&lines[3], "deux"), Some(MUTED));
         // Its row is not one a click opens while it runs.
         assert_eq!(
             transcript.window(&transcript.rows(40, false), 0, 9).actions,
-            [None; 5]
+            [None; 6]
         );
         // The first other item ends it: one row, with the time it took.
         transcript.delta_at("text", "Voici.", start + Duration::from_secs(6));
         transcript.settle();
         let done = rows(&transcript, 40, false);
-        assert_eq!(done[1], "  ▸ Réflexion : 6 s");
+        assert_eq!(done[1], "  ◆ Réflexion : 6,0 s ›");
         assert_eq!(done[2..], ["", "  Voici."]);
+        let lines = transcript.lines(40, false);
+        let word = lines[1]
+            .spans
+            .iter()
+            .find(|span| span.content == "Réflexion");
+        assert!(word.is_some_and(|span| span.style.add_modifier.contains(Modifier::BOLD)));
         with(Lang::En, || {
-            assert_eq!(rows(&transcript, 40, false)[1], "  ▸ Thought for 6s");
+            assert_eq!(rows(&transcript, 40, false)[1], "  ◆ Thought for 6.0s ›");
         });
         // A click on that row, or ctrl+o, opens it.
         assert_eq!(
@@ -3184,15 +3664,15 @@ mod tests {
         assert_eq!(
             open[1..6],
             [
-                "  ▾ Réflexion : 6 s",
-                "  │ un",
-                "  │ deux",
-                "  │ trois",
-                "  │ quatre"
+                "  ◆ Réflexion : 6,0 s ▾",
+                "    │ un",
+                "    │ deux",
+                "    │ trois",
+                "    │ quatre"
             ]
         );
         transcript.toggle(1);
-        assert_eq!(rows(&transcript, 40, true)[1], "  ▾ Réflexion : 6 s");
+        assert_eq!(rows(&transcript, 40, true)[1], "  ◆ Réflexion : 6,0 s ▾");
     }
 
     #[test]
@@ -3201,9 +3681,9 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.begin_turn(head(Family::Codex, "Codex"));
         transcript.delta_at("reasoning", "plan", start);
-        assert!(rows(&transcript, 40, false)[1].contains("  Raisonnement… "));
+        assert!(rows(&transcript, 40, false)[1].contains("◆ Raisonnement… "));
         with(Lang::En, || {
-            assert!(rows(&transcript, 40, false)[1].contains("  Reasoning… 0s"));
+            assert!(rows(&transcript, 40, false)[1].contains("◆ Reasoning… 0s"));
         });
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "t", "name": "run_code", "input": { "code": "1" } },
@@ -3211,14 +3691,14 @@ mod tests {
         let lines = transcript.lines(40, false);
         assert_eq!(colour_of(&lines[0], "Codex"), Some(GREEN));
         with(Lang::En, || {
-            assert!(rows(&transcript, 40, false)[1].starts_with("  ▸ Reasoned for 0s"));
+            assert!(rows(&transcript, 40, false)[1].starts_with("  ◆ Reasoned for 0.0s"));
         });
         // A reasoning committed without deltas: its row, no time.
         let mut past = Transcript::default();
         past.entries(&json!([{ "role": "assistant", "content": [
             { "type": "reasoning", "text": "pensé" },
         ] }]));
-        assert_eq!(rows(&past, 40, false), ["  ▸ Réflexion"]);
+        assert_eq!(rows(&past, 40, false), ["  ◆ Réflexion ›"]);
     }
 
     #[test]
@@ -3286,12 +3766,9 @@ mod tests {
         // Under the call: one row an agent, with its last step; no row of their own.
         assert_eq!(transcript.items.len(), 2);
         let shown = rows(&transcript, 60, false);
-        assert!(
-            shown[2].starts_with("  └─ ⣾ ⑂ delegate  Revue"),
-            "{shown:#?}"
-        );
-        assert_eq!(shown[3], "         ⣾ Revue  cellule: print(1)");
-        assert_eq!(shown[4], "         ⣾ Tests  démarré: Lance");
+        assert_eq!(shown[4], "  ◆ Exécution de delegate `Revue`", "{shown:#?}");
+        assert_eq!(shown[5], "    ◆ Revue cellule: print(1)");
+        assert_eq!(shown[6], "    ◆ Tests démarré: Lance");
         transcript.entries(&json!([
             { "role": "system", "content": [
                 { "type": "agent", "agentId": "a1", "step": "finished", "title": "Revue", "text": "RAS", "ok": true },
@@ -3303,19 +3780,20 @@ mod tests {
         ]));
         let lines = transcript.lines(60, false);
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[3], "         ✓ Revue  terminé: RAS");
-        assert_eq!(shown[4], "         ✗ Tests  terminé: Tests");
-        assert_eq!(colour_of(&lines[4], "✗"), Some(RED));
+        assert_eq!(shown[5], "    ◆ Revue terminé: RAS");
+        assert_eq!(shown[6], "    ◆ Tests terminé: Tests");
+        assert_eq!(colour_of(&lines[5], "◆"), Some(MUTED));
+        assert_eq!(colour_of(&lines[6], "◆"), Some(RED));
         // Opened: every step of each agent.
         transcript.toggle(1);
         let open = rows(&transcript, 60, false);
         assert_eq!(
-            open[3..7],
+            open[5..9],
             [
-                "         ✓ Revue  terminé: RAS",
-                "           · démarré: Relis tout",
-                "           · cellule: print(1)",
-                "           · terminé: RAS"
+                "    ◆ Revue terminé: RAS",
+                "      · démarré: Relis tout",
+                "      · cellule: print(1)",
+                "      · terminé: RAS"
             ]
         );
         // Without a delegation, they gather in a step of their own.
@@ -3328,8 +3806,8 @@ mod tests {
         assert_eq!(
             rows(&alone, 40, false),
             [
-                "  └─ ✓ ⑂ sous-agents  Vérifier",
-                "         ✓ Vérifier  terminé: Vérifier",
+                "  ◆ sous-agents Vérifier",
+                "    ◆ Vérifier terminé: Vérifier",
                 "",
                 "  · fin"
             ]
@@ -3337,28 +3815,84 @@ mod tests {
     }
 
     #[test]
-    fn a_user_message_is_on_the_left_after_the_accent_bar() {
+    fn a_user_message_is_a_raised_block_with_the_prompt_mark() {
         let mut transcript = Transcript::default();
         transcript.set_mentions(vec!["pdf".into()]);
         transcript.push(Item::User("salut $pdf".into()));
         let lines = transcript.lines(40, false);
         let shown = plain(&lines);
-        // On the left, across the width, on the surface.
-        assert_eq!(shown, [format!("▌ salut $pdf{}", " ".repeat(28))]);
-        assert!(lines[0]
+        // Across the width, on the surface, a blank row above and below it.
+        assert_eq!(
+            shown,
+            [
+                " ".repeat(40),
+                format!("   ❯ salut $pdf{}", " ".repeat(25)),
+                " ".repeat(40)
+            ]
+        );
+        assert!(lines.iter().all(|line| line
             .spans
             .iter()
-            .all(|span| span.style.bg == Some(theme::SURFACE)));
-        assert_eq!(colour_of(&lines[0], "$pdf"), Some(BLUE));
-        // A long one wraps across the width, each row after the bar.
+            .all(|span| span.style.bg == Some(theme::SURFACE))));
+        assert_eq!(colour_of(&lines[1], "❯"), Some(TEXT));
+        assert_eq!(colour_of(&lines[1], "salut"), Some(STRONG));
+        assert_eq!(colour_of(&lines[1], "$pdf"), Some(BLUE));
+        // A long one wraps within the width, under the text.
         let mut long = Transcript::default();
         long.push(Item::User("mot ".repeat(20)));
         let rows = plain(&long.lines(40, false));
-        assert!(rows.len() > 1);
+        assert!(rows.len() > 3);
         for row in &rows {
             assert_eq!(text_width(row), 40);
-            assert!(row.starts_with("▌ "), "{row:?}");
         }
+        assert!(rows[1].starts_with("   ❯ mot"));
+        assert!(rows[2].starts_with("     mot"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_message_shows_the_time_the_journal_gives_it_and_the_setting_hides_it() {
+        // 12:26 local time today: what the clock says of it, in either language.
+        use chrono::{Local, TimeZone};
+        let at = Local::now()
+            .date_naive()
+            .and_hms_opt(12, 26, 0)
+            .and_then(|at| Local.from_local_datetime(&at).single())
+            .unwrap();
+        let ms = at.timestamp_millis();
+        let mut transcript = Transcript::default();
+        transcript.push(Item::User("salut".into()));
+        assert!(!rows(&transcript, 60, false)[1].contains("12:26"));
+        // The journal's entry of the message, then the answer's.
+        transcript.entries(&json!([
+            { "role": "user", "tsMs": ms, "content": [{ "type": "text", "text": "salut" }] },
+            { "role": "assistant", "tsMs": ms + 60_000, "content": [{ "type": "text", "text": "Bonjour." }] },
+        ]));
+        let shown = rows(&transcript, 60, false);
+        assert_eq!(shown[1], format!("   ❯ salut{}12:26", " ".repeat(43)));
+        assert_eq!(shown[4], format!("  Bonjour.{}12:27", " ".repeat(43)));
+        let lines = transcript.lines(60, false);
+        assert_eq!(colour_of(&lines[1], "12:26"), Some(HINT));
+        assert_eq!(colour_of(&lines[4], "12:27"), Some(HINT));
+        with(Lang::En, || {
+            let shown = rows(&transcript, 60, false);
+            assert!(shown[1].ends_with("12:26 PM"), "{shown:#?}");
+            assert!(shown[4].ends_with("12:27 PM"));
+        });
+        assert_eq!(clock_text(0, 5), "00:05");
+        with(Lang::En, || {
+            assert_eq!(clock_text(0, 5), "12:05 AM");
+            assert_eq!(clock_text(23, 59), "11:59 PM");
+        });
+        // A second entry does not move a time already known.
+        transcript.entries(&json!([
+            { "role": "user", "tsMs": ms + 3_600_000, "content": [{ "type": "text", "text": "salut" }] },
+        ]));
+        assert!(rows(&transcript, 60, false)[1].ends_with("12:26"));
+        // `"timestamps": false`: no time.
+        transcript.show_times(false);
+        let shown = rows(&transcript, 60, false);
+        assert_eq!(shown[1], "   ❯ salut");
+        assert_eq!(shown[4], "  Bonjour.");
     }
 
     #[test]
@@ -3368,17 +3902,26 @@ mod tests {
             text: "# Titre\nVoici :\n```py\nx = 1\n```".into(),
             live: false,
         });
-        // The block is a panel: its language, its code, a margin row, each filling the width.
+        // The block is a panel without a frame across the width, then its footer: the
+        // language, and a button that copies it when the row leaves room for it.
         assert_eq!(
             plain(&transcript.lines(12, false)),
-            [
-                "  Titre",
-                "  Voici :",
-                "   py       ",
-                "   x = 1    ",
-                "            "
-            ]
+            ["  Titre", "  Voici :", "  x = 1     ", "  ◇ py"]
         );
+        assert_eq!(plain(&transcript.lines(20, false))[3], "  ◇ py   [Copier]");
+        let window = transcript.window(&transcript.rows(20, false), 0, 10);
+        assert_eq!(
+            window.buttons,
+            [Button {
+                row: 3,
+                from: 9,
+                to: 17,
+                copy: "x = 1".into()
+            }]
+        );
+        with(Lang::En, || {
+            assert_eq!(plain(&transcript.lines(20, false))[3], "  ◇ py   [Copy]");
+        });
     }
 
     #[test]
@@ -3403,29 +3946,30 @@ mod tests {
         assert_eq!(
             footer(Outcome::Done, 3, Some(11_234), Some(0.0234)),
             (
-                "  ✓ terminé en 12 s · 3 outils · 11,2 k jetons · 0,02 $".to_owned(),
-                Some(FAINT)
+                "  A travaillé 12 s · 3 outils · 11,2 k jetons · 0,02 $".to_owned(),
+                Some(HINT)
             )
         );
         with(Lang::En, || {
             assert_eq!(
                 footer(Outcome::Done, 1, Some(11_234), Some(0.0234)).0,
-                "  ✓ done in 12s · 1 tool · 11.2k tokens · $0.02"
+                "  Worked for 12s · 1 tool · 11.2k tokens · $0.02"
             );
             assert_eq!(
-                footer(Outcome::Stopped, 0, None, None).0,
-                "  ■ stopped after 12s"
+                footer(Outcome::Stopped, 0, None, None),
+                ("  Turn cancelled by user in 12s.".to_owned(), Some(HINT))
             );
             assert_eq!(
                 footer(Outcome::Failed, 0, None, None),
-                ("  ✗ failed after 12s".to_owned(), Some(RED))
+                ("  Turn failed after 12s.".to_owned(), Some(RED))
             );
         });
-        // Nothing known: the time alone.
         assert_eq!(
-            footer(Outcome::Done, 0, None, None).0,
-            "  ✓ terminé en 12 s"
+            footer(Outcome::Stopped, 0, None, None).0,
+            "  Tour annulé par l’utilisateur en 12 s."
         );
+        // Nothing known: the time alone.
+        assert_eq!(footer(Outcome::Done, 0, None, None).0, "  A travaillé 12 s");
         // The activity read after the turn completes its footer.
         let mut transcript = Transcript::default();
         transcript.end_turn(Outcome::Done, Duration::from_secs(1), None, None);
@@ -3433,7 +3977,7 @@ mod tests {
         transcript.update_footer(Some(950), Some(0.5));
         assert_eq!(
             rows(&transcript, 80, false),
-            ["  ✓ terminé en 1 s · 950 jetons · 0,50 $"]
+            ["  A travaillé 1 s · 950 jetons · 0,50 $"]
         );
     }
 
@@ -3470,28 +4014,31 @@ mod tests {
         ] }]));
         let shut = rows(&transcript, 80, false);
         assert!(
-            shut[0].starts_with("  ├─ ✓ ◍ web_search  neige Suisse 15 jours")
+            shut[0].starts_with("  ◆ web_search neige Suisse 15 jours")
                 && shut[0].contains("2 résultats · "),
             "{shut:#?}"
         );
         assert!(
-            shut[1].starts_with("  ├─ ✓ ◍ fetch  meteosuisse.admin.ch, watson.ch")
+            shut[1].starts_with("  ◆ fetch meteosuisse.admin.ch, watson.ch")
                 && shut[1].contains("2 pages · "),
             "{shut:#?}"
         );
         // What it looks for is not written in its code: it stays code that runs.
-        assert!(shut[2].contains("└─ ⣾ ⌘ run_code  print(termorcharness.web_search(query))"));
+        assert_eq!(
+            shut[2],
+            "  ◆ Exécution de run_code `print(termorcharness.web_search(query))`"
+        );
         // Opened, the search lists its results and the page previews its output, within
         // the reading column.
         let open = rows(&transcript, 300, true);
         assert_eq!(
             open[1..3],
             [
-                "  │       1 Brouillard et froid  watson.ch",
-                "  │       2 Météo à 15 jours : l'hiver  meteo-direct.com"
+                "       1 Brouillard et froid  watson.ch",
+                "       2 Météo à 15 jours : l'hiver  meteo-direct.com"
             ]
         );
-        assert!(open.iter().any(|row| row.contains("lignes masquées")));
+        assert!(open.iter().any(|row| row.contains("… +")), "{open:#?}");
         // A result leads to its page, from its title to its host.
         let links = transcript.window(&transcript.rows(300, true), 0, 3).links;
         assert_eq!(
@@ -3499,28 +4046,28 @@ mod tests {
             [
                 Link {
                     row: 1,
-                    from: 12,
-                    to: 42,
+                    from: 9,
+                    to: 39,
                     url: "https://www.watson.ch/fr/suisse/meteo/1".into()
                 },
                 Link {
                     row: 2,
-                    from: 12,
-                    to: 56,
+                    from: 9,
+                    to: 53,
                     url: "https://meteo-direct.com/15".into()
                 }
             ]
         );
-        let fetched = open.iter().position(|row| row.contains("◍ fetch")).unwrap();
+        let fetched = open.iter().position(|row| row.contains("◆ fetch")).unwrap();
         let output = open
             .iter()
-            .position(|row| row.trim_start_matches([' ', '│']) == "sortie")
+            .position(|row| row.trim_start().starts_with("mot mot"))
             .unwrap();
-        // Within the reading column, behind the guide of the tree.
+        // Within the reading column.
         assert!(open[output..]
             .iter()
             .take_while(|row| !row.contains("run_code"))
-            .all(|row| text_width(row) <= MEASURE + 6 + GUIDE));
+            .all(|row| text_width(row) <= MEASURE + 6));
         assert!(output > fetched && open.len() < 40, "{open:#?}");
         with(Lang::En, || {
             assert!(rows(&transcript, 80, false)[0].contains("2 results · "));
@@ -3537,7 +4084,173 @@ mod tests {
         });
         let wide = rows(&transcript, 300, false);
         assert!(wide.len() > 6);
-        assert!(wide.iter().all(|row| text_width(row) <= MEASURE + 3));
+        assert!(wide.iter().all(|row| text_width(row) <= MEASURE + PROMPT));
         assert!(wide.iter().all(|row| !row.contains('*')));
+    }
+
+    #[test]
+    fn a_failed_command_stands_behind_a_red_bar_with_its_output_and_exit_code() {
+        let mut transcript = Transcript::default();
+        let output = (1..=8).map(|n| format!("ligne {n}\n")).collect::<String>();
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "b", "name": "Bash", "input": { "command": "pytest -q" } },
+        ] }, { "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "b", "status": "error", "output": output,
+              "error": "Exit code 1" },
+        ] }]));
+        let shown = rows(&transcript, 60, false);
+        assert!(shown[0].starts_with("┃ ◆ Bash pytest -q"), "{shown:#?}");
+        assert_eq!(
+            shown[1..],
+            [
+                "┃ $ pytest -q",
+                "┃",
+                "┃ ligne 1",
+                "┃ ligne 2",
+                "┃ … +3 lignes",
+                "┃ ligne 6",
+                "┃ ligne 7",
+                "┃ ligne 8",
+                "┃",
+                "┃ code de sortie 1",
+            ]
+        );
+        let lines = transcript.lines(60, false);
+        assert!(lines.iter().all(|line| colour_of(line, "┃") == Some(RED)));
+        assert_eq!(colour_of(&lines[0], "◆"), Some(RED));
+        assert_eq!(colour_of(&lines[1], "$"), Some(FAINT));
+        let out = lines[3]
+            .spans
+            .iter()
+            .find(|span| span.content == "ligne 1")
+            .unwrap();
+        assert_eq!(
+            (out.style.fg, out.style.bg),
+            (Some(STRONG), Some(theme::PANEL))
+        );
+        assert_eq!(lines[3].width(), 60);
+        let gap = lines[5]
+            .spans
+            .iter()
+            .find(|span| span.content.contains('+'))
+            .unwrap();
+        assert_eq!(
+            (gap.style.fg, gap.style.bg),
+            (Some(HINT), Some(theme::PANEL))
+        );
+        assert_eq!(colour_of(&lines[10], "code de sortie"), Some(RED));
+        // The gap opens the whole output.
+        let window = transcript.window(&transcript.rows(60, false), 0, 20);
+        assert_eq!(window.actions[5], Some(Action::Output(0)));
+        transcript.act(Action::Output(0));
+        assert!(rows(&transcript, 60, false).contains(&"┃ ligne 4".to_owned()));
+        with(Lang::En, || {
+            let shown = rows(&transcript, 60, false);
+            assert_eq!(shown.last().unwrap(), "┃ exit code 1");
+        });
+    }
+
+    #[test]
+    fn an_edit_shows_its_diff_and_a_run_of_successes_shares_one_row() {
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "e", "name": "Edit", "input": {
+                "file_path": "calc.py",
+                "old_string": "def div(a, b):\n    return a / b",
+                "new_string": "def div(a, b):\n    if b == 0:\n        raise ValueError(\"zero\")\n    return a / b"
+            } },
+        ] }]));
+        let shown = rows(&transcript, 60, false);
+        assert_eq!(shown[0], "  ◆ Exécution de Edit `calc.py`");
+        // The strings give no line numbers: each line says whether it was added.
+        assert_eq!(
+            shown[1..],
+            [
+                "",
+                "       def div(a, b):",
+                "    +      if b == 0:",
+                "    +          raise ValueError(\"zero\")",
+                "           return a / b",
+            ]
+        );
+        let lines = transcript.lines(60, false);
+        assert_eq!(colour_of(&lines[0], "Edit"), Some(STRONG));
+        assert_eq!(colour_of(&lines[0], "calc.py"), Some(ORANGE));
+        let added = lines[3]
+            .spans
+            .iter()
+            .find(|span| span.content == "if")
+            .unwrap();
+        assert_eq!(added.style.bg, Some(theme::DIFF_ADDED));
+        assert_eq!(
+            added.style.fg,
+            Some(ratatui::style::Color::Rgb(0xBB, 0x9A, 0xF7))
+        );
+        assert_eq!(lines[3].width(), 60);
+        assert_eq!(colour_of(&lines[3], "+"), Some(GREEN));
+        // A unified diff gives its numbers, old and new.
+        let mut patch = Transcript::default();
+        patch.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "p", "name": "apply_patch", "input": { "changes": [
+                { "path": "a.rs", "diff": "@@ -9,2 +9,2 @@\n let a = 1;\n-let b = 2;\n+let b = 3;" }
+            ] } },
+        ] }]));
+        let shown = rows(&patch, 60, false);
+        assert_eq!(
+            shown[2..],
+            [
+                "     9  9  let a = 1;",
+                "    10     let b = 2;",
+                "       10  let b = 3;"
+            ]
+        );
+        let lines = patch.lines(60, false);
+        let removed = lines[3]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("let"))
+            .unwrap();
+        assert_eq!(removed.style.bg, Some(theme::DIFF_REMOVED));
+        assert_eq!(colour_of(&lines[3], "10"), Some(RED));
+        // Three successes in a row share one row, with what the edits added and removed.
+        for (id, name, input) in [
+            ("r", "Read", json!({ "path": "calc.py" })),
+            ("x", "Bash", json!({ "command": "pytest" })),
+        ] {
+            transcript.entries(&json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "id": id, "name": name, "input": input },
+            ] }]));
+        }
+        transcript.entries(&json!([{ "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "e", "status": "ok" },
+            { "type": "tool_result", "toolUseId": "r", "status": "ok" },
+            { "type": "tool_result", "toolUseId": "x", "status": "ok" },
+        ] }]));
+        let shown = rows(&transcript, 80, false);
+        assert_eq!(
+            shown,
+            ["  ◈ Modifié 1 fichier, exploré 1 fichier, lancé 1 commande +2 ›"]
+        );
+        let lines = transcript.lines(80, false);
+        assert_eq!(colour_of(&lines[0], "◈"), Some(HINT));
+        let verb = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content == "Modifié")
+            .unwrap();
+        assert_eq!(verb.style.fg, Some(MUTED));
+        assert!(verb.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(colour_of(&lines[0], "+2"), Some(GREEN));
+        with(Lang::En, || {
+            assert_eq!(
+                rows(&transcript, 80, false),
+                ["  ◈ Edited 1 file, explored 1 file, ran 1 command +2 ›"]
+            );
+        });
+        // Opened, each step again, the edit with its diff.
+        transcript.act(Action::Exploration(0));
+        let open = rows(&transcript, 80, false);
+        assert!(open[1].starts_with("  ◆ Edit calc.py"), "{open:#?}");
+        assert!(open.iter().any(|row| row.contains("raise ValueError")));
     }
 }

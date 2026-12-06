@@ -941,6 +941,10 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
             switch(chrome.queue_during_turn, false),
         ),
         (
+            tr!("Message times", "Heure des messages").to_owned(),
+            switch(chrome.timestamps, true),
+        ),
+        (
             tr!("Remapped keys", "Touches reconfigurées").to_owned(),
             said(chrome.keys.len().to_string(), TEXT),
         ),

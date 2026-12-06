@@ -17,6 +17,8 @@ syntect = { version = "5", default-features = false, features = ["default-syntax
 unicode-width = "0.2.3"
 # An image too large for the harness is scaled down before it is sent, as OpenCode does.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# The local time of a message (`12:26 PM`), read from the system's time zone on the three systems.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 tempfile = "3"

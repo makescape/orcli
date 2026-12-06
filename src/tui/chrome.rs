@@ -12,6 +12,8 @@ pub struct Settings {
     pub reduced_motion: Option<bool>,
     pub mouse: Option<bool>,
     pub queue_during_turn: Option<bool>,
+    /// `false`: the messages of the conversation do not show the time they were written.
+    pub timestamps: Option<bool>,
     pub keys: keymap::Overrides,
 }
 
