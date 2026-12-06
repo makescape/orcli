@@ -5968,7 +5968,9 @@ mod tests {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             app.update(rx.recv_timeout(left).expect("the harness answers in time"));
         };
-        while app.settings.engine.is_none() || app.harness_version.is_none() {
+        // Typed once the harness has started (`starting`), as a person would: a message sent
+        // before is refused. A shared daemon already running answers in an order of its own.
+        while app.settings.engine.is_none() || app.harness_version.is_none() || app.starting {
             next(&mut app);
         }
         // `TERMORCLI_E2E_PROMPT` asks something else; the question is then the model's choice.

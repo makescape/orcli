@@ -573,7 +573,7 @@ pub struct App {
     pub sessions_archived: bool,
     session_metadata: HashMap<String, sessions::Metadata>,
     metadata_epoch: u64,
-    starting: bool,
+    pub(crate) starting: bool,
     pub session_preview: Option<(String, sessions::Preview)>,
     /// The first sentence of each session's last answer, once a preview read it: the
     /// picker says it under the session's row.

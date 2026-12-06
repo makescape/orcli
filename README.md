@@ -162,7 +162,8 @@ terminals, `-p`, `status`, `call`, `doctor`) shares one daemon, reached on `<dat
 and started in the background by the first command that finds none. Closing termorcli leaves it
 running with its agents; a daemon of another harness package than the active one is replaced at the
 next start unless it is at work, and `termorcli call server_shutdown` stops it. On Windows each command
-starts its own `--stdio` daemon, so one at a time per data folder.
+starts its own `--stdio` daemon, so one at a time per data folder. Several sessions at once need harness 0.2.15 or later: an older daemon
+sends its updates to the newest session only.
 
 `--debug` (or `TERMORCLI_DEBUG=1`), on any command, appends every line exchanged with the daemon to
 `<termorcli folder>/debug.log`, one JSON object per line: its time (`t`, milliseconds), its direction
