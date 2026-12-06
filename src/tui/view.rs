@@ -1040,6 +1040,8 @@ fn plan_lines(selected: usize, room: usize, keys: &Keys) -> Vec<Line<'static>> {
 fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     let width = usize::from(area.width);
     app.transcript.set_tick(app.motion_tick());
+    app.transcript
+        .show_times(app.settings.chrome.timestamps != Some(false));
     let finding = app.finding();
     let query = app
         .find
@@ -1135,6 +1137,21 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
         drawn.hovered = Some(hover.url.clone());
     }
     drawn.links = links;
+    // The buttons of the blocks' footers: a click copies what they hold.
+    drawn.buttons = window
+        .buttons
+        .into_iter()
+        .filter(|button| button.from < width)
+        .map(|button| {
+            let area = Area {
+                x: area.x + button.from as u16,
+                y: area.y + button.row as u16,
+                width: (button.to.min(width) - button.from) as u16,
+                height: 1,
+            };
+            (area, button.copy)
+        })
+        .collect();
     // The rows a click opens or closes: a reasoning, a step.
     drawn.opens = window
         .actions

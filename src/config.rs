@@ -68,6 +68,7 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
                     .chrome
                     .queue_during_turn
                     .or(defaults.chrome.queue_during_turn),
+                timestamps: layer.chrome.timestamps.or(defaults.chrome.timestamps),
                 keys: defaults
                     .chrome
                     .keys
@@ -147,6 +148,7 @@ fn read_layer(
             "queue_during_turn" => {
                 defaults.chrome.queue_during_turn = Some(boolean(value, path, &key)?)
             }
+            "timestamps" => defaults.chrome.timestamps = Some(boolean(value, path, &key)?),
             "keys" => {
                 for (action, value) in object(value, path, &key)? {
                     let name = format!("{key}.{action}");
@@ -187,6 +189,27 @@ fn invalid(path: &Path, key: &str, why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_are_a_switch_of_the_file_and_of_a_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{ "timestamps": false, "profiles": { "times": { "timestamps": true } } }"#,
+        )
+        .unwrap();
+        assert_eq!(load(&path, None).unwrap().chrome.timestamps, Some(false));
+        assert_eq!(
+            load(&path, Some("times")).unwrap().chrome.timestamps,
+            Some(true)
+        );
+        std::fs::write(&path, r#"{ "timestamps": "oui" }"#).unwrap();
+        let Err(error) = load(&path, None) else {
+            panic!("a timestamps that is no boolean was accepted");
+        };
+        assert!(error.contains("timestamps"), "{error}");
+    }
 
     #[test]
     fn profiles_can_move_a_binding_between_actions_and_conflicts_name_both() {

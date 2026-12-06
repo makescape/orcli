@@ -614,7 +614,7 @@ mod tests {
         let session = screen(&mut app, 100, 24);
         assert_eq!(at(&session, "échap fermer"), 21, "{session:#?}");
         assert!(session[22].starts_with(" └"), "{session:#?}");
-        assert!(at(&session, "▌ salut") < at(&session, "┌ Mode de permissions "));
+        assert!(at(&session, "❯ salut") < at(&session, "┌ Mode de permissions "));
         assert!(!has(&session, "⏎ envoyer"), "{session:#?}");
     }
 
@@ -643,7 +643,7 @@ mod tests {
         app.editor.set("/status".into());
         press(&mut app, KeyCode::Enter);
         let session = screen(&mut app, 100, 40);
-        assert!(at(&session, "▌ salut") < at(&session, "État   Réglages   Usage   Stats"));
+        assert!(at(&session, "❯ salut") < at(&session, "État   Réglages   Usage   Stats"));
         assert!(
             at(&session, "┃ Identifiant  desk-status") > 20,
             "{session:#?}"
@@ -2118,17 +2118,23 @@ mod tests {
             let (x, y) = locate(&frame(&mut app, 80, 36), "Read").unwrap();
             tap(&mut app, x, y);
             let preview = screen(&mut app, 80, 36);
+            // As Grok: its first two lines and its last three around the count of the others.
             for label in [
                 "sortie 001",
-                "… 210 lignes masquées",
+                "sortie 002",
+                "… +225 lignes",
+                "sortie 228",
                 "sortie 230",
                 "échec de lecture",
             ] {
                 assert!(has(&preview, label), "{preview:#?}");
             }
-            assert!(!has(&preview, "sortie 110"));
+            assert!(!has(&preview, "sortie 003") && !has(&preview, "sortie 110"));
+            let (x, y) = locate(&frame(&mut app, 80, 36), "… +225 lignes").unwrap();
+            assert_eq!(frame(&mut app, 80, 36)[(x, y)].fg, theme::HINT);
+            assert_eq!(frame(&mut app, 80, 36)[(x, y)].bg, theme::PANEL);
             if click {
-                let (x, y) = locate(&frame(&mut app, 80, 36), "… 210 lignes masquées").unwrap();
+                let (x, y) = locate(&frame(&mut app, 80, 36), "… +225 lignes").unwrap();
                 tap(&mut app, x, y);
             } else {
                 app.update(Msg::Term(Event::Key(KeyEvent::new(
@@ -2143,7 +2149,7 @@ mod tests {
             }
             let middle = screen(&mut app, 80, 36);
             assert!(has(&middle, "sortie 120"));
-            assert!(!has(&middle, "lignes masquées"));
+            assert!(!has(&middle, "… +"));
         }
     }
 
@@ -2172,7 +2178,7 @@ mod tests {
                 ] }]));
             }
         }
-        let label = "exploration · 2 lectures, 1 recherche, 1 listage";
+        let label = "◈ Exploré 1 dossier, 2 fichiers, 1 recherche ›";
         let closed = screen(&mut app, 90, 40);
         assert!(has(&closed, label));
         for target in ["fichier-e", "fichier-f", "fichier-g", "fichier-h"] {
@@ -2189,7 +2195,8 @@ mod tests {
             KeyCode::Char('o'),
             KeyModifiers::CONTROL,
         ))));
-        assert!(has(&screen(&mut app, 90, 40), "fichier-b"));
+        let all = screen(&mut app, 90, 70);
+        assert!(has(&all, "fichier-b"), "{all:#?}");
     }
 
     #[test]
@@ -2295,6 +2302,74 @@ mod tests {
             app.copy.borrow_mut().take().as_deref(),
             Some("**Réponse achevée**\n\n- premier point")
         );
+    }
+
+    #[test]
+    fn a_click_on_a_block_s_button_copies_it_and_says_so() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("t".into());
+        app.transcript.push(Item::User("montre".into()));
+        app.transcript.push(Item::Assistant {
+            text: "Voici :\n\n```python\nprint(1)\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |".into(),
+            live: false,
+        });
+        let buffer = frame(&mut app, 100, 30);
+        // The code's footer, its button in `HINT`.
+        let (x, y) = locate(&buffer, "[Copier]").unwrap();
+        assert!(locate(&buffer, "◇ python").is_some_and(|(_, row)| row == y));
+        assert_eq!(buffer[(x, y)].fg, theme::HINT);
+        tap(&mut app, x + 2, y);
+        assert_eq!(app.copy.borrow_mut().take().as_deref(), Some("print(1)"));
+        assert!(has(&screen(&mut app, 100, 30), "copié"));
+        // The table's: as CSV.
+        let (x, y) = locate(&frame(&mut app, 100, 30), "[Copier CSV]").unwrap();
+        tap(&mut app, x, y);
+        assert_eq!(app.copy.borrow_mut().take().as_deref(), Some("a,b\n1,2"));
+        // Beside the buttons, a click copies nothing.
+        tap(&mut app, x - 2, y);
+        assert!(app.copy.borrow().is_none());
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let shown = screen(&mut app, 100, 30);
+            assert!(has(&shown, "◇ python   [Copy]"), "{shown:#?}");
+            assert!(has(
+                &shown,
+                "◇ table   [Copy TSV]   [Copy CSV]   [Copy Markdown]"
+            ));
+        });
+    }
+
+    #[test]
+    fn a_message_shows_its_time_unless_the_setting_hides_it() {
+        use chrono::{Local, TimeZone};
+        let at = Local::now()
+            .date_naive()
+            .and_hms_opt(9, 5, 0)
+            .and_then(|at| Local.from_local_datetime(&at).single())
+            .unwrap();
+        for shown in [None, Some(true), Some(false)] {
+            let (tx, _rx) = channel();
+            let mut settings = settings();
+            settings.chrome.timestamps = shown;
+            let mut app = App::new(None, tx, settings);
+            app.task = Some("t".into());
+            app.transcript.push(Item::User("salut".into()));
+            app.transcript.entries(&json!([
+                { "role": "user", "tsMs": at.timestamp_millis(), "content": [{ "type": "text", "text": "salut" }] },
+            ]));
+            let buffer = frame(&mut app, 100, 30);
+            let time = locate(&buffer, "09:05");
+            assert_eq!(time.is_some(), shown != Some(false), "{shown:?}");
+            if let Some((x, y)) = time {
+                assert_eq!(buffer[(x, y)].fg, theme::HINT);
+                assert_eq!(buffer[(x, y)].bg, theme::SURFACE);
+                // At the right of the block, two columns from its edge.
+                assert_eq!(buffer[(x + 5, y)].bg, theme::SURFACE);
+                crate::i18n::with(crate::i18n::Lang::En, || {
+                    assert!(locate(&frame(&mut app, 100, 30), "9:05 AM").is_some());
+                });
+            }
+        }
     }
 
     #[test]
@@ -3148,7 +3223,7 @@ mod tests {
         let wide = screen(&mut app, 130, 30);
         assert!(has(&wide, " ajoute un test "), "{wide:#?}");
         assert!(has(&wide, "◆ Codex"));
-        assert!(has(&wide, "✓ ⌘ run_code  print(1)"));
+        assert!(has(&wide, "◆ run_code print(1)"));
         assert!(has(&wide, "Codex travaille"));
         // A blank row parts the status line from the composer.
         let at = wide
@@ -3240,7 +3315,7 @@ mod tests {
         // Too narrow for the sidebar: the conversation keeps the whole width, the context
         // stays on the first row.
         let narrow = screen(&mut app, 80, 30);
-        assert!(has(&narrow, "✓ ⌘ run_code") && !has(&narrow, "Changements"));
+        assert!(has(&narrow, "◆ run_code") && !has(&narrow, "Changements"));
         assert!(
             narrow[0].ends_with("12 k / 200 k │ [Panneau]"),
             "{}",
@@ -3286,7 +3361,10 @@ mod tests {
         );
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 100, 24);
-            let row = english.iter().find(|row| row.contains("Running run_code"));
+            // The transcript names the step too; the status line is the one with `[stop]`.
+            let row = english
+                .iter()
+                .find(|row| row.contains("Running run_code") && row.contains("[stop]"));
             assert!(
                 row.is_some_and(|row| row.ends_with("s ⇣2.86k [stop]")),
                 "{english:#?}"
@@ -3930,7 +4008,7 @@ mod tests {
             !has(&menu, "Commandes") && !has(&menu, "filtrer"),
             "{menu:#?}"
         );
-        assert!(has(&menu, "▌ salut"), "{menu:#?}");
+        assert!(has(&menu, "❯ salut"), "{menu:#?}");
     }
 
     /// The frame `app` draws on a terminal `columns` × `rows`.
@@ -4071,28 +4149,40 @@ mod tests {
     fn a_turn_reads_as_a_chat_bubble_header_steps_and_footer() {
         let mut app = a_turn(("codex", "Codex"));
         let shown = screen(&mut app, 100, 30);
-        // The user's message on the left, after the accent bar, on the surface.
+        // The user's message on the left, after `❯`, on a raised block across the
+        // conversation, a row of it above and below.
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "vérifie").unwrap();
         assert!(x < 10, "{shown:#?}");
         assert_eq!(buffer[(x, y)].bg, theme::SURFACE);
-        assert_eq!(buffer[(x - 2, y)].symbol(), "▌");
+        assert_eq!(buffer[(x, y)].fg, theme::STRONG);
+        assert_eq!(buffer[(x - 2, y)].symbol(), "❯");
+        assert_eq!(buffer[(x, y - 1)].bg, theme::SURFACE);
+        assert_eq!(buffer[(x, y + 1)].bg, theme::SURFACE);
+        assert_eq!(buffer[(90, y)].bg, theme::SURFACE);
         // The header in Codex's green, the reasoning in one row, the step, the answer.
         let (x, y) = locate(&buffer, "◆ Codex").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::GREEN);
-        assert!(has(&shown, "▸ Raisonnement : 0 s"), "{shown:#?}");
-        assert!(has(&shown, "✓ ⌘ run_code  print(40 + 2)"));
+        assert!(has(&shown, "◆ Raisonnement : 0,0 s"), "{shown:#?}");
+        assert!(has(&shown, "◆ run_code print(40 + 2)"));
         assert!(has(&shown, "C'est 42."));
         // The footer, quiet.
-        let (x, y) = locate(&buffer, "✓ terminé en").unwrap();
-        assert_eq!(buffer[(x, y)].fg, theme::FAINT);
+        let (x, y) = locate(&buffer, "A travaillé").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::HINT);
         assert!(has(&shown, "· 1 outil"), "{shown:#?}");
         // Claude's header is orange and it thinks.
         let mut claude = a_turn(("claude", "Claude Code"));
         let buffer = frame(&mut claude, 100, 30);
         let (x, y) = locate(&buffer, "◆ Claude Code").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::ORANGE);
-        assert!(has(&screen(&mut claude, 100, 30), "▸ Réflexion : 0 s"));
+        assert!(has(&screen(&mut claude, 100, 30), "◆ Réflexion : 0,0 s"));
+        // In English, Grok's words.
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let mut app = a_turn(("claude", "Claude Code"));
+            let shown = screen(&mut app, 100, 30);
+            assert!(has(&shown, "◆ Thought for 0.0s"), "{shown:#?}");
+            assert!(has(&shown, "Worked for 0s"), "{shown:#?}");
+        });
     }
 
     #[test]
@@ -4106,34 +4196,39 @@ mod tests {
             KeyModifiers::CONTROL,
         ))));
         let open = screen(&mut app, 100, 40);
-        assert!(has(&open, "▾ Réflexion : 0 s"), "{open:#?}");
+        assert!(has(&open, "◆ Réflexion : 0,0 s ▾"), "{open:#?}");
         assert!(has(&open, "│ Je lis d'abord.") && has(&open, "│ Puis je teste."));
-        assert!(has(&open, "python") && has(&open, "sortie"));
+        assert!(
+            has(&open, "┃   print(40 + 2)") && has(&open, "┃ 42"),
+            "{open:#?}"
+        );
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::Char('o'),
             KeyModifiers::CONTROL,
         ))));
         // A click on the reasoning's row opens it alone; another closes it.
         let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "▸ Réflexion").unwrap();
+        let (x, y) = locate(&buffer, "◆ Réflexion").unwrap();
         tap(&mut app, x + 3, y);
         let one = screen(&mut app, 100, 30);
         assert!(
-            has(&one, "▾ Réflexion") && has(&one, "│ Puis je teste."),
+            has(&one, "Réflexion : 0,0 s ▾") && has(&one, "│ Puis je teste."),
             "{one:#?}"
         );
-        assert!(!has(&one, "sortie"));
+        assert!(!has(&one, "┃ 42"));
         let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "▾ Réflexion").unwrap();
+        let (x, y) = locate(&buffer, "◆ Réflexion").unwrap();
         tap(&mut app, x, y);
         assert!(!has(&screen(&mut app, 100, 30), "│ Puis je teste."));
-        // A click on the step opens its code and its output.
+        // A click on the step opens its code and its output, behind its bar.
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "run_code").unwrap();
         tap(&mut app, x, y);
         let step = screen(&mut app, 100, 30);
-        assert!(has(&step, "python") && has(&step, "sortie"), "{step:#?}");
-        assert!(has(&step, "print(40 + 2)") && has(&step, "     42"));
+        assert!(has(&step, "┃   print(40 + 2)"), "{step:#?}");
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "┃ 42").unwrap();
+        assert_eq!(buffer[(x + 2, y)].bg, theme::PANEL);
         // A click elsewhere opens nothing, and a drag still selects.
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "C'est 42.").unwrap();
@@ -4151,8 +4246,8 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Esc);
         let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "■ arrêté après 0 s").unwrap();
-        assert_eq!(buffer[(x, y)].fg, theme::FAINT);
+        let (x, y) = locate(&buffer, "Tour annulé par l’utilisateur en 0,0 s.").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::HINT);
         app.update(Msg::Daemon(Incoming::Event(
             json!({ "type": "status", "taskId": app.task.clone().unwrap(), "state": "idle" }),
         )));
@@ -4166,7 +4261,7 @@ mod tests {
             json!({ "type": "status", "taskId": task, "state": "failed", "error": "quota" }),
         )));
         let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "✗ échec après 0 s").unwrap();
+        let (x, y) = locate(&buffer, "Échec du tour après 0 s.").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::RED);
     }
 

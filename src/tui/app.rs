@@ -399,6 +399,8 @@ pub struct Drawn {
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
     pub opens: Vec<(u16, Action)>,
+    /// The buttons of the conversation's blocks (`[Copy]`), with what each copies.
+    pub buttons: Vec<(Area, String)>,
     pub more_output: Option<usize>,
     /// What leads to a page on screen: the mouse over one underlines it, and a click with
     /// ctrl held opens it.
@@ -4649,9 +4651,19 @@ impl App {
                 Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
                     self.copy_screen.set(true);
                 }
-                // A click without a drag on the row of a reasoning or a step opens or
-                // closes it.
+                // A click without a drag on a block's button copies what it holds; on the
+                // row of a reasoning or a step, it opens or closes it.
                 Some(Drag::Screen { area, from }) if from == (column, row) => {
+                    let copy = self
+                        .drawn
+                        .borrow()
+                        .buttons
+                        .iter()
+                        .find(|(button, _)| button.contains(column, row))
+                        .map(|(_, copy)| copy.clone());
+                    if let Some(copy) = copy.filter(|_| area.contains(column, row)) {
+                        return self.copied(copy);
+                    }
                     let found = self
                         .drawn
                         .borrow()
