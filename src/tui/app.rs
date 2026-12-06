@@ -634,6 +634,9 @@ pub struct App {
     phase_asked: Option<usize>,
     /// What the task had cost when the turn started: the turn's own cost is the rest.
     turn_usd: Option<f64>,
+    /// The last activity event known when the turn started: what the engine reports
+    /// after it belongs to the turn.
+    turn_seq: u64,
     /// The footer of the last turn still takes the activity read after it.
     footer_open: bool,
     pub turns: u32,
@@ -660,8 +663,14 @@ pub struct App {
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
+    /// The footer's message is a confirmation (`copied`): drawn as a toast, `✓ copied`,
+    /// right-aligned above the composer rather than in the footer.
+    toast: bool,
     /// A first Ctrl+C asked to quit: until this tick, a second one does.
     quit_armed: Option<usize>,
+    /// The focus is away from the composer (on the conversation): its border turns
+    /// `BORDER_IDLE` and its text dims, as Grok's does. Nothing sets it yet.
+    pub composer_idle: bool,
     pub lost: bool,
     pub quit: bool,
     /// The past session this one continues; its task is in the journal.
@@ -928,6 +937,7 @@ impl App {
             phase: None,
             phase_asked: Some(0),
             turn_usd: None,
+            turn_seq: 0,
             footer_open: false,
             turns: 0,
             cards: VecDeque::new(),
@@ -948,7 +958,9 @@ impl App {
             expanded: false,
             tick: 0,
             flash: None,
+            toast: false,
             quit_armed: None,
+            composer_idle: false,
             lost: false,
             quit: false,
             past: None,
@@ -1457,6 +1469,29 @@ impl App {
 
     pub fn flash(&mut self, text: impl Into<String>) {
         self.flash = Some((text.into(), self.tick + FLASH_TICKS));
+        self.toast = false;
+    }
+
+    /// A confirmation, for as long as a footer message stays: `✓ text` above the composer.
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.flash(text);
+        self.toast = true;
+    }
+
+    /// The footer's message when it is a confirmation, drawn as a toast.
+    pub fn toast_text(&self) -> Option<&str> {
+        self.flash_text().filter(|_| self.toast)
+    }
+
+    /// A first Ctrl+C asked to quit and a second one, now, would.
+    pub fn quit_pending(&self) -> bool {
+        self.quit_armed.is_some_and(|until| self.tick < until)
+    }
+
+    /// The tokens the model sent during the running turn, as its engine reported them
+    /// (`⇣` on the status line); `None` until it reported any.
+    pub fn turn_received(&self) -> Option<u64> {
+        activity::received(&self.activity_events, self.turn_seq)
     }
 
     pub fn flash_text(&self) -> Option<&str> {
@@ -1994,8 +2029,10 @@ impl App {
             return;
         };
         let tx = self.tx.clone();
+        let keyboard = !self.keys.legacy();
         std::thread::spawn(move || {
-            let report = crate::doctor::collect(&|method, params| daemon.call(method, params));
+            let mut report = crate::doctor::collect(&|method, params| daemon.call(method, params));
+            report["terminal"] = crate::doctor::terminal(Some(keyboard));
             let _ = tx.send(Msg::Reply(Call::Doctor, Ok(report)));
         });
     }
@@ -2642,7 +2679,7 @@ impl App {
             .map_or(0, |at| (at + 1) % efforts.len());
         let effort = &efforts[at];
         self.pick(PickerKind::Effort, Choice::new(effort, effort, ""));
-        self.flash(trf!(
+        self.toast(trf!(
             "Reasoning effort: {effort}",
             "Effort de raisonnement : {effort}"
         ));
@@ -4144,7 +4181,7 @@ impl App {
                 }
             },
             (Call::SessionArchive(archived), answer) => match answer {
-                Ok(_) => self.flash(if archived {
+                Ok(_) => self.toast(if archived {
                     tr!("session archived", "session archivée")
                 } else {
                     tr!("session restored", "session restaurée")
@@ -4205,7 +4242,7 @@ impl App {
                 let path = export.path.display();
                 match result {
                     Ok(entries) => match export.write(&entries) {
-                        Ok(()) => self.flash(trf!("Exported to {path}", "Exporté vers {path}")),
+                        Ok(()) => self.toast(trf!("Exported to {path}", "Exporté vers {path}")),
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                             self.flash(trf!(
                                 "{path} already exists. Use --force to overwrite it.",
@@ -4534,8 +4571,11 @@ impl App {
                         .map(|(_, command)| *command);
                     (drawn.input, drawn.conversation, tool)
                 };
-                // A part of the toolbar opens its list, as its command does.
-                if let Some(command) = tool.filter(|_| self.cards.is_empty()) {
+                // A label of the composer's border opens its list, as its command does;
+                // the sidebar's toggle works whatever waits.
+                if let Some(command) =
+                    tool.filter(|command| self.cards.is_empty() || *command == "sidebar")
+                {
                     return self.command(command);
                 }
                 if let Some(at) = input.and_then(|area| self.input_index(&area, column, row)) {
@@ -4662,10 +4702,10 @@ impl App {
         })
     }
 
-    /// `text` goes to the clipboard after the next frame, and the footer says so.
+    /// `text` goes to the clipboard after the next frame, and a toast says so.
     pub fn copied(&mut self, text: String) {
         *self.copy.borrow_mut() = Some(text);
-        self.flash(tr!("copied", "copié"));
+        self.toast(tr!("copied", "copié"));
     }
 
     fn copy_answer(&mut self) {
@@ -4826,8 +4866,9 @@ impl App {
             _ => keymap::Scope::Shared,
         };
         let action = self.keys.action_in(scope, key);
-        if action != Some(Interrupt) {
-            self.quit_armed = None;
+        // Any other key forgets the first Ctrl+C, and the footer stops saying a second quits.
+        if action != Some(Interrupt) && self.quit_armed.take().is_some() {
+            self.flash = None;
         }
         if action.is_none() && self.keys.removed_in(scope, key) {
             return;
@@ -5160,13 +5201,13 @@ impl App {
                 BYPASS => "yolo",
                 mode => mode,
             };
-            self.flash(trf!(
+            self.toast(trf!(
                 "build mode ({mode}): the next turn may change files",
                 "mode construction ({mode}) : le prochain tour peut modifier les fichiers"
             ));
         } else {
             self.build_mode = std::mem::replace(&mut self.settings.mode, PLAN.to_owned());
-            self.flash(tr!(
+            self.toast(tr!(
                 "plan mode: the next turn reads and plans, and changes nothing",
                 "mode plan : le prochain tour lit et planifie, sans rien modifier"
             ));
@@ -6156,6 +6197,12 @@ impl App {
         (self.waiting, self.phase, self.phase_asked) = (true, None, Some(self.tick));
         // A new task has spent nothing yet; a past one, what its journal says once read.
         self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
+        self.turn_seq = self
+            .activity_events
+            .iter()
+            .filter_map(|event| event["seq"].as_u64())
+            .max()
+            .unwrap_or(0);
         self.footer_open = false;
         match &self.task {
             Some(_) => self.send_turn(params),
@@ -7289,7 +7336,7 @@ impl App {
                 }
             }
         }
-        self.flash(tr!("session renamed", "session renommée"));
+        self.toast(tr!("session renamed", "session renommée"));
     }
 
     fn rename_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
@@ -7451,6 +7498,8 @@ impl App {
             }
             "details" => self.expanded = !self.expanded,
             "sidebar" => self.toggle_sidebar(),
+            // `[stop]` on the status line: as esc stops a turn.
+            "stop" => self.stop(),
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),
@@ -7797,7 +7846,7 @@ impl App {
                 } else {
                     Lang::En
                 });
-                self.flash(tr!("Language: English", "Langue : français"));
+                self.toast(tr!("Language: English", "Langue : français"));
             }
             PickerKind::Theme => {
                 self.settings.chrome.theme = Some(match choice.id.as_str() {

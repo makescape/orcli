@@ -435,6 +435,12 @@ impl Keys {
         Ok(())
     }
 
+    /// The terminal sends keys that share a control byte alike (Ctrl+Enter as Enter or
+    /// Ctrl+J): it did not take the keyboard enhancement termorcli asked for.
+    pub fn legacy(&self) -> bool {
+        self.legacy
+    }
+
     pub fn validate(&self, legacy: bool) -> Result<(), String> {
         for (at, entry) in self.entries.iter().enumerate() {
             for &key in &entry.active {

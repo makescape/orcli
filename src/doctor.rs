@@ -438,6 +438,183 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
         }
         lines.push(format!("  {VERDICT}{}", verdict(engine, report).text()));
     }
+    if report["terminal"].is_object() {
+        lines.push(String::new());
+        lines.extend(terminal_lines(&report["terminal"]));
+    }
+    lines
+}
+
+/// How the keyboard reaches termorcli, as the caller observed it: `Some(true)` when the
+/// terminal took the keyboard enhancement (Ctrl+Enter told apart from Enter), `Some(false)`
+/// when it did not, `None` when it could not be asked (no terminal).
+pub fn terminal(keyboard: Option<bool>) -> Value {
+    terminal_from(keyboard, |name| {
+        std::env::var(name).ok().filter(|value| !value.is_empty())
+    })
+}
+
+/// What the process can observe of its terminal, as an object of the report (`terminal`):
+/// read from `var`, the environment, and nothing else.
+fn terminal_from(keyboard: Option<bool>, var: impl Fn(&str) -> Option<String>) -> Value {
+    let keyboard = match keyboard {
+        // The Windows console reports modifiers with every key: no enhancement is asked.
+        _ if cfg!(windows) => Some("windows"),
+        Some(true) => Some("enhanced"),
+        Some(false) => Some("legacy"),
+        None => None,
+    };
+    let ssh = ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .iter()
+        .any(|name| var(name).is_some());
+    let multiplexer = [("TMUX", "tmux"), ("ZELLIJ", "zellij"), ("STY", "screen")]
+        .iter()
+        .find(|(name, _)| var(name).is_some())
+        .map(|(_, multiplexer)| *multiplexer);
+    json!({
+        "keyboard": keyboard,
+        "ssh": ssh,
+        "colorterm": var("COLORTERM"),
+        "term": var("TERM"),
+        "program": var("TERM_PROGRAM"),
+        "multiplexer": multiplexer,
+    })
+}
+
+/// The heading of the terminal's block in the report.
+pub fn terminal_heading() -> &'static str {
+    tr!("Terminal", "Terminal")
+}
+
+/// The start of a row that says what to do about a finding: the interface colours it.
+pub fn fix_mark() -> &'static str {
+    tr!("fix: ", "à faire : ")
+}
+
+/// The terminal's block: each fact with, when it can get in the way, the exact thing to do.
+fn terminal_lines(terminal: &Value) -> Vec<String> {
+    let row = |label: &str, value: String| {
+        let pad = 15usize.saturating_sub(label.chars().count());
+        format!("  {label}{}{value}", " ".repeat(pad))
+    };
+    let fix = |text: String| row("", format!("{}{text}", fix_mark()));
+    let tmux = terminal["multiplexer"] == "tmux";
+    let mut lines = vec![terminal_heading().to_owned()];
+    lines.push(row(
+        tr!("program", "programme"),
+        match (terminal["program"].as_str(), terminal["term"].as_str()) {
+            (Some(program), Some(term)) => format!("{program} (TERM={term})"),
+            (Some(program), None) => program.to_owned(),
+            (None, Some(term)) => format!("TERM={term}"),
+            (None, None) => tr!("unknown", "inconnu").to_owned(),
+        },
+    ));
+    lines.push(row(
+        tr!("new line", "saut de ligne"),
+        match terminal["keyboard"].as_str() {
+            Some("enhanced") => tr!(
+                "ctrl+enter and shift+enter told apart from enter (keyboard enhancement)",
+                "ctrl+entrée et maj+entrée distinguées d’entrée (clavier amélioré)"
+            ),
+            Some("windows") => tr!(
+                "ctrl+enter and shift+enter told apart from enter (the console reports modifiers)",
+                "ctrl+entrée et maj+entrée distinguées d’entrée (la console donne les modificateurs)"
+            ),
+            Some(_) => tr!(
+                "ctrl+enter and shift+enter arrive as enter or ctrl+j: alt+enter or ctrl+j insert a new line",
+                "ctrl+entrée et maj+entrée arrivent comme entrée ou ctrl+j : alt+entrée ou ctrl+j insèrent un saut de ligne"
+            ),
+            None => tr!(
+                "unknown: no terminal to ask (output redirected)",
+                "inconnu : aucun terminal à interroger (sortie redirigée)"
+            ),
+        }
+        .to_owned(),
+    ));
+    if terminal["keyboard"] == "legacy" {
+        lines.push(fix(
+            tr!(
+                "turn on the kitty keyboard protocol (CSI u) in the terminal, or use one that has it: kitty, WezTerm, Ghostty, foot, Alacritty",
+                "active le protocole clavier de kitty (CSI u) dans le terminal, ou prends-en un qui l’a : kitty, WezTerm, Ghostty, foot, Alacritty"
+            )
+            .to_owned(),
+        ));
+        if tmux {
+            lines.push(fix(tr!(
+                "tmux may not pass it through: compare outside tmux",
+                "tmux peut ne pas le transmettre : compare hors de tmux"
+            )
+            .to_owned()));
+        }
+    }
+    let ssh = terminal["ssh"] == true;
+    lines.push(row(
+        tr!("clipboard", "presse-papiers"),
+        match ssh {
+            true => tr!(
+                "OSC 52, unverified over SSH: the local terminal must accept it",
+                "OSC 52, non vérifiable en SSH : le terminal local doit l’accepter"
+            ),
+            false => tr!(
+                "OSC 52 through the terminal, which does not say whether it accepted it",
+                "OSC 52 par le terminal, qui ne dit pas s’il l’a accepté"
+            ),
+        }
+        .to_owned(),
+    ));
+    if ssh {
+        lines.push(fix(
+            tr!(
+                "allow applications to write the clipboard in the local terminal’s settings, then copy something and paste it locally",
+                "autorise les applications à écrire dans le presse-papiers dans les réglages du terminal local, puis copie et colle en local pour vérifier"
+            )
+            .to_owned(),
+        ));
+    }
+    if tmux {
+        lines.push(fix(tr!(
+            "for OSC 52 in tmux: set -g set-clipboard on",
+            "pour OSC 52 dans tmux : set -g set-clipboard on"
+        )
+        .to_owned()));
+    }
+    let colorterm = terminal["colorterm"].as_str();
+    let truecolor = colorterm.is_some_and(|value| value == "truecolor" || value == "24bit");
+    lines.push(row(
+        tr!("colours", "couleurs"),
+        match colorterm {
+            Some(value) if truecolor => {
+                trf!("24-bit (COLORTERM={value})", "24 bits (COLORTERM={value})")
+            }
+            Some(value) => trf!(
+                "unknown: COLORTERM={value} does not say 24-bit",
+                "inconnues : COLORTERM={value} ne dit pas 24 bits"
+            ),
+            None => tr!(
+                "unknown: COLORTERM is not set",
+                "inconnues : COLORTERM n’est pas défini"
+            )
+            .to_owned(),
+        },
+    ));
+    if !truecolor {
+        lines.push(fix(
+            tr!(
+                "termorcli paints its greys in 24-bit colour: if the terminal draws it, export COLORTERM=truecolor",
+                "termorcli peint ses gris en couleurs 24 bits : si le terminal les affiche, exporte COLORTERM=truecolor"
+            )
+            .to_owned(),
+        ));
+        if tmux {
+            lines.push(fix("tmux: set -as terminal-features \",*:RGB\"".to_owned()));
+        }
+    }
+    lines.push(row(
+        tr!("multiplexer", "multiplexeur"),
+        terminal["multiplexer"]
+            .as_str()
+            .map_or_else(|| tr!("none", "aucun").to_owned(), str::to_owned),
+    ));
     lines
 }
 
@@ -500,6 +677,67 @@ mod tests {
             .iter()
             .find(|engine| engine["id"] == id)
             .unwrap()
+    }
+
+    #[test]
+    fn the_terminal_block_says_what_it_observed_and_what_to_do() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        // Over SSH, in tmux, without COLORTERM, on a terminal that took no enhancement.
+        let remote = terminal_from(
+            Some(false),
+            env(&[
+                ("SSH_CONNECTION", "1.2.3.4 5 6.7.8.9 22"),
+                ("TMUX", "/tmp/tmux-1/default,1,0"),
+                ("TERM", "screen-256color"),
+            ]),
+        );
+        assert_eq!(remote["ssh"], true);
+        assert_eq!(remote["multiplexer"], "tmux");
+        assert!(remote["colorterm"].is_null());
+        let lines = with(Lang::Fr, || terminal_lines(&remote)).join("\n");
+        assert!(lines.starts_with("Terminal\n  programme      TERM=screen-256color"));
+        if !cfg!(windows) {
+            assert!(lines.contains("ctrl+entrée et maj+entrée arrivent comme entrée"));
+            assert!(lines.contains("à faire : active le protocole clavier de kitty"));
+        }
+        assert!(lines.contains("OSC 52, non vérifiable en SSH"), "{lines}");
+        assert!(lines.contains("à faire : pour OSC 52 dans tmux : set -g set-clipboard on"));
+        assert!(lines.contains("inconnues : COLORTERM n’est pas défini"));
+        assert!(lines.contains("tmux: set -as terminal-features \",*:RGB\""));
+        assert!(lines.contains("multiplexeur   tmux"));
+        // Locally, in a terminal that says it all: nothing to do.
+        let local = terminal_from(
+            Some(true),
+            env(&[("COLORTERM", "truecolor"), ("TERM_PROGRAM", "WezTerm")]),
+        );
+        let lines = with(Lang::En, || terminal_lines(&local)).join("\n");
+        assert!(lines.contains("  program        WezTerm"), "{lines}");
+        assert!(lines.contains("24-bit (COLORTERM=truecolor)"));
+        assert!(lines.contains("multiplexer    none"));
+        assert!(!lines.contains("fix: "), "{lines}");
+        // No terminal to ask: unknown, never guessed.
+        let unknown = terminal_from(None, env(&[]));
+        let lines = with(Lang::En, || terminal_lines(&unknown)).join("\n");
+        if !cfg!(windows) {
+            assert!(
+                lines.contains("new line       unknown: no terminal to ask"),
+                "{lines}"
+            );
+        }
+        assert!(lines.contains("program        unknown"));
+        // The block ends the report, only when the caller observed it.
+        let report = json!({ "terminal": local });
+        let rendered = with(Lang::En, || render(&report, &[]));
+        assert!(rendered.iter().any(|line| line == "Terminal"));
+        let without = with(Lang::En, || render(&json!({}), &[]));
+        assert!(!without.iter().any(|line| line == "Terminal"));
     }
 
     #[test]

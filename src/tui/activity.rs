@@ -97,6 +97,33 @@ impl Activity {
     }
 }
 
+/// The tokens the model sent after the event `after` (its `seq`), as the engines report
+/// them: each of Codex's requests (`tokenUsage.last.outputTokens`) and each of Claude
+/// Code's turns (`modelUsage.*.outputTokens`). `None` while no event after it says any.
+pub fn received(events: &[Value], after: u64) -> Option<u64> {
+    let mut total = None;
+    for event in events {
+        if event["seq"].as_u64().is_none_or(|seq| seq <= after) {
+            continue;
+        }
+        let payload = &event["payload"];
+        let tokens = match event["kind"].as_str() {
+            Some("engine.codex.usage") => payload["tokenUsage"]["last"]["outputTokens"].as_u64(),
+            Some("engine.claude.usage") => payload["modelUsage"].as_object().map(|models| {
+                models
+                    .values()
+                    .filter_map(|model| model["outputTokens"].as_u64())
+                    .sum()
+            }),
+            _ => None,
+        };
+        if let Some(tokens) = tokens {
+            total = Some(total.unwrap_or(0) + tokens);
+        }
+    }
+    total
+}
+
 /// `12,345` in English, `12 345` in French.
 pub fn count(value: u64) -> String {
     let digits = value.to_string();
@@ -201,6 +228,24 @@ mod tests {
             (activity.tokens, activity.window, activity.percent()),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn the_tokens_received_count_only_what_the_engine_reported_after_the_turn_began() {
+        let events = [
+            json!({ "kind": "engine.codex.usage", "seq": 3, "payload": {
+                "tokenUsage": { "last": { "outputTokens": 900 } } } }),
+            json!({ "kind": "engine.codex.usage", "seq": 7, "payload": {
+                "tokenUsage": { "last": { "outputTokens": 120 } } } }),
+            json!({ "kind": "engine.claude.usage", "seq": 8, "payload": { "modelUsage": {
+                "a": { "outputTokens": 30 }, "b": { "outputTokens": 2 } } } }),
+            json!({ "kind": "tool.requested", "seq": 9, "payload": {} }),
+        ];
+        assert_eq!(received(&events, 3), Some(152));
+        assert_eq!(received(&events, 0), Some(1052));
+        // Nothing reported since: unknown, never zero.
+        assert_eq!(received(&events, 8), None);
+        assert_eq!(received(&[], 0), None);
     }
 
     #[test]

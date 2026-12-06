@@ -650,7 +650,7 @@ mod tests {
         );
         // Closed, the input is back.
         press(&mut app, KeyCode::Esc);
-        assert!(has(&screen(&mut app, 100, 40), "⏎ envoyer"));
+        assert!(has(&screen(&mut app, 100, 40), "❯ Demande quelque chose…"));
     }
 
     #[test]
@@ -816,17 +816,143 @@ mod tests {
     }
 
     #[test]
+    fn the_footer_offers_the_keys_of_the_state_the_screen_is_in() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let footer = |app: &mut App| screen(app, 120, 24).last().unwrap().trim().to_owned();
+        assert_eq!(
+            footer(&mut app),
+            "Maj+Tab:plan  │  Ctrl+p:commandes  │  Ctrl+o:outils  │  Ctrl+c:quitter"
+        );
+        // Typing: how to send it, and the rest.
+        type_text(&mut app, "bonjour");
+        assert_eq!(
+            footer(&mut app),
+            "Entrée:envoyer  │  Maj+Entrée:nouvelle ligne  │  Ctrl+g:éditeur  │  Ctrl+p:commandes"
+        );
+        // Each key is bold `TEXT`, what it does `HINT`, as Grok's.
+        let buffer = frame(&mut app, 120, 24);
+        let (x, y) = locate(&buffer, "Entrée:envoyer").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::TEXT);
+        assert!(buffer[(x, y)]
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD));
+        assert_eq!(buffer[(x + 6, y)].fg, theme::HINT);
+        // A turn running, with a message typed: it goes in line.
+        app.task = Some("desk".into());
+        app.transcript.push(Item::User("salut".into()));
+        app.busy = true;
+        app.turn_started = Some(Instant::now());
+        assert_eq!(
+            footer(&mut app),
+            "Échap:interrompre  │  Entrée:mettre en file  │  Ctrl+Entrée:interrompre et envoyer  │  \
+             Ctrl+o:outils"
+        );
+        // A narrow footer leaves out the last hints, never cuts one.
+        let narrow = screen(&mut app, 60, 24);
+        assert_eq!(
+            narrow.last().unwrap().trim(),
+            "Échap:interrompre  │  Entrée:mettre en file"
+        );
+        // A card waits: its own keys.
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "card", "card": { "id": "c1", "name": "run_code", "summary": "x" } }),
+        )));
+        assert_eq!(
+            footer(&mut app),
+            "Tab:réponse suivante  │  Entrée:valider  │  Échap:refuser"
+        );
+        app.cards.clear();
+        app.busy = false;
+        app.editor.take();
+        // A message wins over the keys; a confirmation is a toast instead, above the input.
+        app.flash("aucune réponse à copier");
+        assert_eq!(footer(&mut app), "aucune réponse à copier");
+        app.toast("copié");
+        let shown = screen(&mut app, 120, 24);
+        assert!(
+            shown.last().unwrap().contains("Ctrl+p:commandes"),
+            "{shown:#?}"
+        );
+        let input = shown.iter().rposition(|row| row.contains('╭')).unwrap();
+        assert!(shown[input - 1].contains("✓ copié  │"), "{shown:#?}");
+        // A first ctrl+c on nothing: the footer asks for the second, as Grok's.
+        press_ctrl(&mut app, 'c');
+        assert_eq!(footer(&mut app), "Ctrl+c:appuie encore pour quitter");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(footer(&mut app), "Ctrl+c:press again to quit");
+            press(&mut app, KeyCode::Char('x'));
+            press(&mut app, KeyCode::Backspace);
+            assert_eq!(
+                footer(&mut app),
+                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
+            );
+        });
+    }
+
+    fn press_ctrl(app: &mut App, ch: char) {
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::CONTROL,
+        ))));
+    }
+
+    #[test]
+    fn the_first_row_names_the_branch_and_the_sidebar_toggle_is_a_click_away() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/grok-iso\n").unwrap();
+        let folder = dir.path().join("src");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(
+            None,
+            tx,
+            Settings {
+                folder: folder.clone(),
+                ..settings()
+            },
+        );
+        app.update(engines());
+        app.task = Some("desk".into());
+        app.transcript.push(Item::User("salut".into()));
+        let shown = screen(&mut app, 100, 24);
+        assert!(shown[0].starts_with(" grok-iso "), "{shown:#?}");
+        assert!(
+            shown[0].ends_with("src") || shown[0].contains("src "),
+            "{}",
+            shown[0]
+        );
+        let buffer = frame(&mut app, 100, 24);
+        assert_eq!(buffer[(1, 0)].fg, theme::FAINT);
+        let (x, _) = locate(&buffer, "src").unwrap();
+        assert_eq!(buffer[(x, 0)].fg, theme::TEXT);
+        // `[Panneau]` toggles the sidebar, as ctrl+b does.
+        let (x, y) = locate(&buffer, "[Panneau]").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::HINT);
+        assert!(!app.sidebar_overlay);
+        tap(&mut app, x + 1, y);
+        assert!(app.sidebar_overlay);
+    }
+
+    #[test]
     fn the_opening_screen_shows_the_name_the_input_and_the_folder() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
         let screen = screen(&mut app, 100, 30);
         assert!(has(&screen, "▌termorcli"), "{screen:#?}");
-        assert!(has(&screen, "Demande quelque chose…"));
-        assert!(has(&screen, "Codex ▾  … ▾  mode ask"));
-        assert!(has(&screen, "⏎ envoyer"));
+        assert!(has(&screen, "❯ Demande quelque chose…"));
+        // What the next turn runs with is on the composer's border, as Grok writes it;
+        // `ask`, Grok's Normal, has no word.
+        let border = screen.iter().rfind(|row| row.contains('╰')).unwrap();
+        assert!(border.ends_with("─ Codex · … ─╯"), "{border}");
         assert!(has(&screen, "/projets/demo · worktree isolé"));
-        assert!(has(&screen, "ctrl+p commandes"));
+        assert_eq!(
+            screen.last().unwrap().trim(),
+            "Maj+Tab:plan  │  Ctrl+p:commandes  │  Ctrl+o:outils  │  Ctrl+c:quitter"
+        );
     }
 
     #[test]
@@ -836,10 +962,9 @@ mod tests {
             let mut app = App::new(None, tx, settings());
             app.update(engines());
             let screen = screen(&mut app, 100, 30);
-            assert!(has(&screen, "Ask anything…"), "{screen:#?}");
+            assert!(has(&screen, "❯ Ask anything…"), "{screen:#?}");
             assert!(has(&screen, "a coding agent in your terminal"));
-            assert!(has(&screen, "Codex ▾  … ▾  mode ask"));
-            assert!(has(&screen, "⏎ send"));
+            assert!(has(&screen, "─ Codex · … ─╯"));
             assert!(has(&screen, "/projets/demo · isolated worktree"));
             for row in ["Send", "New line", "Commands", "Resume a session", "Quit"] {
                 assert!(has(&screen, row), "{row}");
@@ -847,8 +972,11 @@ mod tests {
             assert!(has(&screen, "/resume") && has(&screen, "shift+enter"));
             // Bloub and the card above, the input at the bottom, then the footer.
             let input = screen.iter().rposition(|row| row.contains("Ask anything…"));
-            assert_eq!(input, Some(screen.len() - 5));
-            assert!(has(&screen, "ctrl+p commands · ctrl+o tools · ctrl+c quit"));
+            assert_eq!(input, Some(screen.len() - 3));
+            assert!(has(
+                &screen,
+                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
+            ));
             assert!(!has(&screen, "Demande") && !has(&screen, "commandes"));
         });
     }
@@ -1104,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_is_said_in_its_colour_under_the_input_and_in_the_sidebar() {
+    fn plan_mode_is_said_in_its_colour_on_the_input_s_border_and_in_the_sidebar() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
@@ -1115,31 +1243,96 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
-        assert!(has(&home, "Codex ▾  … ▾  ❚❚ plan"), "{home:#?}");
+        assert!(has(&home, "─ Codex · … · plan ─╯"), "{home:#?}");
         let buffer = terminal.backend().buffer().clone();
-        let tinted = (0..30u16)
-            .flat_map(|y| (0..100u16).map(move |x| (x, y)))
-            .any(|(x, y)| buffer[(x, y)].symbol() == "❚" && buffer[(x, y)].fg == theme::PLAN);
-        assert!(tinted, "the plan line is not in the plan colour");
-        // The footer says the switch.
-        assert!(has(&home, "mode plan : le prochain tour"));
+        let border = (0..30u16)
+            .find(|&y| buffer[(1, y)].symbol() == "╰")
+            .unwrap();
+        // The word in the plan colour, the whole border in its tint, as Grok's.
+        let word = (0..100u16)
+            .find(|&x| buffer[(x, border)].symbol() == "p")
+            .unwrap();
+        assert_eq!(buffer[(word, border)].fg, theme::PLAN);
+        assert_eq!(buffer[(1, border)].fg, theme::PLAN_BORDER);
+        assert_eq!(buffer[(1, border - 2)].fg, theme::PLAN_BORDER);
+        // The switch is confirmed above the input, right-aligned, as a toast.
+        let toast = home
+            .iter()
+            .find(|row| row.contains("✓ mode plan : le prochain tour"))
+            .unwrap_or_else(|| panic!("{home:#?}"));
+        assert!(toast.ends_with("sans rien modifier"), "{toast}");
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 160, 30);
         assert!(has(&wide, "Mode     plan"), "{wide:#?}");
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 160, 30);
-            assert!(has(&english, "❚❚ plan"), "{english:#?}");
+            assert!(has(&english, "· plan ─╯"), "{english:#?}");
             assert!(has(
                 &english,
-                "shift+tab plan · ctrl+p commands · ctrl+o tools · ctrl+c quit"
+                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
             ));
         });
-        // Back to build: as before.
+        // Back to build (ask, Grok's Normal): no word, the plain border.
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::BackTab,
             KeyModifiers::SHIFT,
         ))));
-        assert!(has(&screen(&mut app, 160, 30), "▾  mode ask"));
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let border = (0..30u16)
+            .find(|&y| buffer[(1, y)].symbol() == "╰")
+            .unwrap();
+        assert_eq!(buffer[(1, border)].fg, theme::BORDER);
+        let built = screen(&mut app, 160, 30);
+        assert!(has(&built, "─ Codex · … ─╯"), "{built:#?}");
+    }
+
+    #[test]
+    fn each_mode_tints_the_input_s_border_and_a_dimmed_input_goes_grey() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let border_of = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| view::draw(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let y = (0..30u16)
+                .find(|&y| buffer[(1, y)].symbol() == "╰")
+                .unwrap();
+            let row: String = (0..100u16).map(|x| buffer[(x, y)].symbol()).collect();
+            (buffer[(1, y)].fg, row.trim_end().to_owned())
+        };
+        for (mode, word, tint) in [
+            ("auto", "· auto ─╯", theme::AUTO_REVIEW_BORDER),
+            (
+                "full",
+                "· ⏵⏵ bypass permissions on ─╯",
+                theme::BYPASS_BORDER,
+            ),
+            ("ask", "─ Codex · … ─╯", theme::BORDER),
+        ] {
+            app.settings.mode = mode.into();
+            let (color, row) = border_of(&mut app);
+            assert!(row.ends_with(word), "{mode}: {row}");
+            assert_eq!(color, tint, "{mode}");
+        }
+        // The focus elsewhere: the border goes to its idle grey, whatever the mode.
+        app.settings.mode = "plan".into();
+        app.composer_idle = true;
+        assert_eq!(border_of(&mut app).0, theme::BORDER_IDLE);
+        let buffer = frame(&mut app, 100, 30);
+        let (x, y) = locate(&buffer, "❯ Demande").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::FOCUS);
+        assert_eq!(buffer[(x + 2, y)].fg, theme::BORDER);
+        let (x, y) = locate(&buffer, "Codex · … · plan").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::FAINT);
+        theme::with(theme::Palette::Light, || {
+            assert_eq!(
+                theme::color(theme::BORDER_IDLE),
+                ratatui::style::Color::Rgb(200, 200, 204)
+            );
+        });
     }
 
     #[test]
@@ -1468,15 +1661,16 @@ mod tests {
             ),
         ));
         let home = screen(&mut app, 100, 30);
-        assert!(
-            has(&home, "Codex ▾  GPT-Sol ▾  high ▾  mode ask"),
-            "{home:#?}"
-        );
+        assert!(has(&home, "─ Codex · GPT-Sol (high) ─╯"), "{home:#?}");
         // Not chosen: the model's own default, as it will run.
         app.settings.effort = None;
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 130, 30);
-        assert!(has(&wide, "GPT-Sol ▾  low ▾"), "{wide:#?}");
+        assert!(has(&wide, "─ Codex · GPT-Sol (low) ─╯"), "{wide:#?}");
+        // A border too short gives up the effort, then the engine, and keeps the mode.
+        app.settings.mode = "plan".into();
+        let narrow = screen(&mut app, 30, 30);
+        assert!(has(&narrow, "─ GPT-Sol · plan ─╯"), "{narrow:#?}");
         assert!(has(&wide, "Effort   low"), "{wide:#?}");
     }
 
@@ -2965,11 +3159,13 @@ mod tests {
             !wide[at + 1].contains('─') && wide[at + 2].contains('╭'),
             "{wide:#?}"
         );
+        // On its right, as Grok's: the turn's time and `[stop]`.
+        assert!(wide[at].contains(" s [arrêt]  │"), "{}", wide[at]);
         // Before a turn shows anything, the status line says what it waits for.
         for (phase, said) in [
-            (app::Phase::Preparing, "préparation de la session · "),
-            (app::Phase::Starting, "démarrage de Codex · "),
-            (app::Phase::Model, "Codex attend le modèle · "),
+            (app::Phase::Preparing, "préparation de la session"),
+            (app::Phase::Starting, "démarrage de Codex"),
+            (app::Phase::Model, "Codex attend le modèle"),
         ] {
             app.phase = Some(phase);
             let waiting = screen(&mut app, 130, 30);
@@ -2981,7 +3177,7 @@ mod tests {
         app.phase = Some(app::Phase::Starting);
         let waiting = screen(&mut app, 130, 30);
         assert!(
-            has(&waiting, "━━━━━━━━──── démarrage de Codex · "),
+            has(&waiting, "━━━━━━━━──── démarrage de Codex"),
             "{waiting:#?}"
         );
         let buffer = frame(&mut app, 130, 30);
@@ -2991,6 +3187,10 @@ mod tests {
         app.phase = None;
         assert!(has(&wide, "État     en cours"));
         assert!(has(&wide, "M src/lib.rs +4 −1"));
+        let buffer = frame(&mut app, 130, 30);
+        let (x, y) = locate(&buffer, "+4 −1").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::GREEN);
+        assert_eq!(buffer[(x + 3, y)].fg, theme::RED);
         assert!(has(&wide, "/appliquer pour les reporter"));
         // Nothing read from the journal yet: the context is not known.
         assert!(
@@ -3022,14 +3222,88 @@ mod tests {
             assert!(has(&english, "6% used") && has(&english, "$0.12 spent"));
             assert!(has(&english, "Tools Used  1"), "{english:#?}");
         });
-        // Too narrow for the sidebar: the conversation keeps the whole width.
+        // The first row, as Grok's: the folder, then the context and the sidebar's toggle.
+        assert!(after[0].starts_with(" /projets/demo"), "{after:#?}");
+        assert!(
+            after[0].contains("12 k / 200 k │ [Panneau]  │"),
+            "{}",
+            after[0]
+        );
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let english = screen(&mut app, 130, 30);
+            assert!(
+                english[0].contains("12k / 200k │ [Sidebar]"),
+                "{}",
+                english[0]
+            );
+        });
+        // Too narrow for the sidebar: the conversation keeps the whole width, the context
+        // stays on the first row.
         let narrow = screen(&mut app, 80, 30);
         assert!(has(&narrow, "✓ ⌘ run_code") && !has(&narrow, "Changements"));
-        let with_context = screen(&mut app, 109, 30);
-        assert!(with_context.last().unwrap().contains("6 % · 12 345"));
+        assert!(
+            narrow[0].ends_with("12 k / 200 k │ [Panneau]"),
+            "{}",
+            narrow[0]
+        );
+        // Too narrow for both: the folder keeps the row.
         let tight = screen(&mut app, 34, 30);
-        let footer = tight.last().unwrap();
-        assert!(footer.contains("mode ask") && !footer.contains("12 345"));
+        assert_eq!(tight[0], " /projets/demo");
+    }
+
+    #[test]
+    fn the_status_line_names_the_step_running_and_stop_stops_the_turn() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        type_text(&mut app, "lance les tests");
+        press(&mut app, KeyCode::Enter);
+        let task = app.task.clone().unwrap();
+        app.phase = None;
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "entries", "taskId": task,
+            "seq": 1, "entries": [{ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "t1", "name": "run_code",
+                  "input": { "code": "!cargo test" } },
+            ] }] }),
+        )));
+        // What the engine reported it sent since the turn began.
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "activity", "taskId": task,
+            "seq": 4, "kind": "engine.codex.usage", "payload": { "tokenUsage": {
+                "last": { "outputTokens": 2860 } } } }),
+        )));
+        let running = screen(&mut app, 100, 24);
+        let at = running
+            .iter()
+            .position(|row| row.contains("run_code en cours"))
+            .unwrap_or_else(|| panic!("{running:#?}"));
+        assert!(running[at].contains("cargo test 0,0 s"), "{}", running[at]);
+        assert!(
+            running[at].ends_with(" s ⇣2,86 k [arrêt]"),
+            "{}",
+            running[at]
+        );
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let english = screen(&mut app, 100, 24);
+            let row = english.iter().find(|row| row.contains("Running run_code"));
+            assert!(
+                row.is_some_and(|row| row.ends_with("s ⇣2.86k [stop]")),
+                "{english:#?}"
+            );
+            assert!(
+                has(&english, "Esc:interrupt  │  Ctrl+o:tools"),
+                "{english:#?}"
+            );
+        });
+        // A click on `[stop]` stops the turn, as esc does.
+        tap(&mut app, running[at].chars().count() as u16 - 2, at as u16);
+        assert!(!app.busy);
+        assert!(app
+            .sent
+            .borrow()
+            .iter()
+            .any(|(method, _)| *method == "harness_stop"));
     }
 
     #[test]
@@ -3049,7 +3323,9 @@ mod tests {
         }
         let mut app = App::new(None, tx, settings);
         let home = screen(&mut app, 100, 25);
-        assert!(has(&home, "F2 commandes") && has(&home, "F4 envoyer"));
+        assert!(has(&home, "F2:commandes"), "{home:#?}");
+        let send = home.iter().find(|row| row.contains("Envoyer")).unwrap();
+        assert!(send.trim_end_matches(['│', ' ']).ends_with("F4"), "{send}");
         let ctrl = |app: &mut App, ch| {
             app.update(Msg::Term(Event::Key(KeyEvent::new(
                 KeyCode::Char(ch),
@@ -3639,11 +3915,16 @@ mod tests {
         type_text(&mut app, "/mo");
         let menu = screen(&mut app, 100, 30);
         let at = |text: &str| menu.iter().position(|row| row.contains(text)).unwrap();
-        assert!(has(&menu, "│ /mo"), "{menu:#?}");
+        assert!(has(&menu, "│ ❯ /mo"), "{menu:#?}");
         assert!(has(&menu, "/engine   Changer de moteur"), "{menu:#?}");
         assert!(
-            at("/mode     Mode de permissions") < at("│ /mo "),
+            at("/mode     Mode de permissions") < at("│ ❯ /mo "),
             "{menu:#?}"
+        );
+        // The footer says the menu's keys.
+        assert_eq!(
+            menu.last().unwrap().trim(),
+            "↑↓:déplacer  │  Tab:compléter  │  Entrée:choisir  │  Échap:fermer"
         );
         assert!(
             !has(&menu, "Commandes") && !has(&menu, "filtrer"),
@@ -3922,7 +4203,7 @@ mod tests {
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "historique : fich").unwrap();
         assert_eq!(buffer[(x, y - 1)].symbol(), "╰");
-        assert!(locate(&buffer, "│ chercher le fichier").is_some());
+        assert!(locate(&buffer, "│ ❯ chercher le fichier").is_some());
     }
 
     #[test]
@@ -3967,15 +4248,22 @@ mod tests {
         let buffer = frame(&mut app, 100, 30);
         let (x, y) = locate(&buffer, "[Image #1]").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::BLUE);
-        // Each part of the toolbar opens its list.
+        // Each label of the border opens its list; `auto` has its word there.
+        app.settings.mode = "auto".into();
         for (part, title) in [
-            ("Codex ▾", "Moteur"),
-            ("… ▾", "Modèle"),
-            ("mode ask", "Mode de permissions"),
+            ("Codex", "Moteur"),
+            ("…", "Modèle"),
+            ("auto", "Mode de permissions"),
         ] {
             let buffer = frame(&mut app, 100, 30);
-            let (x, y) = locate(&buffer, part).unwrap();
-            tap(&mut app, x + 1, y);
+            let border = (0..30u16)
+                .find(|&y| buffer[(1, y)].symbol() == "╰")
+                .unwrap();
+            let row: String = (0..100u16).map(|x| buffer[(x, border)].symbol()).collect();
+            let at = row
+                .find(&format!(" {part} "))
+                .unwrap_or_else(|| panic!("{part}: {row}"));
+            tap(&mut app, row[..at].chars().count() as u16 + 1, border);
             assert!(
                 matches!(&app.dialog, Some(dialog::Dialog::Picker(picker)) if picker.title == title),
                 "{part}"
@@ -3987,18 +4275,33 @@ mod tests {
             Ok(json!([{ "id": "sol", "name": "Sol", "efforts": ["high"],
                 "defaultEffort": "high", "fast": { "id": "priority" } }])),
         ));
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            has(&shown, "─ Codex · Sol (high, Standard) · auto ─╯"),
+            "{shown:#?}"
+        );
         let buffer = frame(&mut app, 100, 30);
-        assert!(locate(&buffer, "high ▾  Standard ▾").is_some());
-        let (x, y) = locate(&buffer, "Standard ▾").unwrap();
+        let (x, y) = locate(&buffer, "Standard)").unwrap();
         tap(&mut app, x + 1, y);
         assert!(matches!(&app.dialog, Some(dialog::Dialog::Picker(picker))
             if picker.kind == dialog::PickerKind::Speed));
         press(&mut app, KeyCode::Esc);
-        // The engine in its colour; the keys at the right.
+        let (x, y) = locate(&buffer, "high,").unwrap();
+        tap(&mut app, x, y);
+        assert!(
+            matches!(&app.dialog, Some(dialog::Dialog::Picker(picker))
+            if picker.kind == dialog::PickerKind::Effort),
+            "{:?}",
+            app.dialog.is_some()
+        );
+        press(&mut app, KeyCode::Esc);
+        // The engine in its colour, the mode in its own; the keys of a draft in the footer.
         let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "Codex ▾").unwrap();
+        let (x, y) = locate(&buffer, "Codex · Sol").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::GREEN);
-        assert!(locate(&buffer, "⏎ envoyer").is_some());
+        let (x, y) = locate(&buffer, "auto ─╯").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::AUTO_REVIEW);
+        assert!(locate(&buffer, "Entrée:envoyer  │  Maj+Entrée:nouvelle ligne").is_some());
         // The text kept all it had.
         assert_eq!(app.editor.text(), "[Image #1] lis $pdf");
     }
@@ -4084,10 +4387,12 @@ mod tests {
             let (x, y) = locate(&buffer, text).unwrap_or_else(|| panic!("{text}"));
             buffer[(x, y)].fg
         };
-        assert_eq!(colour(&mut app, "Dossier"), theme::MUTED);
-        assert_eq!(colour(&mut app, "demo"), theme::TEXT);
-        assert_eq!(colour(&mut app, "Moteur   Codex"), theme::MUTED);
+        // Labels in `HINT`, values in `STRONG` or the colour of what they mean.
+        assert_eq!(colour(&mut app, "Dossier"), theme::HINT);
         let buffer = frame(&mut app, 130, 30);
+        let (x, y) = locate(&buffer, "Dossier  demo").unwrap();
+        assert_eq!(buffer[(x + 9, y)].fg, theme::STRONG);
+        assert_eq!(colour(&mut app, "Moteur   Codex"), theme::HINT);
         let (x, y) = locate(&buffer, "Moteur   Codex").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::GREEN);
         assert_eq!(buffer[(x + 9, y + 1)].fg, theme::BLUE);
@@ -4103,9 +4408,9 @@ mod tests {
         app.settings.placement = Some("folder".into());
         let buffer = frame(&mut app, 130, 30);
         let (x, y) = locate(&buffer, "Lieu").unwrap();
-        assert_eq!(buffer[(x + 9, y)].fg, theme::TEXT);
+        assert_eq!(buffer[(x + 9, y)].fg, theme::STRONG);
         // The context: yellow from 70 %, red from 90 %.
-        for (tokens, expected) in [(50, theme::TEXT), (75, theme::YELLOW), (95, theme::RED)] {
+        for (tokens, expected) in [(50, theme::STRONG), (75, theme::YELLOW), (95, theme::RED)] {
             app.activity.tokens = Some(tokens);
             app.activity.window = Some(100);
             assert_eq!(colour(&mut app, &format!("{tokens} % utilisés")), expected);
