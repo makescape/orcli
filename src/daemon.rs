@@ -1,5 +1,10 @@
-//! `termorcharnessd --stdio` started by termorcli: one daemon per command for now, on termorcli's
-//! own data folder, ended when termorcli closes its stdin.
+//! The `termorcharnessd` of termorcli's own data folder.
+//!
+//! On Linux and macOS, one daemon per data folder, shared by every termorcli on it (sessions,
+//! `-p`, `status`, `call`, `doctor`): reached on its socket `<data>/termorcharnessd.sock`, started
+//! in the background when none answers, and left running when termorcli closes, its agents
+//! with it. Windows has no such socket: there each command starts its own `--stdio` daemon,
+//! ended when termorcli closes its stdin, so one command at a time per data folder.
 use crate::client::{Client, CALL_LIMIT};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -23,9 +28,20 @@ pub enum Incoming {
     Closed,
 }
 
+/// How termorcli reaches its daemon.
+enum Link {
+    /// A daemon of its own on its standard streams, ended with termorcli. Behind a lock so
+    /// that `shutdown` ends it while calls in flight still hold the daemon. Windows only,
+    /// and the tests' fake daemons elsewhere.
+    #[cfg_attr(all(unix, not(test)), allow(dead_code))]
+    Stdio(Mutex<Child>),
+    /// The daemon shared on the data folder's socket: only this connection ends with termorcli.
+    #[cfg(unix)]
+    Shared(std::os::unix::net::UnixStream),
+}
+
 pub struct Daemon {
-    /// Behind a lock so that `shutdown` ends it while calls in flight still hold the daemon.
-    child: Mutex<Child>,
+    link: Link,
     client: Arc<Client>,
     log: PathBuf,
     data: PathBuf,
@@ -49,6 +65,153 @@ fn data_in_use(data: &Path) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
+/// The socket a shared daemon listens on, in its data folder (`termorcharness-host`,
+/// `daemon/local.rs`, `SOCKET`).
+#[cfg(unix)]
+const SOCKET: &str = "termorcharnessd.sock";
+
+/// How long a shared daemon started by termorcli gets to answer on its socket. Longer than
+/// the 15 s it waits for the data folder's lock, so that it says why it gave up first.
+#[cfg(unix)]
+const START_WAIT: Duration = Duration::from_secs(20);
+
+/// The refusal of a data folder another daemon holds alone.
+fn in_use(data: &Path) -> String {
+    let data = data.display();
+    trf!(
+        "the data folder {data} is already used by another termorcli session or harness: \
+         close it, or start this one with --data <another folder>",
+        "le dossier de données {data} est déjà utilisé par une autre session termorcli ou un \
+         autre harness : ferme-la, ou lance celle-ci avec --data <autre dossier>"
+    )
+}
+
+/// The shared daemon of `data`, on a connection of its own: the one that answers on its
+/// socket, else one of `program` started for it. A daemon of another package than
+/// `program`'s (termorcli or its harness was updated since it started) is asked to stop
+/// for the update, then replaced; one still at work refuses and is kept.
+#[cfg(unix)]
+fn reach(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::net::UnixStream;
+    let socket = data.join(SOCKET);
+    if UnixStream::connect(&socket).is_ok_and(|probe| !replaced(program, probe, &socket)) {
+        // The probe read its own connection: the caller gets a fresh one.
+        if let Ok(stream) = UnixStream::connect(&socket) {
+            return Ok(stream);
+        }
+    }
+    start_shared(program, data)
+}
+
+/// Whether the daemon on `probe` was of another package than `program`'s and has stopped
+/// for the update. A program given by hand names no package: its daemon is kept.
+#[cfg(unix)]
+fn replaced(program: &Path, probe: std::os::unix::net::UnixStream, socket: &Path) -> bool {
+    let Some(ours) = crate::install::version_of(program) else {
+        return false;
+    };
+    let (Ok(input), Ok(output)) = (probe.try_clone(), probe.try_clone()) else {
+        return false;
+    };
+    let client = Arc::new(Client::traced(input, None));
+    let reader = Arc::clone(&client);
+    std::thread::spawn(move || reader.read(output, |_| {}));
+    let call = |method: &str| client.call(method, Value::Null, PROTOCOL_WAIT);
+    let stopped = replacement(call, &ours);
+    let _ = probe.shutdown(std::net::Shutdown::Both);
+    if !stopped {
+        return false;
+    }
+    // It removes its socket, then exits; the next daemon waits for its lock.
+    let deadline = Instant::now() + EXIT_WAIT;
+    while socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Asks a daemon whose build is not `ours` to stop for the update: whether it agreed. One
+/// that does not say its build, or is busy, is kept.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn replacement(mut call: impl FnMut(&str) -> Result<Value, String>, ours: &str) -> bool {
+    match call("server_version") {
+        Ok(theirs) if theirs.as_str() != Some(ours) => call("server_shutdown_for_update").is_ok(),
+        _ => false,
+    }
+}
+
+/// Starts `program` as the shared daemon of `data`, out of termorcli's process group (a
+/// Ctrl+C in this terminal leaves it running), its output in `termorcharnessd.log`, and
+/// connects to it once it answers. Two termorcli starting at once each start one: the
+/// second sees the first answer, says so in the log and exits, and both connect to the
+/// first.
+#[cfg(unix)]
+fn start_shared(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    let failed = |path: &Path, e: std::io::Error| {
+        let path = path.display();
+        trf!("{path}: {e}", "{path} : {e}")
+    };
+    std::fs::create_dir_all(data).map_err(|e| failed(data, e))?;
+    let log = data.join("termorcharnessd.log");
+    let output = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|e| failed(&log, e))?;
+    let errors = output.try_clone().map_err(|e| failed(&log, e))?;
+    let mut command = Command::new(program);
+    command
+        .arg("--data")
+        .arg(data)
+        .stdin(Stdio::null())
+        .stdout(output)
+        .stderr(errors)
+        .process_group(0);
+    // A test's daemon ends with the test (`termorcharness-host`, `WATCH_PID_ENV`): none is
+    // left behind by `cargo test`.
+    #[cfg(test)]
+    command.env("TERMORCHARNESSD_WATCH_PID", std::process::id().to_string());
+    let mut child = command.spawn().map_err(|e| failed(program, e))?;
+    let socket = data.join(SOCKET);
+    let deadline = Instant::now() + START_WAIT;
+    let outcome = loop {
+        if let Ok(stream) = UnixStream::connect(&socket) {
+            break Ok(stream);
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            // It exited: beside a daemon that answers now, or giving up.
+            break UnixStream::connect(&socket).map_err(|_| match data_in_use(data) {
+                true => in_use(data),
+                false => stopped(data),
+            });
+        }
+        if Instant::now() >= deadline {
+            let seconds = START_WAIT.as_secs();
+            let log = log.display();
+            break Err(trf!(
+                "the harness did not answer on its socket within {seconds} s (log: {log})",
+                "le harness n’a pas répondu sur son socket en {seconds} s (journal : {log})"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Reaped when it ends, so that it leaves no zombie while termorcli lives.
+    std::thread::spawn(move || child.wait());
+    outcome
+}
+
+/// A daemon that stopped as it started, and the last line of its log, which says why.
+#[cfg(unix)]
+fn stopped(data: &Path) -> String {
+    let last = log_tail(data, 1).pop().unwrap_or_default();
+    trf!(
+        "the harness stopped as it started; its log ends with:\n  {last}",
+        "le harness s’est arrêté en démarrant ; son journal finit par :\n  {last}"
+    )
+}
+
 impl Daemon {
     /// Starts `program` on `data` and checks its RPC protocol (`check`).
     pub fn start(
@@ -67,14 +230,79 @@ impl Daemon {
         limit: Duration,
         on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
-        let mut daemon = Self::spawn(program, data, on_incoming)?;
-        daemon.check(program, limit, on_wait)?;
+        // Said once, whichever is slow: reaching the daemon (one started meanwhile waits
+        // for the data folder) or its answer.
+        let mut on_wait = Some(on_wait);
+        let mut said = || {
+            if let Some(on_wait) = on_wait.take() {
+                on_wait()
+            }
+        };
+        let mut daemon = Self::open_waiting(program, data, on_incoming, &mut said)?;
+        daemon.check(program, limit, said)?;
         Ok(daemon)
     }
 
-    /// Starts `program` on `data`, unchecked; its log (stderr) goes to `termorcharnessd.log`
-    /// there. Only the doctor calls it directly: it explains a daemon that stops at start
-    /// before it checks the protocol.
+    /// The daemon of `data`, unchecked: on Linux and macOS the shared one, reached or started
+    /// (`reach`); on Windows one of its own (`spawn`). The doctor calls it directly: it
+    /// explains a daemon that stops at start before it checks the protocol.
+    pub fn open(
+        program: &Path,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::open_waiting(program, data, on_incoming, || {})
+    }
+
+    #[cfg(unix)]
+    fn open_waiting(
+        program: &Path,
+        data: &Path,
+        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
+        on_wait: impl FnOnce(),
+    ) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let (program, folder) = (program.to_owned(), data.to_owned());
+        std::thread::spawn(move || {
+            let _ = tx.send(reach(&program, &folder));
+        });
+        let stream = rx.recv_timeout(WAIT_NOTICE).or_else(|_| {
+            on_wait();
+            rx.recv()
+        });
+        let stream = stream
+            .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))?;
+        let lost = |e: std::io::Error| trf!("harness socket: {e}", "socket du harness : {e}");
+        let input = stream.try_clone().map_err(lost)?;
+        let output = stream.try_clone().map_err(lost)?;
+        let client = Arc::new(Client::traced(input, crate::trace::active()));
+        let reader = Arc::clone(&client);
+        std::thread::spawn(move || {
+            reader.read(output, |event| on_incoming(Incoming::Event(event)));
+            on_incoming(Incoming::Closed);
+        });
+        Ok(Self {
+            link: Link::Shared(stream),
+            client,
+            log: data.join("termorcharnessd.log"),
+            data: data.to_owned(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn open_waiting(
+        program: &Path,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+        _on_wait: impl FnOnce(),
+    ) -> Result<Self, String> {
+        Self::spawn(program, data, on_incoming)
+    }
+
+    /// Starts `program` on `data` as a daemon of its own on its standard streams, unchecked;
+    /// its log (stderr) goes to `termorcharnessd.log` there. Windows only, and the tests' fake
+    /// daemons elsewhere.
+    #[cfg_attr(all(unix, not(test)), allow(dead_code))]
     pub fn spawn(
         program: &Path,
         data: &Path,
@@ -109,7 +337,7 @@ impl Daemon {
             on_incoming(Incoming::Closed);
         });
         Ok(Self {
-            child: Mutex::new(child),
+            link: Link::Stdio(Mutex::new(child)),
             client,
             log,
             data: data.to_owned(),
@@ -139,21 +367,23 @@ impl Daemon {
             .map_err(|error| self.with_log(error));
         match refused(answer, program) {
             Some(refusal) => {
-                // Refused, or silent: killed now, never waited for as a daemon that may
-                // still answer (`Drop` gives that one ten seconds).
                 self.client.close();
-                let child = self.child.get_mut().unwrap_or_else(|p| p.into_inner());
-                let _ = child.kill();
-                let _ = child.wait();
-                if data_in_use(&self.data) {
-                    let data = self.data.display();
-                    return Err(trf!(
-                        "the data folder {data} is already used by another termorcli session or \
-                         harness: close it, or start this one with --data <another folder>",
-                        "le dossier de données {data} est déjà utilisé par une autre session \
-                         termorcli ou un autre harness : ferme-la, ou lance celle-ci avec \
-                         --data <autre dossier>"
-                    ));
+                match &mut self.link {
+                    // Refused, or silent: killed now, never waited for as a daemon that may
+                    // still answer (`Drop` gives that one ten seconds).
+                    Link::Stdio(child) => {
+                        let child = child.get_mut().unwrap_or_else(|p| p.into_inner());
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if data_in_use(&self.data) {
+                            return Err(in_use(&self.data));
+                        }
+                    }
+                    // Shared: other sessions may use it, only this connection ends.
+                    #[cfg(unix)]
+                    Link::Shared(stream) => {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    }
                 }
                 Err(refusal)
             }
@@ -376,8 +606,20 @@ impl Daemon {
     /// that no longer reads ends when the daemon is killed. Runs whoever still holds the
     /// daemon (a call in flight keeps it alive past termorcli's exit otherwise); again on
     /// drop, where it finds the process already gone.
+    /// A shared daemon goes on: only this connection is closed.
     pub fn shutdown(&self) {
-        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        // A single link on Windows.
+        #[cfg_attr(not(unix), allow(clippy::infallible_destructuring_match))]
+        let child = match &self.link {
+            Link::Stdio(child) => child,
+            #[cfg(unix)]
+            Link::Shared(stream) => {
+                self.client.close();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        };
+        let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = Instant::now() + EXIT_WAIT;
         let mut closed = false;
         while Instant::now() < deadline {
@@ -395,15 +637,25 @@ impl Daemon {
     }
 
     /// How the process ended, once `shutdown` reaped it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn status(&self) -> Option<std::process::ExitStatus> {
-        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        let mut child = self.child().lock().unwrap_or_else(|p| p.into_inner());
         child.try_wait().ok().flatten()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn id(&self) -> u32 {
-        self.child.lock().unwrap_or_else(|p| p.into_inner()).id()
+        self.child().lock().unwrap_or_else(|p| p.into_inner()).id()
+    }
+
+    /// The process of a daemon of its own.
+    #[cfg(all(test, unix))]
+    fn child(&self) -> &Mutex<Child> {
+        match &self.link {
+            Link::Stdio(child) => child,
+            #[cfg(unix)]
+            Link::Shared(_) => panic!("a shared daemon is no child of termorcli"),
+        }
     }
 }
 
@@ -467,6 +719,101 @@ pub(crate) mod tests {
         );
     }
 
+    /// A shared daemon of another build stops for the update; one of this build, one that
+    /// does not say its build, and one at work (it refuses) are kept.
+    #[test]
+    fn only_a_shared_daemon_of_another_build_is_asked_to_stop() {
+        let asked = |version: Result<Value, String>, stops: bool| {
+            let mut methods = Vec::new();
+            let replaced = replacement(
+                |method| {
+                    methods.push(method.to_owned());
+                    match method {
+                        "server_version" => version.clone(),
+                        _ if stops => Ok(Value::Null),
+                        _ => Err("busy".into()),
+                    }
+                },
+                "0.2.14+new",
+            );
+            (replaced, methods)
+        };
+        let both = ["server_version", "server_shutdown_for_update"];
+        assert_eq!(
+            asked(Ok(json!("0.2.13+old")), true),
+            (true, both.map(String::from).to_vec())
+        );
+        assert!(!asked(Ok(json!("0.2.13+old")), false).0);
+        assert_eq!(
+            asked(Ok(json!("0.2.14+new")), true),
+            (false, vec!["server_version".into()])
+        );
+        assert!(!asked(Err("lost".into()), true).0);
+    }
+
+    /// A fake shared daemon on `data`'s socket: each call is sent on the receiver by its
+    /// method, then answered with `result`, on as many connections as come.
+    #[cfg(unix)]
+    pub(crate) fn socket_daemon(data: &Path, result: Value) -> mpsc::Receiver<String> {
+        use std::io::{BufRead, BufReader, Write};
+        std::fs::create_dir_all(data).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(data.join(SOCKET)).unwrap();
+        let (calls, asked) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, calls, result) = (stream.unwrap(), calls.clone(), result.clone());
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stream.try_clone().unwrap());
+                    for line in reader.lines() {
+                        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                        let _ = calls.send(request["method"].as_str().unwrap_or("").to_owned());
+                        let answer = json!({ "id": request["id"], "result": result });
+                        writeln!(stream, "{answer}").unwrap();
+                    }
+                });
+            }
+        });
+        asked
+    }
+
+    /// Issue #48: a second termorcli on the same data folder was refused. Two commands now
+    /// both reach the daemon that answers on the folder's socket, and neither starts one
+    /// (the program does not exist); closing one leaves the daemon to the other.
+    #[cfg(unix)]
+    #[test]
+    fn two_commands_share_the_daemon_on_the_data_folder_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let _asked = socket_daemon(&data, json!({ "rpcProtocol": 2 }));
+        let program = dir.path().join("missing-termorcharnessd");
+        let first = Daemon::start(&program, &data, |_| {}).unwrap();
+        let second = Daemon::start(&program, &data, |_| {}).unwrap();
+        first.shutdown();
+        assert!(first.call("harness_status", Value::Null).is_err());
+        assert_eq!(
+            second.call("harness_status", Value::Null),
+            Ok(json!({ "rpcProtocol": 2 }))
+        );
+    }
+
+    /// The same with the real harness, which the shared daemon is started from: run by hand
+    /// with `TERMORCLI_HARNESS=<termorcharnessd> cargo test -- --ignored --nocapture`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn two_commands_start_and_share_one_real_daemon() {
+        let program =
+            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let first = Daemon::start(&program, &data, |_| {}).unwrap();
+        let second = Daemon::start(&program, &data, |_| {}).unwrap();
+        let version = first.call("server_version", Value::Null).unwrap();
+        first.shutdown();
+        assert_eq!(second.call("server_version", Value::Null), Ok(version));
+        second.call("server_shutdown", Value::Null).unwrap();
+    }
+
     /// A fake `termorcharnessd`: a shell script that answers the first call with `answer`
     /// after `delay` seconds (`None`: never), then waits for its stdin to close. Unix only:
     /// the check itself is the same on Windows.
@@ -503,7 +850,7 @@ pub(crate) mod tests {
             scope.spawn(|| {
                 // The rest of the write can drain once shutdown has locked the child.
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while daemon.child.try_lock().is_ok() {
+                while daemon.child().try_lock().is_ok() {
                     assert!(Instant::now() < deadline, "shutdown did not start");
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -547,7 +894,7 @@ pub(crate) mod tests {
             });
         });
         let daemon = Daemon {
-            child: Mutex::new(child),
+            link: Link::Stdio(Mutex::new(child)),
             client,
             log,
             data: data.to_owned(),
@@ -763,7 +1110,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// `start_waiting` on a fake daemon, again while another test's fork may still hold the
+    /// A fake daemon of its own on its standard streams, checked as `start_waiting` checks
+    /// a daemon, again while another test's fork may still hold the
     /// script open for writing (`Text file busy`).
     #[cfg(unix)]
     pub(crate) fn start_fake(
@@ -773,7 +1121,11 @@ pub(crate) mod tests {
         on_wait: impl FnOnce() + Clone,
     ) -> Result<Daemon, String> {
         for _ in 0..50 {
-            match Daemon::start_waiting(program, data, |_| {}, limit, on_wait.clone()) {
+            let started = Daemon::spawn(program, data, |_| {}).and_then(|mut daemon| {
+                daemon.check(program, limit, on_wait.clone())?;
+                Ok(daemon)
+            });
+            match started {
                 Err(error) if error.contains("Text file busy") => {
                     std::thread::sleep(Duration::from_millis(20))
                 }

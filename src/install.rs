@@ -180,6 +180,17 @@ pub fn package(package: &Path) -> Result<Harness, String> {
     })
 }
 
+/// The version of the package `program` belongs to: a folder above it whose manifest
+/// launches that very program. None for a program given by hand outside a package.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn version_of(program: &Path) -> Option<String> {
+    program
+        .ancestors()
+        .skip(1)
+        .find_map(|folder| package(folder).ok().filter(|h| h.program == program))
+        .and_then(|harness| harness.version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +227,24 @@ mod tests {
                 version: Some("0.2.3+abc1234".into()),
             })
         );
+    }
+
+    /// The shared daemon is compared with the package of the program termorcli would start.
+    #[test]
+    fn a_program_knows_its_package_version_and_one_given_by_hand_none() {
+        let home = tempfile::tempdir().unwrap();
+        package(
+            home.path(),
+            termorcharness_rpc::PROTOCOL_VERSION,
+            "bin/termorcharnessd",
+        );
+        let folder = home.path().join("harness/0.2.3+abc1234-test");
+        assert_eq!(
+            version_of(&folder.join("bin/termorcharnessd")),
+            Some("0.2.3+abc1234".into())
+        );
+        assert_eq!(version_of(&folder.join("bin/other")), None);
+        assert_eq!(version_of(Path::new("/usr/bin/termorcharnessd")), None);
     }
 
     #[test]
