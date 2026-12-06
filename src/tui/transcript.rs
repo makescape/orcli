@@ -593,6 +593,72 @@ fn web_call(code: &str) -> Option<(&'static str, String)> {
     (!hosts.is_empty()).then(|| ("fetch", hosts.join(", ")))
 }
 
+/// An engine as termorcli names it outside its lists: the provider the harness gives it
+/// (`providerName` of `harness_engines`), from its id in a journal.
+fn engine_label(id: &str) -> &str {
+    match id {
+        "claude" => "Claude",
+        "codex" => "ChatGPT",
+        "openrouter" => "OpenRouter",
+        "opencode" => "OpenCode",
+        id => id,
+    }
+}
+
+/// `task.engine_changed` (`claude:cli>codex:default`, or `claude>codex` on default
+/// accounts) in termorcli's words.
+fn engine_change_line(said: &str) -> Option<String> {
+    let (from, to) = said.split_once('>')?;
+    let engine = |side: &str| -> Option<String> {
+        let id = side.split(':').next().filter(|id| !id.is_empty())?;
+        Some(engine_label(id).to_owned())
+    };
+    let (from, to) = (engine(from)?, engine(to)?);
+    Some(trf!(
+        "engine changed: {from} → {to}",
+        "moteur changé : {from} → {to}"
+    ))
+}
+
+/// `skills.loaded` in one line: how many skills the engine got, then each one left out
+/// and why, by its folder's name. A skill left out for a homonym that is loaded is not
+/// missing: it is not said. `None` when the harness's text does not parse.
+fn skills_line(said: &str) -> Option<String> {
+    let mut lines = said.lines();
+    let list = lines.next()?.strip_prefix("skills: ")?;
+    let list = match list.find(" (cut at ") {
+        Some(cut) => &list[..cut],
+        None => list,
+    };
+    let count = match list {
+        "none" => 0,
+        list => list.split(", ").count(),
+    };
+    let mut ignored: Vec<String> = Vec::new();
+    for line in lines {
+        let (path, reason) = line.strip_prefix("warning: ")?.split_once(": ")?;
+        if reason.starts_with("même nom que") {
+            continue;
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let shown = format!("{name} ({reason})");
+        if !ignored.contains(&shown) {
+            ignored.push(shown);
+        }
+    }
+    let loaded = trf!("skills: {count} loaded", "skills : {count} chargés");
+    Some(match ignored.is_empty() {
+        true => loaded,
+        false => {
+            let ignored = ignored.join(", ");
+            trf!(
+                "{loaded} · left out: {ignored}",
+                "{loaded} · écartés : {ignored}"
+            )
+        }
+    })
+}
+
 /// A change of permission mode in termorcli's words; `restarted`: it also says that the
 /// kernel restarted and where.
 fn mode_line(mode: &str, restarted: bool) -> String {
@@ -1635,6 +1701,29 @@ impl Transcript {
                 let debug = crate::trace::active().is_some();
                 let line = mode_line(mode, restarted && debug);
                 self.add(Item::Info(line), now);
+            }
+            // A change of engine, a reopened task and the skills loaded, said in
+            // termorcli's words, short: the harness's raw text when it does not parse.
+            ("notice", _) if text("kind") == "task.engine_changed" => {
+                let said = text("text");
+                self.add(Item::Info(engine_change_line(&said).unwrap_or(said)), now);
+            }
+            ("notice", _) if text("kind") == "task.reopened" => self.add(
+                Item::Info(
+                    tr!(
+                        "session resumed: new Python kernel, the engine starts from a summary of the earlier turns",
+                        "session reprise : nouveau noyau Python, le moteur repart d’un résumé des tours précédents"
+                    )
+                    .to_owned(),
+                ),
+                now,
+            ),
+            ("notice", _) if text("kind") == "skills.loaded" => {
+                let said = text("text");
+                match skills_line(&said) {
+                    Some(line) => self.add(Item::Info(line), now),
+                    None => self.add(Item::Notice(said), now),
+                }
             }
             // The harness says it in French: said here in the language of the interface.
             ("notice", _) if text("kind") == "cache.miss" => {
@@ -3704,6 +3793,46 @@ mod tests {
                 Item::Notice(idle.into()),
             ]
         );
+    }
+
+    /// A change of engine showed `! claude:cli>codex:default`, the reopening in English,
+    /// then the skills and 25 `warning:` rows: now three short rows in termorcli's words,
+    /// and the raw text when it does not parse.
+    #[test]
+    fn the_engine_change_the_reopening_and_the_skills_are_short_rows() {
+        let skills = "skills: shuttle-bay (user), frontend-design (user), audit (user) (cut at 8192 bytes)\n\
+            warning: /home/kev/.codex/skills/audit: lien hors des dossiers de skills de l'utilisateur, non suivi\n\
+            warning: /home/kev/.agents/skills/audit: lien hors des dossiers de skills de l'utilisateur, non suivi\n\
+            warning: /home/kev/.codex/skills/shuttle-bay: même nom que /home/kev/.agents/skills/shuttle-bay, qui prévaut";
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "system", "content": [
+            { "type": "notice", "kind": "task.engine_changed", "text": "claude:cli>codex:default" },
+            { "type": "notice", "kind": "task.reopened", "text": "task reopened: new kernel" },
+            { "type": "notice", "kind": "skills.loaded", "text": skills },
+            { "type": "notice", "kind": "skills.loaded", "text": "skills: none" },
+            { "type": "notice", "kind": "task.engine_changed", "text": "autre chose" },
+        ] }]));
+        assert_eq!(
+            transcript.items,
+            [
+                Item::Info("moteur changé : Claude → ChatGPT".into()),
+                Item::Info(
+                    "session reprise : nouveau noyau Python, le moteur repart d’un résumé des tours précédents".into()
+                ),
+                Item::Info(
+                    "skills : 3 chargés · écartés : audit (lien hors des dossiers de skills de l'utilisateur, non suivi)".into()
+                ),
+                Item::Info("skills : 0 chargés".into()),
+                Item::Info("autre chose".into()),
+            ]
+        );
+        with(Lang::En, || {
+            assert_eq!(
+                engine_change_line("openrouter>claude").as_deref(),
+                Some("engine changed: OpenRouter → Claude")
+            );
+            assert_eq!(skills_line("not skills"), None);
+        });
     }
 
     #[test]

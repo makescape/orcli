@@ -6820,11 +6820,12 @@ impl App {
         }
         self.task_instance =
             Some(self.instance_for(self.settings.engine.as_deref().unwrap_or_default()));
+        // The conversation says it with the next message, from the journal (`task.engine_changed`).
         let to = self.engine_name();
-        self.transcript.push(Item::Info(trf!(
-            "engine changed: {from} → {to}, the next message resumes the session with a summary",
-            "moteur changé : {from} → {to}, le prochain message reprend la session avec un résumé"
-        )));
+        self.flash(trf!(
+            "engine: {from} → {to}, the next message resumes the session with a summary",
+            "moteur : {from} → {to}, le prochain message reprend la session avec un résumé"
+        ));
     }
 
     fn submit_shell(&mut self) {
@@ -10724,7 +10725,9 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, Item::Info(info) if info.contains(text)))
         };
-        assert!(said(&app, "moteur changé : Claude → ChatGPT"));
+        assert!(app
+            .flash_text()
+            .is_some_and(|flash| flash.contains("moteur : Claude → ChatGPT")));
         // Sent before the harness said the task closed: it waits, then goes.
         send_text(&mut app, "encore");
         assert!(calls_of(&app, "harness_resume").is_empty());
