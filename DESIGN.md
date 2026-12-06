@@ -169,7 +169,10 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   their own labels. A truncated patch reports the omitted changed lines the harness counts.
   `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
   and `esc` closes the viewer.
-- **Session status** (`/status`): the diagnosis box with a row of four tabs under its title,
+- **Session status** (`/status`): a panel in the input's place, as a permission card is (the
+  accent bar on its left, the raised surface), so that it covers neither the conversation nor
+  the opening screen, whose block stays centered around it; `esc` gives the input back. Its
+  first row is four tabs,
   `Status  Config  Usage  Stats` (`État  Réglages  Usage  Stats`), the open one as a selected
   row is (`SELECTED` on `ACCENT`), the others in `MUTED`. `←` and `→` go from a tab to the next
   and around; the tabs stay in place while the open one scrolls. The same for every engine: what
