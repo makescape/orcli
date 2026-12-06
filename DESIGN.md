@@ -191,7 +191,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
   cache (`cache.miss`, which it writes in French) is said in the language of the interface:
   `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`; a notice of the harness is a `! ` row in `YELLOW`. Under the
+  changed)`. Three more are information rows in `MUTED`, in termorcli's words, the raw text kept
+  when it does not parse: a change of engine (`task.engine_changed`, `claude:cli>codex:default`)
+  is `engine changed: Claude → ChatGPT`, by the engines' provider names; a reopened task
+  (`task.reopened`) is `session resumed: new Python kernel, the engine starts from a summary of
+  the earlier turns`; the skills loaded (`skills.loaded`, its list and one `warning:` row per skill
+  left out) are one row, `skills: 34 loaded · left out: audit (lien hors des dossiers de skills de
+  l'utilisateur, non suivi)`, each skill left out by its folder's name with the harness's reason,
+  one left out for a homonym that is loaded not said. Any other notice of the harness is a `! `
+  row in `YELLOW`. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
@@ -322,11 +330,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the footer says why. A model list the harness refused opens nothing: the footer gives its reason.
   Another engine may be chosen in a session too, between two turns (during one, or while a shell
   command or a follow-up waits, the footer says to wait): the task closes (`harness_close`), the
-  conversation says `engine changed: ChatGPT → Claude, the next message resumes the session with a
-  summary` in `MUTED`, and the next message reopens the task on that engine (`harness_resume`,
+  footer says `engine: Claude, the next message resumes the session with a summary`, and the next
+  message reopens the task on that engine (`harness_resume`,
   the engine's default model and account, never the former engine's). The harness journals
-  `task.engine_changed` and gives the new engine a summary of the turns, not the former engine's
-  own conversation. A message sent before the harness said the task closed waits for it.
+  `task.engine_changed` and `task.reopened`, said under that message (*Sidebar*, the harness's
+  notices), and gives the new engine a summary of the turns, not the former engine's own
+  conversation. A message sent before the harness said the task closed waits for it.
   The mode list names the kernel's sandbox and what asks: code in ask, sensitive calls in auto,
   code without approval in read-only plan, and approval for secrets in yolo. The choices after a
   plan use the same build-mode hints.
