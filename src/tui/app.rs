@@ -548,9 +548,9 @@ pub struct App {
     /// The engine list answered (`harness_engines`), or why it did not.
     engines_listed: bool,
     engines_error: Option<String>,
-    /// Enter was pressed while where the message goes was read: once known, the footer
-    /// says so (the message stays in the input, sent by the next Enter).
-    send_waits: bool,
+    /// Enter was pressed while where the message goes was read: the input as it was then,
+    /// sent by itself once known if the input and the session are still those (`login_checked`).
+    pending_send: Option<PendingSend>,
     /// The engine `/login` was asked for: it goes on once its sign-in is read again.
     login_after_check: Option<String>,
     /// Readings of the past sessions asked so far (`list_sessions`).
@@ -573,6 +573,9 @@ pub struct App {
     /// A sign-in may have changed that list: it is asked again once where the next
     /// message goes is known, even for the same engine and instance.
     models_stale: bool,
+    /// The list asked last answered (models or an error): a speed kept for the engine is
+    /// known to have its tier or not.
+    models_answered: bool,
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
     pub models: Vec<Value>,
@@ -812,6 +815,17 @@ pub struct Outgoing {
     pub images: Vec<Image>,
 }
 
+/// The input when Enter was pressed before where it goes was known, and the session it was
+/// for: it goes by itself only while all of it is still the same.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingSend {
+    /// As typed, a pasted block by its placeholder.
+    typed: String,
+    /// Expanded, with its images.
+    message: Outgoing,
+    task: Option<String>,
+}
+
 struct RangeSend {
     task: String,
     message: Outgoing,
@@ -902,7 +916,7 @@ impl App {
             keys_reading: false,
             engines_listed: false,
             engines_error: None,
-            send_waits: false,
+            pending_send: None,
             login_after_check: None,
             sessions_asked: Cell::new(0),
             sessions_before: None,
@@ -918,6 +932,7 @@ impl App {
             titles_path,
             models_key: None,
             models_stale: false,
+            models_answered: false,
             models_error: None,
             instances: Vec::new(),
             models: Vec::new(),
@@ -1263,7 +1278,7 @@ impl App {
             }
         }
         self.settings.resume = None;
-        self.send_waits = false;
+        self.pending_send = None;
         self.apply_session_titles();
         self.sort_sessions();
         let mut picker = self.session_picker(filter);
@@ -1315,7 +1330,7 @@ impl App {
         };
         self.all_sessions = sessions::read(&created, turns);
         self.apply_session_titles();
-        let waited = std::mem::take(&mut self.send_waits);
+        let waited = self.pending_send.take();
         let before = self.task.clone();
         self.sessions_all = all;
         self.sessions_by_created = false;
@@ -1331,7 +1346,13 @@ impl App {
                     ),
                 }),
         }
-        self.send_waits = waited && self.task.is_some() && self.task != before;
+        // The message was for the session the resume opens: it waits for that one.
+        self.pending_send = waited
+            .filter(|_| self.task.is_some() && self.task != before)
+            .map(|pending| PendingSend {
+                task: self.task.clone(),
+                ..pending
+            });
     }
 
     /// The sessions the list shows, from every one the journal gave.
@@ -1692,7 +1713,10 @@ impl App {
 
     /// The footer's message when it is a confirmation, drawn as a toast.
     pub fn toast_text(&self) -> Option<&str> {
-        self.flash_text().filter(|_| self.toast)
+        self.flash
+            .as_ref()
+            .filter(|_| self.toast)
+            .map(|(text, _)| text.as_str())
     }
 
     /// A first Ctrl+C asked to quit and a second one, now, would.
@@ -1706,8 +1730,20 @@ impl App {
         activity::received(&self.activity_events, self.turn_seq)
     }
 
+    /// The footer's message; once it went, a message held by Enter still says what it waits
+    /// for, until it goes.
     pub fn flash_text(&self) -> Option<&str> {
-        self.flash.as_ref().map(|(text, _)| text.as_str())
+        self.flash
+            .as_ref()
+            .map(|(text, _)| text.as_str())
+            .or_else(|| {
+                self.pending_send
+                    .as_ref()
+                    .map(|_| match self.settings.resume {
+                        Some(_) => tr!("loading the session…", "session en chargement…"),
+                        None => tr!("checking the sign-in…", "connexion en vérification…"),
+                    })
+            })
     }
 
     /// Something on screen moves with time: the spinner and the seconds of a turn, or a
@@ -2159,24 +2195,45 @@ impl App {
                 self.sign_in(&id);
             }
         }
-        if self.send_waits {
+        // The model list first: a speed kept for the engine waits for it.
+        self.sync_models();
+        self.release_pending();
+    }
+
+    /// A message Enter held goes once where it goes is known: after a read answered, or
+    /// once another engine is chosen (its sign-in may be known already).
+    fn release_pending(&mut self) {
+        if self.pending_send.is_some() {
             match self.send_destination() {
                 Destination::Reading => {}
                 Destination::Failed(error) => {
-                    self.send_waits = false;
+                    self.pending_send = None;
                     // The reason first: a narrow footer cuts the end.
                     self.flash(trf!(
                         "{error} · enter reads it again",
                         "{error} · entrée relit la connexion"
                     ));
                 }
+                // It goes by itself, once, as that Enter asked; an input changed since (or
+                // a list, the shell, open over it) waits for the next Enter.
+                // A speed kept names its tier from the engine's model list: the message
+                // waits for that list (`Call::Models`) rather than go without its tier.
+                Destination::Own | Destination::Cli(_)
+                    if self.speed_fast.is_some() && !self.models_settled() => {}
                 Destination::Own | Destination::Cli(_) => {
-                    self.send_waits = false;
-                    self.flash(tr!("ready: press enter", "prêt : appuie sur entrée"));
+                    let pending = self.pending_send.take();
+                    if pending == Some(self.pending_input())
+                        && self.dialog.is_none()
+                        && !self.shell_mode
+                    {
+                        self.flash = None;
+                        self.submit();
+                    } else {
+                        self.flash(tr!("ready: press enter", "prêt : appuie sur entrée"));
+                    }
                 }
             }
         }
-        self.sync_models();
     }
 
     /// Where the message typed now goes: a session already open, or a past one whose
@@ -3174,11 +3231,15 @@ impl App {
             }
             Msg::SessionById(asked, id, result) if asked == self.sessions_asked.get() => {
                 self.settings.resume = None;
-                let waited = std::mem::take(&mut self.send_waits);
+                let waited = self.pending_send.take();
                 match result {
                     Ok(Some(past)) => {
                         self.open_past(*past);
-                        self.send_waits = waited;
+                        // The message was for this session: it waits for it.
+                        self.pending_send = waited.map(|pending| PendingSend {
+                            task: self.task.clone(),
+                            ..pending
+                        });
                     }
                     Ok(None) => self.transcript.push(Item::Error(trf!(
                         "no session {id} in the journal",
@@ -4358,14 +4419,18 @@ impl App {
             (Call::Models(_), Ok(models)) => {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
+                self.models_answered = true;
                 // The name shown next time, before the list comes.
                 self.remember_choice();
+                self.release_pending();
             }
             // The models of an engine that is not signed in, or is off: the model list
             // says why, as the harness said it.
             (Call::Models(_), Err(error)) => {
                 self.models.clear();
                 self.models_error = Some(error);
+                self.models_answered = true;
+                self.release_pending();
             }
             // An answer about a task left meanwhile (another session opened, `/new`): it
             // tells nothing of the one on screen.
@@ -4494,7 +4559,7 @@ impl App {
                     }
                     Err(error) => {
                         self.settings.resume = None;
-                        self.send_waits = false;
+                        self.pending_send = None;
                         self.flash(error);
                     }
                 }
@@ -4543,7 +4608,7 @@ impl App {
             // and its error stays on screen.
             (Call::Created(_) | Call::Turns(_), Err(error)) => {
                 self.settings.resume = None;
-                self.send_waits = false;
+                self.pending_send = None;
                 self.flash(trf!(
                     "unreadable sessions: {error}",
                     "sessions illisibles : {error}"
@@ -4788,13 +4853,23 @@ impl App {
         }
     }
 
+    /// The model list of where the next message goes answered, and nothing asks it again.
+    fn models_settled(&self) -> bool {
+        let Some(engine) = self.settings.engine.clone() else {
+            return false;
+        };
+        self.models_answered
+            && !self.models_stale
+            && self.models_key == Some((engine, self.instance()))
+    }
+
     /// Asks the model list of the engine in use, through the instance it runs on.
     fn load_models(&mut self) {
         self.models.clear();
         self.models_error = None;
         // Whatever an earlier request answers now is for another engine or instance.
         self.models_asked += 1;
-        (self.models_key, self.models_stale) = (None, false);
+        (self.models_key, self.models_stale, self.models_answered) = (None, false, false);
         if let Some(engine) = self.settings.engine.clone() {
             let instance = self.instance();
             let mut params = json!({ "engine": engine });
@@ -4825,7 +4900,7 @@ impl App {
                 self.models.clear();
                 self.models_error = None;
                 self.models_asked += 1;
-                self.models_key = None;
+                (self.models_key, self.models_answered) = (None, false);
             }
             return;
         }
@@ -6352,7 +6427,7 @@ impl App {
         // A resume is pending: the message is for the session it opens, never the queue
         // of the one still open; it stays in the input.
         if self.settings.resume.is_some() {
-            self.send_waits = true;
+            self.pending_send = Some(self.pending_input());
             return self.flash(tr!("loading the session…", "session en chargement…"));
         }
         let message = Outgoing {
@@ -6451,6 +6526,18 @@ impl App {
 
     pub fn composer_steers(&self) -> bool {
         self.steering_target().is_some() && Self::steerable(&self.editor.expanded(), &self.images)
+    }
+
+    /// What the input holds now, for the session open now (`PendingSend`).
+    fn pending_input(&self) -> PendingSend {
+        PendingSend {
+            typed: self.editor.text().to_owned(),
+            message: Outgoing {
+                text: self.editor.expanded(),
+                images: self.images.clone(),
+            },
+            task: self.task.clone(),
+        }
     }
 
     /// The input is empty again: what it held went, or waits in line, with its images.
@@ -6755,12 +6842,15 @@ impl App {
                 .to_owned(),
             });
         }
-        // Where it goes must be known first: Enter sends nothing until then, the text and
-        // its images stay in the input; a read that failed is read again.
+        // Where it goes must be known first: until then the text and its images stay in the
+        // input and go by itself once known (`login_checked`); a read that failed is read
+        // again. A command's prompt is not in the input: it is not held.
+        let typed = self.pending_input();
+        let held = (message == typed.message).then_some(typed);
         match self.send_destination() {
             Destination::Own | Destination::Cli(_) => {}
             Destination::Reading => {
-                self.send_waits = true;
+                self.pending_send = held.or(self.pending_send.take());
                 return Err(tr!("checking the sign-in…", "connexion en vérification…").to_owned());
             }
             Destination::Failed(error) => {
@@ -6769,7 +6859,7 @@ impl App {
                 if self.past_instance_only().is_some() && self.listing.is_some() {
                     self.refresh_listing();
                 }
-                self.send_waits = true;
+                self.pending_send = held.or(self.pending_send.take());
                 return Err(trf!(
                     "{error} · checking again…",
                     "{error} · nouvelle vérification…"
@@ -6777,6 +6867,8 @@ impl App {
             }
         }
         let mut params = self.message(&message)?;
+        // What waited goes now, by this Enter or by itself: never a second time.
+        self.pending_send = None;
         if !blocks.is_empty() {
             params["consigne"] = json!(format!("{}\n\n{}", message.text, blocks.join("\n\n")));
         }
@@ -8472,6 +8564,7 @@ impl App {
                 self.recall_choice();
                 self.sync_models();
                 self.load_catalog();
+                self.release_pending();
             }
             // The effort of the model follows, as Codex asks it.
             PickerKind::Model => {
@@ -9504,10 +9597,10 @@ mod tests {
         assert_eq!(app.destination("claude"), Destination::Reading);
     }
 
-    #[test]
-    fn enter_sends_nothing_while_the_destination_is_read_then_sends_once() {
+    /// Claude's own account still read, listed with no CLI ready; `[Image #1] salut` typed
+    /// and Enter pressed once.
+    fn held_message() -> (App, tempfile::TempDir) {
         let mut app = claude_app();
-        // Listed first, with no CLI ready: the own account is still read.
         listing(&mut app, Ok(json!([])));
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("a.png");
@@ -9515,25 +9608,141 @@ mod tests {
         app.update(Msg::Term(Event::Paste(image.display().to_string())));
         type_text(&mut app, "salut");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        (app, dir)
+    }
+
+    #[test]
+    fn enter_during_the_sign_in_read_holds_the_message_then_sends_it_by_itself() {
+        let (mut app, _dir) = held_message();
         assert_eq!(app.editor.text(), "[Image #1] salut");
         assert_eq!(app.images.len(), 1);
-        assert_eq!(app.flash_text(), Some("connexion en vérification…"));
         assert!(!app.busy && app.transcript.items.is_empty());
         app.prepare_ahead();
         for method in ["harness_start", "harness_resume", "harness_prepare"] {
             assert!(calls_of(&app, method).is_empty(), "{method}");
         }
-        // Known: nothing goes by itself, the footer says Enter sends it, once.
+        // The footer keeps saying what it waits for, after its message's time.
+        for _ in 0..=FLASH_TICKS {
+            app.update(Msg::Tick);
+        }
+        assert_eq!(app.flash_text(), Some("connexion en vérification…"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(app.flash_text(), Some("checking the sign-in…"));
+        });
+        // Known: it goes by itself, with its image, and the input is empty.
         account(&mut app, 2, Ok(json!({ "connected": false })));
-        assert!(calls_of(&app, "harness_start").is_empty());
-        assert_eq!(app.flash_text(), Some("prêt : appuie sur entrée"));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let started = calls_of(&app, "harness_start");
         assert_eq!(started.len(), 1);
         assert_eq!(started[0]["instance"], Value::Null);
         assert_eq!(started[0]["images"].as_array().map(Vec::len), Some(1));
         assert!(app.editor.is_empty() && app.images.is_empty());
+        assert!(app.busy && app.flash_text().is_none());
+    }
+
+    #[test]
+    fn enter_pressed_twice_during_the_read_sends_the_message_once() {
+        let (mut app, _dir) = held_message();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_start").is_empty());
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        // A later answer finds nothing held any more.
+        listing(&mut app, Ok(json!([])));
+        account(&mut app, 1, Ok(json!({ "connected": true })));
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+        let users = app.transcript.items.iter();
+        let users = users.filter(|item| matches!(item, Item::User(_))).count();
+        assert_eq!(users, 1);
+    }
+
+    #[test]
+    fn a_message_changed_during_the_read_does_not_go_by_itself() {
+        let (mut app, _dir) = held_message();
+        type_text(&mut app, " !");
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.editor.text(), "[Image #1] salut !");
+        assert_eq!(app.flash_text(), Some("prêt : appuie sur entrée"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let (mut app, _dir) = held_message();
+            type_text(&mut app, " !");
+            account(&mut app, 2, Ok(json!({ "connected": false })));
+            assert_eq!(app.flash_text(), Some("ready: press enter"));
+        });
+        // The next Enter sends it as it is now.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+    }
+
+    #[test]
+    fn an_image_added_during_the_read_keeps_the_message_from_going_by_itself() {
+        let (mut app, dir) = held_message();
+        let other = dir.path().join("b.png");
+        std::fs::write(&other, b"png").unwrap();
+        app.update(Msg::Term(Event::Paste(other.display().to_string())));
+        // Same text with the image's marker removed again: only the images differ.
+        assert_eq!(app.images.len(), 2);
+        app.editor.set("[Image #1] salut".into());
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.flash_text(), Some("prêt : appuie sur entrée"));
+    }
+
+    #[test]
+    fn a_failed_read_during_the_wait_sends_nothing() {
+        let (mut app, _dir) = held_message();
+        account(
+            &mut app,
+            2,
+            Ok(json!({ "connected": false, "error": "délai dépassé" })),
+        );
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.editor.text(), "[Image #1] salut");
+        assert_eq!(
+            app.flash_text(),
+            Some("délai dépassé · entrée relit la connexion")
+        );
+    }
+
+    #[test]
+    fn an_engine_chosen_during_the_read_takes_the_held_message() {
+        let (mut app, _dir) = held_message();
+        account(&mut app, 1, Ok(json!({ "connected": true })));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        // Codex's sign-in is known: the message goes to it as it is chosen, with no other
+        // answer to wait for.
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["engine"], "codex");
+        // Claude's read answering late sends nothing more.
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+    }
+
+    #[test]
+    fn a_held_message_goes_with_the_fast_tier_kept_for_the_engine_chosen() {
+        let (mut app, dir) = held_message();
+        let last = dir.path().join("last.json");
+        std::fs::write(
+            &last,
+            r#"{ "engines": { "codex": { "speedFast": true } } }"#,
+        )
+        .unwrap();
+        app.settings.last = Some(last);
+        account(&mut app, 1, Ok(json!({ "connected": true })));
+        // Codex is signed in, its model list not read yet: the message waits for it.
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.flash_text(), Some("connexion en vérification…"));
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([{ "id": "gpt-sol", "name": "GPT-Sol",
+                "fast": { "id": "priority" } }])),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["engine"], "codex");
+        assert_eq!(started[0]["fast"], "priority");
     }
 
     #[test]
@@ -9832,13 +10041,9 @@ mod tests {
             Call::Turns(app.sessions_asked.get()),
             Ok(json!([])),
         ));
-        // The session opened keeps the draft and its image: Enter resumes it with both.
+        // The session opened, the draft held by Enter resumes it by itself, with its image.
         assert_eq!(app.task.as_deref(), Some("desk-own"));
-        assert_eq!(
-            (app.editor.text(), app.images.len()),
-            ("[Image #1] suite", 1)
-        );
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!((app.editor.text(), app.images.len()), ("", 0));
         let resumed = calls_of(&app, "harness_resume");
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0]["images"].as_array().map(Vec::len), Some(1));

@@ -2356,8 +2356,8 @@ fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
 }
 
 fn home(frame: &mut Frame, area: Rect, app: &App) {
-    // The branch, the folder and where the task will work, on the first row; what the
-    // harness refuses of the folder is said there instead, before the first message.
+    // The branch, the folder and where the task will work, on the first row; a folder the
+    // harness could not use is said there in red, one it refused as `no project`.
     let place = match app.settings.placement.as_deref() {
         Some("worktree") => tr!("isolated worktree", "worktree isolé"),
         Some(_) => tr!("in the folder itself", "dans le dossier lui-même"),
@@ -2378,20 +2378,11 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
             )),
             first,
         ),
-        // The launch folder refused: the harness's reason, cut first, then where the
-        // session works instead.
-        (None, Some(own)) => {
-            let words = tr!(
-                " · working in a folder of its own: cd into a project to work there",
-                " · travail dans un dossier à part : va dans un projet pour y travailler"
-            );
-            let room = usize::from(first.width);
-            let reason = own.reason.lines().next().unwrap_or_default();
-            let line = match room.checked_sub(width(words) + 1) {
-                Some(left) => format!("{}{words}", truncate(reason, left.max(1))),
-                None => truncate(&format!("{reason}{words}"), room),
-            };
-            frame.render_widget(Paragraph::new(Line::styled(line, theme::fg(MUTED))), first);
+        // The launch folder refused: ` · no project` as a session says it, the harness's
+        // reason in /status only.
+        (None, Some(_)) => {
+            let alone = Span::styled(tr!(" · no project", " · sans projet"), theme::fg(FAINT));
+            top_row(frame, first, app, vec![alone], false, true);
         }
         (None, None) => {
             let place = Span::styled(format!(" · {place}"), theme::fg(FAINT));
