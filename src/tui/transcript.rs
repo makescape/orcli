@@ -2296,24 +2296,24 @@ fn bubble(
     lines.push(filled(Line::default()));
 }
 
-/// `◆ Codex · GPT-6.2-Sol · high`: the mark and the engine in the engine's colour.
+/// `◆ GPT-6.2-Sol · high`: the mark and the model in the engine's colour, the effort after
+/// it. A past turn, whose model is not journaled, and one sent before the model list was
+/// read (`…`) name the engine instead.
 fn head_line(head: &Head, width: usize) -> Line<'static> {
     let color = head.family.color();
-    let mut rest = String::new();
-    for part in [Some(&head.model), head.effort.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        if !part.is_empty() {
-            rest.push_str(" · ");
-            rest.push_str(part);
-        }
-    }
-    let engine = truncate(&head.engine, width.saturating_sub(5));
-    let room = width.saturating_sub(5 + text_width(&engine));
+    let lead = match head.model.as_str() {
+        "" | "…" => &head.engine,
+        model => model,
+    };
+    let rest = match head.effort.as_deref() {
+        Some(effort) if !effort.is_empty() => format!(" · {effort}"),
+        _ => String::new(),
+    };
+    let lead = truncate(lead, width.saturating_sub(5));
+    let room = width.saturating_sub(5 + text_width(&lead));
     Line::from(vec![
         Span::styled("   ◆ ", theme::fg(color)),
-        Span::styled(engine, theme::bold(color)),
+        Span::styled(lead, theme::bold(color)),
         Span::styled(truncate(&rest, room), theme::fg(MUTED)),
     ])
 }
@@ -3776,13 +3776,13 @@ mod tests {
             { "type": "tool_use", "id": "r", "name": "run_code", "input": { "code": "1" } },
         ] }]));
         let lines = transcript.lines(60, false);
-        assert_eq!(colour_of(&lines[0], "Grok"), Some(BLUE));
+        assert_eq!(colour_of(&lines[0], "GPT-6.2-Sol"), Some(BLUE));
         assert_eq!(colour_of(&lines[1], "web_search"), Some(BLUE));
         assert_eq!(colour_of(&lines[2], "run_code"), Some(STRONG));
     }
 
     #[test]
-    fn a_turn_s_header_names_its_engine_in_the_engine_s_colour() {
+    fn a_turn_s_header_names_its_model_in_the_engine_s_colour() {
         for (family, engine, colour) in [
             (Family::Codex, "Codex", GREEN),
             (Family::Claude, "Claude Code", theme::ORANGE),
@@ -3800,13 +3800,24 @@ mod tests {
             let lines = transcript.lines(60, false);
             let shown = rows(&transcript, 60, false);
             // The message's block takes three rows, a blank one parts it from the turn.
-            assert_eq!(shown[4], format!("   ◆ {engine} · GPT-6.2-Sol · high"));
+            // The engine is not repeated: the composer and the sidebar name it.
+            assert_eq!(shown[4], "   ◆ GPT-6.2-Sol · high", "{engine}");
             // The answer right under it.
             assert_eq!(shown[5], "   Bonjour");
             assert_eq!(colour_of(&lines[4], "◆"), Some(colour));
-            assert_eq!(colour_of(&lines[4], engine), Some(colour));
-            assert_eq!(colour_of(&lines[4], "GPT"), Some(MUTED));
+            assert_eq!(colour_of(&lines[4], "GPT"), Some(colour));
+            assert_eq!(colour_of(&lines[4], "high"), Some(MUTED));
         }
+        // A past turn, whose model is not journaled, names the engine instead.
+        let mut past = Transcript::default();
+        past.begin_turn(Head {
+            model: String::new(),
+            effort: None,
+            ..head(Family::Codex, "ChatGPT")
+        });
+        past.delta("text", "Bonjour");
+        past.settle();
+        assert_eq!(rows(&past, 60, false)[0], "   ◆ ChatGPT");
     }
 
     #[test]
@@ -3821,7 +3832,7 @@ mod tests {
         // `◆ Thinking…` and its seconds, then `…` for what came before its last three lines.
         let orb = crate::tui::orb::rows(0, ORB_COLUMNS, 2);
         let live = rows(&transcript, 40, false);
-        assert_eq!(live[0], "   ◆ Claude Code · GPT-6.2-Sol · high");
+        assert_eq!(live[0], "   ◆ GPT-6.2-Sol · high");
         assert!(
             live[1].starts_with(&format!("┃  {}  ◆ Réflexion… ", orb[0])),
             "{live:#?}"
@@ -3905,7 +3916,7 @@ mod tests {
             { "type": "tool_use", "id": "t", "name": "run_code", "input": { "code": "1" } },
         ] }]));
         let lines = transcript.lines(40, false);
-        assert_eq!(colour_of(&lines[0], "Codex"), Some(GREEN));
+        assert_eq!(colour_of(&lines[0], "GPT-6.2-Sol"), Some(GREEN));
         with(Lang::En, || {
             assert!(rows(&transcript, 40, false)[1].starts_with("   ◆ Reasoned for 0.0s"));
         });

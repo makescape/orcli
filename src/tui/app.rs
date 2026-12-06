@@ -1822,12 +1822,18 @@ impl App {
             .and_then(|engine| engine["provider"].as_str())
     }
 
+    /// The engine in use as termorcli names it outside its lists: its provider (`Claude`,
+    /// `ChatGPT`), not the program behind it (`Claude Code`, `Codex`), else its name.
     pub fn engine_name(&self) -> String {
         let id = self.settings.engine.as_deref().unwrap_or_default();
         self.engines
             .iter()
             .find(|engine| engine["id"] == id)
-            .and_then(|engine| engine["name"].as_str())
+            .and_then(|engine| {
+                [&engine["providerName"], &engine["name"]]
+                    .into_iter()
+                    .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
+            })
             .unwrap_or(if id.is_empty() { "…" } else { id })
             .to_owned()
     }
@@ -11453,7 +11459,8 @@ mod tests {
     #[test]
     fn the_first_usable_engine_is_the_default() {
         assert_eq!(app().settings.engine.as_deref(), Some("codex"));
-        assert_eq!(app().engine_name(), "Codex");
+        // Its provider, not the program behind it.
+        assert_eq!(app().engine_name(), "ChatGPT");
     }
 
     #[test]
@@ -11495,7 +11502,7 @@ mod tests {
         assert!(!app.busy);
         assert_eq!(app.turns, 1);
         // The turn's header, its answer, its footer.
-        assert!(matches!(&app.transcript.items[1], Item::Head(head) if head.engine == "Codex"));
+        assert!(matches!(&app.transcript.items[1], Item::Head(head) if head.engine == "ChatGPT"));
         assert_eq!(
             app.transcript.items[2],
             Item::Assistant {
