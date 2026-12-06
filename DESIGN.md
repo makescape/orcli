@@ -525,7 +525,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the footer `Enter:run  │  Esc:leave shell`, and Enter runs the command in the
   open session through the harness. Esc cancels the draft, and Backspace leaves shell mode
   when the line is empty. The harness asks for permission as for a cell and gives the reason
-  if it refuses the command. The conversation shows its projected step and output.
+  if it refuses the command. The conversation shows its projected step and output, put at the
+  top as a message sent is (*Prompt to the top on send*): the output reads under it, never past
+  the bottom.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
   (a `plan` block): its Markdown between two rules as wide as the conversation, the first bold `PLAN`
   and titled `Plan`, the last `FAINT`.

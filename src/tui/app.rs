@@ -771,6 +771,9 @@ pub struct App {
     steering: Option<Steering>,
     pub shell_mode: bool,
     shell_pending: Option<u64>,
+    /// A shell command was sent: its step goes to the top once the harness projects it, as
+    /// a message sent does (`"snap_prompt_to_top"`).
+    shell_snap: bool,
     /// Ctrl+Enter is stopping the turn: the messages in line stay to go first.
     forcing: bool,
     /// The skills and agents `$` offers.
@@ -1013,6 +1016,7 @@ impl App {
             steering: None,
             shell_mode: false,
             shell_pending: None,
+            shell_snap: false,
             forcing: false,
             turn_started: None,
             turn_sent_ms: 0,
@@ -4148,6 +4152,17 @@ impl App {
                 {
                     self.read_compactions();
                 }
+                // The shell command sent goes to the top, its output under it.
+                let shell = (old..self.transcript.items.len()).find(|&at| {
+                    matches!(&self.transcript.items[at], Item::Tool(tool) if tool.name == crate::tui::transcript::USER_SHELL)
+                });
+                if let Some(at) = shell.filter(|_| std::mem::take(&mut self.shell_snap)) {
+                    self.reading = ReadingPosition {
+                        snap: Some(at),
+                        revision: self.transcript.revision,
+                        ..ReadingPosition::default()
+                    };
+                }
                 self.refresh_agents_picker();
             }
             "status"
@@ -5102,7 +5117,10 @@ impl App {
                                 self.flash(error.to_owned());
                             }
                         }
-                        Err(error) => self.flash(error),
+                        Err(error) => {
+                            self.shell_snap = false;
+                            self.flash(error);
+                        }
                     }
                     self.drain();
                 }
@@ -6777,6 +6795,7 @@ impl App {
         };
         let command = self.editor.expanded();
         self.shell_pending = Some(self.editor.revision);
+        self.shell_snap = self.settings.chrome.snap_prompt_to_top != Some(false);
         self.call(
             Call::UserShell(task.clone()),
             "harness_user_shell",

@@ -4147,6 +4147,46 @@ mod tests {
         assert!(has(&screen(&mut app, 100, 30), "aucune règle de projet"));
     }
 
+    /// A shell command run after a message that went to the top: its step goes to the top
+    /// in turn, its output under it, instead of past the bottom behind `new activity`.
+    #[test]
+    fn a_shell_command_after_a_snapped_message_shows_its_output() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "userShellProtocol": 1 })),
+        ));
+        app.task = Some("desk-test".to_owned());
+        app.transcript.push(Item::User("réponds".into()));
+        app.reading.snap = Some(app.transcript.items.len() - 1);
+        let answer: Vec<String> = (1..=40).map(|n| format!("ligne {n}")).collect();
+        app.transcript
+            .entries(&json!([{ "role": "assistant", "content": [
+            { "type": "text", "text": answer.join("\n\n") },
+        ] }]));
+        screen(&mut app, 100, 30);
+        assert!(app.reading.snapped);
+        type_text(&mut app, "!printf SHELL_OUT");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "entries", "taskId": "desk-test", "entries": [
+                { "role": "user", "content": [{ "type": "tool_use", "id": "user-shell-1",
+                  "name": "user_shell", "input": { "command": "printf SHELL_OUT" }, "executor": "harness" }] },
+                { "role": "tool", "content": [{ "type": "tool_result", "toolUseId": "user-shell-1",
+                  "status": "ok", "output": "SHELL_OUT" }] }
+            ]
+        }))));
+        app.update(Msg::Reply(
+            Call::UserShell("desk-test".into()),
+            Ok(json!({ "status": "ok", "output": "SHELL_OUT", "error": null, "exitCode": 0 })),
+        ));
+        let view = screen(&mut app, 100, 30);
+        assert!(has(&view, "SHELL_OUT"), "{view:#?}");
+        assert!(!has(&view, "nouvelle activité"), "{view:#?}");
+    }
+
     #[test]
     fn shell_mode_sends_literal_commands_and_displays_only_projected_output() {
         let (tx, _rx) = channel();

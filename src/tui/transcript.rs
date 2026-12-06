@@ -83,7 +83,7 @@ pub enum TodoState {
 
 /// Claude Code's call that sets its task list.
 const TODO_WRITE: &str = "TodoWrite";
-const USER_SHELL: &str = "user_shell";
+pub(crate) const USER_SHELL: &str = "user_shell";
 
 /// The task list a `TodoWrite` call sets, empty for any other call.
 fn todos_of(name: &str, input: &Value) -> Vec<Todo> {
