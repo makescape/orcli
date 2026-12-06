@@ -2860,13 +2860,12 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             &app.keys,
         );
     }
-    let (title, text) = match (&report.command, &report.status, &report.answers) {
-        (Some(command), _, _) => (command.kind.title(), command.lines()),
-        (_, Some(status), _) => (
-            tr!("Session status", "État de la session"),
-            status.lines(app, sessions::now_ms()),
-        ),
-        (_, _, Some(answers)) => {
+    if let (None, Some(status)) = (&report.command, &report.status) {
+        return status_box(frame, area, status, report.scroll, room, app);
+    }
+    let (title, text) = match (&report.command, &report.answers) {
+        (Some(command), _) => (command.kind.title(), command.lines()),
+        (_, Some(answers)) => {
             let head: Vec<(String, String)> = crate::trace::path()
                 .map(|path| ("trace".to_owned(), path.display().to_string()))
                 .into_iter()
@@ -2893,7 +2892,7 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             true if trimmed.starts_with(&usable) => theme::on_surface(GREEN),
             true => theme::on_surface(RED),
             // An engine's name, the head of its block.
-            false if !indented && (report.status.is_some() || trimmed.ends_with(')')) => {
+            false if !indented && trimmed.ends_with(')') => {
                 theme::on_surface(TEXT).add_modifier(Modifier::BOLD)
             }
             false => theme::on_surface(TEXT),
@@ -2911,6 +2910,51 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
         }
     }
     scrollable_report(frame, area, title, rows, report.scroll, &app.keys)
+}
+
+/// `/status`: its tabs stay in place, the open one scrolls under them.
+fn status_box(
+    frame: &mut Frame,
+    area: Rect,
+    status: &super::status::StatusReport,
+    offset: usize,
+    room: usize,
+    app: &App,
+) -> usize {
+    let rows = status.rows(app, sessions::now_ms(), room);
+    // As a report, with two more rows: the tabs and the blank one under them.
+    let most = area.height.saturating_sub(area.height / 5 + 2);
+    let height = most.min(rows.len().min(usize::from(u16::MAX) - 6) as u16 + 6);
+    let title = tr!("Session status", "État de la session");
+    let inner = overlay(frame, area, REPORT_WIDTH, height, title);
+    let shown = usize::from(inner.height.saturating_sub(4));
+    let scroll = offset.min(rows.len().saturating_sub(shown));
+    let mut lines = vec![status.tabs(), Line::default()];
+    lines.extend(rows.into_iter().skip(scroll).take(shown));
+    lines.resize(shown + 2, Line::default());
+    lines.push(Line::default());
+    let keys = &app.keys;
+    let sides = [KeyAction::Left, KeyAction::Right].map(|side| keys.label(side));
+    let sides = match (sides[0].as_deref(), sides[1].as_deref()) {
+        (Some("←"), Some("→")) => "←→".to_owned(),
+        _ => sides.into_iter().flatten().collect::<Vec<_>>().join(" "),
+    };
+    let mut hints = vec![trf!("{sides} tabs", "{sides} onglets")];
+    if status.on_stats() {
+        hints.push(key_hints(
+            keys,
+            &[(KeyAction::Complete, tr!("period", "période"))],
+        ));
+    }
+    let nav = vertical_keys(keys);
+    hints.push(trf!("{nav} scroll", "{nav} défiler"));
+    hints.push(key_hints(
+        keys,
+        &[(KeyAction::Cancel, tr!("close", "fermer"))],
+    ));
+    lines.push(Line::styled(hints.join(" · "), theme::on_surface(FAINT)));
+    frame.render_widget(Paragraph::new(lines), inner);
+    scroll
 }
 
 fn card_payload_lines(app: &App, room: usize) -> Vec<Line<'static>> {

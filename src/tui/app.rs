@@ -1992,7 +1992,7 @@ impl App {
         let mut reads = vec![(
             StatusRead::Usage,
             "harness_usage_summary",
-            json!({ "sinceMs": until - 30 * status::DAY_MS, "untilMs": until }),
+            json!({ "sinceMs": until - status::HISTORY_DAYS * status::DAY_MS, "untilMs": until }),
         )];
         if let Some(engine) = self.settings.engine.as_deref() {
             let instance = self.instance();
@@ -2141,6 +2141,18 @@ impl App {
             Some(PageUp) => report.scroll = report.scroll.saturating_sub(10),
             Some(PageDown) => report.scroll += 10,
             Some(Home) => report.scroll = 0,
+            // The tabs of /status, and the period of its Stats tab.
+            Some(side @ (Left | Right)) => {
+                if let Some(status) = &mut report.status {
+                    status.turn(side == Right);
+                    report.scroll = 0;
+                }
+            }
+            Some(Complete) => {
+                if let Some(status) = &mut report.status {
+                    status.next_period();
+                }
+            }
             _ => {}
         }
     }
@@ -8522,7 +8534,7 @@ mod tests {
             let end = calls[0].1["untilMs"].as_i64().unwrap();
             assert_eq!(start % status::SLOT_MS, 0);
             assert_eq!(end % status::SLOT_MS, 0);
-            assert_eq!(end - start, 30 * status::DAY_MS);
+            assert_eq!(end - start, status::HISTORY_DAYS * status::DAY_MS);
             assert_eq!(
                 calls[1],
                 (
@@ -11484,9 +11496,9 @@ mod tests {
         // then the names that start so, then a word of a description.
         type_text(&mut app, "/mo");
         assert_eq!(app.editor.text(), "/mo");
-        assert_eq!(shown(&app), ["/moteur", "/modele", "/mode", "/diagnostic"]);
+        assert_eq!(shown(&app), ["/model", "/mode", "/engine", "/doctor"]);
         type_text(&mut app, "de");
-        assert_eq!(shown(&app)[..2], ["/mode", "/modele"]);
+        assert_eq!(shown(&app)[..2], ["/mode", "/model"]);
         // Backspace narrows less, and over the slash closes the menu.
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
@@ -11496,11 +11508,11 @@ mod tests {
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert!(matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.inline));
-        assert_eq!(app.editor.text(), "/moteur ");
+        assert_eq!(app.editor.text(), "/model ");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
-            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Engine)
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
         );
         assert!(app.editor.is_empty());
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);

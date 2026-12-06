@@ -150,9 +150,9 @@ impl Picker {
     }
 
     /// The choices the filter keeps: those whose label, id or hint contains it, whatever
-    /// the case. A command's hint is its slash name: `/nouveau` typed whole finds it, and
-    /// a name typed exactly comes first (`mode` before `modele`). A command is also found
-    /// by its slash name of the other language (`nouveau` in English).
+    /// the case. A command's hint is its slash name: `/new` typed whole finds it, and
+    /// a name typed exactly comes first (`mode` before `model`). A command is also found
+    /// by its French name typed whole (`nouveau`), which the menu does not show.
     pub fn visible(&self) -> Vec<&Choice> {
         if self.kind == PickerKind::File {
             let mut kept = self
@@ -382,43 +382,36 @@ impl SignIn {
 
 /// The commands of the palette, as `(id, label, hint)`, in this order: the session, what
 /// the next turn runs with, what the message may name, then the rest. The hint is the
-/// slash name in the language of the interface, or the key of a command that has one.
+/// slash name, the same in every language (a French name typed still runs its command), or
+/// the key of a command that has one.
 pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
-        (
-            "new",
-            tr!("New session", "Nouvelle session"),
-            tr!("/new", "/nouveau"),
-        ),
+        ("new", tr!("New session", "Nouvelle session"), "/new"),
         (
             "resume",
             tr!("Resume a session", "Reprendre une session"),
-            tr!("/resume", "/reprendre"),
+            "/resume",
         ),
-        (
-            "fork",
-            tr!("Fork session", "Bifurquer la session"),
-            tr!("/fork", "/bifurquer"),
-        ),
+        ("fork", tr!("Fork session", "Bifurquer la session"), "/fork"),
         (
             "undo",
             tr!("Undo last turn", "Annuler le dernier tour"),
-            tr!("/undo", "/annuler"),
+            "/undo",
         ),
         (
             "redo",
             tr!("Restore an undone turn", "Rétablir un tour annulé"),
-            tr!("/redo", "/retablir"),
+            "/redo",
         ),
         (
             "compact",
             tr!("Compact context", "Compacter le contexte"),
-            tr!("/compact", "/compacter"),
+            "/compact",
         ),
         (
             "rename",
             tr!("Rename session", "Renommer la session"),
-            tr!("/rename", "/renommer"),
+            "/rename",
         ),
         (
             "diff",
@@ -428,19 +421,15 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "engine",
             tr!("Change engine", "Changer de moteur"),
-            tr!("/engine", "/moteur"),
+            "/engine",
         ),
-        (
-            "model",
-            tr!("Change model", "Changer de modèle"),
-            tr!("/model", "/modele"),
-        ),
+        ("model", tr!("Change model", "Changer de modèle"), "/model"),
         (
             "effort",
             tr!("Reasoning effort", "Effort de raisonnement"),
             "/effort",
         ),
-        ("speed", tr!("Speed", "Vitesse"), tr!("/speed", "/vitesse")),
+        ("speed", tr!("Speed", "Vitesse"), "/speed"),
         (
             "mode",
             tr!("Permission mode", "Mode de permissions"),
@@ -472,7 +461,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "review",
             tr!("Review changes", "Examiner les changements"),
-            tr!("/review", "/revue"),
+            "/review",
         ),
         (
             "apply",
@@ -480,7 +469,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
                 "Apply the changes to the folder",
                 "Appliquer les changements au dossier"
             ),
-            tr!("/apply", "/appliquer"),
+            "/apply",
         ),
         (
             "details",
@@ -490,29 +479,29 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         (
             "sidebar",
             tr!("Show or hide the sidebar", "Afficher ou masquer le panneau"),
-            tr!("/sidebar", "/panneau"),
+            "/sidebar",
         ),
         (
             "find",
             tr!("Find in session", "Chercher dans la session"),
-            tr!("/find", "/chercher"),
+            "/find",
         ),
         (
             "copy",
             tr!("Copy the last answer", "Copier la dernière réponse"),
-            tr!("/copy", "/copier"),
+            "/copy",
         ),
         (
             "export",
             tr!("Export the session", "Exporter la session"),
-            tr!("/export", "/exporter"),
+            "/export",
         ),
         (
             "login",
             tr!("Sign in to a provider", "Se connecter à un fournisseur"),
-            tr!("/login", "/connexion"),
+            "/login",
         ),
-        ("lang", "Language / Langue", tr!("/lang", "/langue")),
+        ("lang", "Language / Langue", "/lang"),
         ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
             "doctor",
@@ -520,35 +509,35 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
                 "Diagnose the engines and the harness",
                 "Diagnostiquer les moteurs et le harness"
             ),
-            tr!("/doctor", "/diagnostic"),
+            "/doctor",
         ),
         (
             "status",
             tr!("Session status", "État de la session"),
-            tr!("/status", "/etat"),
+            "/status",
         ),
         ("mcp", tr!("MCP servers", "Serveurs MCP"), "/mcp"),
         (
             "rules",
             tr!("Project approval rules", "Règles d’autorisation du projet"),
-            tr!("/rules", "/regles"),
+            "/rules",
         ),
         (
             "ps",
             tr!("Background jobs", "Tâches en arrière-plan"),
-            tr!("/ps", "/taches"),
+            "/ps",
         ),
         (
             "editor",
             tr!("Open draft in editor", "Ouvrir le brouillon dans l’éditeur"),
-            tr!("/editor", "/editeur"),
+            "/editor",
         ),
         (
             "help",
             tr!("Help and shortcuts", "Aide et raccourcis"),
-            tr!("/help", "/aide"),
+            "/help",
         ),
-        ("quit", tr!("Quit", "Quitter"), tr!("/quit", "/quitter")),
+        ("quit", tr!("Quit", "Quitter"), "/quit"),
     ]
 }
 
@@ -825,8 +814,16 @@ mod tests {
             });
         }
         let hints = |lang| with(lang, || commands().iter().map(|c| c.2).collect::<Vec<_>>());
-        assert!(hints(Lang::En).contains(&"/new") && !hints(Lang::En).contains(&"/nouveau"));
-        assert!(hints(Lang::Fr).contains(&"/nouveau"));
+        // The menu names a command the same in every language: only its description changes.
+        let slash = |lang| -> Vec<&str> {
+            let hints: Vec<&str> = hints(lang);
+            hints
+                .into_iter()
+                .filter(|hint| hint.starts_with('/'))
+                .collect()
+        };
+        assert_eq!(slash(Lang::En), slash(Lang::Fr));
+        assert!(hints(Lang::Fr).contains(&"/status") && !hints(Lang::Fr).contains(&"/etat"));
     }
 
     #[test]
