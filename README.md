@@ -165,7 +165,7 @@ API keys, sign-in codes and tokens are replaced by `***`; prompts, answers, file
 emails are not, so read the file before sharing it. Past 5 MB it starts again and the previous one is
 kept as `debug.log.1`.
 
-The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([jeremy-prt/bloub](https://github.com/jeremy-prt/bloub), MIT) from `assets/bloub-orbit.bin`, made by `tools/bloub/render.ts`.
+The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([jeremy-prt/bloub](https://github.com/jeremy-prt/bloub), MIT) from `assets/bloub.bin`, made by `tools/bloub/render.ts`.
 
 ## Not there yet
 

@@ -52,7 +52,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 ## Layout
 
-- **Opening screen**: one block centred vertically and horizontally: Bloub (32 × 16 cells), the name
+- **Opening screen**: one block centred vertically and horizontally: Bloub (24 × 12 cells), the name
   `▌termorcli` and its tagline, the input (at most 78 columns), the key hints, then the folder and where
   the task will work. A folder the harness refuses replaces that last line, in red. Bloub is left
   out when the terminal is too low for the whole block.
@@ -552,15 +552,16 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 ## Icon
 
-The opening screen shows Bloub (Jérémy Perret, MIT, `assets/bloub-LICENSE`) in its `orbit` state, as
-`https://bloub.vercel.app/#etat=orbit&stop` plays it: a spinning triangle that relaxes into a ball, its
-eyes cut out of it, and six rainbow rings around it. Its colours are Bloub's own, not the palette above:
-a cream body (`#F9F9F9`) on a dark terminal and an ink one (`#0A0A0C`) on a light one, as Bloub's icon
-does, and the rings' gradients.
+The opening screen shows Bloub (Jérémy Perret, MIT, `assets/bloub-LICENSE`) at rest: its round body,
+its two eyes cut out of it, looking around at random and blinking now and then. Its colours are Bloub's
+own, not the palette above: a cream body (`#F9F9F9`) on a dark terminal and an ink one (`#0A0A0C`) on a
+light one, as Bloub's icon does. No rings, no other state.
 
-- `assets/bloub-orbit.bin`: 60 frames, 20 a second, for each of the two palettes, each on a 32 × 32 pixel
-  grid. `tools/bloub/render.ts` makes it from Bloub's own engine, at a pinned commit, the way Bloub's GIF
-  export samples a state: change the script and run it again, never the file. termorcli embeds the file
-  and draws it with `▀`/`▄`, two pixels a cell (`src/tui/icon.rs`); an empty pixel shows the terminal.
-- The frames loop while the opening screen is shown (one redraw every 50 ms, only then). With reduced
-  motion, one frame stands still: the ball with its eyes and its rings.
+- `assets/bloub.bin`: frames on a 24 × 24 pixel grid, for each of the two palettes: the head turned to
+  each look of a grid (7 yaws by 5 pitches), its eyes open, half shut and shut. `tools/bloub/render.ts`
+  makes it from Bloub's own engine (its `idle` state), at a pinned commit: change the script and run it
+  again, never the file. termorcli embeds the file and draws it with `▀`/`▄`, two pixels a cell
+  (`src/tui/icon.rs`); an empty pixel shows the terminal.
+- Bloub holds a look 1.8 s, turns its eyes to another one drawn at random in 0.3 s, and blinks in one
+  hold out of three. The opening screen redraws every 50 ms for it, and only then. With reduced motion,
+  its eyes stay open, straight ahead.

@@ -12,7 +12,7 @@
 //! - [`code`]: code blocks of answers on a neutral panel, highlighted; inline code
 //! - [`history`]: the messages sent, kept across sessions for the arrows
 //! - [`sessions`]: past sessions read from the journal, for `termorcli resume`
-//! - [`icon`]: Bloub on the opening screen, drawn from `assets/bloub-orbit.bin`
+//! - [`icon`]: Bloub on the opening screen, drawn from `assets/bloub.bin`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 pub(crate) mod activity;
 mod app;
@@ -426,8 +426,8 @@ enum Next {
 }
 
 /// What the pump does next: while text is being revealed, a message or the next frame,
-/// whichever comes first (about 60 frames a second); while Bloub turns on the opening
-/// screen, the same at 20 frames a second; otherwise it waits for a message as long as it
+/// whichever comes first (about 60 frames a second); while Bloub looks around on the
+/// opening screen, the same at 20 frames a second; otherwise it waits for a message as long as it
 /// takes, and an idle screen is never drawn again.
 fn next(app: &App, messages: &Receiver<Msg>, drawn_at: Instant) -> Next {
     let frame = if app.revealing() {

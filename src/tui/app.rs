@@ -1501,7 +1501,7 @@ impl App {
         }
     }
 
-    /// Bloub turns on the opening screen, frame after frame, unless motion is reduced.
+    /// Bloub looks around on the opening screen, frame after frame, unless motion is reduced.
     pub fn bloub_moves(&self) -> bool {
         self.home() && !self.reduced_motion
     }
