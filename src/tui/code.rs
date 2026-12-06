@@ -1,13 +1,15 @@
-//! Code in an answer: a fenced block on a neutral panel with its syntax highlighted (syntect,
-//! the grammars `bat` uses), its language in its first row; `inline code` on the same panel
-//! colour, without its backticks.
+//! Code in an answer: a fenced block on the code panel with its syntax highlighted (syntect,
+//! the grammars `bat` uses, our own theme after Tokyo Night), its language in its first row.
 use super::find::{self, Matcher};
-use super::theme::{self, FAINT, SURFACE, TEXT};
+use super::theme::{self, FAINT, PANEL, TEXT};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use std::str::FromStr;
 use std::sync::OnceLock;
 use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
+use syntect::highlighting::{
+    Color as Rgba, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings,
+};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_width::UnicodeWidthChar;
 
@@ -22,14 +24,154 @@ fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-/// A syntax theme whose colours read on the current surface.
+/// The hues of a syntax theme, one per kind of token.
+struct Hues {
+    plain: u32,
+    comment: u32,
+    keyword: u32,
+    function: u32,
+    string: u32,
+    number: u32,
+    operator: u32,
+    bracket: u32,
+    kind: u32,
+    import: u32,
+    parameter: u32,
+    special: u32,
+    regex: u32,
+    key: u32,
+}
+
+/// The dark hues: the Tokyo Night palette (enkia, github.com/enkia/tokyo-night-vscode-theme,
+/// MIT), as Grok's GrokNight highlights code; plain text is a neutral grey.
+const NIGHT: Hues = Hues {
+    plain: 0xB2B2B2,
+    comment: 0x565F89,
+    keyword: 0xBB9AF7,
+    function: 0x7AA2F7,
+    string: 0x9ECE6A,
+    number: 0xFF9E64,
+    operator: 0x89DDFF,
+    bracket: 0x9ABDF5,
+    kind: 0x0DB9D7,
+    import: 0x7DCFFF,
+    parameter: 0xE0AF68,
+    special: 0xF7768E,
+    regex: 0xB4F9F8,
+    key: 0x73DACA,
+};
+
+/// The light hues: the same roles after Tokyo Night Light (enkia, MIT), dark enough to read
+/// on the light code panel.
+const DAY: Hues = Hues {
+    plain: 0x343B58,
+    comment: 0x6C6E75,
+    keyword: 0x5A3E8E,
+    function: 0x34548A,
+    string: 0x385F0D,
+    number: 0x965027,
+    operator: 0x0F4B6E,
+    bracket: 0x4C5A85,
+    kind: 0x166775,
+    import: 0x0F4B6E,
+    parameter: 0x8F5E15,
+    special: 0x8C4351,
+    regex: 0x006C86,
+    key: 0x33635C,
+};
+
+fn rgba(hex: u32) -> Rgba {
+    Rgba {
+        r: (hex >> 16) as u8,
+        g: (hex >> 8) as u8,
+        b: hex as u8,
+        a: 0xFF,
+    }
+}
+
+/// A syntect theme of `hues`, by TextMate scopes. Where two rules match, syntect keeps the
+/// more specific one, so `keyword.control.import` wins over `keyword`.
+fn theme_of(name: &str, hues: &Hues) -> Theme {
+    let rules: [(&str, u32); 14] = [
+        ("comment, punctuation.definition.comment", hues.comment),
+        (
+            "keyword, storage.type, storage.modifier, keyword.operator.word, \
+             keyword.operator.logical.python",
+            hues.keyword,
+        ),
+        (
+            "keyword.operator, punctuation.separator, punctuation.accessor, \
+             punctuation.terminator, punctuation.definition.string, constant.character.escape",
+            hues.operator,
+        ),
+        (
+            "punctuation.section, punctuation.definition.parameters, \
+             punctuation.definition.arguments, meta.brace",
+            hues.bracket,
+        ),
+        (
+            "entity.name.function, variable.function, support.function, meta.function-call",
+            hues.function,
+        ),
+        ("string, markup.raw", hues.string),
+        (
+            "constant.numeric, constant.language, constant.character, support.constant, \
+             constant.other",
+            hues.number,
+        ),
+        (
+            "entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, \
+             entity.name.trait, entity.other.inherited-class, support.type, support.class, \
+             support.function.builtin, storage.type.primitive",
+            hues.kind,
+        ),
+        (
+            "keyword.control.import, keyword.control.from, keyword.other.import, \
+             keyword.other.use, meta.import keyword",
+            hues.import,
+        ),
+        ("variable.parameter", hues.parameter),
+        (
+            "variable.language, entity.name.tag, markup.deleted, invalid",
+            hues.special,
+        ),
+        ("string.regexp", hues.regex),
+        (
+            "meta.mapping.key string, support.type.property-name, meta.object-literal.key, \
+             entity.other.attribute-name",
+            hues.key,
+        ),
+        ("markup.heading, markup.inserted", hues.function),
+    ];
+    Theme {
+        name: Some(name.to_owned()),
+        author: None,
+        settings: ThemeSettings {
+            foreground: Some(rgba(hues.plain)),
+            ..ThemeSettings::default()
+        },
+        scopes: rules
+            .into_iter()
+            .map(|(scopes, hue)| ThemeItem {
+                scope: ScopeSelectors::from_str(scopes).expect("a valid scope selector"),
+                style: StyleModifier {
+                    foreground: Some(rgba(hue)),
+                    background: None,
+                    font_style: None,
+                },
+            })
+            .collect(),
+    }
+}
+
+/// The syntax theme of the current palette.
 fn highlighting() -> &'static Theme {
-    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
-    let name = match theme::current() {
-        theme::Palette::Dark => "base16-ocean.dark",
-        theme::Palette::Light => "InspiredGitHub",
-    };
-    &THEMES.get_or_init(ThemeSet::load_defaults).themes[name]
+    static NIGHT_THEME: OnceLock<Theme> = OnceLock::new();
+    static DAY_THEME: OnceLock<Theme> = OnceLock::new();
+    match theme::current() {
+        theme::Palette::Dark => NIGHT_THEME.get_or_init(|| theme_of("termorcli night", &NIGHT)),
+        theme::Palette::Light => DAY_THEME.get_or_init(|| theme_of("termorcli day", &DAY)),
+    }
 }
 
 /// The grammar of a fence's language, by its name or its usual extension; TypeScript and
@@ -113,18 +255,18 @@ fn wrap_pieces(pieces: &[(String, Color)], room: usize) -> Vec<Vec<(String, Colo
     rows
 }
 
-/// A row of the panel: `indent` columns, its margins and `content` on the surface, filled
+/// A row of the panel: `indent` columns, its margins and `content` on the panel, filled
 /// to `inner`.
 fn panel_row(content: Vec<Span<'static>>, inner: usize, indent: usize) -> Line<'static> {
     let used: usize = content.iter().map(Span::width).sum();
     let mut spans = vec![
         Span::raw(" ".repeat(indent)),
-        Span::styled(" ", theme::on_surface(TEXT)),
+        Span::styled(" ", theme::on_panel(TEXT)),
     ];
     spans.extend(content);
     spans.push(Span::styled(
         " ".repeat(inner.saturating_sub(used) + 1),
-        theme::on_surface(TEXT),
+        theme::on_panel(TEXT),
     ));
     Line::from(spans)
 }
@@ -184,7 +326,7 @@ fn render_panel(
         .unwrap_or(0);
     let inner = longest.min(room).max(1);
     lines.push(panel_row(
-        vec![Span::styled(label.to_owned(), theme::on_surface(FAINT))],
+        vec![Span::styled(label.to_owned(), theme::on_panel(FAINT))],
         inner,
         indent,
     ));
@@ -194,7 +336,7 @@ fn render_panel(
             let content = row
                 .into_iter()
                 .map(|(text, colour)| {
-                    Span::styled(text, Style::new().fg(colour).bg(theme::color(SURFACE)))
+                    Span::styled(text, Style::new().fg(colour).bg(theme::color(PANEL)))
                 })
                 .collect();
             lines.push(panel_row(content, inner, indent));
@@ -246,7 +388,7 @@ mod tests {
             assert_eq!(line.width(), INDENT + 1 + MIN_PANEL + 1);
             assert!(line.spans[1..]
                 .iter()
-                .all(|span| span.style.bg == Some(SURFACE)));
+                .all(|span| span.style.bg == Some(PANEL)));
         }
         // `fn` and the string are coloured apart from the plain text.
         let fn_colour = lines[1]
@@ -277,5 +419,45 @@ mod tests {
             .iter()
             .any(|span| span.style.fg == Some(TEXT)));
         assert!(syntax("tsx").is_some() && syntax("klingon").is_none());
+    }
+
+    /// The colour `piece` is highlighted in, on a line of `language`.
+    fn hue(line: &str, language: &str, piece: &str) -> Color {
+        highlight(&[line], language, TEXT)[0]
+            .iter()
+            .find(|(text, _)| text.trim() == piece)
+            .unwrap_or_else(|| panic!("{piece} in {line}"))
+            .1
+    }
+
+    #[test]
+    fn code_is_highlighted_in_tokyo_night_hues_and_their_light_counterparts() {
+        let rgb = |hex: u32| Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        let line = "def div(a, b): return \"x\" + 1";
+        assert_eq!(hue(line, "python", "def"), rgb(0xBB9AF7));
+        assert_eq!(hue(line, "python", "div"), rgb(0x7AA2F7));
+        assert_eq!(hue(line, "python", "x"), rgb(0x9ECE6A));
+        assert_eq!(hue(line, "python", "1"), rgb(0xFF9E64));
+        assert_eq!(hue(line, "python", "+"), rgb(0x89DDFF));
+        assert_eq!(
+            hue("from os import path", "python", "import"),
+            rgb(0x7DCFFF)
+        );
+        assert_eq!(hue("let x: String = y;", "rust", "String"), rgb(0x0DB9D7));
+        theme::with(theme::Palette::Light, || {
+            assert_eq!(hue(line, "python", "def"), rgb(0x5A3E8E));
+            assert_eq!(hue(line, "python", "x"), rgb(0x385F0D));
+        });
+    }
+
+    #[test]
+    fn a_block_sits_on_the_code_panel_in_both_palettes() {
+        theme::with(theme::Palette::Light, || {
+            let mut lines = Vec::new();
+            block("rust", &["fn main() {}"], 40, &mut lines, None);
+            assert!(lines[1].spans[1..]
+                .iter()
+                .all(|span| span.style.bg == Some(theme::color(PANEL))));
+        });
     }
 }

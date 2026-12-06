@@ -274,7 +274,7 @@ fn epilogue(app: &App) -> Option<String> {
     let task = app.task.as_ref()?;
     let (accent, muted) = theme::with(app.palette(), || {
         (
-            theme::terminal_fg(theme::ACCENT),
+            theme::terminal_fg(theme::STRONG),
             theme::terminal_fg(theme::MUTED),
         )
     });
@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_is_said_in_blue_under_the_input_and_in_the_sidebar() {
+    fn plan_mode_is_said_in_its_colour_under_the_input_and_in_the_sidebar() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
@@ -1117,10 +1117,10 @@ mod tests {
         let home = screen(&mut app, 100, 30);
         assert!(has(&home, "Codex ▾  … ▾  ❚❚ plan"), "{home:#?}");
         let buffer = terminal.backend().buffer().clone();
-        let blue = (0..30u16)
+        let tinted = (0..30u16)
             .flat_map(|y| (0..100u16).map(move |x| (x, y)))
-            .any(|(x, y)| buffer[(x, y)].symbol() == "❚" && buffer[(x, y)].fg == theme::BLUE);
-        assert!(blue, "the plan line is not blue");
+            .any(|(x, y)| buffer[(x, y)].symbol() == "❚" && buffer[(x, y)].fg == theme::PLAN);
+        assert!(tinted, "the plan line is not in the plan colour");
         // The footer says the switch.
         assert!(has(&home, "mode plan : le prochain tour"));
         app.transcript.push(Item::User("salut".into()));
@@ -2023,14 +2023,14 @@ mod tests {
         type_text(&mut app, "écho scénario");
         let first = frame(&mut app, 35, 18);
         let (x, y) = locate(&first, "ÉCHO").unwrap();
-        assert_eq!(first[(x, y)].bg, theme::ACCENT);
+        assert_eq!(first[(x, y)].bg, theme::SELECTED_BG);
         let (x, y) = locate(&first, "Scénario").unwrap();
-        assert_eq!(first[(x, y)].bg, theme::ACCENT);
+        assert_eq!(first[(x, y)].bg, theme::SELECTED_BG);
         assert!(has(&screen(&mut app, 35, 18), "1 sur 4"));
         press(&mut app, KeyCode::Enter);
         let second = frame(&mut app, 88, 18);
         let (x, y) = locate(&second, "Écho scénario").unwrap();
-        assert_eq!(second[(x, y)].bg, theme::ACCENT);
+        assert_eq!(second[(x, y)].bg, theme::SELECTED_BG);
         let (x, y) = locate(&second, "écho scénario").unwrap();
         assert_eq!(second[(x, y)].bg, theme::SELECTION);
         assert!(has(&screen(&mut app, 88, 18), "2 sur 4"));
@@ -2986,7 +2986,7 @@ mod tests {
         );
         let buffer = frame(&mut app, 130, 30);
         let (x, y) = locate(&buffer, "━━━━━━━━────").unwrap();
-        assert_eq!(buffer[(x, y)].fg, theme::ACCENT);
+        assert_eq!(buffer[(x, y)].fg, theme::TEXT);
         assert_eq!(buffer[(x + 11, y)].fg, theme::FAINT);
         app.phase = None;
         assert!(has(&wide, "État     en cours"));
@@ -3710,6 +3710,82 @@ mod tests {
         app
     }
 
+    /// The cells of `buffer` whose background is the terminal's own, by their position.
+    fn unpainted(buffer: &ratatui::buffer::Buffer) -> Vec<(u16, u16)> {
+        let area = buffer.area;
+        (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .filter(|&at| buffer[at].bg == ratatui::style::Color::Reset)
+            .collect()
+    }
+
+    #[test]
+    fn every_cell_sits_on_the_painted_canvas_in_both_palettes() {
+        for palette in [theme::Preference::Dark, theme::Preference::Light] {
+            let canvas = theme::with(
+                match palette {
+                    theme::Preference::Light => theme::Palette::Light,
+                    _ => theme::Palette::Dark,
+                },
+                || theme::color(theme::CANVAS),
+            );
+            // The opening screen, Bloub and its card on the canvas.
+            let (tx, _rx) = channel();
+            let mut settings = settings();
+            settings.chrome.theme = Some(palette);
+            let mut home = App::new(None, tx, settings);
+            home.update(engines());
+            let buffer = frame(&mut home, 120, 40);
+            assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?}");
+            assert_eq!(buffer[(0, 0)].bg, canvas);
+            // A session with its sidebar, then narrow, then with the palette open over it.
+            let mut session = a_turn(("codex", "Codex"));
+            session.settings.chrome.theme = Some(palette);
+            for columns in [130, 80] {
+                let buffer = frame(&mut session, columns, 30);
+                assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} {columns}");
+            }
+            session.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('p'),
+                KeyModifiers::CONTROL,
+            ))));
+            assert!(session.dialog.is_some());
+            let buffer = frame(&mut session, 100, 30);
+            assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} palette");
+        }
+    }
+
+    #[test]
+    fn the_selected_row_is_a_neutral_grey_in_bold_strong_text() {
+        let mut app = a_turn(("codex", "Codex"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ))));
+        let buffer = frame(&mut app, 100, 30);
+        let selected = (0..30u16)
+            .flat_map(|y| (0..100u16).map(move |x| (x, y)))
+            .find(|&at| buffer[at].bg == theme::SELECTED_BG)
+            .expect("a selected row");
+        assert_eq!(buffer[selected].fg, theme::STRONG);
+        assert!(buffer[selected]
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD));
+        // The same in English.
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let mut app = a_turn(("codex", "Codex"));
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('p'),
+                KeyModifiers::CONTROL,
+            ))));
+            let buffer = frame(&mut app, 100, 30);
+            assert!(locate(&buffer, "Commands").is_some());
+            assert!((0..30u16)
+                .flat_map(|y| (0..100u16).map(move |x| (x, y)))
+                .any(|at| buffer[at].bg == theme::SELECTED_BG && buffer[at].fg == theme::STRONG));
+        });
+    }
+
     #[test]
     fn a_turn_reads_as_a_chat_bubble_header_steps_and_footer() {
         let mut app = a_turn(("codex", "Codex"));
@@ -3734,7 +3810,7 @@ mod tests {
         let mut claude = a_turn(("claude", "Claude Code"));
         let buffer = frame(&mut claude, 100, 30);
         let (x, y) = locate(&buffer, "◆ Claude Code").unwrap();
-        assert_eq!(buffer[(x, y)].fg, theme::ACCENT);
+        assert_eq!(buffer[(x, y)].fg, theme::ORANGE);
         assert!(has(&screen(&mut claude, 100, 30), "▸ Réflexion : 0 s"));
     }
 
@@ -4009,14 +4085,14 @@ mod tests {
             buffer[(x, y)].fg
         };
         assert_eq!(colour(&mut app, "Dossier"), theme::MUTED);
-        assert_eq!(colour(&mut app, "demo"), theme::ACCENT);
+        assert_eq!(colour(&mut app, "demo"), theme::TEXT);
         assert_eq!(colour(&mut app, "Moteur   Codex"), theme::MUTED);
         let buffer = frame(&mut app, 130, 30);
         let (x, y) = locate(&buffer, "Moteur   Codex").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::GREEN);
         assert_eq!(buffer[(x + 9, y + 1)].fg, theme::BLUE);
         assert_eq!(colour(&mut app, "worktree isolé"), theme::GREEN);
-        assert_eq!(colour(&mut app, "en cours"), theme::ACCENT);
+        assert_eq!(colour(&mut app, "en cours"), theme::CYAN);
         app.update(Msg::Daemon(Incoming::Event(
             json!({ "type": "card", "card": { "id": "c1", "name": "run_code", "summary": "x" } }),
         )));
@@ -4027,7 +4103,7 @@ mod tests {
         app.settings.placement = Some("folder".into());
         let buffer = frame(&mut app, 130, 30);
         let (x, y) = locate(&buffer, "Lieu").unwrap();
-        assert_eq!(buffer[(x + 9, y)].fg, theme::ACCENT);
+        assert_eq!(buffer[(x + 9, y)].fg, theme::TEXT);
         // The context: yellow from 70 %, red from 90 %.
         for (tokens, expected) in [(50, theme::TEXT), (75, theme::YELLOW), (95, theme::RED)] {
             app.activity.tokens = Some(tokens);

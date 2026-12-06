@@ -1,61 +1,114 @@
 # termorcli design
 
-termorcli is a full-screen terminal interface (ratatui). It reads like a calm instrument panel: a dark
-terminal, one warm accent, text that says where things stand. This file is the reference for the
-interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
+termorcli is a full-screen terminal interface (ratatui). It takes Grok CLI's look (xAI's `grok`
+1.0.104, measured on screen in `grok-rea/RAPPORT.md`): a canvas of its own painted under everything,
+neutral greys, the hues of Tokyo Night for what carries a meaning, and a grey selection. It keeps
+its own icon, its sidebar and its two languages. This file is the reference for the interface;
+`src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 
 ## Principles
 
-- **One accent.** Orange marks what can be acted on or what is ours: the selected row, a running
-  step. Everything else is text, muted text or faint text, and the few colours
-  that carry a meaning: the engine's own colour, green for done, red for risk, blue for what is named.
+- **A painted canvas.** termorcli paints its own background (`CANVAS`) under the whole screen, in
+  the dark palette as in the light one, as Grok does: no cell shows the terminal's own background.
+  Raised things are lighter greys over it (`SURFACE`, `PANEL`); there is no accent colour.
+- **Grey for structure, colour for meaning.** Text is one of five greys (`STRONG`, `TEXT`,
+  `MUTED`, `HINT`, `FAINT`). The few hues say something: the engine's own colour, green for done,
+  red for risk, yellow for a warning, blue for what is named, the mode's colour.
+- **A neutral selection.** The selected row of a list, the open tab and the chosen answer of a
+  card are bold `STRONG` text on `SELECTED_BG`, a lighter grey: never a coloured background.
 - **Red means risk or failure, nothing else.** An error, a refused folder, a failed tool, and the
   `⏵⏵ bypass permissions on` line of `--yolo`.
 - **Nothing moves without a reason.** The screen is redrawn when something changes. Time alone redraws
   it only while a turn runs (spinner, seconds) or while a footer message waits, at 250 ms, and while
-  text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn. The cursor
-  is a steady bar: a blinking one restarts its blink at each frame and flickers.
-- **A background is never set without its foreground**, so a light terminal stays readable.
+  text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn.
+  Each frame is one synchronized update (mode 2026). The cursor is a steady bar: a blinking one
+  restarts its blink at each frame and flickers.
+- **A background is never set without its foreground**, so either palette stays readable.
 - **Both languages fit.** Every label exists in English (default) and French; layouts leave room for
   the longer of the two and truncate with `…` rather than wrap a label.
+- **Prose stays readable**: at most 100 columns of it, however wide the terminal (see *Reading
+  column*), where Grok spreads it over the whole width.
 - **Same on Windows, Linux and macOS.** Only Unicode that the default fonts of the three systems draw:
-  box drawing (rounded corners `╭╮╰╯` too), block elements (`▌ ▀ ▄ ━`), braille for the spinner,
-  `◆ ◇ ✓ ✗ ■ · › ▸ ▾ ⏵ ❚ ⏎ ⇧ ⇥` and the icons of the steps (`⌘ ▤ ✎ ⌕ ◍ ⑂ •`). Not `⏸`: Windows
-  Terminal draws it as a two-cell emoji over the space after it; no character of emoji presentation.
+  box drawing (rounded corners `╭╮╰╯`, the heavy `┃` and the dashed `┆` too), block elements
+  (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ◈ ✓ ✗ ■ ● ○ · › ❯ ▸ ▾ ⏵ ❚ ⏎ ⇧ ⇥ ⇣` and the icons of the
+  steps (`⌘ ▤ ✎ ⌕ ◍ ⑂ •`). Grok's own glyphs are in that list: `❯` is a dingbat as `✓ ✗` are, `◈`
+  and `●` geometric shapes as `◆ ○` are, `⇣` an arrow as `⇧ ⇥` are; none has an emoji
+  presentation. Not `⏸`: Windows Terminal draws it as a two-cell emoji over the space after it; no
+  character of emoji presentation.
 
 ## Colours
 
-| Token     | Hex       | Use                                                         |
-|-----------|-----------|-------------------------------------------------------------|
-| `ACCENT`  | `#E8A33D` | selected row (as background), a running step, headings of cards, the folder and a running session in the sidebar |
-| `TEXT`    | `#E2E2DE` | messages, values                                            |
-| `MUTED`   | `#8A8E96` | labels, hints, key help, a turn's model and effort, reasoning, a step's target |
-| `FAINT`   | `#585C64` | placeholders, folder line, separators, the composer's border, the guides of the steps' tree, a turn's footer, durations |
-| `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's message, a code panel |
-| `GREEN`   | `#7EBE78` | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
-| `RED`     | `#E06C6C` | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
-| `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` and `$name`, plan mode, the model and effort in the sidebar, Grok |
-| `YELLOW`  | `#E5C07B` | a session waiting for an answer, a context over 70 %       |
-| `VIOLET`  | `#B48EDE` | OpenCode                                                    |
-| `SELECTION` | `#3A4A66` | background of text selected with the mouse                |
+Two palettes, GrokNight (dark) and GrokDay (light). The dark values are measured on Grok's screen;
+the light ones are measured where GrokDay showed them (canvas, `STRONG`, `MUTED`, `HINT`, `FAINT`,
+`YELLOW`, `LINK`) and inferred from them elsewhere (marked `*`).
+
+| Token         | Dark      | Light       | Use |
+|---------------|-----------|-------------|-----|
+| `CANVAS`      | `#141414` | `#EEEEEE`   | the painted background of the whole screen |
+| `SCROLL`      | `#111111` | `#E6E6E6`*  | the gutter of a scroll bar |
+| `SURFACE`     | `#242424` | `#E2E2E2`*  | raised: a user's message, menus, cards (permission, question), dialogs, the lists against the composer |
+| `SELECTED_BG` | `#363636` | `#D4D4D4`*  | the selected row, the open tab, the chosen radio `(●)`, with bold `STRONG` text |
+| `PANEL`       | `#1C1C1C` | `#E8E8E8`*  | code blocks, a step's code and a command's output |
+| `STRONG`      | `#E1E1E1` | `#262626`   | titles of cards and dialogs, values, a user's message, a step's name, key labels in menus |
+| `TEXT`        | `#C8C8C8` | `#444444`*  | body text of answers, paths, the spinner, the key of a hint |
+| `MUTED`       | `#787878` | `#626262`   | labels, secondary text, a turn's model and effort, reasoning |
+| `HINT`        | `#6C6C6C` | `#767676`   | descriptions, timestamps, the action words of hints, `… N lines hidden` |
+| `FAINT`       | `#585858` | `#A5A5A5`   | placeholders, branch and folder lines, separators `·`, `$`, the guides of the steps' tree, a turn's footer |
+| `BORDER`      | `#505058` | `#B4B4BC`*  | the composer's border (and the menus and find box against it) |
+| `BORDER_IDLE` | `#323237` | `#C8C8CC`*  | the composer's border while the focus is elsewhere |
+| `BORDER_DIM`  | `#333333` | `#CFCFCF`*  | cards, dialogs, the opening card, the sidebar's edge |
+| `FOCUS`       | `#3C3C41` | `#BDBDC2`*  | the frame of a focused block |
+| `INLINE_CODE` | `#3A95AB` | `#186E82`*  | `inline code` in prose, bold, without its backticks |
+| `HEADING`     | `#7AA2F7` | `#34548A`*  | a heading of an answer, bold (the token `BLUE`) |
+| `LINK`        | `#7AA6DA` | `#2F64D2`   | a link's label, the host of an address, a link of the sign-in box |
+| `YELLOW`      | `#E0AF68` | `#A27612`   | Grok's warn colour: warnings, announcements, a session waiting for an answer, a context over 70 %, `new activity` |
+| `RED`         | `#F7768E` | `#8C4351`*  | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
+| `GREEN`       | `#9ECE6A` | `#385F0D`*  | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
+| `BLUE`        | `#7AA2F7` | `#34548A`*  | what is named: model and effort in the sidebar, `[Image #N]` and `$name`, gauges, Grok |
+| `VIOLET`      | `#BB9AF7` | `#5A3E8E`*  | OpenCode |
+| `ORANGE`      | `#FF9E64` | `#965027`*  | Claude, any other engine, a changed file |
+| `CYAN`        | `#7DCFFF` | `#0F4B6E`*  | a running session in the sidebar |
+| `SELECTION`   | `#33467C` | `#B9C6E6`*  | text selected with the mouse, the other matches of a search |
+| `DIFF_ADDED`  | `#063806` | `#D5EDD0`*  | background of an added line |
+| `DIFF_REMOVED`| `#3F0E15`*| `#F5D6DB`*  | background of a removed line |
+
+The dark hues are Tokyo Night's (enkia, MIT), as Grok's; the light ones are taken after Tokyo Night
+Light's.
+
+**Mode colours**: each mode but `ask` has a colour for its word and a darker one that tints the
+composer's border in its place, as Grok writes its mode on the border: plan `PLAN` `#C4A96F`
+(border `PLAN_BORDER` `#726444`), auto `AUTO_REVIEW` `#617FBE` (Grok's auto-review; border
+`AUTO_REVIEW_BORDER` `#384A6E`*), yolo `RED` (border `BYPASS_BORDER` `#8F4552`*, darkened as plan's
+is). Light: `#80621E`*, `#C4B692`*; `#3D5A9A`*, `#A9B6D3`*; `#D99AA6`*.
 
 **Engine colours** (`theme::Family`, read from the engine's id or name): Codex (or OpenAI) `GREEN`,
-Claude `ACCENT`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `ACCENT`. The engine's
-colour is its name in the composer, in the sidebar and in the header of its turns, and the spinner of
-its reasoning.
+Claude `ORANGE`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `ORANGE`. The
+engine's colour is its name in the composer, in the sidebar and in the header of its turns, and the
+spinner of its reasoning.
 
-The dark palette uses the terminal as its canvas when its background is dark or unknown.
-The light palette gives the canvas and raised panels light backgrounds and takes matching
-foreground, accent and selection colours from the same table. Code highlighting also follows
-the palette. Set `"theme": "dark"`, `"light"` or `"auto"` (default), or choose in `/theme`.
-Automatic mode uses the terminal's answer to an OSC 11 background query, falling back to dark.
+**Code highlighting** is termorcli's own syntect theme of the Tokyo Night palette (enkia, MIT),
+as Grok highlights code: keywords `#BB9AF7`, functions `#7AA2F7`, strings `#9ECE6A`, numbers and
+constants `#FF9E64`, operators and punctuation `#89DDFF`, brackets `#9ABDF5`, types and built-ins
+`#0DB9D7`, imports `#7DCFFF`, parameters `#E0AF68`, comments `#565F89`, plain text `#B2B2B2`. The
+light palette uses the same roles in Tokyo Night Light's hues. No file is taken from Grok.
+
+**Glyph language**, as Grok's: `❯` the prompt and the marker of a selected row, `◆` a step or the
+thinking, `◈` grouped steps, `◇` the footer of a block, `┃` the left bar of a live or failed block
+and of a card, `│` then `┆` the first and next lines of a command in an approval, `(●)` `(○)`
+radios, `[✗]` close, `▾` `›` open and closed, `⇣` tokens received, `[stop]` `[↓]` buttons.
+
+**Key hints** read `Key:action  │  Key:action`: the key bold `TEXT`, `:action` and the `│` between
+two hints `HINT`.
+
+Set `"theme": "dark"`, `"light"` or `"auto"` (default), or choose in `/theme`. Automatic mode uses
+the terminal's answer to an OSC 11 background query, falling back to dark.
 
 ## Layout
 
 - **Opening screen**: three bands. On the first row, the folder and where the task will work, in
   `FAINT`; a folder the harness refuses replaces it, in red. The input at the bottom, on the footer,
   as wide as the screen less a column on each side. Between them, centred, a card (at most 88
-  columns, a square `FAINT` border, a row and two columns of margin): Bloub (24 × 12 cells) on its
+  columns, a square `BORDER_DIM` border, a row and two columns of margin): Bloub (24 × 12 cells) on its
   left, then `▌termorcli` with its version in `MUTED`, its tagline in `MUTED`, and the keys that start
   something, one a row, the action bold `TEXT` and its key `MUTED` against the right edge (send, new
   line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low or too narrow for
@@ -63,10 +116,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 - **Session**: the conversation on the left, read as a chat, a status line, then the composer or a
   permission card in its place. From 110 columns, a 40-column sidebar: the session (folder, engine,
   model, effort, mode, place, state), its context, the files it changed, and the harness build at the
-  bottom. Its labels are `MUTED`; its values carry their meaning in colour: the folder `ACCENT`, the
-  engine in its colour, model and effort `BLUE`, mode `plan` `BLUE` and bypass `RED` (else `TEXT`),
-  place isolated worktree `GREEN` and the folder itself `ACCENT`, state ready `GREEN`, running
-  `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`. Under the state, the engine's last rate
+  bottom. Its labels are `MUTED`; its values carry their meaning in colour: the folder `TEXT`, the
+  engine in its colour, model and effort `BLUE`, mode `plan` `PLAN` and bypass `RED` (else `TEXT`),
+  place isolated worktree `GREEN` and the folder itself `TEXT`, state ready `GREEN`, running
+  `CYAN`, waiting for an answer `YELLOW`, stopped `RED`. A changed file is `GREEN` when added,
+  `RED` when deleted, `ORANGE` otherwise. The sidebar's left edge is `BORDER_DIM`. Under the state, the engine's last rate
   limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
   conversation. Without the sidebar (under 110 columns), the status line says `limit …` in the
   same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
@@ -75,7 +129,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
   cache (`cache.miss`, which it writes in French) is said in the language of the interface:
   `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`. Under the
+  changed)`; a notice of the harness is a `! ` row in `YELLOW`. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
@@ -106,7 +160,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
   message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
   at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌termorcli`
-  (the bar `ACCENT`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
+  (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
@@ -133,7 +187,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   Redo restores the conversation and files and clears an untouched restored prompt.
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
-- **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box in the input's place, as wide as it: from the input's first row down, moved up when
+- **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box in the input's place, as wide as it, on `SURFACE` in a `BORDER_DIM` frame, its title bold `STRONG`: from the input's first row down, moved up when
   the screen ends before it does. In a session it stands on the footer, under the conversation;
   on the opening screen too, with the card above it. Every box of a dialog opens there
   (lists, reports, sign-in, confirmations, help); only a screen without an input, the list of
@@ -151,11 +205,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   plan use the same build-mode hints.
 - **Sign-in** (`/login`, `/connexion`): the engine list again, titled for signing in, then a box
   `Sign in to <engine>` as wide as 70 columns. Claude and ChatGPT: one `TEXT` line saying a page opens
-  in the browser, then its link in `BLUE`, cut at the width of the box: one link over every row it
+  in the browser, then its link in `LINK`, cut at the width of the box: one link over every row it
   takes, underlined whole under the mouse, opened whole by `ctrl+click` and copied whole by `ctrl+y`;
-  `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`ACCENT`)
+  `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`TEXT`)
   for the code its page may give. A ChatGPT sign-in by device code (Linux) shows instead one `TEXT`
-  sentence `Ouvre <page> et saisis le code <code>`, the code alone on its row in bold `ACCENT`, and
+  sentence `Ouvre <page> et saisis le code <code>`, the code alone on its row in bold `STRONG`, and
   `ctrl+y` copies the code; no browser opens. Until the code comes, `en attente du code de
   connexion…` in `FAINT`, and no page to click. Once ChatGPT accepts it the code goes and the box
   says `Code accepté : connexion en cours…`, unless the sign-in failed: its error then. An engine billed to the API (OpenRouter): its key in the same
@@ -177,11 +231,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
   and `esc` closes the viewer.
 - **Session status** (`/status`): a panel in the input's place, as a permission card is (the
-  accent bar on its left, the raised surface), so that it covers neither the conversation nor
+  thick bar on its left, the raised surface), so that it covers neither the conversation nor
   the opening screen's card, which stays centered above it; `esc` gives the input back. Its
   first row is four tabs,
   `Status  Config  Usage  Stats` (`État  Réglages  Usage  Stats`), the open one as a selected
-  row is (`SELECTED` on `ACCENT`), the others in `MUTED`. `tab` goes to the next tab and around, `shift+tab` back, as do `→` and `←`; the tabs stay in place while the open one scrolls. The same for every engine: what
+  row is (bold `STRONG` on `SELECTED_BG`), the others in `MUTED`. `tab` goes to the next tab and around, `shift+tab` back, as do `→` and `←`; the tabs stay in place while the open one scrolls. The same for every engine: what
   an engine does not report is left out, never guessed. Labels are bold `TEXT` in one column,
   values `TEXT`, what explains a value `MUTED`.
   - *Status*: termorcli's and the harness's versions, the session's name (`/rename to add a name`
@@ -195,19 +249,19 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
     mouse, queuing during a turn, remapped keys), `(default)` in `FAINT` after one the file does
     not set, then the path of `config.json`. Read only: the file is edited by hand.
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
-    read together. Its first row names the engine in bold `ACCENT`, then its account and plan
+    read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
     the session (estimated cost, context, tool calls); each quota window of the account
     by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when termorcli
-    does not know it), a gauge up to fifty cells in `ACCENT`, `YELLOW` from 70% and `RED` from
+    does not know it), a gauge up to fifty cells in `BLUE`, `YELLOW` from 70% and `RED` from
     90%, the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
     the daemon's last 24 hours, 7 days and 30 days of that engine's provider, one row a model
     and a `Total` row when there are several: input tokens (cache reads and writes included),
     output tokens and the API-equivalent cost when it has a price.
   - *Stats*: the last 98 days as the daemon counted them. A map of one column a week and one row
-    a weekday from Monday, each day in four shades of `ACCENT` (`░░ ▒▒ ▓▓ ██`) of the busiest
+    a weekday from Monday, each day in four shades of `BLUE` (`░░ ▒▒ ▓▓ ██`) of the busiest
     one and `·` in `FAINT` for a day without a token, months above, a legend under. Then the
-    period of the numbers (98, 7 or 30 days, the chosen one bold `ACCENT`, `enter` goes to the
+    period of the numbers (98, 7 or 30 days, the chosen one bold `STRONG`, `enter` goes to the
     next): favorite model, total tokens, estimated cost, active days, most active day, longest
     and current streak, sessions over the 98 days, and the split between input, output and
     cache. It counts every engine; days are UTC days. Both are said under the numbers.
@@ -257,13 +311,13 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 ## Components
 
-- **Composer** (the input): a `SURFACE` panel in a rounded `FAINT` border. The text, its
+- **Composer** (the input): a `SURFACE` panel in a rounded `BORDER` border. The text, its
   `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its placeholder
   `Ask anything…` in `FAINT`. Then a blank row and the
   toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
   `TEXT` (with none chosen, the engine's default by its own name, `Opus 5.5`, never "default
   model"; `…` while the list is read), the effort and speed in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
-  `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
+  `❚❚ plan` in `PLAN`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
   fits. A click on the engine, the model, the effort, the speed or the mode opens its list, as its
   command does. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
   Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
@@ -282,12 +336,12 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
   turn to send a new one.
   When the harness supports user shell commands, typing `!` first on an empty draft enters
-  shell mode. The toolbar starts with `! Shell` in `ACCENT` and Enter runs the command in the
+  shell mode. The toolbar starts with `! Shell` in `YELLOW` and Enter runs the command in the
   open session through the harness. Esc cancels the draft, and Backspace leaves shell mode
   when the line is empty. The harness asks for permission as for a cell and gives the reason
   if it refuses the command. The conversation shows its projected step and output.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
-  (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
+  (a `plan` block): its Markdown between two rules as wide as the conversation, the first bold `PLAN`
   and titled `Plan`, the last `FAINT`.
 - **Context compaction**: one muted row, `context compacted`, with the before and after
   token counts when the journal has them. Click the row or use `ctrl+o` to show the journaled
@@ -296,7 +350,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   spins while the harness reports it running. The same folded row appears when the summary is
   committed. The footer shows the harness's refusal or says when the harness is too old.
 - **Question** (the model asks during a turn): in the composer's place, as a permission card is,
-  and after any card. A title in `ACCENT` (`Question 2/3 · <header>`), the question, its options
+  and after any card. A title in bold `STRONG` (`Question 2/3 · <header>`), the question, its options
   one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be
   checked), then the row `Other:` for a free answer; the row under the cursor is drawn as the
   selected row of a list. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
@@ -311,7 +365,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `<question> → <answer>`, or `→ skipped`.
 - **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the
   composer's place (never over the conversation: the plan stays readable above) a list titled
-  `Plan ready` in `BLUE`. Claude Code and Codex must have produced a plan block in that turn.
+  `Plan ready` in bold `PLAN`. Claude Code and Codex must have produced a plan block in that turn.
   Engines without plan blocks offer the choice after any successful plan turn. The choices are
   `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
@@ -334,12 +388,12 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   or `$EDITOR`, with collapsed text expanded. A successful edit replaces the draft and keeps
   images whose markers remain. If the editor is missing or fails, the draft stays and the
   footer says why.
-- **Status line** of a running turn, one blank row above the composer: the spinner in `ACCENT`, then in `MUTED`
+- **Status line** of a running turn, one blank row above the composer: the spinner in `TEXT`, then in `MUTED`
   `<engine> is working · 4 s · esc to interrupt`. Until the turn shows anything (text, reasoning, a
   step), its first words say what it waits for, read from the task's journal twice a second:
   `preparing the session` (the task, its worktree, its sandbox), `starting <engine>` (the engine's
   own program, seconds on a first turn), then `<engine> is waiting for the model`. Before these
-  words, a bar of those three steps, four cells each: `━` `ACCENT` for the steps done, a light
+  words, a bar of those three steps, four cells each: `━` `TEXT` for the steps done, a light (bold `STRONG`)
   running along the current one, `─` `FAINT` for the steps to come.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
@@ -354,7 +408,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 - **Menus of the message** (`/`, `$`, `@`), as Codex and OpenCode show theirs: the character
   typed stays in the composer with what follows it, and a list opens against the composer, above
   it (under it when the screen leaves no room above), as wide as it, in the composer's rounded
-  `FAINT` border, at most 8 rows: a name in `TEXT`, then what it is in `MUTED`, the row selected
+  `BORDER` border, at most 8 rows: a name in `TEXT`, then what it is in `MUTED`, the row selected
   drawn as the selected row of a list. What is typed after the character filters the list: a name
   typed whole first, then the names that start so, then a word of a description. `↑` `↓` choose,
   `esc` closes and leaves the text, a space ends the name and closes, Backspace over the character
@@ -434,15 +488,15 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 - **Reading position**: the conversation follows its end while the reader is at the bottom.
   Scrolling up keeps the first visible item's row in place as text streams, the terminal resizes,
   or a step opens or closes. When new activity arrives below, the row above the composer says
-  `new activity · ↓ back to bottom` in `ACCENT` (`nouvelle activité · ↓ retour en bas`).
+  `new activity · ↓ back to bottom` in `YELLOW` (`nouvelle activité · ↓ retour en bas`).
   Click it, press `ctrl+end`, or scroll down to the end to follow again.
 - **Find in session** (`F3`, `/find`, `/chercher`): replaces the composer with
   `find in session…` (`chercher dans la session…`). As the reader types, it highlights
-  case-insensitive matches in prompts and answers, with the current one in `ACCENT` and the others
-  on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
+  case-insensitive matches in prompts and answers, with the current one drawn as the selected row and the
+  others on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
   Enter and Shift+Enter go to the next and previous match, wrapping at either end. Esc returns
   to the draft with its cursor and to the reading position from before the search.
-- **User message**: on the left, as the thread always read: an `ACCENT` `▌` then the message on
+- **User message**: on the left, as the thread always read: a `TEXT` `▌` then the message in `STRONG` on
   `SURFACE` across the reading column, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
   Right-aligned bubbles were tried and left out: the user prefers one reading column.
 - **Turn header**: before what the model does first in a turn, `◆ Codex · GPT-6.2-Sol · high`: `◆`
@@ -457,12 +511,12 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text
   behind the rule. An engine that sends no reasoning shows none.
 - **Task list** (Claude Code's `TodoWrite` and Codex's live checklist): a step `tasks  1/3`, then one row a task under it,
-  shown open or not: `✓` `GREEN` and the text `FAINT` crossed out once done, `▸` `ACCENT` and what
+  shown open or not: `✓` `GREEN` and the text `FAINT` crossed out once done, `▸` `STRONG` and what
   it says while under way in bold, `○` and the text `MUTED` still to do.
-- **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
+- **Steps** (tool calls) as a tree, one row each: the state (the spinner in `TEXT` while it
   runs, `✓` `GREEN`, `✗` `RED`), the icon of its kind (`⌘` run or shell, `▤` read, `✎` write, edit or
   patch, `⌕` search, grep or glob, `◍` web or fetch, `⑂` delegate or sub-agent, `•` other, read from
-  its name), the name bold in `TEXT`, its target in `MUTED` (its main argument, or for code the `title`
+  its name), the name bold in `STRONG`, its target in `MUTED` (its main argument, or for code the `title`
   the model gave the cell, else the line
   that says what the cell does: the comment it opens with, else its first statement past the
   imports and past the text of a long string, a command it runs shown as `$ git log -3`; cut
@@ -476,8 +530,8 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `skill operator-diagrams`, `write_file src/main.rs`, `grep fn main`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
   is a web step, named `web_search` with what it looks for or `fetch` with the hosts of its pages,
   and says what it brought back before its duration: `6 results · 20s`, `2 pages · 2.8s`. Opened, a
-  search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`). A long output
-  shows its first and last lines around `… N lines hidden` in `ACCENT` (`… N lignes masquées`).
+  search lists what it found, one row each (rank in `FAINT`, title, host in `LINK`). A long output
+  shows its first and last lines around `… N lines hidden` in `HINT` (`… N lignes masquées`).
   Click the row or press `ctrl+shift+o` for the last visible opened step with hidden lines to show
   its full retained output. A page keeps its output within the reading column. The sub-agents of a
   `delegate` call are rows under it, indented, each with its state and
@@ -491,7 +545,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   confirmation naming it. Enter asks the harness to stop that agent, and the footer gives the
   harness's answer. The agent's existing finished step determines when its state changes.
 - **Exploration**: three or more consecutive successful reads, searches or listings in one turn
-  share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
+  share one row in `MUTED`, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
   2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step
   stays visible on its own and ends the run.
 - **Turn footer**: the last row of a turn, in `FAINT`: `✓ done in 12s · 3 tools · 11.2k tokens ·
@@ -503,7 +557,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   columns wide, however wide the terminal: a line read from one edge of a wide screen to the other is
   lost on the way back. Code panels, steps and the turn's footer keep the conversation's width.
 - **Answer**: read as Markdown (`src/tui/markdown.rs`), its marks never shown. `**bold**` bold,
-  `*italic*` italic, `~~struck~~` crossed out, a heading bold. A list item after `•` (or its number)
+  `*italic*` italic, `~~struck~~` crossed out, a heading bold `HEADING`. A list item after `•` (or its number)
   in `MUTED`, what wraps hanging under its text, a nested item at its depth. A quote in `MUTED`
   behind a `│` in `FAINT`. A rule (`---`) as `─` in `FAINT`. A table as a shadcn data table: a
   rounded frame in `FAINT`, the header bold in `MUTED`, a `├─┤` rule under it and between two rows,
@@ -522,25 +576,25 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `.md` or `.json` in the session folder. Give a path to choose its location, with
   quotes around a path containing spaces. An existing file needs `--force`. The footer
   gives the path written or the reason the export failed.
-- **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
+- **Links** of an answer: `[label](address)` is its label in `LINK` then its number ` [1]` in
   `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`
-  with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide
+  with the host in `LINK` and the rest `FAINT`. An address is whole when the conversation is wide
   enough (the terminal then opens it on its own click), cut with `…` otherwise. The same address has
-  one number; an address that is its own label is just `BLUE`.
+  one number; an address that is its own label is just `LINK`.
 - **Opening a link**: termorcli captures the mouse, so it does what the terminal would. The mouse over
   a link (a label and its number, an address under the answer, a result of an opened web search from
-  its title to its host) underlines it and the footer says `ctrl+click opens <address>` in `BLUE`;
+  its title to its host) underlines it and the footer says `ctrl+click opens <address>` in `LINK`;
   a click with ctrl held opens the page in the system's browser and the footer says `opened
   <address>`. Only `http` and `https` addresses open. The mouse moving redraws the screen only when
   it comes over a link or leaves one.
-- **Code block** of an answer: a neutral panel on `SURFACE` after the indent, as wide as its longest
+- **Code block** of an answer: a neutral panel on `PANEL` after the indent, as wide as its longest
   row (at least 24 columns, never wider than the conversation), one column of margin each side, so a
   short block is not a wide box; its first row names the language in `FAINT`, then the code highlighted
-  by its fence's language (syntect, the grammars `bat` uses, theme `base16-ocean.dark`; TypeScript and
+  by its fence's language (syntect, the grammars `bat` uses, termorcli's Tokyo Night theme of *Colours*; TypeScript and
   JSX read as JavaScript), then a margin row. An unknown language is plain `TEXT`. A block still being
-  written is drawn as far as it goes. `inline code` in prose is `BLUE` on `SURFACE`, without its
-  backticks.
-- **Permission card**: replaces the composer; a `SURFACE` panel with a thick `ACCENT` bar on its left; `Permission requested` in bold `ACCENT`, the tool and its
+  written is drawn as far as it goes. `inline code` in prose is bold `INLINE_CODE` on the canvas,
+  without its backticks.
+- **Permission card**: replaces the composer; a `SURFACE` panel with a thick `TEXT` bar on its left; `Permission requested` in bold `STRONG`, the tool and its
   summary, its code, then the answers as buttons, the chosen one in the selected style.
   The input preview takes up to eight wrapped rows. When the harness offers the full payload,
   a cut preview says `ctrl+f full details`. The details box scrolls like Diagnosis, highlights
@@ -555,9 +609,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   and `n` still refuses immediately without a note.
   A rule proposed by the harness adds `Always for this project` with the exact tool and server.
   Select it or press `p` to approve the request and save that rule.
-- **Selected row**: dark text on an `ACCENT` background, bold.
+- **Selected row**: bold `STRONG` text on `SELECTED_BG`, a neutral grey, as Grok's.
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
-  blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in
+  blink) in `TEXT`, one per 250 ms tick, with the engine's name and the seconds of the turn in
   `MUTED`. Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
   With `"reduced_motion": true`, `NO_MOTION`, `TERMORCLI_SCREEN_READER` or `SCREEN_READER` set,
   the indicators are static and streamed text appears as soon as it arrives.
@@ -566,14 +620,14 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 The opening screen shows Bloub (Jérémy Perret, MIT, `assets/bloub-LICENSE`) at rest: its round body,
 its two eyes cut out of it, looking around at random and blinking now and then. Its colours are Bloub's
-own, not the palette above: a cream body (`#F9F9F9`) on a dark terminal and an ink one (`#0A0A0C`) on a
+own, not the palette above: a cream body (`#F9F9F9`) on the dark canvas and an ink one (`#0A0A0C`) on the
 light one, as Bloub's icon does. No rings, no other state.
 
 - `assets/bloub.bin`: frames on a 24 × 24 pixel grid, for each of the two palettes: the head turned to
   each look of a grid (7 yaws by 5 pitches), its eyes open, half shut and shut. `tools/bloub/render.ts`
   makes it from Bloub's own engine (its `idle` state), at a pinned commit: change the script and run it
   again, never the file. termorcli embeds the file and draws it with `▀`/`▄`, two pixels a cell
-  (`src/tui/icon.rs`); an empty pixel shows the terminal.
+  (`src/tui/icon.rs`); an empty pixel shows the canvas.
 - Bloub holds a look 1.8 s, turns its eyes to another one drawn at random in 0.3 s, and blinks in one
   hold out of three. The opening screen redraws every 50 ms for it, and only then. With reduced motion,
   its eyes stay open, straight ahead.

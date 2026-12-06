@@ -4,7 +4,7 @@
 //! It is read leniently, as the text comes while it is written: a mark without its pair
 //! stays as it is, and a line that is none of the above is prose.
 use super::find::{self, Matcher};
-use super::theme::{self, BLUE, FAINT, MUTED, TEXT};
+use super::theme::{self, FAINT, HEADING, INLINE_CODE, LINK, MUTED, TEXT};
 use super::wrap::{truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -87,7 +87,7 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
             if let Some(end) = chars[at + 1..].iter().position(|ch| *ch == '`') {
                 flush(&mut plain, spans);
                 let code: String = chars[at + 1..at + 1 + end].iter().collect();
-                spans.push(Span::styled(code, theme::on_surface(BLUE)));
+                spans.push(Span::styled(code, theme::bold(INLINE_CODE)));
                 at += end + 2;
                 continue;
             }
@@ -108,9 +108,9 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
                     flush(&mut plain, spans);
                     // An address as its own label needs no number: it is all there.
                     if label.trim().is_empty() || label.trim() == url {
-                        spans.push(Span::styled(url, base.fg(theme::color(BLUE))));
+                        spans.push(Span::styled(url, base.fg(theme::color(LINK))));
                     } else {
-                        inline(&label, base.fg(theme::color(BLUE)), links, spans);
+                        inline(&label, base.fg(theme::color(LINK)), links, spans);
                         let number = links.number(&url);
                         spans.push(Span::styled(format!(" [{number}]"), theme::fg(FAINT)));
                     }
@@ -428,7 +428,7 @@ fn link_row(number: usize, url: &str, width: usize) -> Line<'static> {
     Line::from(vec![
         Span::styled(label, theme::fg(FAINT)),
         Span::styled(shown[..from].to_owned(), theme::fg(FAINT)),
-        Span::styled(shown[from..host_end].to_owned(), theme::fg(BLUE)),
+        Span::styled(shown[from..host_end].to_owned(), theme::fg(LINK)),
         Span::styled(shown[host_end..].to_owned(), theme::fg(FAINT)),
     ])
 }
@@ -442,7 +442,7 @@ fn marker(span: &Span<'static>) -> Option<usize> {
 /// Where the links of an answer's `body` are: each label with its number, the part of a
 /// label that wrapped on the row above, and an address written as it is.
 fn body_links(body: &[Line<'static>], urls: &[String]) -> Vec<Link> {
-    let label = |span: &Span<'static>| span.style.fg == Some(BLUE) && span.style.bg.is_none();
+    let label = |span: &Span<'static>| span.style.fg == Some(theme::color(LINK));
     let mut found = Vec::new();
     // The link the row below starts with: the end of this row belongs to it.
     let mut below: Option<String> = None;
@@ -636,7 +636,7 @@ pub fn answer_with_find(
         let mut spans = Vec::new();
         if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim_start();
-            inline(title, theme::bold(TEXT), &mut links, &mut spans);
+            inline(title, theme::bold(HEADING), &mut links, &mut spans);
             prose(
                 &spans,
                 indent(),
@@ -767,8 +767,8 @@ mod tests {
             ]
         );
         let lines = drawn(text, 90);
-        assert_eq!(span(&lines, "Watson").style.fg, Some(BLUE));
-        assert_eq!(span(&lines, "www.watson.ch").style.fg, Some(BLUE));
+        assert_eq!(span(&lines, "Watson").style.fg, Some(LINK));
+        assert_eq!(span(&lines, "www.watson.ch").style.fg, Some(LINK));
         assert_eq!(span(&lines, "/fr/meteo").style.fg, Some(FAINT));
         // Too narrow for the address: it is cut, its number stays.
         let narrow = rows(text, 24);
@@ -823,7 +823,7 @@ mod tests {
             .collect();
         assert!(label.len() >= 2, "{lines:#?}");
         assert!(
-            label.iter().all(|span| span.style.fg == Some(BLUE)),
+            label.iter().all(|span| span.style.fg == Some(LINK)),
             "{lines:#?}"
         );
     }

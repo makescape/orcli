@@ -13,7 +13,9 @@
 //! frame wraps only the text that moved.
 use super::find::{Cells, Hit, Matcher};
 use super::markdown::{self, Link, MEASURE};
-use super::theme::{self, Family, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, TEXT};
+use super::theme::{
+    self, Family, BLUE, FAINT, GREEN, HINT, LINK, MUTED, PLAN, RED, STRONG, TEXT, YELLOW,
+};
 use super::wrap::{pad, truncate, width as text_width, wrap};
 use crate::i18n::{self, Lang};
 use ratatui::style::{Modifier, Style};
@@ -753,7 +755,7 @@ impl Exploration {
         let arrow = if self.open { "▾" } else { "▸" };
         Line::styled(
             truncate(&format!("  {arrow} {name} · {counts}"), width),
-            theme::fg(ACCENT),
+            theme::fg(MUTED),
         )
     }
 }
@@ -1941,10 +1943,10 @@ fn bubble(
             );
         }
         for row in wrapped {
-            let mut spans = vec![Span::styled("▌ ", theme::on_surface(ACCENT))];
+            let mut spans = vec![Span::styled("▌ ", theme::on_surface(TEXT))];
             spans.extend(super::paste::spans(
                 &pad(&row, room + 1),
-                theme::on_surface(TEXT),
+                theme::on_surface(STRONG),
                 theme::on_surface(BLUE),
                 look.mentions,
             ));
@@ -2045,7 +2047,7 @@ fn reasoning_lines(reasoning: &Reasoning, text: &str, look: &Look, lines: &mut V
 /// The state of a step: its spinner while it runs, `✓` or `✗` once it ended.
 fn mark(running: bool, ok: bool, look: &Look) -> (&'static str, ratatui::style::Color) {
     match (running, ok) {
-        (true, _) => (look.spinner(), ACCENT),
+        (true, _) => (look.spinner(), TEXT),
         (false, true) => ("✓", GREEN),
         (false, false) => ("✗", RED),
     }
@@ -2194,7 +2196,7 @@ fn result_rows(
         let row = Line::from(vec![
             Span::styled(rank.clone(), theme::fg(FAINT)),
             Span::styled(truncate(title.trim(), room.max(8)), theme::fg(TEXT)),
-            Span::styled(format!("  {host}"), theme::fg(BLUE)),
+            Span::styled(format!("  {host}"), theme::fg(LINK)),
         ]);
         // Its title and its host lead to the page.
         if url.starts_with("http://") || url.starts_with("https://") {
@@ -2247,7 +2249,7 @@ fn output_gap(hidden: usize, width: usize, lines: &mut Vec<Line<'static>>) -> us
             "    … {hidden} lignes masquées"
         ),
     };
-    lines.push(Line::styled(truncate(&label, width), theme::fg(ACCENT)));
+    lines.push(Line::styled(truncate(&label, width), theme::fg(HINT)));
     row
 }
 
@@ -2302,7 +2304,7 @@ fn tool_lines(
     };
     let (icon_style, name_style) = match tool.web {
         true => (theme::bold(BLUE), theme::bold(BLUE)),
-        false => (theme::fg(MUTED), theme::bold(TEXT)),
+        false => (theme::fg(MUTED), theme::bold(STRONG)),
     };
     let running = tool.status.is_none();
     let ok = matches!(tool.status.as_deref(), None | Some("ok"));
@@ -2417,7 +2419,7 @@ fn tool_lines(
 }
 
 /// A task of a list, `indent` columns in: `✓` done in `GREEN` and its text `FAINT` crossed
-/// out, `▸` under way in `ACCENT` with what it says while running in bold, `○` to do in
+/// out, `▸` under way in `STRONG` with what it says while running in bold, `○` to do in
 /// `MUTED`.
 pub fn todo_row(todo: &Todo, indent: usize, width: usize) -> Line<'static> {
     let room = width.saturating_sub(indent + 2);
@@ -2430,7 +2432,7 @@ pub fn todo_row(todo: &Todo, indent: usize, width: usize) -> Line<'static> {
         ),
         TodoState::Doing => (
             "▸",
-            theme::fg(ACCENT),
+            theme::fg(STRONG),
             match todo.doing.is_empty() {
                 true => &todo.text,
                 false => &todo.doing,
@@ -2506,7 +2508,7 @@ fn item_lines(
                 let rest = width.saturating_sub(text.chars().count() + 2);
                 format!("  {text}{}", "─".repeat(rest))
             };
-            lines.push(Line::styled(rule(&format!("{title} ")), theme::bold(BLUE)));
+            lines.push(Line::styled(rule(&format!("{title} ")), theme::bold(PLAN)));
             links.extend(markdown::answer(text, width, lines));
             lines.push(Line::styled(rule(""), theme::fg(FAINT)));
         }
@@ -2533,7 +2535,7 @@ fn item_lines(
             ));
             agent_rows(steps, 6, look, lines);
         }
-        Item::Notice(text) => excerpt(text, "  ! ", width, EXPANDED, theme::fg(ACCENT), lines),
+        Item::Notice(text) => excerpt(text, "  ! ", width, EXPANDED, theme::fg(YELLOW), lines),
         Item::Compacted {
             summary,
             before,
@@ -2856,7 +2858,7 @@ mod tests {
         assert_eq!(colour_of(&lines[0], "✓"), Some(GREEN));
         assert_eq!(colour_of(&lines[1], "✗"), Some(RED));
         assert_eq!(colour_of(&lines[2], "motif"), Some(RED));
-        assert_eq!(colour_of(&lines[3], "⣾"), Some(ACCENT));
+        assert_eq!(colour_of(&lines[3], "⣾"), Some(TEXT));
         // Text after the steps closes the tree: the last step is on `└─`.
         transcript.push(Item::Assistant {
             text: "Voilà.".into(),
@@ -3053,7 +3055,7 @@ mod tests {
         let lines = transcript.lines(60, false);
         let done = lines[1].spans.last().unwrap().style;
         assert!(done.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(colour_of(&lines[2], "▸"), Some(ACCENT));
+        assert_eq!(colour_of(&lines[2], "▸"), Some(STRONG));
         assert_eq!(transcript.todos.len(), 3);
         assert_eq!(transcript.todos[1].state, TodoState::Doing);
         // Another call leaves the list as it was, and so does a list refused.
@@ -3094,17 +3096,17 @@ mod tests {
         let lines = transcript.lines(60, false);
         assert_eq!(colour_of(&lines[0], "Grok"), Some(BLUE));
         assert_eq!(colour_of(&lines[1], "web_search"), Some(BLUE));
-        assert_eq!(colour_of(&lines[2], "run_code"), Some(TEXT));
+        assert_eq!(colour_of(&lines[2], "run_code"), Some(STRONG));
     }
 
     #[test]
     fn a_turn_s_header_names_its_engine_in_the_engine_s_colour() {
         for (family, engine, colour) in [
             (Family::Codex, "Codex", GREEN),
-            (Family::Claude, "Claude Code", ACCENT),
+            (Family::Claude, "Claude Code", theme::ORANGE),
             (Family::Grok, "Grok", BLUE),
             (Family::OpenCode, "OpenCode", theme::VIOLET),
-            (Family::Other, "Autre", ACCENT),
+            (Family::Other, "Autre", theme::ORANGE),
         ] {
             let mut transcript = Transcript::default();
             transcript.push(Item::User("salut".into()));
@@ -3150,7 +3152,7 @@ mod tests {
             ]
         );
         let lines = transcript.lines(40, false);
-        assert_eq!(colour_of(&lines[1], &orb[0]), Some(ACCENT));
+        assert_eq!(colour_of(&lines[1], &orb[0]), Some(theme::ORANGE));
         // A frame later the orb turned.
         transcript.set_tick(3);
         assert_ne!(rows(&transcript, 40, false)[1], live[1]);

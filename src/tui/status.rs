@@ -1,6 +1,6 @@
 //! The four tabs of /status: the session, the settings, the quotas and usage, and the
 //! history of the last weeks. Everything is read from the daemon; nothing is edited here.
-use super::theme::{self, ACCENT, FAINT, GREEN, MUTED, RED, TEXT, YELLOW};
+use super::theme::{self, BLUE, FAINT, GREEN, MUTED, RED, STRONG, TEXT, YELLOW};
 use super::wrap::{pad, width};
 use super::{activity, app::App, chrome, dialog, sessions};
 use ratatui::style::{Color, Modifier};
@@ -133,7 +133,7 @@ fn bar(used: f64, cells: usize) -> Spans {
     let color = match used {
         used if used >= 90.0 => RED,
         used if used >= 70.0 => YELLOW,
-        _ => ACCENT,
+        _ => BLUE,
     };
     vec![
         Span::styled("█".repeat(filled), theme::on_surface(color)),
@@ -544,7 +544,7 @@ impl StatusReport {
         if only.is_some() {
             let mut whose = vec![Span::styled(
                 app.engine_name(),
-                theme::on_surface(ACCENT).add_modifier(Modifier::BOLD),
+                theme::on_surface(STRONG).add_modifier(Modifier::BOLD),
             )];
             let identity = |field| text(&self.account, field);
             let account = identity("email").or_else(|| identity("account"));
@@ -700,7 +700,7 @@ impl StatusReport {
                 periods.extend(said(" · ", FAINT));
             }
             let style = match period == self.period {
-                true => theme::on_surface(ACCENT).add_modifier(Modifier::BOLD),
+                true => theme::on_surface(STRONG).add_modifier(Modifier::BOLD),
                 false => theme::on_surface(MUTED),
             };
             periods.push(Span::styled(period.name(), style));
@@ -725,7 +725,7 @@ impl StatusReport {
             1 => tr!("1 day", "1 jour").to_owned(),
             days => trf!("{days} days", "{days} jours"),
         };
-        let figure = |text: String| said(text, ACCENT);
+        let figure = |text: String| said(text, STRONG);
         let mut numbers = Vec::new();
         if let Some((model, _)) = models.iter().max_by_key(|(_, tokens)| **tokens) {
             numbers.push((
@@ -843,7 +843,7 @@ fn heatmap(days: &BTreeMap<i64, u64>, first: i64, today: i64) -> Vec<Line<'stati
             let (cell, color) = match () {
                 () if day < first || day > today => ("  ", FAINT),
                 () if tokens == 0 => ("· ", FAINT),
-                () => (shade(tokens, most), ACCENT),
+                () => (shade(tokens, most), BLUE),
             };
             spans.push(Span::styled(cell, theme::on_surface(color)));
         }
@@ -854,7 +854,7 @@ fn heatmap(days: &BTreeMap<i64, u64>, first: i64, today: i64) -> Vec<Line<'stati
         MUTED,
     );
     for cell in ["░░", "▒▒", "▓▓", "██"] {
-        legend.push(Span::styled(cell, theme::on_surface(ACCENT)));
+        legend.push(Span::styled(cell, theme::on_surface(BLUE)));
         legend.extend(said(" ", MUTED));
     }
     legend.extend(said(tr!("More", "Plus"), MUTED));

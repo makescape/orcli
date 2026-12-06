@@ -8,7 +8,10 @@ use super::icon;
 use super::keymap::{Action as KeyAction, Keys};
 use super::paste;
 use super::sessions;
-use super::theme::{self, ACCENT, BLUE, FAINT, GREEN, MUTED, RED, SURFACE, TEXT, YELLOW};
+use super::theme::{
+    self, BLUE, BORDER, BORDER_DIM, CYAN, FAINT, GREEN, LINK, MUTED, ORANGE, RED, STRONG, SURFACE,
+    TEXT, YELLOW,
+};
 use super::transcript::{self, SPINNER};
 use super::wrap::{pad, truncate, width, wrap};
 use crate::i18n;
@@ -59,14 +62,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     let palette = app.palette();
     theme::with(palette, || {
-        if palette == theme::Palette::Light
-            || app.detected_background == Some(theme::Palette::Light)
-        {
-            frame.render_widget(
-                Block::new().style(theme::fg(TEXT).bg(theme::color(theme::CANVAS))),
-                area,
-            );
-        }
+        // The canvas is painted in both palettes, as Grok paints its own: every widget sits
+        // on it, and no cell keeps the terminal's background.
+        frame.render_widget(Block::new().style(theme::on_canvas(TEXT)), area);
         draw_screen(frame, app, area);
         selection(frame, app);
     });
@@ -208,12 +206,12 @@ fn input_height(app: &App, outer: u16) -> u16 {
     rows.min(INPUT_ROWS) as u16 + 4 + u16::from(app.history_query().is_some())
 }
 
-/// A raised panel with the accent bar on its left: a card.
+/// A raised panel with a thick bar on its left: a card.
 fn panel(frame: &mut Frame, area: Rect) -> Rect {
     let block = Block::new()
         .borders(Borders::LEFT)
         .border_type(BorderType::Thick)
-        .border_style(theme::on_surface(ACCENT))
+        .border_style(theme::on_surface(TEXT))
         .style(theme::on_surface(TEXT));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -245,7 +243,7 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::on_surface(FAINT))
+        .border_style(theme::on_surface(BORDER))
         .style(theme::on_surface(TEXT));
     let inside = block.inner(area);
     frame.render_widget(block, area);
@@ -340,7 +338,7 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker, keys: &Keys) {
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::on_surface(FAINT))
+        .border_style(theme::on_surface(BORDER))
         .style(theme::on_surface(TEXT));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
@@ -424,7 +422,7 @@ fn file_row(
     let matched = if selected {
         base.add_modifier(Modifier::UNDERLINED)
     } else {
-        base.fg(theme::color(ACCENT)).add_modifier(Modifier::BOLD)
+        base.fg(theme::color(STRONG)).add_modifier(Modifier::BOLD)
     };
     spans.extend(path[start..].char_indices().map(|(at, ch)| {
         Span::styled(
@@ -459,7 +457,7 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
         );
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(label, theme::on_surface(ACCENT)),
+                Span::styled(label, theme::on_surface(YELLOW)),
                 Span::styled(format!("  {hint}"), theme::on_surface(FAINT)),
             ])),
             bar,
@@ -506,7 +504,7 @@ fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
                 theme::bold(RED).bg(theme::color(SURFACE)),
             ),
             // Shift+tab's other side: the next turn changes nothing.
-            PLAN => Span::styled("❚❚ plan", theme::on_surface(BLUE)),
+            PLAN => Span::styled("❚❚ plan", theme::on_surface(theme::PLAN)),
             mode => Span::styled(format!("mode {mode}"), theme::on_surface(MUTED)),
         }],
         "mode",
@@ -620,7 +618,7 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
     let mut lines = vec![Line::from(vec![
         Span::styled(
             tr!("Permission requested", "Autorisation demandée"),
-            theme::bold(ACCENT).bg(theme::color(SURFACE)),
+            theme::bold(STRONG).bg(theme::color(SURFACE)),
         ),
         Span::styled(more, theme::on_surface(MUTED)),
     ])];
@@ -768,7 +766,7 @@ fn question_lines(
     let Some(question) = list.get(asking.at) else {
         let mut lines = vec![Line::styled(
             tr!("Review your answers", "Relis tes réponses"),
-            theme::bold(ACCENT).bg(theme::color(SURFACE)),
+            theme::bold(STRONG).bg(theme::color(SURFACE)),
         )];
         let mut rows = Vec::new();
         for (at, question) in list.iter().enumerate() {
@@ -847,7 +845,7 @@ fn question_lines(
         count => trf!("  ({count} waiting)", "  ({count} en attente)"),
     };
     let mut lines = vec![Line::from(vec![
-        Span::styled(title, theme::bold(ACCENT).bg(theme::color(SURFACE))),
+        Span::styled(title, theme::bold(STRONG).bg(theme::color(SURFACE))),
         Span::styled(more, theme::on_surface(MUTED)),
     ])];
     for line in wrap(text("question"), room) {
@@ -937,7 +935,7 @@ fn question_lines(
 fn plan_lines(selected: usize, room: usize, keys: &Keys) -> Vec<Line<'static>> {
     let mut lines = vec![Line::styled(
         tr!("Plan ready", "Plan prêt"),
-        theme::bold(BLUE).bg(theme::color(SURFACE)),
+        theme::bold(theme::PLAN).bg(theme::color(SURFACE)),
     )];
     let choices = dialog::plan_choices();
     // The hints start on one column.
@@ -1111,7 +1109,7 @@ fn selection(frame: &mut Frame, app: &App) {
             any = true;
             let cell = &mut buffer[(x, y)];
             row.push_str(cell.symbol());
-            cell.set_bg(theme::SELECTION);
+            cell.set_bg(theme::color(theme::SELECTION));
         }
         if any {
             rows.push(row.trim_end().to_owned());
@@ -1176,7 +1174,7 @@ fn queue_lines(app: &App, room: usize) -> Vec<Line<'static>> {
 const STEP_CELLS: usize = 4;
 
 /// The progress of a turn that has shown nothing yet, its three steps (the session, the
-/// engine's start, the model) on a bar: the steps done in `ACCENT`, a light running along
+/// engine's start, the model) on a bar: the steps done in `TEXT`, a light running along
 /// the current one, the steps to come `FAINT`.
 fn phase_bar(phase: Phase, tick: Option<usize>) -> Vec<Span<'static>> {
     let current = match phase {
@@ -1188,11 +1186,11 @@ fn phase_bar(phase: Phase, tick: Option<usize>) -> Vec<Span<'static>> {
     for step in 0..3 {
         for cell in 0..STEP_CELLS {
             let style = match step.cmp(&current) {
-                std::cmp::Ordering::Less => theme::fg(ACCENT),
+                std::cmp::Ordering::Less => theme::fg(TEXT),
                 std::cmp::Ordering::Equal if tick.is_some_and(|tick| cell == tick % STEP_CELLS) => {
-                    theme::bold(ACCENT)
+                    theme::bold(STRONG)
                 }
-                std::cmp::Ordering::Equal if tick.is_none() => theme::fg(ACCENT),
+                std::cmp::Ordering::Equal if tick.is_none() => theme::fg(TEXT),
                 std::cmp::Ordering::Equal => theme::fg(MUTED),
                 std::cmp::Ordering::Greater => theme::fg(FAINT),
             };
@@ -1213,13 +1211,13 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
     if !app.cards.is_empty() || !app.questions.is_empty() {
         return Line::styled(
             tr!("  waiting for your answer", "  en attente de ta réponse"),
-            theme::fg(ACCENT),
+            theme::fg(YELLOW),
         );
     }
     if app.shell_waiting() && !app.busy {
         return Line::styled(
             tr!("  shell command in progress…", "  commande shell en cours…"),
-            theme::fg(ACCENT),
+            theme::fg(TEXT),
         );
     }
     if let Some(since) = app.compacting_since {
@@ -1227,7 +1225,7 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
         return Line::from(vec![
             Span::styled(
                 format!("  {} ", SPINNER[app.motion_tick() % SPINNER.len()]),
-                theme::fg(ACCENT),
+                theme::fg(TEXT),
             ),
             Span::styled(
                 trf!(
@@ -1246,7 +1244,7 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
         };
         let mut spans = vec![Span::styled(
             format!("  {} ", SPINNER[app.motion_tick() % SPINNER.len()]),
-            theme::fg(ACCENT),
+            theme::fg(TEXT),
         )];
         if let Some(phase) = app.phase {
             spans.extend(phase_bar(phase, (!app.reduced_motion).then_some(app.tick)));
@@ -1375,7 +1373,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
             "nouvelle activité · ↓ retour en bas"
         );
         frame.render_widget(
-            Paragraph::new(Line::styled(label, theme::fg(ACCENT))),
+            Paragraph::new(Line::styled(label, theme::fg(YELLOW))),
             activity,
         );
         app.drawn.borrow_mut().back_to_bottom = Some(Area {
@@ -1400,7 +1398,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
 fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
     let border = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::on_surface(FAINT))
+        .border_style(theme::on_surface(BORDER))
         .style(theme::on_surface(TEXT));
     let inside = border.inner(area);
     frame.render_widget(border, area);
@@ -1503,7 +1501,7 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
     let card_width = area.width.saturating_sub(4).min(88);
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("▌", theme::fg(ACCENT)),
+            Span::styled("▌", theme::fg(STRONG)),
             Span::styled("termorcli", theme::bold(TEXT)),
             Span::styled(format!("  {}", env!("CARGO_PKG_VERSION")), theme::fg(MUTED)),
         ]),
@@ -1562,7 +1560,7 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
         card_width,
         card_height,
     );
-    frame.render_widget(Block::bordered().border_style(theme::fg(FAINT)), rect);
+    frame.render_widget(Block::bordered().border_style(theme::fg(BORDER_DIM)), rect);
     let mut inside = Rect::new(rect.x + 2, rect.y + 2, card_width - 4, card_height - 4);
     if with_icon {
         let place = Rect::new(inside.x, inside.y, icon::SIZE as u16, icon::ROWS);
@@ -1647,7 +1645,7 @@ const REASON_ROWS: usize = 5;
 fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::new()
         .borders(Borders::LEFT)
-        .border_style(theme::fg(FAINT));
+        .border_style(theme::fg(BORDER_DIM));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let inner = Rect {
@@ -1678,18 +1676,18 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let (state, state_color) = match (app.lost, asked, running) {
         (true, _, _) => (tr!("stopped", "arrêté"), RED),
         (_, true, _) => (tr!("waiting for you", "attend ta réponse"), YELLOW),
-        (_, _, true) => (tr!("running", "en cours"), ACCENT),
+        (_, _, true) => (tr!("running", "en cours"), CYAN),
         _ => (tr!("ready", "prêt"), GREEN),
     };
     let (place, place_color) = match app.settings.placement.as_deref() {
         Some("worktree") => (tr!("isolated worktree", "worktree isolé"), GREEN),
-        Some(_) => (tr!("folder", "dossier"), ACCENT),
+        Some(_) => (tr!("folder", "dossier"), TEXT),
         None => ("…", TEXT),
     };
     lines.extend([
         Line::default(),
         heading("Session"),
-        pair(tr!("Folder", "Dossier"), &folder, room, ACCENT),
+        pair(tr!("Folder", "Dossier"), &folder, room, TEXT),
         pair(
             tr!("Engine", "Moteur"),
             &app.engine_name(),
@@ -1718,7 +1716,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled(pad("Mode", 9), theme::fg(MUTED)),
                 Span::styled(
                     truncate(tr!("plan", "plan"), room.saturating_sub(9)),
-                    theme::fg(BLUE),
+                    theme::fg(theme::PLAN),
                 ),
             ]),
             mode => pair("Mode", mode, room, TEXT),
@@ -1837,7 +1835,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         let color = match change.status.as_str() {
             "A" => GREEN,
             "D" => RED,
-            _ => ACCENT,
+            _ => ORANGE,
         };
         lines.push(Line::from(vec![
             Span::styled(format!("{} ", change.status), theme::fg(color)),
@@ -1882,9 +1880,9 @@ fn footer(frame: &mut Frame, area: Rect, app: &App) {
     let (left, color) = match (hovered, app.flash_text()) {
         (Some(url), _) => (
             trf!("ctrl+click opens {url}", "ctrl+clic ouvre {url}"),
-            BLUE,
+            LINK,
         ),
-        (None, Some(text)) => (text.to_owned(), ACCENT),
+        (None, Some(text)) => (text.to_owned(), STRONG),
         (None, None) => (app.settings.folder.display().to_string(), FAINT),
     };
     let minimum = width(&left).min(if color == FAINT {
@@ -1980,10 +1978,10 @@ fn overlay(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) -
     .intersection(area);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
-        .border_style(theme::on_surface(FAINT))
+        .border_style(theme::on_surface(BORDER_DIM))
         .title(Span::styled(
             format!(" {title} "),
-            theme::bold(ACCENT).bg(theme::color(SURFACE)),
+            theme::bold(STRONG).bg(theme::color(SURFACE)),
         ))
         .style(theme::on_surface(TEXT));
     let inner = block.inner(rect);
@@ -2034,7 +2032,7 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     let room = usize::from(inner.width);
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("› ", theme::on_surface(ACCENT)),
+            Span::styled("› ", theme::on_surface(TEXT)),
             match picker.filter.is_empty() {
                 true if picker.kind == PickerKind::ReviewCustom => {
                     Span::styled(tr!("instructions…", "consignes…"), theme::on_surface(FAINT))
@@ -2193,7 +2191,7 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
-                Span::styled("▌", theme::fg(ACCENT)),
+                Span::styled("▌", theme::fg(STRONG)),
                 Span::styled(
                     tr!("Resume a session", "Reprendre une session"),
                     theme::bold(TEXT),
@@ -2202,7 +2200,7 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             Line::default(),
             Line::from(filters),
             Line::default(),
-            Line::from(vec![Span::styled("› ", theme::fg(ACCENT)), typed]),
+            Line::from(vec![Span::styled("› ", theme::fg(TEXT)), typed]),
         ]),
         Rect {
             x: head.x + 1,
@@ -2314,7 +2312,7 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         lines.push(Line::styled(truncate(error, room), theme::fg(RED)));
     }
     if let Some(message) = app.flash_text() {
-        lines.push(Line::styled(truncate(message, room), theme::fg(ACCENT)));
+        lines.push(Line::styled(truncate(message, room), theme::fg(STRONG)));
     }
     frame.render_widget(
         Paragraph::new(lines),
@@ -2438,7 +2436,7 @@ fn line_input_box(
     let cursor = width(before).saturating_sub(skipped) as u16;
     let lines = vec![
         Line::from(vec![
-            Span::styled("› ", theme::on_surface(ACCENT)),
+            Span::styled("› ", theme::on_surface(TEXT)),
             Span::styled(shown, theme::on_surface(TEXT)),
         ]),
         Line::styled(
@@ -2503,7 +2501,7 @@ fn sign_in_box(
                 lines.push(Line::default());
                 lines.push(Line::styled(
                     format!("  {code}"),
-                    theme::on_surface(ACCENT).add_modifier(Modifier::BOLD),
+                    theme::on_surface(STRONG).add_modifier(Modifier::BOLD),
                 ));
                 lines.push(Line::default());
                 let completion = tr!(
@@ -2583,7 +2581,7 @@ fn sign_in_box(
                     for piece in chars.chunks(room).take(8) {
                         link_rows.push((lines.len(), piece.len()));
                         let piece: String = piece.iter().collect();
-                        lines.push(Line::styled(piece, theme::on_surface(BLUE)));
+                        lines.push(Line::styled(piece, theme::on_surface(LINK)));
                     }
                 }
             }
@@ -2617,7 +2615,7 @@ fn sign_in_box(
         let shown = truncate(&shown, room.saturating_sub(3));
         cursor = Some((lines.len(), 2 + width(&shown)));
         lines.push(Line::from(vec![
-            Span::styled("› ", theme::on_surface(ACCENT)),
+            Span::styled("› ", theme::on_surface(TEXT)),
             Span::styled(shown, theme::on_surface(TEXT)),
         ]));
     }
@@ -2713,7 +2711,7 @@ fn agent_box(frame: &mut Frame, area: Rect, app: &App, id: &str, offset: Option<
     let color = match finished.map(|step| step.ok) {
         Some(Some(false)) => RED,
         Some(_) => GREEN,
-        None => ACCENT,
+        None => TEXT,
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -3192,7 +3190,10 @@ fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(shown)
         .map(|(keys, what)| {
             Line::from(vec![
-                Span::styled(pad(keys, keys_width), theme::on_surface(ACCENT)),
+                Span::styled(
+                    pad(keys, keys_width),
+                    theme::on_surface(STRONG).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(what.clone(), theme::on_surface(TEXT)),
             ])
         })
