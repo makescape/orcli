@@ -40,7 +40,8 @@ pub fn with<R>(palette: Palette, draw: impl FnOnce() -> R) -> R {
 // Each semantic colour has a dark and a light value. The dark colour is the token used
 // by renderers and by the pixel art. Colours read from syntax themes are already resolved.
 // The dark values are GrokNight as measured on screen; the light ones are GrokDay where it
-// was measured (canvas, strong text, muted, hint, faint, warn, link) and inferred from it
+// was measured (canvas, strong and body text, muted, hint, faint, warn, link, the composer's
+// and the opening card's borders) and inferred from it
 // elsewhere. Every dark value is unique: `color` tells the tokens apart by their value.
 macro_rules! palette {
     ($($(#[$doc:meta])* $name:ident: ($dr:literal, $dg:literal, $db:literal), ($lr:literal, $lg:literal, $lb:literal);)*) => {
@@ -63,6 +64,8 @@ palette! {
     CANVAS:      ( 20,  20,  20), (238, 238, 238);
     /// The gutter of a scroll bar, a shade under the canvas.
     SCROLL:      ( 17,  17,  17), (230, 230, 230);
+    /// The thumb of the conversation's scroll bar, a shade over the canvas.
+    SCROLL_THUMB: ( 25,  25,  25), (218, 218, 218);
     /// Raised: a user's message, menus, cards, dialogs, the lists against the composer.
     SURFACE:     ( 36,  36,  36), (226, 226, 226);
     /// The background of the selected row of a list and of the chosen radio.
@@ -81,13 +84,13 @@ palette! {
     /// Placeholders, the branch, separators `·`, `$`.
     FAINT:       ( 88,  88,  88), (165, 165, 165);
     /// The composer's border while it has the focus.
-    BORDER:      ( 80,  80,  88), (180, 180, 188);
+    BORDER:      ( 80,  80,  88), (165, 165, 175);
     /// The composer's border while the focus is elsewhere.
-    BORDER_IDLE: ( 50,  50,  55), (200, 200, 204);
+    BORDER_IDLE: ( 50,  50,  55), (201, 201, 207);
     /// The border of a card or a dialog.
-    BORDER_DIM:  ( 51,  51,  51), (207, 207, 207);
+    BORDER_DIM:  ( 51,  51,  51), (205, 205, 205);
     /// The frame of the focused block.
-    FOCUS:       ( 60,  60,  65), (189, 189, 194);
+    FOCUS:       ( 60,  60,  65), (189, 189, 197);
     /// `inline code` in prose, bold.
     INLINE_CODE: ( 58, 149, 171), ( 24, 110, 130);
     /// A link's label and host.
@@ -110,9 +113,8 @@ palette! {
     /// Plan mode: its word and the composer's border tint.
     PLAN:        (196, 169, 111), (128,  98,  30);
     PLAN_BORDER: (114, 100,  68), (196, 182, 146);
-    /// Auto mode (Grok's auto-review): its word and the composer's border tint.
+    /// Auto mode (Grok's auto-review): its word only; Grok leaves the border `BORDER`.
     AUTO_REVIEW: ( 97, 127, 190), ( 61,  90, 154);
-    AUTO_REVIEW_BORDER: ( 56,  74, 110), (169, 182, 211);
     /// Yolo (bypass) mode's border tint: `RED` darkened as plan's is.
     BYPASS_BORDER: (143,  69,  82), (217, 154, 166);
     /// Text selected with the mouse, and the other matches of a search.
@@ -234,6 +236,10 @@ mod tests {
             // An alias follows its token.
             assert_eq!(color(HEADING), color(BLUE));
             assert_eq!(color(YELLOW), Color::Rgb(0xA2, 0x76, 0x12));
+            // Measured on GrokDay: the composer's border, the opening card's, body text.
+            assert_eq!(color(BORDER), Color::Rgb(0xA5, 0xA5, 0xAF));
+            assert_eq!(color(BORDER_DIM), Color::Rgb(0xCD, 0xCD, 0xCD));
+            assert_eq!(color(TEXT), Color::Rgb(0x44, 0x44, 0x44));
         });
         // A colour that is not a token, as a syntax theme's, is left as it is.
         let other = Color::Rgb(1, 2, 3);

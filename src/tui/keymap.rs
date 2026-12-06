@@ -200,7 +200,7 @@ macro_rules! bindings {
 }
 
 bindings! {
-    "submit" => Submit, ["enter"], "send, or queue during a turn", "envoyer, ou mettre en file";
+    "submit" => Submit, ["enter"], "Send, or queue during a turn", "Envoyer, ou mettre en file";
     "force" => Force, ["ctrl+enter", "ctrl+shift+enter"], "Interrupt and send now", "Interrompre et envoyer";
     "newline" => Newline, ["shift+enter", "alt+enter", "ctrl+j"], "Insert a new line", "Insérer une nouvelle ligne";
     "cancel" => Cancel, ["esc"], "Interrupt or close", "Interrompre ou fermer";
@@ -686,7 +686,7 @@ impl Keys {
     pub fn help<'a>(
         &'a self,
         available: impl Fn(Action) -> bool + 'a,
-    ) -> impl Iterator<Item = (Category, String, String)> + 'a {
+    ) -> impl Iterator<Item = (Category, String, String, &'static str)> + 'a {
         self.entries
             .iter()
             .filter(move |entry| {
@@ -699,17 +699,20 @@ impl Keys {
                     .iter()
                     .copied()
                     .filter(|key| self.distinct(*key))
-                    .map(Chord::label)
+                    .map(|key| super::modal::hint_key(&key.label()))
                     .collect::<Vec<_>>();
+                // The keys as Grok writes them (`Shift+Enter / Alt+Enter`), and what the
+                // action does, without its id: the configuration's name for it.
                 let label = match (entry.active.is_empty(), keys.is_empty()) {
                     (true, _) => tr!("unbound", "sans raccourci").to_owned(),
                     (_, true) => tr!("unavailable here", "indisponible ici").to_owned(),
-                    _ => keys.join(", "),
+                    _ => keys.join(" / "),
                 };
                 (
                     entry.binding.1.category(),
                     label,
-                    format!("{} ({id})", description()),
+                    description().to_owned(),
+                    id,
                 )
             })
     }
@@ -749,9 +752,9 @@ mod tests {
         assert!(!keys.removed_in(Scope::Question, space));
         assert!(keys
             .help(|_| true)
-            .any(|(category, key, what)| category == Category::Lists
+            .any(|(category, key, what, _)| category == Category::Lists
                 && key == "F7"
-                && what.contains("(session_preview)")));
+                && what.contains("aperçu de la session")));
     }
 
     #[test]

@@ -42,9 +42,11 @@ struct Row {
     text: String,
 }
 
-/// The daemon's unified patch as rows for an approval card and its details box.
-pub fn approval_rows(diff: &Value, room: usize, limit: usize) -> Vec<Line<'static>> {
-    let style = theme::on_surface(theme::MUTED);
+/// The daemon's unified patch as rows for an approval card and its details box, drawn as
+/// the conversation draws an edit (Grok's approval shows it so): no `---`, `+++` or `@@`
+/// rows, each line's numbers in `GREEN`, `RED` or `HINT`, its code highlighted by the
+/// language of `path`, an added or removed line on its background to the right edge.
+pub fn approval_rows(diff: &Value, path: &str, room: usize, limit: usize) -> Vec<Line<'static>> {
     let mut rows = Vec::new();
     if diff["truncated"] == true {
         rows.push(Line::styled(
@@ -52,70 +54,45 @@ pub fn approval_rows(diff: &Value, room: usize, limit: usize) -> Vec<Line<'stati
                 "Diff truncated by the harness.",
                 "Diff tronqué par le harness."
             ),
-            theme::on_surface(theme::YELLOW),
+            theme::fg(theme::YELLOW),
         ));
     }
+    let said = |text: &str| Line::styled(text.to_owned(), theme::fg(theme::MUTED));
     let patch = match diff["status"].as_str() {
-        Some("binary") => tr!("Binary file", "Fichier binaire"),
-        Some("text") => diff["diff"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .unwrap_or(tr!("No visible changes", "Aucun changement visible")),
-        _ => tr!("Diff unavailable", "Diff indisponible"),
+        Some("binary") => {
+            return [rows, vec![said(tr!("Binary file", "Fichier binaire"))]].concat()
+        }
+        Some("text") => diff["diff"].as_str().unwrap_or_default(),
+        _ => {
+            let unavailable = said(tr!("Diff unavailable", "Diff indisponible"));
+            return [rows, vec![unavailable]].concat();
+        }
     };
-    let mut old = None;
-    let mut new = None;
-    for line in patch.lines() {
-        if let Some(hunk) = line.strip_prefix("@@ ") {
-            let mut ranges = hunk.split_whitespace();
-            let start = |range: Option<&str>, sign| -> Option<u32> {
-                let range = range?.strip_prefix(sign)?;
-                range.split(',').next()?.parse().ok()
-            };
-            old = start(ranges.next(), '-');
-            new = start(ranges.next(), '+');
+    let edit = Edit {
+        path: path.to_owned(),
+        rows: unified(patch),
+    };
+    if edit.rows.is_empty() {
+        // A patch without hunks is shown as it came, a blank one said so.
+        let lines: Vec<&str> = patch
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            rows.push(said(tr!("No visible changes", "Aucun changement visible")));
         }
-        let (before, after, row_style) = match line.as_bytes().first() {
-            Some(b'-') if old.is_some() => (
-                old,
-                None,
-                theme::fg(theme::RED).bg(theme::color(theme::DIFF_REMOVED)),
-            ),
-            Some(b'+') if new.is_some() => (
-                None,
-                new,
-                theme::fg(theme::GREEN).bg(theme::color(theme::DIFF_ADDED)),
-            ),
-            Some(b' ') => (old, new, theme::on_surface(theme::TEXT)),
-            _ => (None, None, style),
-        };
-        let number = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
-        let prefix = if before.is_some() || after.is_some() {
-            format!("{:>5} {:>5} ", number(before), number(after))
-        } else {
-            String::new()
-        };
-        let gutter = prefix.len().min(room.saturating_sub(1) / 2);
-        for (index, text) in super::wrap::wrap(line, room.saturating_sub(gutter))
-            .into_iter()
-            .enumerate()
-        {
-            if rows.len() >= limit {
-                return rows;
-            }
-            let number = if index == 0 {
-                super::wrap::truncate(prefix.trim_end(), gutter.saturating_sub(1))
-            } else {
-                String::new()
-            };
-            rows.push(Line::from(vec![
-                Span::styled(super::wrap::pad(&number, gutter), style),
-                Span::styled(text, row_style),
-            ]));
+        for line in lines {
+            rows.extend(
+                super::wrap::wrap(line, room.max(1))
+                    .into_iter()
+                    .map(|row| said(&row)),
+            );
         }
-        old = before.map(|n| n.saturating_add(1)).or(old);
-        new = after.map(|n| n.saturating_add(1)).or(new);
+        rows.truncate(limit);
+        return rows;
     }
+    let limit = limit.saturating_sub(rows.len());
+    edit_lines(&edit, room, 0, limit, &mut rows);
     rows
 }
 
@@ -256,18 +233,9 @@ impl Viewer {
                     ),
                     Span::styled(format!("{} ", row.kind), theme::fg(color).bg(surface)),
                 ];
-                spans.extend(
-                    after
-                        .or(before)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(text, fg)| {
-                            Span::styled(
-                                text.replace('\t', "    "),
-                                Style::new().fg(fg).bg(surface),
-                            )
-                        }),
-                );
+                spans.extend(after.or(before).unwrap_or_default().into_iter().map(
+                    |(text, style)| Span::styled(text.replace('\t', "    "), style.bg(surface)),
+                ));
                 self.patch.push(Line::from(spans));
             }
             start = end;
@@ -570,14 +538,14 @@ pub fn edit_lines(
                 ),
                 Span::raw("  "),
             ];
-            let style = |fg: ratatui::style::Color| match background {
-                Some(background) => Style::new().fg(fg).bg(theme::color(background)),
-                None => Style::new().fg(fg),
+            let style = |piece: Style| match background {
+                Some(background) => piece.bg(theme::color(background)),
+                None => piece,
             };
             let mut used = 0;
-            for (text, fg) in part {
+            for (text, piece) in part {
                 used += super::wrap::width(&text);
-                spans.push(Span::styled(text, style(fg)));
+                spans.push(Span::styled(text, style(piece)));
             }
             if let Some(background) = background {
                 spans.push(Span::styled(
@@ -592,11 +560,8 @@ pub fn edit_lines(
     left
 }
 
-/// Coloured pieces cut into rows `room` columns wide; a tab is four spaces.
-fn wrap_coloured(
-    pieces: &[(String, ratatui::style::Color)],
-    room: usize,
-) -> Vec<Vec<(String, ratatui::style::Color)>> {
+/// Highlighted pieces cut into rows `room` columns wide; a tab is four spaces.
+fn wrap_coloured(pieces: &[code::Piece], room: usize) -> Vec<Vec<code::Piece>> {
     use unicode_width::UnicodeWidthChar;
     let mut rows = vec![Vec::new()];
     let mut used = 0;

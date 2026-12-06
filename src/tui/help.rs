@@ -50,8 +50,9 @@ pub enum Row {
 }
 
 /// Every key the help knows, by group: the keymap's table, less what this harness does
-/// not offer, and the characters that open the menus of the message.
-fn entries(app: &App) -> Vec<(Category, String, String)> {
+/// not offer, and the characters that open the menus of the message. Each with what a
+/// search finds it by beyond what is shown: its id in the configuration, `(undo)`.
+fn entries(app: &App) -> Vec<(Category, String, String, String)> {
     let mut help: Vec<_> = app
         .keys
         .help(|action| {
@@ -65,6 +66,7 @@ fn entries(app: &App) -> Vec<(Category, String, String)> {
             };
             app.supports(protocol)
         })
+        .map(|(category, keys, what, id)| (category, keys, what, format!("({id})")))
         .collect();
     help.extend(
         [
@@ -87,7 +89,14 @@ fn entries(app: &App) -> Vec<(Category, String, String)> {
                 tr!("Name a file or a folder", "Nommer un fichier ou un dossier"),
             ),
         ]
-        .map(|(key, what)| (Category::Input, key.to_owned(), what.to_owned())),
+        .map(|(key, what)| {
+            (
+                Category::Input,
+                key.to_owned(),
+                what.to_owned(),
+                String::new(),
+            )
+        }),
     );
     help
 }
@@ -104,11 +113,12 @@ pub fn rows(app: &App) -> Vec<Row> {
     for category in Category::ALL {
         let mine: Vec<_> = entries
             .iter()
-            .filter(|(group, keys, what)| {
+            .filter(|(group, keys, what, id)| {
                 *group == category
                     && (wanted.is_empty()
                         || keys.to_lowercase().contains(&wanted)
-                        || what.to_lowercase().contains(&wanted))
+                        || what.to_lowercase().contains(&wanted)
+                        || id.contains(&wanted))
             })
             .collect();
         if mine.is_empty() {
@@ -121,7 +131,7 @@ pub fn rows(app: &App) -> Vec<Row> {
             open,
         });
         if open {
-            rows.extend(mine.into_iter().map(|(_, keys, what)| Row::Key {
+            rows.extend(mine.into_iter().map(|(_, keys, what, _)| Row::Key {
                 category,
                 keys: keys.clone(),
                 what: what.clone(),
@@ -138,7 +148,8 @@ pub fn key(app: &mut App, key: KeyEvent, action: Option<KeyAction>) {
     let Some(Dialog::Help(help)) = &mut app.dialog else {
         return;
     };
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    // AltGr reaches a Windows console as Ctrl+Alt: what it types is text.
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !super::paste::altgr(&key);
     let group_of = |at: usize| match rows.get(at) {
         Some(Row::Group { category, .. } | Row::Key { category, .. }) => Some(*category),
         None => None,

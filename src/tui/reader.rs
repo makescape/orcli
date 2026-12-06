@@ -4,6 +4,7 @@
 use super::keymap::{Action as KeyAction, Keys};
 use super::markdown::{self, MEASURE};
 use super::modal::{self, Hint};
+use super::paste;
 use super::theme::{self, FAINT, HINT, MUTED, STRONG, TEXT};
 use super::wrap::{truncate, width, wrap};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16,8 +17,10 @@ use unicode_width::UnicodeWidthChar;
 
 /// Columns a row is drawn to when long lines are not wrapped: what is longer is cut there.
 const UNWRAPPED: usize = 1_000;
+/// Columns between the frame and the text, as Grok's reader.
+const MARGIN: usize = 2;
 
-/// What the reader holds: its kind names it on the modal's border.
+/// What the reader holds: an answer and a plan are Markdown, a message plain text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A message the user sent: plain text.
@@ -93,14 +96,6 @@ impl Reader {
         }
     }
 
-    pub fn title(&self) -> &'static str {
-        match self.kind {
-            Kind::User => tr!("Your message", "Ton message"),
-            Kind::Answer => tr!("Answer", "Réponse"),
-            Kind::Plan => "Plan",
-        }
-    }
-
     /// The text drawn `room` columns wide: Markdown read as the conversation reads it,
     /// within the reading column, or the text as written; each line cut at the edge rather
     /// than wrapped once wrapping is off.
@@ -111,14 +106,23 @@ impl Reader {
         };
         if self.kind != Kind::User && !self.raw {
             let mut lines = Vec::new();
-            markdown::answer_with_find(&self.text, room, &mut lines, None, &mut Vec::new());
+            markdown::answer_with_find(&self.text, room + 1, &mut lines, None, &mut Vec::new());
+            // Two columns in from the frame, as Grok's reader: the answer's indent less one.
+            for line in &mut lines {
+                if let Some(first) = line.spans.first_mut() {
+                    if let Some(rest) = first.content.strip_prefix(' ') {
+                        first.content = rest.to_owned().into();
+                    }
+                }
+            }
             return lines;
         }
         let style = match self.kind {
             Kind::User => theme::fg(STRONG),
             _ => theme::fg(TEXT),
         };
-        let column = room.min(MEASURE);
+        // Two columns in, as an answer.
+        let column = room.saturating_sub(MARGIN).clamp(1, MEASURE);
         self.text
             .trim_end()
             .split('\n')
@@ -126,14 +130,15 @@ impl Reader {
                 true => wrap(line, column),
                 false => vec![line.trim_end_matches('\r').replace('\t', "    ")],
             })
-            .map(|line| Line::styled(line, style))
+            .map(|line| Line::styled(format!("{}{line}", " ".repeat(MARGIN)), style))
             .collect()
     }
 
     pub fn key(&mut self, action: Option<KeyAction>, key: KeyEvent) -> Outcome {
         use KeyAction::*;
         if let Some(search) = self.search.as_mut().filter(|search| search.typing) {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            // AltGr reaches a Windows console as Ctrl+Alt: what it types is text.
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
             match (action, key.code) {
                 (Some(Cancel), _) => self.search = None,
                 (Some(Submit), _) => {
@@ -168,13 +173,15 @@ impl Reader {
             }
             Some(ReaderRaw) => self.raw = !self.raw,
             Some(Up | ScrollUp) => self.scroll = self.scroll.saturating_sub(1),
-            Some(Down | ScrollDown) => self.scroll += 1,
+            // `End` leaves the scroll at its most until a frame brings it back within the
+            // text: two keys before a frame must not run past it.
+            Some(Down | ScrollDown) => self.scroll = self.scroll.saturating_add(1),
             Some(PageUp) => self.scroll = self.scroll.saturating_sub(page),
-            Some(PageDown) => self.scroll += page,
+            Some(PageDown) => self.scroll = self.scroll.saturating_add(page),
             Some(Home) => self.scroll = 0,
             Some(End) => self.scroll = usize::MAX,
             Some(Left) if !self.wrap => self.column = self.column.saturating_sub(8),
-            Some(Right) if !self.wrap => self.column += 8,
+            Some(Right) if !self.wrap => self.column = self.column.saturating_add(8),
             _ => {}
         }
         Outcome::Stay
@@ -226,8 +233,12 @@ fn matches(lines: &[Line], query: &str) -> Vec<(usize, std::ops::Range<usize>)> 
 /// The reader over `area`, as Grok's: a modal as large as it, the message on the canvas,
 /// the search on its last row while there is one.
 pub fn draw(frame: &mut Frame, area: Rect, reader: &mut Reader) {
-    let opened = modal::open(frame, area, area.width, area.height, reader.title());
-    let body = opened.body;
+    let opened = modal::open_reader(frame, area);
+    // The text from the frame's inside: its lines carry their own two columns of margin.
+    let body = Rect {
+        width: opened.inner.width.saturating_sub(1),
+        ..opened.inner
+    };
     let searching = reader.search.is_some();
     let text_area = Rect {
         y: body.y + 1,
@@ -301,9 +312,10 @@ pub fn draw(frame: &mut Frame, area: Rect, reader: &mut Reader) {
     };
     // `/ query   2 of 5` on the last row, under a rule.
     let row = Rect {
+        x: body.x + MARGIN as u16,
         y: body.bottom().saturating_sub(1),
+        width: body.width.saturating_sub(MARGIN as u16),
         height: 1,
-        ..body
     };
     modal::rule(frame, &opened, row.y.saturating_sub(1));
     let count = match (search.query.is_empty(), search.total) {
@@ -386,6 +398,41 @@ mod tests {
             keys.action_in(super::super::keymap::Scope::Reader, key),
             key,
         )
+    }
+
+    #[test]
+    fn end_then_down_before_a_frame_stays_at_the_end() {
+        let keys = Keys::new(&Default::default());
+        let mut reader = Reader::new(Kind::User, "a\nb\nc".into());
+        press(&mut reader, &keys, KeyCode::End);
+        press(&mut reader, &keys, KeyCode::Down);
+        press(&mut reader, &keys, KeyCode::PageDown);
+        assert_eq!(reader.scroll, usize::MAX);
+        // The next frame brings it back to the last page.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 8)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, frame.area(), &mut reader))
+            .unwrap();
+        assert!(reader.scroll < 3, "{}", reader.scroll);
+    }
+
+    #[test]
+    fn altgr_types_in_the_search_on_windows() {
+        let keys = Keys::new(&Default::default());
+        let mut reader = Reader::new(Kind::User, "a@b".into());
+        press(&mut reader, &keys, KeyCode::Char('/'));
+        let altgr = KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        reader.key(
+            keys.action_in(super::super::keymap::Scope::Reader, altgr),
+            altgr,
+        );
+        let query = &reader.search.as_ref().unwrap().query;
+        // Only a Windows console sends AltGr as Ctrl+Alt; elsewhere it stays a chord.
+        assert_eq!(query.as_str(), if cfg!(windows) { "@" } else { "" });
     }
 
     #[test]

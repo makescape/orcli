@@ -7803,6 +7803,8 @@ impl App {
             "sidebar" => self.toggle_sidebar(),
             // `[stop]` on the status line: as esc stops a turn.
             "stop" => self.stop(),
+            // `[↓]` on the status line: back to the end of the conversation, as ctrl+end.
+            "follow" => self.follow_conversation(),
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),

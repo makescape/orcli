@@ -16,7 +16,8 @@ use super::chrome::Density;
 use super::find::{Cells, Hit, Matcher};
 use super::markdown::{self, Button, Link, MEASURE};
 use super::theme::{
-    self, Family, BLUE, FAINT, GREEN, HINT, LINK, MUTED, ORANGE, PLAN, RED, STRONG, TEXT, YELLOW,
+    self, Family, BLUE, FAINT, GREEN, HINT, LINK, MUTED, ORANGE, PLAN, RED, STRONG, TEXT, VIOLET,
+    YELLOW,
 };
 use super::wrap::{truncate, width as text_width, wrap};
 use crate::i18n::{self, Lang};
@@ -44,8 +45,8 @@ const COMMAND_ROWS: usize = 4;
 /// Rows of what a web step brought back shown once expanded: a page is long, and the
 /// answer says what was read in it.
 const WEB_ROWS: usize = 12;
-/// The same number of dots in every frame: frames of 3 and 4 dots read as a blink.
-pub const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
+/// Grok's spinner: the six-dot braille wheel of its status line.
+pub const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 /// A step of a sub-agent, as the harness journals it (`agent.started`, `.cell`, `.output`,
 /// `.message`, `.finished`).
@@ -866,7 +867,7 @@ impl Group {
         if let Some(used) = count(self.others, tr!("tool", "outil"), tr!("tools", "outils")) {
             parts.push((tr!("used", "utilisé"), used));
         }
-        let mut spans = vec![Span::styled("  ◈ ", theme::fg(HINT))];
+        let mut spans = vec![Span::styled("   ◈ ", theme::fg(HINT))];
         for (at, (verb, what)) in parts.into_iter().enumerate() {
             let verb = match at {
                 0 => capitalized(verb),
@@ -2217,6 +2218,12 @@ fn excerpt(
 
 /// Columns before the text of a user's message: the block's margin, then `❯ `.
 const PROMPT: usize = 5;
+/// Columns before a step's `◆` and the other rows of the conversation, as Grok's: under the
+/// `❯` of a message, the answer's prose starting there too.
+const STEP: usize = 3;
+/// A live or failed block's bar and the columns after it: `┃  `, its content under the
+/// steps'.
+const BAR: usize = 3;
 
 /// The time of a message at the right of its first row: two columns before the edge, as
 /// Grok's, when the row leaves room for it.
@@ -2302,10 +2309,10 @@ fn head_line(head: &Head, width: usize) -> Line<'static> {
             rest.push_str(part);
         }
     }
-    let engine = truncate(&head.engine, width.saturating_sub(4));
-    let room = width.saturating_sub(4 + text_width(&engine));
+    let engine = truncate(&head.engine, width.saturating_sub(5));
+    let room = width.saturating_sub(5 + text_width(&engine));
     Line::from(vec![
-        Span::styled("  ◆ ", theme::fg(color)),
+        Span::styled("   ◆ ", theme::fg(color)),
         Span::styled(engine, theme::bold(color)),
         Span::styled(truncate(&rest, room), theme::fg(MUTED)),
     ])
@@ -2346,7 +2353,7 @@ fn reasoning_lines(reasoning: &Reasoning, text: &str, look: &Look, lines: &mut V
         // the other lines keep its indent.
         let orb = super::orb::rows(look.tick, ORB_COLUMNS, 2);
         let color = theme::fg(reasoning.family.color());
-        let bar = || Span::styled("┃ ", theme::fg(FAINT));
+        let bar = || Span::styled("┃  ", theme::fg(FAINT));
         let beside = |at: usize| match orb.get(at) {
             Some(row) => Span::styled(format!("{row}  "), color),
             None => Span::raw(" ".repeat(ORB_COLUMNS + 2)),
@@ -2358,7 +2365,7 @@ fn reasoning_lines(reasoning: &Reasoning, text: &str, look: &Look, lines: &mut V
             Span::styled(word, theme::bold(HINT)),
             Span::styled(format!(" {}", duration(seconds, false)), theme::fg(HINT)),
         ]));
-        let room = look.width.saturating_sub(ORB_COLUMNS + 4);
+        let room = look.width.saturating_sub(ORB_COLUMNS + 5);
         let wrapped = wrap(text.trim_end(), room);
         let wrapped: Vec<&String> = wrapped.iter().filter(|line| !line.is_empty()).collect();
         let from = wrapped.len().saturating_sub(THINKING_LINES);
@@ -2381,34 +2388,37 @@ fn reasoning_lines(reasoning: &Reasoning, text: &str, look: &Look, lines: &mut V
     }
     let arrow = if look.open { " ▾" } else { " ›" };
     lines.push(Line::from(vec![
-        Span::styled("  ◆ ", theme::fg(HINT)),
+        Span::styled("   ◆ ", theme::fg(HINT)),
         Span::styled(word, theme::bold(HINT)),
         Span::styled(rest, theme::fg(HINT)),
         Span::styled(arrow, theme::fg(FAINT)),
     ]));
     if look.open {
         let style = theme::fg(MUTED).add_modifier(Modifier::ITALIC);
-        excerpt(text, "    │ ", look.width, EXPANDED, style, lines);
+        excerpt(text, "     │ ", look.width, EXPANDED, style, lines);
     }
 }
 
-/// The colour of a step's `◆`: `TEXT` while it runs, `RED` once it failed, `GREEN` for a
-/// command that succeeded (Grok's `Ran`), `MUTED` for any other step that did.
+/// The colour of a step's `◆`: `VIOLET` while it runs (Grok's live colour), `RED` once it
+/// failed, `GREEN` for a command that succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT`
+/// for any other step that did.
 fn mark_color(running: bool, ok: bool, kind: Kind) -> ratatui::style::Color {
     match (running, ok, kind) {
-        (true, _, _) => TEXT,
+        (true, _, _) => VIOLET,
         (false, false, _) => RED,
         (false, true, Kind::Run) => GREEN,
-        (false, true, _) => MUTED,
+        (false, true, Kind::Write) => TEXT,
+        (false, true, _) => HINT,
     }
 }
 
 /// One step, as Grok's: `◆ name target` with the duration at the right edge, the target
-/// cut to what fits; while it runs, `◆ Running name `target``.
+/// cut to what fits; while it runs, `◆ Running name `target``, the word in `running`'s
+/// style.
 fn step_row(
     indent: usize,
     mark: ratatui::style::Color,
-    running: bool,
+    running: Option<Style>,
     name: (&str, Style),
     target: (&str, Style),
     tail: &str,
@@ -2419,10 +2429,10 @@ fn step_row(
         Span::styled("◆ ", theme::fg(mark)),
     ];
     let mut used = indent + 2;
-    if running {
+    if let Some(style) = running {
         let word = format!("{} ", tr!("Running", "Exécution de"));
         used += text_width(&word);
-        spans.push(Span::styled(word, theme::fg(MUTED)));
+        spans.push(Span::styled(word, style));
     }
     let name_text = truncate(name.0, width.saturating_sub(used + 1));
     used += text_width(&name_text);
@@ -2434,8 +2444,8 @@ fn step_row(
     let room = width.saturating_sub(used + 1 + tail_width);
     if !target.0.is_empty() && room >= 4 {
         let shown = match running {
-            true => format!("`{}`", target.0),
-            false => target.0.to_owned(),
+            Some(_) => format!("`{}`", target.0),
+            None => target.0.to_owned(),
         };
         let shown = truncate(&shown, room);
         used += 1 + text_width(&shown);
@@ -2486,7 +2496,7 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
         lines.push(step_row(
             indent,
             mark,
-            false,
+            None,
             (name, theme::fg(TEXT)),
             (&last, theme::fg(MUTED)),
             "",
@@ -2545,7 +2555,7 @@ fn result_rows(
 ) {
     for (at, (title, url)) in found.iter().enumerate() {
         let host = host_of(url);
-        let rank = format!("      {:>2} ", from + at + 1);
+        let rank = format!("       {:>2} ", from + at + 1);
         let room = width.saturating_sub(text_width(&rank) + text_width(host) + 2);
         let row = Line::from(vec![
             Span::styled(rank.clone(), theme::fg(FAINT)),
@@ -2828,28 +2838,46 @@ fn tool_lines(
         false if tool.name == USER_SHELL => (tr!("Shell", "Shell"), tool.target.clone()),
         false => (tool.name.as_str(), tool.target.clone()),
     };
-    let name_style = match tool.web {
-        true => theme::bold(BLUE),
-        false => theme::bold(STRONG),
-    };
-    let target_style = match kind {
-        Kind::Write => theme::fg(ORANGE),
-        _ => theme::fg(MUTED),
-    };
     let running = tool.status.is_none();
     let ok = matches!(tool.status.as_deref(), None | Some("ok"));
+    // A command opened or running, and any step that failed, stand behind a bar, as
+    // Grok's: red once failed, green once it succeeded, violet while it runs.
+    let barred = !todo_list && (!ok || (kind == Kind::Run && (look.open || running)));
+    // A step done that shows nothing under its row (no command, no edit, nothing open)
+    // is all `HINT`, as Grok's `◆ Read calc.py`.
+    let quiet = ok
+        && !running
+        && !look.open
+        && !todo_list
+        && tool.agents.is_empty()
+        && !matches!(kind, Kind::Run | Kind::Write);
+    let name_style = match (tool.web, quiet) {
+        (true, _) => theme::bold(BLUE),
+        (false, true) => theme::bold(HINT),
+        (false, false) => theme::bold(STRONG),
+    };
+    // In a block, what the command does in `STRONG`, as Grok's `Running`/`Ran <title>`.
+    let target_style = match kind {
+        Kind::Write => theme::fg(ORANGE),
+        _ if barred => theme::fg(STRONG),
+        _ if quiet => theme::fg(HINT),
+        _ => theme::fg(MUTED),
+    };
+    // `Running` bold, `STRONG` in a live block and `HINT` on a row of its own.
+    let word = running.then(|| match barred {
+        true => theme::bold(STRONG),
+        false => theme::bold(HINT),
+    });
     let mark = mark_color(running, ok, kind);
     let tail = step_tail(&web_note(tool), tool.took);
     let width = look.width;
-    // A command opened, and any step that failed, stand behind a bar, as Grok's: red
-    // once failed, green once it succeeded, faint while it runs.
-    if !todo_list && (!ok || (kind == Kind::Run && look.open)) {
-        let inner = width.saturating_sub(2).max(8);
+    if barred {
+        let inner = width.saturating_sub(BAR).max(8);
         let start = lines.len();
         let mut block = vec![step_row(
             0,
             mark,
-            running,
+            word,
             (name, name_style),
             (&target, target_style),
             &tail,
@@ -2867,34 +2895,38 @@ fn tool_lines(
         let more = command_rows(tool, kind, ok, &narrower, inner, &mut block);
         let bar = match (ok, running) {
             (false, _) => RED,
-            (true, true) => FAINT,
+            (true, true) => VIOLET,
             (true, false) => GREEN,
         };
         lines.extend(block.into_iter().map(|line| {
-            let mut spans = vec![Span::styled("┃ ", theme::fg(bar))];
+            let mut spans = vec![Span::styled("┃  ", theme::fg(bar))];
             spans.extend(line.spans);
             Line::from(spans).style(line.style)
         }));
         return more.map(|row| start + row);
     }
     lines.push(step_row(
-        2,
+        STEP,
         mark,
-        running,
+        word,
         (name, name_style),
         (&target, target_style),
         &tail,
         width,
     ));
-    agent_rows(&tool.agents, 4, look, lines);
+    agent_rows(&tool.agents, STEP + 2, look, lines);
     // A task list is shown as such, open or not: its input says nothing more.
     if todo_list {
-        lines.extend(tool.todos.iter().map(|todo| todo_row(todo, 4, width)));
+        lines.extend(
+            tool.todos
+                .iter()
+                .map(|todo| todo_row(todo, STEP + 2, width)),
+        );
         // A refused one still says why below its tasks.
         let why = tool.error.as_deref().unwrap_or(&tool.output);
         if let Some(first) = why.lines().map(str::trim).find(|line| !line.is_empty()) {
             lines.push(Line::styled(
-                truncate(&format!("    {first}"), width),
+                truncate(&format!("{}{first}", " ".repeat(STEP + 2)), width),
                 theme::fg(RED),
             ));
         }
@@ -2913,23 +2945,31 @@ fn tool_lines(
         for edit in &edits {
             if edits.len() > 1 && left > 0 {
                 lines.push(Line::styled(
-                    truncate(&format!("    {}", edit.path), width),
+                    truncate(&format!("{}{}", " ".repeat(STEP + 2), edit.path), width),
                     theme::fg(ORANGE),
                 ));
             }
             let before = lines.len();
-            hidden += super::diff::edit_lines(edit, width, 4, left, lines);
+            hidden += super::diff::edit_lines(edit, width, STEP + 2, left, lines);
             left = left.saturating_sub(lines.len() - before);
         }
         if hidden > 0 {
             more = Some(lines.len());
-            lines.push(gap_row(hidden, width, 4, None));
+            lines.push(gap_row(hidden, width, STEP + 2, None));
         }
     }
     if look.open {
         let error = |lines: &mut Vec<Line<'static>>| {
             if let Some(error) = &tool.error {
-                tool_panel(tr!("error", "erreur"), "", error, RED, width, 4, lines);
+                tool_panel(
+                    tr!("error", "erreur"),
+                    "",
+                    error,
+                    RED,
+                    width,
+                    STEP + 2,
+                    lines,
+                );
             }
         };
         // A web search keeps the clickable results, with the printed output available
@@ -2944,14 +2984,21 @@ fn tool_lines(
                 let tail = found.len() - half;
                 result_rows(&found[..half], 0, width, lines, links);
                 let gap = lines.len();
-                lines.push(gap_row(found.len() - WEB_ROWS, width, 4, None));
+                lines.push(gap_row(found.len() - WEB_ROWS, width, STEP + 2, None));
                 result_rows(&found[tail..], tail, width, lines, links);
                 Some(gap)
             } else {
                 result_rows(&found, 0, width, lines, links);
                 let output: Vec<_> = tool.output.lines().collect();
                 let column = width.min(MEASURE + 6);
-                output_rows(&output, column, 4, false, (OUTPUT_HEAD, OUTPUT_TAIL), lines)
+                output_rows(
+                    &output,
+                    column,
+                    STEP + 2,
+                    false,
+                    (OUTPUT_HEAD, OUTPUT_TAIL),
+                    lines,
+                )
             };
             error(lines);
             return more;
@@ -2961,14 +3008,29 @@ fn tool_lines(
                 "" | "json" => tr!("input", "entrée"),
                 language => language,
             };
-            tool_panel(label, tool.language, &tool.input, TEXT, width, 4, lines);
+            tool_panel(
+                label,
+                tool.language,
+                &tool.input,
+                TEXT,
+                width,
+                STEP + 2,
+                lines,
+            );
         }
         let output_more = match kind {
             Kind::Web if !look.full_output && !tool.output.trim().is_empty() => {
                 let column = width.min(MEASURE + 6);
                 let wrapped = wrap(tool.output.trim_end(), column.saturating_sub(6).max(1));
                 let rows: Vec<_> = wrapped.iter().map(String::as_str).collect();
-                output_rows(&rows, column, 4, false, (WEB_ROWS / 2, WEB_ROWS / 2), lines)
+                output_rows(
+                    &rows,
+                    column,
+                    STEP + 2,
+                    false,
+                    (WEB_ROWS / 2, WEB_ROWS / 2),
+                    lines,
+                )
             }
             _ => {
                 let column = if kind == Kind::Web {
@@ -2980,7 +3042,7 @@ fn tool_lines(
                 output_rows(
                     &rows,
                     column,
-                    4,
+                    STEP + 2,
                     look.full_output,
                     (OUTPUT_HEAD, OUTPUT_TAIL),
                     lines,
@@ -3065,7 +3127,7 @@ fn footer_line(footer: &Footer) -> Line<'static> {
             (parts.join(" · "), HINT)
         }
     };
-    Line::styled(format!("  {text}"), theme::fg(color))
+    Line::styled(format!("{}{text}", " ".repeat(STEP)), theme::fg(color))
 }
 
 /// The lines of `item`; of a text being revealed, its first `shown` bytes only.
@@ -3104,8 +3166,8 @@ fn item_lines(
         Item::Plan(text) => {
             let title = tr!("Plan", "Plan");
             let rule = |text: &str| {
-                let rest = width.saturating_sub(text.chars().count() + 2);
-                format!("  {text}{}", "─".repeat(rest))
+                let rest = width.saturating_sub(text.chars().count() + STEP);
+                format!("{}{text}{}", " ".repeat(STEP), "─".repeat(rest))
             };
             lines.push(Line::styled(rule(&format!("{title} ")), theme::bold(PLAN)));
             let start = lines.len();
@@ -3136,17 +3198,17 @@ fn item_lines(
                 }
             }
             lines.push(step_row(
-                2,
+                STEP,
                 mark_color(running, ok, Kind::Delegate),
-                false,
+                None,
                 (tr!("sub-agents", "sous-agents"), theme::bold(STRONG)),
                 (&names.join(", "), theme::fg(MUTED)),
                 "",
                 width,
             ));
-            agent_rows(steps, 4, look, lines);
+            agent_rows(steps, STEP + 2, look, lines);
         }
-        Item::Notice(text) => excerpt(text, "  ! ", width, EXPANDED, theme::fg(YELLOW), lines),
+        Item::Notice(text) => excerpt(text, "   ! ", width, EXPANDED, theme::fg(YELLOW), lines),
         Item::Compacted {
             summary,
             before,
@@ -3167,7 +3229,7 @@ fn item_lines(
                 (None, None) => String::new(),
             };
             lines.push(Line::styled(
-                truncate(&format!("  {mark} {title}{counts}"), width),
+                truncate(&format!("   {mark} {title}{counts}"), width),
                 theme::fg(MUTED),
             ));
             if look.open {
@@ -3176,11 +3238,11 @@ fn item_lines(
                 } else {
                     summary
                 };
-                excerpt(text, "    ", width, usize::MAX, theme::fg(MUTED), lines);
+                excerpt(text, "     ", width, usize::MAX, theme::fg(MUTED), lines);
             }
         }
-        Item::Error(text) => excerpt(text, "  ✗ ", width, EXPANDED, theme::fg(RED), lines),
-        Item::Info(text) => excerpt(text, "  · ", width, EXPANDED, theme::fg(MUTED), lines),
+        Item::Error(text) => excerpt(text, "   ✗ ", width, EXPANDED, theme::fg(RED), lines),
+        Item::Info(text) => excerpt(text, "   · ", width, EXPANDED, theme::fg(MUTED), lines),
         Item::Footer(footer) => lines.push(footer_line(footer)),
     }
     None
@@ -3332,7 +3394,7 @@ mod tests {
         // The reasoning ended when the text began: one row that says how long it took.
         assert_eq!(
             rows(&transcript, 40, false),
-            ["  ◆ Réflexion : 3,0 s ›", "", "  Bonjour, voici tout."]
+            ["   ◆ Réflexion : 3,0 s ›", "", "   Bonjour, voici tout."]
         );
         // The reasoning is still being revealed until the turn ends.
         assert!(transcript.pending());
@@ -3350,7 +3412,7 @@ mod tests {
         assert_eq!(transcript.rows(40, false).total, 99);
         assert_eq!(
             plain(&transcript.window(&transcript.rows(40, false), 96, 10).lines),
-            ["  · ligne 48", "", "  · ligne 49"]
+            ["   · ligne 48", "", "   · ligne 49"]
         );
         // A tool's result changes its lines, kept until then.
         transcript.entries(&json!([{ "role": "assistant", "content": [
@@ -3358,7 +3420,7 @@ mod tests {
         ] }]));
         assert_eq!(
             plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines),
-            ["  ◆ Exécution de run_code"]
+            ["┃  ◆ Exécution de run_code"]
         );
         // Nothing of a running step moves: the ticks leave its lines as they are.
         let before = transcript.rows(40, false);
@@ -3368,7 +3430,7 @@ mod tests {
             { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "" },
         ] }]));
         let done = plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines);
-        assert!(done[0].starts_with("  ◆ run_code "), "{done:?}");
+        assert!(done[0].starts_with("   ◆ run_code "), "{done:?}");
         // Its duration at the right edge.
         assert!(
             done[0].ends_with(" s") && done[0].chars().count() == 40,
@@ -3407,7 +3469,7 @@ mod tests {
         assert!(tool.took.is_some());
         let collapsed = rows(&transcript, 40, false);
         assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].starts_with("  ◆ run_code print(1)"));
+        assert!(collapsed[0].starts_with("   ◆ run_code print(1)"));
         let lines = transcript.lines(40, false);
         // A command that succeeded: its mark green, its name bold `STRONG`.
         assert_eq!(colour_of(&lines[0], "◆"), Some(GREEN));
@@ -3418,10 +3480,10 @@ mod tests {
         assert_eq!(window.actions, [Some(Action::Item(0))]);
         transcript.toggle(0);
         let open = rows(&transcript, 40, false);
-        assert!(open[0].starts_with("┃ ◆ run_code print(1)"), "{open:#?}");
-        assert_eq!(open[1..4], ["┃   print(1)", "┃   print(2)", "┃"]);
-        assert_eq!(open[4].trim_end(), "┃ 1");
-        assert_eq!(open[5].trim_end(), "┃ 2");
+        assert!(open[0].starts_with("┃  ◆ run_code print(1)"), "{open:#?}");
+        assert_eq!(open[1..4], ["┃    print(1)", "┃    print(2)", "┃"]);
+        assert_eq!(open[4].trim_end(), "┃  1");
+        assert_eq!(open[5].trim_end(), "┃  2");
         let lines = transcript.lines(40, false);
         assert_eq!(colour_of(&lines[0], "┃"), Some(GREEN));
         let print = lines[1].spans.iter().find(|span| span.content == "print");
@@ -3457,31 +3519,34 @@ mod tests {
         let shown = rows(&transcript, 60, false);
         // Each step a `◆` row; a failed one stands behind a red bar that says why, apart
         // from the others; steps of one row follow each other.
-        assert!(shown[0].starts_with("  ◆ Read src/main.rs"), "{shown:#?}");
+        assert!(shown[0].starts_with("   ◆ Read src/main.rs"), "{shown:#?}");
         assert_eq!(shown[1], "");
-        assert!(shown[2].starts_with("┃ ◆ Grep fn main"), "{shown:#?}");
-        assert_eq!(shown[3..6], ["┃", "┃ motif invalide", "┃ détails"]);
+        assert!(shown[2].starts_with("┃  ◆ Grep fn main"), "{shown:#?}");
+        assert_eq!(shown[3..6], ["┃", "┃  motif invalide", "┃  détails"]);
         assert_eq!(shown[6], "");
-        assert_eq!(shown[7], "  ◆ Exécution de WebFetch `https://x.dev`");
-        assert_eq!(shown[8], "  ◆ Exécution de apply_patch");
-        assert_eq!(shown[9], "  ◆ Exécution de mystery");
-        assert_eq!(colour_of(&lines[0], "◆"), Some(MUTED));
-        assert_eq!(colour_of(&lines[0], "Read"), Some(STRONG));
+        assert_eq!(shown[7], "   ◆ Exécution de WebFetch `https://x.dev`");
+        assert_eq!(shown[8], "   ◆ Exécution de apply_patch");
+        assert_eq!(shown[9], "   ◆ Exécution de mystery");
+        // A step done that shows nothing more is all HINT, as Grok's.
+        assert_eq!(colour_of(&lines[0], "◆"), Some(HINT));
+        assert_eq!(colour_of(&lines[0], "Read"), Some(HINT));
+        assert_eq!(colour_of(&lines[0], "src/main.rs"), Some(HINT));
         assert_eq!(colour_of(&lines[2], "┃"), Some(RED));
         assert_eq!(colour_of(&lines[2], "◆"), Some(RED));
         assert_eq!(colour_of(&lines[4], "motif"), Some(RED));
-        assert_eq!(colour_of(&lines[7], "◆"), Some(TEXT));
-        assert_eq!(colour_of(&lines[7], "Exécution de"), Some(MUTED));
+        // Running on a row of its own: the live violet, the word bold HINT.
+        assert_eq!(colour_of(&lines[7], "◆"), Some(VIOLET));
+        assert_eq!(colour_of(&lines[7], "Exécution de"), Some(HINT));
         transcript.push(Item::Assistant {
             text: "Voilà.".into(),
             live: false,
         });
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[9..], ["  ◆ Exécution de mystery", "", "  Voilà."]);
+        assert_eq!(shown[9..], ["   ◆ Exécution de mystery", "", "   Voilà."]);
         // In English, a running step says so.
         with(Lang::En, || {
             let shown = rows(&transcript, 60, false);
-            assert_eq!(shown[7], "  ◆ Running WebFetch `https://x.dev`");
+            assert_eq!(shown[7], "   ◆ Running WebFetch `https://x.dev`");
         });
     }
 
@@ -3657,16 +3722,16 @@ mod tests {
             { "type": "tool_result", "toolUseId": "t", "status": "ok", "output": "" },
         ] }]));
         let shown = rows(&transcript, 60, false);
-        assert!(shown[0].starts_with("  ◆ tâches 1/3"), "{shown:#?}");
+        assert!(shown[0].starts_with("   ◆ tâches 1/3"), "{shown:#?}");
         with(Lang::En, || {
-            assert!(rows(&transcript, 60, false)[0].starts_with("  ◆ tasks 1/3"));
+            assert!(rows(&transcript, 60, false)[0].starts_with("   ◆ tasks 1/3"));
         });
         assert_eq!(
             shown[1..],
             [
-                "    ✓ Lire le code",
-                "    ▸ Écriture du test",
-                "    ○ Lancer les vérifications"
+                "     ✓ Lire le code",
+                "     ▸ Écriture du test",
+                "     ○ Lancer les vérifications"
             ]
         );
         let lines = transcript.lines(60, false);
@@ -3692,7 +3757,7 @@ mod tests {
         ] }]));
         assert!(rows(&transcript, 60, false)
             .iter()
-            .any(|row| row == "    liste invalide"));
+            .any(|row| row == "     liste invalide"));
         // An empty list taken empties it.
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "v", "name": "TodoWrite", "input": { "todos": [] } },
@@ -3735,9 +3800,9 @@ mod tests {
             let lines = transcript.lines(60, false);
             let shown = rows(&transcript, 60, false);
             // The message's block takes three rows, a blank one parts it from the turn.
-            assert_eq!(shown[4], format!("  ◆ {engine} · GPT-6.2-Sol · high"));
+            assert_eq!(shown[4], format!("   ◆ {engine} · GPT-6.2-Sol · high"));
             // The answer right under it.
-            assert_eq!(shown[5], "  Bonjour");
+            assert_eq!(shown[5], "   Bonjour");
             assert_eq!(colour_of(&lines[4], "◆"), Some(colour));
             assert_eq!(colour_of(&lines[4], engine), Some(colour));
             assert_eq!(colour_of(&lines[4], "GPT"), Some(MUTED));
@@ -3756,18 +3821,18 @@ mod tests {
         // `◆ Thinking…` and its seconds, then `…` for what came before its last three lines.
         let orb = crate::tui::orb::rows(0, ORB_COLUMNS, 2);
         let live = rows(&transcript, 40, false);
-        assert_eq!(live[0], "  ◆ Claude Code · GPT-6.2-Sol · high");
+        assert_eq!(live[0], "   ◆ Claude Code · GPT-6.2-Sol · high");
         assert!(
-            live[1].starts_with(&format!("┃ {}  ◆ Réflexion… ", orb[0])),
+            live[1].starts_with(&format!("┃  {}  ◆ Réflexion… ", orb[0])),
             "{live:#?}"
         );
         assert_eq!(
             live[2..],
             [
-                format!("┃ {}  …", orb[1]),
-                "┃       deux".into(),
-                "┃       trois".into(),
-                "┃       quatre".into()
+                format!("┃  {}  …", orb[1]),
+                "┃        deux".into(),
+                "┃        trois".into(),
+                "┃        quatre".into()
             ]
         );
         let lines = transcript.lines(40, false);
@@ -3794,8 +3859,8 @@ mod tests {
         transcript.delta_at("text", "Voici.", start + Duration::from_secs(6));
         transcript.settle();
         let done = rows(&transcript, 40, false);
-        assert_eq!(done[1], "  ◆ Réflexion : 6,0 s ›");
-        assert_eq!(done[2..], ["", "  Voici."]);
+        assert_eq!(done[1], "   ◆ Réflexion : 6,0 s ›");
+        assert_eq!(done[2..], ["", "   Voici."]);
         let lines = transcript.lines(40, false);
         let word = lines[1]
             .spans
@@ -3803,7 +3868,7 @@ mod tests {
             .find(|span| span.content == "Réflexion");
         assert!(word.is_some_and(|span| span.style.add_modifier.contains(Modifier::BOLD)));
         with(Lang::En, || {
-            assert_eq!(rows(&transcript, 40, false)[1], "  ◆ Thought for 6.0s ›");
+            assert_eq!(rows(&transcript, 40, false)[1], "   ◆ Thought for 6.0s ›");
         });
         // A click on that row, or ctrl+o, opens it.
         assert_eq!(
@@ -3815,15 +3880,15 @@ mod tests {
         assert_eq!(
             open[1..6],
             [
-                "  ◆ Réflexion : 6,0 s ▾",
-                "    │ un",
-                "    │ deux",
-                "    │ trois",
-                "    │ quatre"
+                "   ◆ Réflexion : 6,0 s ▾",
+                "     │ un",
+                "     │ deux",
+                "     │ trois",
+                "     │ quatre"
             ]
         );
         transcript.toggle(1);
-        assert_eq!(rows(&transcript, 40, true)[1], "  ◆ Réflexion : 6,0 s ▾");
+        assert_eq!(rows(&transcript, 40, true)[1], "   ◆ Réflexion : 6,0 s ▾");
     }
 
     #[test]
@@ -3842,14 +3907,14 @@ mod tests {
         let lines = transcript.lines(40, false);
         assert_eq!(colour_of(&lines[0], "Codex"), Some(GREEN));
         with(Lang::En, || {
-            assert!(rows(&transcript, 40, false)[1].starts_with("  ◆ Reasoned for 0.0s"));
+            assert!(rows(&transcript, 40, false)[1].starts_with("   ◆ Reasoned for 0.0s"));
         });
         // A reasoning committed without deltas: its row, no time.
         let mut past = Transcript::default();
         past.entries(&json!([{ "role": "assistant", "content": [
             { "type": "reasoning", "text": "pensé" },
         ] }]));
-        assert_eq!(rows(&past, 40, false), ["  ◆ Réflexion ›"]);
+        assert_eq!(rows(&past, 40, false), ["   ◆ Réflexion ›"]);
     }
 
     #[test]
@@ -3917,9 +3982,9 @@ mod tests {
         // Under the call: one row an agent, with its last step; no row of their own.
         assert_eq!(transcript.items.len(), 2);
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[4], "  ◆ Exécution de delegate `Revue`", "{shown:#?}");
-        assert_eq!(shown[5], "    ◆ Revue cellule: print(1)");
-        assert_eq!(shown[6], "    ◆ Tests démarré: Lance");
+        assert_eq!(shown[4], "   ◆ Exécution de delegate `Revue`", "{shown:#?}");
+        assert_eq!(shown[5], "     ◆ Revue cellule: print(1)");
+        assert_eq!(shown[6], "     ◆ Tests démarré: Lance");
         transcript.entries(&json!([
             { "role": "system", "content": [
                 { "type": "agent", "agentId": "a1", "step": "finished", "title": "Revue", "text": "RAS", "ok": true },
@@ -3931,9 +3996,9 @@ mod tests {
         ]));
         let lines = transcript.lines(60, false);
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[5], "    ◆ Revue terminé: RAS");
-        assert_eq!(shown[6], "    ◆ Tests terminé: Tests");
-        assert_eq!(colour_of(&lines[5], "◆"), Some(MUTED));
+        assert_eq!(shown[5], "     ◆ Revue terminé: RAS");
+        assert_eq!(shown[6], "     ◆ Tests terminé: Tests");
+        assert_eq!(colour_of(&lines[5], "◆"), Some(HINT));
         assert_eq!(colour_of(&lines[6], "◆"), Some(RED));
         // Opened: every step of each agent.
         transcript.toggle(1);
@@ -3941,10 +4006,10 @@ mod tests {
         assert_eq!(
             open[5..9],
             [
-                "    ◆ Revue terminé: RAS",
-                "      · démarré: Relis tout",
-                "      · cellule: print(1)",
-                "      · terminé: RAS"
+                "     ◆ Revue terminé: RAS",
+                "       · démarré: Relis tout",
+                "       · cellule: print(1)",
+                "       · terminé: RAS"
             ]
         );
         // Without a delegation, they gather in a step of their own.
@@ -3957,10 +4022,10 @@ mod tests {
         assert_eq!(
             rows(&alone, 40, false),
             [
-                "  ◆ sous-agents Vérifier",
-                "    ◆ Vérifier terminé: Vérifier",
+                "   ◆ sous-agents Vérifier",
+                "     ◆ Vérifier terminé: Vérifier",
                 "",
-                "  · fin"
+                "   · fin"
             ]
         );
     }
@@ -4020,7 +4085,7 @@ mod tests {
         ]));
         let shown = rows(&transcript, 60, false);
         assert_eq!(shown[1], format!("   ❯ salut{}12:26", " ".repeat(43)));
-        assert_eq!(shown[4], format!("  Bonjour.{}12:27", " ".repeat(43)));
+        assert_eq!(shown[4], format!("   Bonjour.{}12:27", " ".repeat(42)));
         let lines = transcript.lines(60, false);
         assert_eq!(colour_of(&lines[1], "12:26"), Some(HINT));
         assert_eq!(colour_of(&lines[4], "12:27"), Some(HINT));
@@ -4043,7 +4108,7 @@ mod tests {
         transcript.show_times(false);
         let shown = rows(&transcript, 60, false);
         assert_eq!(shown[1], "   ❯ salut");
-        assert_eq!(shown[4], "  Bonjour.");
+        assert_eq!(shown[4], "   Bonjour.");
     }
 
     #[test]
@@ -4056,22 +4121,22 @@ mod tests {
         // The block is a panel without a frame across the width, then its footer: the
         // language, and a button that copies it when the row leaves room for it.
         assert_eq!(
-            plain(&transcript.lines(12, false)),
-            ["  Titre", "  Voici :", "  x = 1     ", "  ◇ py"]
+            plain(&transcript.lines(13, false)),
+            ["   Titre", "   Voici :", "   x = 1     ", "   ◇ py"]
         );
-        assert_eq!(plain(&transcript.lines(20, false))[3], "  ◇ py   [Copier]");
+        assert_eq!(plain(&transcript.lines(20, false))[3], "   ◇ py   [Copier]");
         let window = transcript.window(&transcript.rows(20, false), 0, 10);
         assert_eq!(
             window.buttons,
             [Button {
                 row: 3,
-                from: 9,
-                to: 17,
+                from: 10,
+                to: 18,
                 copy: "x = 1".into()
             }]
         );
         with(Lang::En, || {
-            assert_eq!(plain(&transcript.lines(20, false))[3], "  ◇ py   [Copy]");
+            assert_eq!(plain(&transcript.lines(20, false))[3], "   ◇ py   [Copy]");
         });
     }
 
@@ -4097,30 +4162,33 @@ mod tests {
         assert_eq!(
             footer(Outcome::Done, 3, Some(11_234), Some(0.0234)),
             (
-                "  A travaillé 12 s · 3 outils · 11,2 k jetons · 0,02 $".to_owned(),
+                "   A travaillé 12 s · 3 outils · 11,2 k jetons · 0,02 $".to_owned(),
                 Some(HINT)
             )
         );
         with(Lang::En, || {
             assert_eq!(
                 footer(Outcome::Done, 1, Some(11_234), Some(0.0234)).0,
-                "  Worked for 12s · 1 tool · 11.2k tokens · $0.02"
+                "   Worked for 12s · 1 tool · 11.2k tokens · $0.02"
             );
             assert_eq!(
                 footer(Outcome::Stopped, 0, None, None),
-                ("  Turn cancelled by user in 12s.".to_owned(), Some(HINT))
+                ("   Turn cancelled by user in 12s.".to_owned(), Some(HINT))
             );
             assert_eq!(
                 footer(Outcome::Failed, 0, None, None),
-                ("  Turn failed after 12s.".to_owned(), Some(RED))
+                ("   Turn failed after 12s.".to_owned(), Some(RED))
             );
         });
         assert_eq!(
             footer(Outcome::Stopped, 0, None, None).0,
-            "  Tour annulé par l’utilisateur en 12 s."
+            "   Tour annulé par l’utilisateur en 12 s."
         );
         // Nothing known: the time alone.
-        assert_eq!(footer(Outcome::Done, 0, None, None).0, "  A travaillé 12 s");
+        assert_eq!(
+            footer(Outcome::Done, 0, None, None).0,
+            "   A travaillé 12 s"
+        );
         // The activity read after the turn completes its footer.
         let mut transcript = Transcript::default();
         transcript.end_turn(Outcome::Done, Duration::from_secs(1), None, None);
@@ -4128,7 +4196,7 @@ mod tests {
         transcript.update_footer(Some(950), Some(0.5));
         assert_eq!(
             rows(&transcript, 80, false),
-            ["  A travaillé 1 s · 950 jetons · 0,50 $"]
+            ["   A travaillé 1 s · 950 jetons · 0,50 $"]
         );
     }
 
@@ -4165,19 +4233,19 @@ mod tests {
         ] }]));
         let shut = rows(&transcript, 80, false);
         assert!(
-            shut[0].starts_with("  ◆ web_search neige Suisse 15 jours")
+            shut[0].starts_with("   ◆ web_search neige Suisse 15 jours")
                 && shut[0].contains("2 résultats · "),
             "{shut:#?}"
         );
         assert!(
-            shut[1].starts_with("  ◆ fetch meteosuisse.admin.ch, watson.ch")
+            shut[1].starts_with("   ◆ fetch meteosuisse.admin.ch, watson.ch")
                 && shut[1].contains("2 pages · "),
             "{shut:#?}"
         );
         // What it looks for is not written in its code: it stays code that runs.
         assert_eq!(
             shut[2],
-            "  ◆ Exécution de run_code `print(termorcharness.web_search(query))`"
+            "┃  ◆ Exécution de run_code `print(termorcharness.web_search(query))`"
         );
         // Opened, the search lists its results and the page previews its output, within
         // the reading column.
@@ -4185,8 +4253,8 @@ mod tests {
         assert_eq!(
             open[1..3],
             [
-                "       1 Brouillard et froid  watson.ch",
-                "       2 Météo à 15 jours : l'hiver  meteo-direct.com"
+                "        1 Brouillard et froid  watson.ch",
+                "        2 Météo à 15 jours : l'hiver  meteo-direct.com"
             ]
         );
         assert!(open.iter().any(|row| row.contains("… +")), "{open:#?}");
@@ -4197,14 +4265,14 @@ mod tests {
             [
                 Link {
                     row: 1,
-                    from: 9,
-                    to: 39,
+                    from: 10,
+                    to: 40,
                     url: "https://www.watson.ch/fr/suisse/meteo/1".into()
                 },
                 Link {
                     row: 2,
-                    from: 9,
-                    to: 53,
+                    from: 10,
+                    to: 54,
                     url: "https://meteo-direct.com/15".into()
                 }
             ]
@@ -4240,6 +4308,55 @@ mod tests {
     }
 
     #[test]
+    fn a_running_command_is_a_live_violet_block_and_an_edit_done_keeps_its_mark() {
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "b", "name": "Bash", "input": { "command": "cargo test" } },
+        ] }]));
+        let shown = rows(&transcript, 60, false);
+        assert_eq!(
+            shown,
+            ["┃  ◆ Exécution de Bash `cargo test`", "┃  $ cargo test"],
+            "{shown:#?}"
+        );
+        let lines = transcript.lines(60, false);
+        assert!(lines
+            .iter()
+            .all(|line| colour_of(line, "┃") == Some(VIOLET)));
+        assert_eq!(colour_of(&lines[0], "◆"), Some(VIOLET));
+        let word = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.starts_with("Exécution"))
+            .unwrap();
+        assert_eq!(word.style.fg, Some(STRONG));
+        assert!(word.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(colour_of(&lines[0], "`cargo test`"), Some(STRONG));
+        assert_eq!(colour_of(&lines[1], "$"), Some(FAINT));
+        // Done and opened: a green bar, what it ran in STRONG, as Grok's `Ran <title>`.
+        transcript.entries(&json!([{ "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "b", "status": "ok", "output": "ok" },
+        ] }]));
+        transcript.toggle(0);
+        let lines = transcript.lines(60, false);
+        assert_eq!(colour_of(&lines[0], "┃"), Some(GREEN));
+        assert_eq!(colour_of(&lines[0], "◆"), Some(GREEN));
+        assert_eq!(colour_of(&lines[0], "cargo test"), Some(STRONG));
+        // An edit done: its `◆` in TEXT, its file ORANGE.
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{ "role": "assistant", "content": [
+            { "type": "tool_use", "id": "e", "name": "Edit",
+              "input": { "file_path": "calc.py", "old_string": "a", "new_string": "b" } },
+        ] }, { "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "e", "status": "ok", "output": "" },
+        ] }]));
+        let lines = transcript.lines(60, false);
+        assert_eq!(colour_of(&lines[0], "◆"), Some(TEXT));
+        assert_eq!(colour_of(&lines[0], "Edit"), Some(STRONG));
+        assert_eq!(colour_of(&lines[0], "calc.py"), Some(ORANGE));
+    }
+
+    #[test]
     fn a_failed_command_stands_behind_a_red_bar_with_its_output_and_exit_code() {
         let mut transcript = Transcript::default();
         let output = (1..=8).map(|n| format!("ligne {n}\n")).collect::<String>();
@@ -4250,20 +4367,20 @@ mod tests {
               "error": "Exit code 1" },
         ] }]));
         let shown = rows(&transcript, 60, false);
-        assert!(shown[0].starts_with("┃ ◆ Bash pytest -q"), "{shown:#?}");
+        assert!(shown[0].starts_with("┃  ◆ Bash pytest -q"), "{shown:#?}");
         assert_eq!(
             shown[1..],
             [
-                "┃ $ pytest -q",
+                "┃  $ pytest -q",
                 "┃",
-                "┃ ligne 1",
-                "┃ ligne 2",
-                "┃ … +3 lignes",
-                "┃ ligne 6",
-                "┃ ligne 7",
-                "┃ ligne 8",
+                "┃  ligne 1",
+                "┃  ligne 2",
+                "┃  … +3 lignes",
+                "┃  ligne 6",
+                "┃  ligne 7",
+                "┃  ligne 8",
                 "┃",
-                "┃ code de sortie 1",
+                "┃  code de sortie 1",
             ]
         );
         let lines = transcript.lines(60, false);
@@ -4294,10 +4411,10 @@ mod tests {
         let window = transcript.window(&transcript.rows(60, false), 0, 20);
         assert_eq!(window.actions[5], Some(Action::Output(0)));
         transcript.act(Action::Output(0));
-        assert!(rows(&transcript, 60, false).contains(&"┃ ligne 4".to_owned()));
+        assert!(rows(&transcript, 60, false).contains(&"┃  ligne 4".to_owned()));
         with(Lang::En, || {
             let shown = rows(&transcript, 60, false);
-            assert_eq!(shown.last().unwrap(), "┃ exit code 1");
+            assert_eq!(shown.last().unwrap(), "┃  exit code 1");
         });
     }
 
@@ -4312,16 +4429,16 @@ mod tests {
             } },
         ] }]));
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[0], "  ◆ Exécution de Edit `calc.py`");
+        assert_eq!(shown[0], "   ◆ Exécution de Edit `calc.py`");
         // The strings give no line numbers: each line says whether it was added.
         assert_eq!(
             shown[1..],
             [
                 "",
-                "       def div(a, b):",
-                "    +      if b == 0:",
-                "    +          raise ValueError(\"zero\")",
-                "           return a / b",
+                "        def div(a, b):",
+                "     +      if b == 0:",
+                "     +          raise ValueError(\"zero\")",
+                "            return a / b",
             ]
         );
         let lines = transcript.lines(60, false);
@@ -4350,9 +4467,9 @@ mod tests {
         assert_eq!(
             shown[2..],
             [
-                "     9  9  let a = 1;",
-                "    10     let b = 2;",
-                "       10  let b = 3;"
+                "      9  9  let a = 1;",
+                "     10     let b = 2;",
+                "        10  let b = 3;"
             ]
         );
         let lines = patch.lines(60, false);
@@ -4380,7 +4497,7 @@ mod tests {
         let shown = rows(&transcript, 80, false);
         assert_eq!(
             shown,
-            ["  ◈ Modifié 1 fichier, exploré 1 fichier, lancé 1 commande +2 ›"]
+            ["   ◈ Modifié 1 fichier, exploré 1 fichier, lancé 1 commande +2 ›"]
         );
         let lines = transcript.lines(80, false);
         assert_eq!(colour_of(&lines[0], "◈"), Some(HINT));
@@ -4395,13 +4512,13 @@ mod tests {
         with(Lang::En, || {
             assert_eq!(
                 rows(&transcript, 80, false),
-                ["  ◈ Edited 1 file, explored 1 file, ran 1 command +2 ›"]
+                ["   ◈ Edited 1 file, explored 1 file, ran 1 command +2 ›"]
             );
         });
         // Opened, each step again, the edit with its diff.
         transcript.act(Action::Exploration(0));
         let open = rows(&transcript, 80, false);
-        assert!(open[1].starts_with("  ◆ Edit calc.py"), "{open:#?}");
+        assert!(open[1].starts_with("   ◆ Edit calc.py"), "{open:#?}");
         assert!(open.iter().any(|row| row.contains("raise ValueError")));
     }
 
@@ -4449,8 +4566,8 @@ mod tests {
         assert_eq!(
             folded,
             [
-                "  ◈ Exploré 1 fichier, utilisé 1 outil ›",
-                "  ◈ Modifié 1 fichier, lancé 1 commande +1 ›"
+                "   ◈ Exploré 1 fichier, utilisé 1 outil ›",
+                "   ◈ Modifié 1 fichier, lancé 1 commande +1 ›"
             ],
             "{compact:#?}"
         );
@@ -4465,7 +4582,7 @@ mod tests {
         with(Lang::En, || {
             let compact = rows(&transcript, 80, false);
             assert!(
-                compact.contains(&"  ◈ Explored 1 file, used 1 tool ›".to_owned()),
+                compact.contains(&"   ◈ Explored 1 file, used 1 tool ›".to_owned()),
                 "{compact:#?}"
             );
         });
@@ -4478,7 +4595,7 @@ mod tests {
         );
         assert!(detailed
             .iter()
-            .any(|row| row.starts_with("  ◆ Edit calc.py")));
+            .any(|row| row.starts_with("   ◆ Edit calc.py")));
         assert!(
             detailed
                 .iter()

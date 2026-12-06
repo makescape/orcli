@@ -400,12 +400,12 @@ impl StatusReport {
         self.tab == Tab::Stats
     }
 
-    /// The row of tabs, as Grok's: the open one bold `STRONG`, the others `HINT`.
+    /// The row of tabs, as Grok's: the open one bold `TEXT`, the others `HINT`.
     pub fn tabs(&self) -> Line<'static> {
         let mut spans = Vec::new();
         for tab in TABS {
             let style = match tab == self.tab {
-                true => theme::bold(STRONG).bg(theme::color(theme::CANVAS)),
+                true => theme::bold(TEXT).bg(theme::color(theme::CANVAS)),
                 false => theme::on_canvas(HINT),
             };
             spans.push(Span::styled(" ", theme::on_canvas(HINT)));

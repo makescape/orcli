@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 /// other is lost on the way back. Code keeps the width of the conversation.
 pub const MEASURE: usize = 100;
 /// Columns before an answer's rows.
-const INDENT: usize = 2;
+const INDENT: usize = 3;
 /// Columns a table's column keeps when the table is too wide for the reading column.
 const NARROWEST: usize = 6;
 
@@ -158,9 +158,9 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
                     flush(&mut plain, spans);
                     // An address as its own label needs no number: it is all there.
                     if label.trim().is_empty() || label.trim() == url {
-                        spans.push(Span::styled(url, base.fg(theme::color(LINK))));
+                        spans.push(Span::styled(url, link_style(base)));
                     } else {
-                        inline(&label, base.fg(theme::color(LINK)), links, spans);
+                        inline(&label, link_style(base), links, spans);
                         let number = links.number(&url);
                         spans.push(Span::styled(format!(" [{number}]"), theme::fg(FAINT)));
                     }
@@ -502,6 +502,12 @@ fn table(
     );
 }
 
+/// A link's label or host, as Grok draws it: `LINK`, underlined.
+fn link_style(base: Style) -> Style {
+    base.fg(theme::color(LINK))
+        .add_modifier(Modifier::UNDERLINED)
+}
+
 /// An address under the answer: `[1] https://host/path`, the host in blue. It is whole
 /// when the conversation is wide enough, so that the terminal opens it on a click.
 fn link_row(number: usize, url: &str, width: usize) -> Line<'static> {
@@ -512,7 +518,7 @@ fn link_row(number: usize, url: &str, width: usize) -> Line<'static> {
     Line::from(vec![
         Span::styled(label, theme::fg(FAINT)),
         Span::styled(shown[..from].to_owned(), theme::fg(FAINT)),
-        Span::styled(shown[from..host_end].to_owned(), theme::fg(LINK)),
+        Span::styled(shown[from..host_end].to_owned(), link_style(Style::new())),
         Span::styled(shown[host_end..].to_owned(), theme::fg(FAINT)),
     ])
 }
@@ -765,7 +771,8 @@ pub fn answer_with_find(
             inline(rest, theme::fg(TEXT), &mut links, &mut spans);
             let first = vec![
                 Span::raw(" ".repeat(depth)),
-                Span::styled(format!("{mark} "), theme::fg(MUTED)),
+                // The bullet or number in `HINT`, as Grok's.
+                Span::styled(format!("{mark} "), theme::fg(HINT)),
             ];
             let rest = vec![Span::raw(" ".repeat(depth + text_width(&mark) + 1))];
             prose(&spans, first, rest, room, lines, search.as_deref_mut());
@@ -844,7 +851,7 @@ mod tests {
                 "En **Suisse romande**, *peut-être* ~~jamais~~ : 2 * 3 et a_b_c **",
                 80
             ),
-            ["  En Suisse romande, peut-être jamais : 2 * 3 et a_b_c **"]
+            ["   En Suisse romande, peut-être jamais : 2 * 3 et a_b_c **"]
         );
         let has = |text: &str, modifier| span(&lines, text).style.add_modifier.contains(modifier);
         assert!(has("Suisse romande", Modifier::BOLD));
@@ -865,10 +872,10 @@ mod tests {
         assert_eq!(
             rows(text, 90),
             [
-                "  Voir Watson [1] et encore [1], ou MétéoSuisse [2].",
+                "   Voir Watson [1] et encore [1], ou MétéoSuisse [2].",
                 "",
-                "  [1] https://www.watson.ch/fr/meteo",
-                "  [2] https://meteosuisse.ch",
+                "   [1] https://www.watson.ch/fr/meteo",
+                "   [2] https://meteosuisse.ch",
             ]
         );
         let lines = drawn(text, 90);
@@ -876,13 +883,13 @@ mod tests {
         assert_eq!(span(&lines, "www.watson.ch").style.fg, Some(LINK));
         assert_eq!(span(&lines, "/fr/meteo").style.fg, Some(FAINT));
         // Too narrow for the address: it is cut, its number stays.
-        let narrow = rows(text, 24);
+        let narrow = rows(text, 25);
         assert!(
-            narrow.contains(&"  [1] https://www.watso…".to_owned()),
+            narrow.contains(&"   [1] https://www.watso…".to_owned()),
             "{narrow:#?}"
         );
         // A bracket that is no link is text.
-        assert_eq!(rows("un [x] et [y](", 40), ["  un [x] et [y]("]);
+        assert_eq!(rows("un [x] et [y](", 40), ["   un [x] et [y]("]);
     }
 
     #[test]
@@ -895,25 +902,25 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let watson = "https://www.watson.ch/fr".to_owned();
-        // `  Voir Watson [1], puis https://a.ch ici.`, a blank row, `  [1] https://…`.
+        // `   Voir Watson [1], puis https://a.ch ici.`, a blank row, `   [1] https://…`.
         assert_eq!(
             found(
                 "Voir [Watson](https://www.watson.ch/fr), puis [https://a.ch](https://a.ch) ici.",
                 80
             ),
             [
-                (0, 7, 17, watson.clone()),
-                (0, 24, 36, "https://a.ch".to_owned()),
-                (2, 2, 30, watson.clone()),
+                (0, 8, 18, watson.clone()),
+                (0, 25, 37, "https://a.ch".to_owned()),
+                (2, 3, 31, watson.clone()),
             ]
         );
         // A label that wraps is the link on both rows; code in blue is not one.
         assert_eq!(
-            found("`code` et [un deux trois](https://www.watson.ch/fr)", 16),
+            found("`code` et [un deux trois](https://www.watson.ch/fr)", 17),
             [
-                (0, 10, 12, watson.clone()),
-                (1, 2, 16, watson.clone()),
-                (3, 2, 16, watson),
+                (0, 11, 13, watson.clone()),
+                (1, 3, 17, watson.clone()),
+                (3, 3, 17, watson),
             ]
         );
         assert!(found("du `code` et [1] sans lien", 80).is_empty());
@@ -948,15 +955,15 @@ mod tests {
         assert_eq!(
             rows(
                 "- un deux trois quatre\n  * dedans\n2) deux\n> cité\n---",
-                16
+                17
             ),
             [
-                "  • un deux",
-                "    trois quatre",
-                "    • dedans",
-                "  2. deux",
-                "  │ cité",
-                &format!("  {}", "─".repeat(14)),
+                "   • un deux",
+                "     trois quatre",
+                "     • dedans",
+                "   2. deux",
+                "   │ cité",
+                &format!("   {}", "─".repeat(14)),
             ]
         );
     }
@@ -967,14 +974,14 @@ mod tests {
         assert_eq!(
             rows(text, 60),
             [
-                "  ┌────────┬───────┬───────┐",
-                "  │ Lieu   │ Neige │   Min │",
-                "  ├────────┼───────┼───────┤",
-                "  │ Jura   │ jeudi │ -1 °C │",
-                "  ├────────┼───────┼───────┤",
-                "  │ Plaine │  non  │  4 °C │",
-                "  └────────┴───────┴───────┘",
-                "  ◇ tableau   [Copier TSV]   [Copier CSV]",
+                "   ┌────────┬───────┬───────┐",
+                "   │ Lieu   │ Neige │   Min │",
+                "   ├────────┼───────┼───────┤",
+                "   │ Jura   │ jeudi │ -1 °C │",
+                "   ├────────┼───────┼───────┤",
+                "   │ Plaine │  non  │  4 °C │",
+                "   └────────┴───────┴───────┘",
+                "   ◇ tableau   [Copier TSV]   [Copier CSV]",
             ]
         );
         let lines = drawn(text, 60);
@@ -990,10 +997,10 @@ mod tests {
         assert!(frame.style.add_modifier.contains(Modifier::DIM));
         // Too wide: the widest column narrows and its cells wrap, inside the grid.
         let wide = "| A | B |\n|---|---|\n| un deux trois quatre cinq | x |";
-        let shown = rows(wide, 24);
-        assert!(shown.iter().all(|row| text_width(row) <= 24), "{shown:#?}");
-        assert_eq!(shown[3], format!("  │ {:<14} │ x │", "un deux trois"));
-        assert_eq!(shown[4], format!("  │ {:<14} │   │", "quatre cinq"));
+        let shown = rows(wide, 25);
+        assert!(shown.iter().all(|row| text_width(row) <= 25), "{shown:#?}");
+        assert_eq!(shown[3], format!("   │ {:<14} │ x │", "un deux trois"));
+        assert_eq!(shown[4], format!("   │ {:<14} │   │", "quatre cinq"));
     }
 
     #[test]
@@ -1009,13 +1016,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             shown[table].trim_end(),
-            "  ◇ tableau   [Copier TSV]   [Copier CSV]   [Copier Markdown]"
+            "   ◇ tableau   [Copier TSV]   [Copier CSV]   [Copier Markdown]"
         );
         let code = shown
             .iter()
             .position(|row| row.contains("◇ python"))
             .unwrap();
-        assert_eq!(shown[code].trim_end(), "  ◇ python   [Copier]");
+        assert_eq!(shown[code].trim_end(), "   ◇ python   [Copier]");
         assert_eq!(span(&lines, "◇ python").style.fg, Some(FAINT));
         assert_eq!(span(&lines, "[Copier]").style.fg, Some(HINT));
         let copies: Vec<(usize, &str)> = clicks
@@ -1042,13 +1049,13 @@ mod tests {
         // Narrow, the last buttons are left out, then all of them.
         let narrow = rows(text, 30);
         assert!(
-            narrow.contains(&"  ◇ tableau   [Copier TSV]".to_owned()),
+            narrow.contains(&"   ◇ tableau   [Copier TSV]".to_owned()),
             "{narrow:#?}"
         );
-        assert!(rows(text, 14).contains(&"  ◇ tableau".to_owned()));
+        assert!(rows(text, 14).contains(&"   ◇ tableau".to_owned()));
         crate::i18n::with(crate::i18n::Lang::En, || {
             assert!(rows(text, 100)
-                .contains(&"  ◇ table   [Copy TSV]   [Copy CSV]   [Copy Markdown]".to_owned()));
+                .contains(&"   ◇ table   [Copy TSV]   [Copy CSV]   [Copy Markdown]".to_owned()));
         });
     }
 
@@ -1057,7 +1064,7 @@ mod tests {
         let lines = drawn("## Comparaison\nAppelle `div` ici.", 60);
         assert_eq!(
             rows("## Comparaison\nAppelle `div` ici.", 60),
-            ["  Comparaison", "  Appelle div ici."]
+            ["   Comparaison", "   Appelle div ici."]
         );
         let heading = span(&lines, "Comparaison").style;
         assert_eq!(heading.fg, Some(HEADING));

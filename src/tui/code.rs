@@ -4,13 +4,13 @@
 use super::find::{self, Matcher};
 use super::markdown::MEASURE;
 use super::theme::{self, FAINT, PANEL, TEXT};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::str::FromStr;
 use std::sync::OnceLock;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{
-    Color as Rgba, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings,
+    Color as Rgba, FontStyle, ScopeSelectors, StyleModifier, Theme, ThemeItem, ThemeSettings,
 };
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_width::UnicodeWidthChar;
@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthChar;
 const MIN_PANEL: usize = 24;
 
 /// Columns of the conversation before a block's panel: those of the answer's prose.
-const INDENT: usize = 2;
+const INDENT: usize = 3;
 
 fn syntaxes() -> &'static SyntaxSet {
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
@@ -94,13 +94,17 @@ fn rgba(hex: u32) -> Rgba {
 /// A syntect theme of `hues`, by TextMate scopes. Where two rules match, syntect keeps the
 /// more specific one, so `keyword.control.import` wins over `keyword`.
 fn theme_of(name: &str, hues: &Hues) -> Theme {
-    let rules: [(&str, u32); 14] = [
+    let rules: [(&str, u32); 16] = [
         ("comment, punctuation.definition.comment", hues.comment),
         (
             "keyword, storage.type, storage.modifier, keyword.operator.word, \
              keyword.operator.logical.python",
             hues.keyword,
         ),
+        // A comparison reads as a keyword, as Grok highlights `==`.
+        ("keyword.operator.comparison", hues.keyword),
+        // What changes the flow (`return`, `raise`, `break`) in italic, as Tokyo Night's.
+        ("keyword.control.flow, keyword.control.return", hues.keyword),
         (
             "keyword.operator, punctuation.separator, punctuation.accessor, \
              punctuation.terminator, punctuation.definition.string, constant.character.escape",
@@ -159,7 +163,9 @@ fn theme_of(name: &str, hues: &Hues) -> Theme {
                 style: StyleModifier {
                     foreground: Some(rgba(hue)),
                     background: None,
-                    font_style: None,
+                    font_style: scopes
+                        .starts_with("keyword.control.flow")
+                        .then_some(FontStyle::ITALIC),
                 },
             })
             .collect(),
@@ -194,13 +200,17 @@ fn syntax(language: &str) -> Option<&'static SyntaxReference> {
     syntaxes().find_syntax_by_token(token)
 }
 
-/// Each line of `code` as `(text, colour)` pieces: highlighted when its language is known,
-/// else in `plain`.
-pub fn highlight(code: &[&str], language: &str, plain: Color) -> Vec<Vec<(String, Color)>> {
+/// A piece of highlighted code: its text and its style (a colour, and italic for what
+/// changes the flow). No background: the caller sets the one it draws on.
+pub type Piece = (String, Style);
+
+/// Each line of `code` as pieces: highlighted when its language is known, else in `plain`.
+pub fn highlight(code: &[&str], language: &str, plain: Color) -> Vec<Vec<Piece>> {
+    let plain = Style::new().fg(theme::color(plain));
     let Some(syntax) = syntax(language) else {
         return code
             .iter()
-            .map(|line| vec![((*line).to_owned(), theme::color(plain))])
+            .map(|line| vec![((*line).to_owned(), plain)])
             .collect();
     };
     let mut highlighter = HighlightLines::new(syntax, highlighting());
@@ -212,14 +222,15 @@ pub fn highlight(code: &[&str], language: &str, plain: Color) -> Vec<Vec<(String
                     .into_iter()
                     .map(|(style, text)| {
                         let colour = style.foreground;
-                        (
-                            text.trim_end_matches('\n').to_owned(),
-                            Color::Rgb(colour.r, colour.g, colour.b),
-                        )
+                        let mut piece = Style::new().fg(Color::Rgb(colour.r, colour.g, colour.b));
+                        if style.font_style.contains(FontStyle::ITALIC) {
+                            piece = piece.add_modifier(Modifier::ITALIC);
+                        }
+                        (text.trim_end_matches('\n').to_owned(), piece)
                     })
                     .filter(|(text, _)| !text.is_empty())
                     .collect(),
-                Err(_) => vec![((*line).to_owned(), theme::color(plain))],
+                Err(_) => vec![((*line).to_owned(), plain)],
             }
         })
         .collect()
@@ -236,11 +247,7 @@ fn indentation(line: &str) -> usize {
 /// `pieces` cut into rows `room` columns wide, each piece keeping its colour. A row a long
 /// line wraps onto starts under the line's indentation (`hang` columns, kept apart so that
 /// a search does not take them for the code's), when that leaves room for the code.
-fn wrap_pieces(
-    pieces: &[(String, Color)],
-    room: usize,
-    hang: usize,
-) -> Vec<(usize, Vec<(String, Color)>)> {
+fn wrap_pieces(pieces: &[Piece], room: usize, hang: usize) -> Vec<(usize, Vec<Piece>)> {
     let room = room.max(1);
     let hang = if hang * 2 < room { hang } else { 0 };
     let mut rows = vec![(0, Vec::new())];
@@ -301,9 +308,9 @@ fn hung_rows(
     room: usize,
     background: Option<Color>,
 ) -> Vec<Vec<(usize, Vec<Span<'static>>)>> {
-    let style = |colour: Color| match background {
-        Some(background) => Style::new().fg(colour).bg(theme::color(background)),
-        None => Style::new().fg(colour),
+    let style = |piece: Style| match background {
+        Some(background) => piece.bg(theme::color(background)),
+        None => piece,
     };
     code.iter()
         .zip(highlight(code, language, plain))
@@ -313,7 +320,7 @@ fn hung_rows(
                 .map(|(hang, row)| {
                     let mut spans = Vec::new();
                     if hang > 0 {
-                        spans.push(Span::styled(" ".repeat(hang), style(theme::color(plain))));
+                        spans.push(Span::styled(" ".repeat(hang), style(theme::fg(plain))));
                     }
                     spans.extend(
                         row.into_iter()
@@ -472,7 +479,7 @@ mod tests {
         // The three rows of code, no label and no margin row: the footer that names the
         // language is the answer's.
         assert_eq!(lines.len(), 3);
-        assert!(text(&lines[0]).starts_with("  fn main() {"));
+        assert!(text(&lines[0]).starts_with("   fn main() {"));
         // Across the conversation from the indent (narrower than the reading column here).
         for line in &lines {
             assert_eq!(line.width(), 40);
@@ -504,7 +511,7 @@ mod tests {
     #[test]
     fn an_unknown_language_is_plain_and_long_rows_wrap_under_their_indentation() {
         let mut lines = Vec::new();
-        block("", &["abcdefghij"], 8, &mut lines, None);
+        block("", &["abcdefghij"], 9, &mut lines, None);
         // 6 columns of code a row: `abcdef`, `ghij`.
         assert_eq!(text(&lines[0]).trim(), "abcdef");
         assert_eq!(text(&lines[1]).trim(), "ghij");
@@ -515,18 +522,23 @@ mod tests {
         assert!(syntax("tsx").is_some() && syntax("klingon").is_none());
         // A long row of indented code goes on under its indentation, not at the edge.
         let mut lines = Vec::new();
-        block("", &["    raise ValueError"], 16, &mut lines, None);
-        assert_eq!(text(&lines[0]), "      raise Valu");
-        assert_eq!(text(&lines[1]).trim_end(), "      eError");
+        block("", &["    raise ValueError"], 17, &mut lines, None);
+        assert_eq!(text(&lines[0]), "       raise Valu");
+        assert_eq!(text(&lines[1]).trim_end(), "       eError");
     }
 
-    /// The colour `piece` is highlighted in, on a line of `language`.
-    fn hue(line: &str, language: &str, piece: &str) -> Color {
+    /// The style `piece` is highlighted in, on a line of `language`.
+    fn styled(line: &str, language: &str, piece: &str) -> Style {
         highlight(&[line], language, TEXT)[0]
             .iter()
             .find(|(text, _)| text.trim() == piece)
             .unwrap_or_else(|| panic!("{piece} in {line}"))
             .1
+    }
+
+    /// The colour `piece` is highlighted in, on a line of `language`.
+    fn hue(line: &str, language: &str, piece: &str) -> Color {
+        styled(line, language, piece).fg.unwrap()
     }
 
     #[test]
@@ -543,6 +555,19 @@ mod tests {
             rgb(0x7DCFFF)
         );
         assert_eq!(hue("let x: String = y;", "rust", "String"), rgb(0x0DB9D7));
+        // As Grok's: a comparison is a keyword, and what changes the flow is italic.
+        assert_eq!(hue("if b == 0:", "python", "=="), rgb(0xBB9AF7));
+        for (line, word) in [
+            ("    raise ValueError", "raise"),
+            ("    return a", "return"),
+        ] {
+            let style = styled(line, "python", word);
+            assert_eq!(style.fg, Some(rgb(0xBB9AF7)), "{word}");
+            assert!(style.add_modifier.contains(Modifier::ITALIC), "{word}");
+        }
+        assert!(!styled(line, "python", "def")
+            .add_modifier
+            .contains(Modifier::ITALIC));
         theme::with(theme::Palette::Light, || {
             assert_eq!(hue(line, "python", "def"), rgb(0x5A3E8E));
             assert_eq!(hue(line, "python", "x"), rgb(0x385F0D));

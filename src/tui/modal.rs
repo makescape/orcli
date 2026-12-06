@@ -1,15 +1,15 @@
 //! Grok's chrome for what opens over the screen. A modal is a square frame centred on the
 //! canvas, its title on its top border and `[✗]` at that border's right end, rules across
-//! it and its keys centred on its last row (`↑/↓ nav  |  enter select  |  esc close`). What
-//! takes the composer's place (a card, a question, the inline lists) says its keys as a hint
-//! bar instead: `Key:action  │  Key:action`.
+//! it and its keys centred on its last row (`↑/↓ nav  |  Enter select  |  Esc close`). What
+//! takes the composer's place (a card, a question, the inline lists) says its keys in the
+//! footer instead: `Key:action  │  Key:action`.
 use super::keymap::{Action as KeyAction, Keys};
 use super::theme::{self, FAINT, HINT, STRONG, TEXT};
 use super::wrap::{truncate, width};
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 use std::cell::Cell;
 
@@ -52,8 +52,20 @@ pub fn open(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) 
         height,
     )
     .intersection(area);
+    framed(frame, rect, title, BorderType::Plain)
+}
+
+/// The reader's frame, as Grok's: the whole of `rect`, its corners rounded and no title,
+/// only `[✗]`.
+pub fn open_reader(frame: &mut Frame, rect: Rect) -> Modal {
+    framed(frame, rect, "", BorderType::Rounded)
+}
+
+/// The frame of a modal over `rect`, cleared to the canvas.
+fn framed(frame: &mut Frame, rect: Rect, title: &str, border: BorderType) -> Modal {
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
+        .border_type(border)
         .border_style(theme::on_canvas(FAINT))
         .style(theme::on_canvas(TEXT));
     let inner = block.inner(rect);
@@ -117,11 +129,19 @@ pub fn section(title: &str, room: usize) -> Line<'static> {
     ])
 }
 
-/// The keys of a modal, centred on its last row: `↑/↓ nav  |  enter select  |  esc close`,
+/// The keys of a modal, centred on its last row: `↑/↓ nav  |  Enter select  |  Esc close`,
 /// each key bold `TEXT`, what it does `HINT`. What does not fit in `room` is left out from
 /// the end.
 pub fn keys_row(hints: &[Hint], room: usize) -> Line<'static> {
-    let hints = fit(hints, room, 5, 1);
+    // Each key as Grok writes it, a choice of keys (`e/space/→`) key by key.
+    let hints: Vec<Hint> = hints
+        .iter()
+        .map(|(key, what)| {
+            let key = key.split('/').map(hint_key).collect::<Vec<_>>().join("/");
+            (key, what.clone())
+        })
+        .collect();
+    let hints = fit(&hints, room, 5, 1);
     let mut spans = Vec::new();
     for (at, (key, what)) in hints.iter().enumerate() {
         if at > 0 {
@@ -134,26 +154,6 @@ pub fn keys_row(hints: &[Hint], room: usize) -> Line<'static> {
         spans.push(Span::styled(format!(" {what}"), theme::on_canvas(HINT)));
     }
     Line::from(spans).centered()
-}
-
-/// The keys of what takes the composer's place, on `bg`: `Key:action  │  Key:action`, the
-/// key bold `TEXT` and written as the footer writes it (`Tab`, `Ctrl+n`), `:action` and
-/// the bars `HINT`.
-pub fn hint_bar(hints: &[Hint], room: usize, bg: ratatui::style::Color) -> Line<'static> {
-    let hints = fit(hints, room, 5, 1);
-    let style = |token| theme::fg(token).bg(theme::color(bg));
-    let mut spans = Vec::new();
-    for (at, (key, what)) in hints.iter().enumerate() {
-        if at > 0 {
-            spans.push(Span::styled("  │  ", style(HINT)));
-        }
-        spans.push(Span::styled(
-            hint_key(key),
-            style(TEXT).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(format!(":{what}"), style(HINT)));
-    }
-    Line::from(spans)
 }
 
 /// A key as Grok writes it in a hint: each word of a chord with a capital, a single
