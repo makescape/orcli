@@ -12,7 +12,7 @@
 //! - [`code`]: code blocks of answers on a neutral panel, highlighted; inline code
 //! - [`history`]: the messages sent, kept across sessions for the arrows
 //! - [`sessions`]: past sessions read from the journal, for `termorcli resume`
-//! - [`icon`]: the bot of the opening screen, drawn from `assets/bot-pixel.svg`
+//! - [`icon`]: Bloub on the opening screen, drawn from `assets/bloub-orbit.bin`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 pub(crate) mod activity;
 mod app;
@@ -393,6 +393,7 @@ fn pump(
             Next::Frame => None,
             Next::Closed => break,
         };
+        let frame_due = message.is_none();
         // Everything that waits is taken before the next frame: a burst of deltas is one redraw.
         let waiting = message
             .into_iter()
@@ -412,6 +413,7 @@ fn pump(
         }
         // Text waiting to be shown moves on by one frame's share.
         redraw |= app.reveal(Instant::now());
+        redraw |= frame_due && app.bloub_moves();
     }
     Ok(())
 }
@@ -424,13 +426,18 @@ enum Next {
 }
 
 /// What the pump does next: while text is being revealed, a message or the next frame,
-/// whichever comes first (about 60 frames a second); otherwise it waits for a message as
-/// long as it takes, and an idle screen is never drawn again.
+/// whichever comes first (about 60 frames a second); while Bloub turns on the opening
+/// screen, the same at 20 frames a second; otherwise it waits for a message as long as it
+/// takes, and an idle screen is never drawn again.
 fn next(app: &App, messages: &Receiver<Msg>, drawn_at: Instant) -> Next {
-    if !app.revealing() {
+    let frame = if app.revealing() {
+        transcript::FRAME
+    } else if app.bloub_moves() {
+        icon::FRAME
+    } else {
         return messages.recv().map_or(Next::Closed, Next::Message);
-    }
-    let wait = transcript::FRAME.saturating_sub(drawn_at.elapsed());
+    };
+    let wait = frame.saturating_sub(drawn_at.elapsed());
     match messages.recv_timeout(wait) {
         Ok(message) => Next::Message(message),
         Err(RecvTimeoutError::Timeout) => Next::Frame,
@@ -864,6 +871,22 @@ mod tests {
         // A path that names no file stays text.
         type_text(&mut app, " C:\\nulle.png");
         assert!(app.editor.text().ends_with(" C:\\nulle.png"));
+    }
+
+    /// On the opening screen Bloub asks for a frame every 50 ms; with reduced motion, or once
+    /// a conversation starts, the pump waits for a message as before.
+    #[test]
+    fn bloub_asks_for_frames_only_on_the_opening_screen_with_motion() {
+        let (tx, rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        assert!(app.home() && app.bloub_moves());
+        let drawn_at = Instant::now() - icon::FRAME;
+        assert!(matches!(next(&app, &rx, drawn_at), Next::Frame));
+        app.reduced_motion = true;
+        assert!(!app.bloub_moves());
+        app.reduced_motion = false;
+        app.transcript.push(Item::User("bonjour".into()));
+        assert!(!app.bloub_moves());
     }
 
     #[test]

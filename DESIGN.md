@@ -6,8 +6,8 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 
 ## Principles
 
-- **One accent.** Orange marks what can be acted on or what is ours: the selected row, the bot's
-  antenna, a running step. Everything else is text, muted text or faint text, and the few colours
+- **One accent.** Orange marks what can be acted on or what is ours: the selected row, a running
+  step. Everything else is text, muted text or faint text, and the few colours
   that carry a meaning: the engine's own colour, green for done, red for risk, blue for what is named.
 - **Red means risk or failure, nothing else.** An error, a refused folder, a failed tool, and the
   `⏵⏵ bypass permissions on` line of `--yolo`.
@@ -27,11 +27,11 @@ interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 
 | Token     | Hex       | Use                                                         |
 |-----------|-----------|-------------------------------------------------------------|
-| `ACCENT`  | `#E8A33D` | selected row (as background), a running step, headings of cards, the folder and a running session in the sidebar, the bot's antenna and mouth |
-| `TEXT`    | `#E2E2DE` | messages, values, the bot's eyes                            |
-| `MUTED`   | `#8A8E96` | labels, hints, key help, a turn's model and effort, reasoning, a step's target, the bot's frame |
+| `ACCENT`  | `#E8A33D` | selected row (as background), a running step, headings of cards, the folder and a running session in the sidebar |
+| `TEXT`    | `#E2E2DE` | messages, values                                            |
+| `MUTED`   | `#8A8E96` | labels, hints, key help, a turn's model and effort, reasoning, a step's target |
 | `FAINT`   | `#585C64` | placeholders, folder line, separators, the composer's border, the guides of the steps' tree, a turn's footer, durations |
-| `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's message, a code panel, the bot's face |
+| `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's message, a code panel |
 | `GREEN`   | `#7EBE78` | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
 | `RED`     | `#E06C6C` | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
 | `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` and `$name`, plan mode, the model and effort in the sidebar, Grok |
@@ -52,9 +52,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 ## Layout
 
-- **Opening screen**: one block centred vertically and horizontally: the bot (16 × 8 cells), the name
+- **Opening screen**: one block centred vertically and horizontally: Bloub (32 × 16 cells), the name
   `▌termorcli` and its tagline, the input (at most 78 columns), the key hints, then the folder and where
-  the task will work. A folder the harness refuses replaces that last line, in red. The bot is left
+  the task will work. A folder the harness refuses replaces that last line, in red. Bloub is left
   out when the terminal is too low for the whole block.
 - **Session**: the conversation on the left, read as a chat, a status line, then the composer or a
   permission card in its place. From 110 columns, a 40-column sidebar: the session (folder, engine,
@@ -549,13 +549,15 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 ## Icon
 
-The bot was designed with Codex's image generation (a friendly robot head: rounded square, two eyes,
-an antenna with a dot, the terminal prompt `>_` as its mouth), then drawn as vectors:
+The opening screen shows Bloub (Jérémy Perret, MIT, `assets/bloub-LICENSE`) in its `orbit` state, as
+`https://bloub.vercel.app/#etat=orbit&stop` plays it: a spinning triangle that relaxes into a ball, its
+eyes cut out of it, and six rainbow rings around it. Its colours are Bloub's own, not the palette above:
+a cream body (`#F9F9F9`) on a dark terminal and an ink one (`#0A0A0C`) on a light one, as Bloub's icon
+does, and the rings' gradients.
 
-- `assets/bot.svg`: the icon, 64 × 64, flat shapes in the palette above, transparent background.
-- `assets/bot-pixel.svg`: the same bot on a 16 × 16 grid of 1 × 1 `<rect>`s. termorcli embeds this file
-  and draws it on the opening screen with `▀`/`▄`, two pixels a cell (`src/tui/icon.rs`). It is the one
-  source of that drawing: change the SVG, not the code. Keep it to the palette, integer coordinates and
-  no background rects.
-- `assets/bot-pixel-winter.svg`: the bot from December to February, by the date (UTC): a `RED`
-  bonnet with a white pompom and brim where the antenna was, and six white snowflakes around it.
+- `assets/bloub-orbit.bin`: 60 frames, 20 a second, for each of the two palettes, each on a 32 × 32 pixel
+  grid. `tools/bloub/render.ts` makes it from Bloub's own engine, at a pinned commit, the way Bloub's GIF
+  export samples a state: change the script and run it again, never the file. termorcli embeds the file
+  and draws it with `▀`/`▄`, two pixels a cell (`src/tui/icon.rs`); an empty pixel shows the terminal.
+- The frames loop while the opening screen is shown (one redraw every 50 ms, only then). With reduced
+  motion, one frame stands still: the ball with its eyes and its rings.
