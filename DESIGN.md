@@ -491,6 +491,18 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   says `Enter:steer turn` or `Enter:queue` during the turn. Attachments and file ranges wait in the queue.
   If the harness reports busy, unsupported, unavailable or rejected, the follow-up waits in
   the queue and the footer says so. Uncertain delivery is reported without retrying the message.
+  The sign-in last read for each engine is kept in `last.json` (`signIn`: the CLI instance it ran
+  on, or none for its own account, and whether it was connected). At launch, an engine kept
+  connected sends at once to where it went last time, with no footer message, while its sign-in
+  is read again in the background (that CLI instance first); the read it stands on saying
+  otherwise drops it at once, a read that resolves before the message goes (or before its start,
+  waiting for a folder of its own, is sent) decides instead, and every read is kept. A first turn
+  started on what was kept and refused shows the harness's error in the conversation, keeps the
+  engine signed out in `last.json` at once (the next launch waits), and puts the message back in
+  the input: it goes once more by itself only if the reads find another connected destination
+  and the input still holds exactly what was sent (typed into since: `ready: press enter`), once
+  the folder read again after the refusal answered (the footer says `checking the folder…`,
+  `dossier en vérification…`, while only the folder is waited for), never a third time. `/login` and a new sign-in never go on what was kept.
   Enter before the engine's sign-in is read (or while a resumed session loads) keeps the message
   in the input and the footer says `checking the sign-in…` (`connexion en vérification…`) until
   it is known; it then goes by itself, once, as Codex CLI and OpenCode send as soon as they can,
