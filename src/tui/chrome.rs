@@ -12,7 +12,68 @@ pub struct Settings {
     pub reduced_motion: Option<bool>,
     pub mouse: Option<bool>,
     pub queue_during_turn: Option<bool>,
+    /// `false`: the messages of the conversation do not show the time they were written.
+    pub timestamps: Option<bool>,
+    /// How many of a turn's steps the conversation shows on their own row (`/density`).
+    pub density: Option<Density>,
+    /// `false`: a message sent leaves the conversation where it is, at its end.
+    pub snap_prompt_to_top: Option<bool>,
     pub keys: keymap::Overrides,
+}
+
+/// How the conversation shows a turn's steps (tool calls), as Grok's `/density` does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Density {
+    /// Every step on its own row, opened: an edit's diff, a command's output.
+    Detailed,
+    /// Three or more steps that succeeded and read, searched, listed, edited or ran share
+    /// one `◈` row.
+    #[default]
+    Grouped,
+    /// Two or more steps that succeeded share one `◈` row, whatever they did.
+    Compact,
+}
+
+impl Density {
+    pub const ALL: [Density; 3] = [Density::Detailed, Density::Grouped, Density::Compact];
+
+    /// Its word in `config.json`, the same in every language.
+    pub fn id(self) -> &'static str {
+        match self {
+            Density::Detailed => "detailed",
+            Density::Grouped => "grouped",
+            Density::Compact => "compact",
+        }
+    }
+
+    pub fn of(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|density| density.id() == id)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Density::Detailed => tr!("Detailed", "Détaillée"),
+            Density::Grouped => tr!("Grouped", "Groupée"),
+            Density::Compact => tr!("Compact", "Compacte"),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Density::Detailed => tr!(
+                "Every step on its own row, with its diff or output",
+                "Chaque étape sur sa ligne, avec son diff ou sa sortie"
+            ),
+            Density::Grouped => tr!(
+                "Reads, searches, edits and commands that succeed share a row",
+                "Lectures, recherches, éditions et commandes réussies partagent une ligne"
+            ),
+            Density::Compact => tr!(
+                "Every run of steps that succeed shares one row",
+                "Toute suite d’étapes réussies tient sur une ligne"
+            ),
+        }
+    }
 }
 
 impl Settings {

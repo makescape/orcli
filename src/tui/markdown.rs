@@ -1,10 +1,11 @@
 //! The model's answer, read as Markdown and drawn as lines: emphasis, inline code and links
-//! inside a row of prose, then headings, lists, quotes, tables, rules and fenced code.
+//! inside a row of prose, then headings, lists, quotes, tables, rules and fenced code. A
+//! table and a block of code end on a footer whose buttons copy them.
 //!
 //! It is read leniently, as the text comes while it is written: a mark without its pair
 //! stays as it is, and a line that is none of the above is prose.
 use super::find::{self, Matcher};
-use super::theme::{self, BLUE, FAINT, MUTED, TEXT};
+use super::theme::{self, FAINT, HEADING, HINT, INLINE_CODE, LINK, MUTED, TEXT};
 use super::wrap::{truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -13,7 +14,7 @@ use ratatui::text::{Line, Span};
 /// other is lost on the way back. Code keeps the width of the conversation.
 pub const MEASURE: usize = 100;
 /// Columns before an answer's rows.
-const INDENT: usize = 2;
+const INDENT: usize = 3;
 /// Columns a table's column keeps when the table is too wide for the reading column.
 const NARROWEST: usize = 6;
 
@@ -26,6 +27,55 @@ pub struct Link {
     pub from: usize,
     pub to: usize,
     pub url: String,
+}
+
+/// A button of a block's footer (`[Copy]`): a click on it copies `copy` to the clipboard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Button {
+    /// The row, counted from the first line of what was drawn.
+    pub row: usize,
+    /// Its columns in the row, `to` excluded.
+    pub from: usize,
+    pub to: usize,
+    pub copy: String,
+}
+
+/// Columns between two parts of a block's footer.
+const FOOTER_GAP: usize = 3;
+
+/// The footer of a block, as Grok's: `◇ python   [Copy]`, the kind of block in `FAINT`, its
+/// buttons in `HINT`, the last ones left out when the row is too narrow for them.
+fn footer(
+    kind: &str,
+    buttons: Vec<(&str, String)>,
+    width: usize,
+    lines: &mut Vec<Line<'static>>,
+    clicks: &mut Vec<Button>,
+) {
+    let row = lines.len();
+    let label = truncate(&format!("◇ {kind}"), width.saturating_sub(INDENT));
+    let mut used = INDENT + text_width(&label);
+    let mut spans = vec![
+        Span::raw(" ".repeat(INDENT)),
+        Span::styled(label, theme::fg(FAINT)),
+    ];
+    for (name, copy) in buttons {
+        let button = format!("[{name}]");
+        let end = used + FOOTER_GAP + text_width(&button);
+        if end > width {
+            break;
+        }
+        spans.push(Span::raw(" ".repeat(FOOTER_GAP)));
+        spans.push(Span::styled(button, theme::fg(HINT)));
+        clicks.push(Button {
+            row,
+            from: used + FOOTER_GAP,
+            to: end,
+            copy,
+        });
+        used = end;
+    }
+    lines.push(Line::from(spans));
 }
 
 /// What a row of prose is made of: its text and how each piece is drawn.
@@ -87,7 +137,7 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
             if let Some(end) = chars[at + 1..].iter().position(|ch| *ch == '`') {
                 flush(&mut plain, spans);
                 let code: String = chars[at + 1..at + 1 + end].iter().collect();
-                spans.push(Span::styled(code, theme::on_surface(BLUE)));
+                spans.push(Span::styled(code, theme::bold(INLINE_CODE)));
                 at += end + 2;
                 continue;
             }
@@ -108,9 +158,9 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
                     flush(&mut plain, spans);
                     // An address as its own label needs no number: it is all there.
                     if label.trim().is_empty() || label.trim() == url {
-                        spans.push(Span::styled(url, base.fg(theme::color(BLUE))));
+                        spans.push(Span::styled(url, link_style(base)));
                     } else {
-                        inline(&label, base.fg(theme::color(BLUE)), links, spans);
+                        inline(&label, link_style(base), links, spans);
                         let number = links.number(&url);
                         spans.push(Span::styled(format!(" [{number}]"), theme::fg(FAINT)));
                     }
@@ -305,16 +355,17 @@ fn alignments(rows: &[&str], columns: usize) -> Vec<Align> {
         .collect()
 }
 
-/// A table drawn as a shadcn data table: in a rounded `FAINT` frame, the header bold in
-/// `MUTED`, a rule under it and between two rows, no bar between columns (two spaces part
-/// them), numbers on the right. Its columns are as wide as their widest cell, narrowed
-/// and their cells wrapped when the table is wider than `room`.
+/// A table drawn as Grok's: a full grid in dim `HINT` (`┌┬┐`, `├┼┤` under the header and
+/// between two rows, `└┴┘`), the header bold `TEXT`, numbers on the right. Its columns are as
+/// wide as their widest cell, narrowed and their cells wrapped when the table is wider than
+/// `room`. A footer follows whose buttons copy it as TSV, CSV or Markdown.
 fn table(
     rows: &[&str],
     room: usize,
     links: &mut Links,
     lines: &mut Vec<Line<'static>>,
     mut search: Option<&mut Matcher<'_>>,
+    clicks: &mut Vec<Button>,
 ) {
     let parsed: Vec<Vec<Spans>> = rows
         .iter()
@@ -322,7 +373,7 @@ fn table(
         .filter(|(at, _)| *at != 1)
         .map(|(at, row)| {
             let base = match at {
-                0 => theme::bold(MUTED),
+                0 => theme::bold(TEXT),
                 _ => theme::fg(TEXT),
             };
             cells(row)
@@ -346,8 +397,8 @@ fn table(
             widths[at] = widths[at].max(spans_width(cell));
         }
     }
-    // `│ ` and ` │` around the cells, two spaces between two of them.
-    let most = room.saturating_sub(INDENT + 4 + 2 * (columns - 1));
+    // `│ ` before each cell, ` │` after the last, ` ` between a cell and the next bar.
+    let most = room.saturating_sub(INDENT + 3 * columns + 1);
     while widths.iter().sum::<usize>() > most {
         let widest = (0..columns).max_by_key(|at| widths[*at]).unwrap_or(0);
         if widths[widest] <= NARROWEST {
@@ -355,19 +406,17 @@ fn table(
         }
         widths[widest] -= 1;
     }
-    let inner = widths.iter().sum::<usize>() + 2 * (columns - 1) + 2;
     let indent = " ".repeat(INDENT);
-    let rule = |left: &str, right: &str| {
-        Line::styled(
-            format!("{indent}{left}{}{right}", "─".repeat(inner)),
-            theme::fg(FAINT),
-        )
+    let grid = theme::fg(HINT).add_modifier(Modifier::DIM);
+    let rule = |left: &str, middle: &str, right: &str| {
+        let parts: Vec<String> = widths.iter().map(|width| "─".repeat(width + 2)).collect();
+        Line::styled(format!("{indent}{left}{}{right}", parts.join(middle)), grid)
     };
-    let bar = |text: &'static str| Span::styled(text, theme::fg(FAINT));
-    lines.push(rule("╭", "╮"));
+    let bar = |text: &'static str| Span::styled(text, grid);
+    lines.push(rule("┌", "┬", "┐"));
     for (at, row) in parsed.iter().enumerate() {
         if at > 0 {
-            lines.push(rule("├", "┤"));
+            lines.push(rule("├", "┼", "┤"));
         }
         let wrapped: Vec<Vec<Spans>> = (0..columns)
             .map(|column| match row.get(column) {
@@ -382,7 +431,7 @@ fn table(
             let mut out = vec![Span::raw(indent.clone()), bar("│ ")];
             for (column, cell) in wrapped.iter().enumerate() {
                 if column > 0 {
-                    out.push(Span::raw("  "));
+                    out.push(bar(" │ "));
                 }
                 let part = cell.get(line).cloned().unwrap_or_default();
                 let free = widths[column].saturating_sub(spans_width(&part));
@@ -415,7 +464,48 @@ fn table(
             }
         }
     }
-    lines.push(rule("╰", "╯"));
+    lines.push(rule("└", "┴", "┘"));
+    // What the buttons copy: the cells as they read, or the table as it was written.
+    let text = |cell: &Spans| -> String { cell.iter().map(|span| span.content.as_ref()).collect() };
+    let separated = |separator: &str, quote: fn(String) -> String| {
+        parsed
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| quote(text(cell)))
+                    .collect::<Vec<_>>()
+                    .join(separator)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let tsv = separated("\t", |cell| cell.replace(['\t', '\n'], " "));
+    let csv = separated(",", |cell| match cell.contains([',', '"', '\n']) {
+        true => format!("\"{}\"", cell.replace('"', "\"\"")),
+        false => cell,
+    });
+    let markdown = rows
+        .iter()
+        .map(|row| row.trim())
+        .collect::<Vec<_>>()
+        .join("\n");
+    footer(
+        tr!("table", "tableau"),
+        vec![
+            (tr!("Copy TSV", "Copier TSV"), tsv),
+            (tr!("Copy CSV", "Copier CSV"), csv),
+            (tr!("Copy Markdown", "Copier Markdown"), markdown),
+        ],
+        room,
+        lines,
+        clicks,
+    );
+}
+
+/// A link's label or host, as Grok draws it: `LINK`, underlined.
+fn link_style(base: Style) -> Style {
+    base.fg(theme::color(LINK))
+        .add_modifier(Modifier::UNDERLINED)
 }
 
 /// An address under the answer: `[1] https://host/path`, the host in blue. It is whole
@@ -428,7 +518,7 @@ fn link_row(number: usize, url: &str, width: usize) -> Line<'static> {
     Line::from(vec![
         Span::styled(label, theme::fg(FAINT)),
         Span::styled(shown[..from].to_owned(), theme::fg(FAINT)),
-        Span::styled(shown[from..host_end].to_owned(), theme::fg(BLUE)),
+        Span::styled(shown[from..host_end].to_owned(), link_style(Style::new())),
         Span::styled(shown[host_end..].to_owned(), theme::fg(FAINT)),
     ])
 }
@@ -442,7 +532,7 @@ fn marker(span: &Span<'static>) -> Option<usize> {
 /// Where the links of an answer's `body` are: each label with its number, the part of a
 /// label that wrapped on the row above, and an address written as it is.
 fn body_links(body: &[Line<'static>], urls: &[String]) -> Vec<Link> {
-    let label = |span: &Span<'static>| span.style.fg == Some(BLUE) && span.style.bg.is_none();
+    let label = |span: &Span<'static>| span.style.fg == Some(theme::color(LINK));
     let mut found = Vec::new();
     // The link the row below starts with: the end of this row belongs to it.
     let mut below: Option<String> = None;
@@ -570,16 +660,21 @@ pub fn fenced_blocks(markdown: &str) -> Vec<(&str, String)> {
 /// The model's answer `width` columns wide: its prose within the reading column, its code
 /// on panels, then the addresses of its links. What leads to a page is returned, its rows
 /// counted from the first line added.
+#[cfg(test)]
 pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<Link> {
-    answer_with_find(text, width, lines, None)
+    answer_with_find(text, width, lines, None, &mut Vec::new())
 }
 
+/// As [`answer`], recording what matches a search, and the buttons of its blocks' footers
+/// in `clicks`, their rows counted from the first line added.
 pub fn answer_with_find(
     text: &str,
     width: usize,
     lines: &mut Vec<Line<'static>>,
     mut search: Option<&mut Matcher<'_>>,
+    clicks: &mut Vec<Button>,
 ) -> Vec<Link> {
+    let first_click = clicks.len();
     let start = lines.len();
     let room = width.min(MEASURE + INDENT);
     let indent = || vec![Span::raw(" ".repeat(INDENT))];
@@ -594,12 +689,24 @@ pub fn answer_with_find(
         // closing fence yet) is drawn as far as it goes.
         if let Some(fence) = Fence::opening(trimmed) {
             let end = at + fence.end(&rows[at..]);
-            super::code::block(
-                fence.info,
-                &rows[at..end],
+            let code = &rows[at..end];
+            super::code::block(fence.info, code, width, lines, search.as_deref_mut());
+            let language = fence.info.split_whitespace().next().unwrap_or_default();
+            let kind = match language {
+                "" => tr!("code", "code"),
+                language => language,
+            };
+            let copy = code
+                .iter()
+                .map(|row| row.trim_end_matches('\r'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            footer(
+                kind,
+                vec![(tr!("Copy", "Copier"), copy)],
                 width,
                 lines,
-                search.as_deref_mut(),
+                clicks,
             );
             at = end + 1;
             continue;
@@ -615,6 +722,7 @@ pub fn answer_with_find(
                 &mut links,
                 lines,
                 search.as_deref_mut(),
+                clicks,
             );
             continue;
         }
@@ -636,7 +744,7 @@ pub fn answer_with_find(
         let mut spans = Vec::new();
         if trimmed.starts_with('#') {
             let title = trimmed.trim_start_matches('#').trim_start();
-            inline(title, theme::bold(TEXT), &mut links, &mut spans);
+            inline(title, theme::bold(HEADING), &mut links, &mut spans);
             prose(
                 &spans,
                 indent(),
@@ -663,7 +771,8 @@ pub fn answer_with_find(
             inline(rest, theme::fg(TEXT), &mut links, &mut spans);
             let first = vec![
                 Span::raw(" ".repeat(depth)),
-                Span::styled(format!("{mark} "), theme::fg(MUTED)),
+                // The bullet or number in `HINT`, as Grok's.
+                Span::styled(format!("{mark} "), theme::fg(HINT)),
             ];
             let rest = vec![Span::raw(" ".repeat(depth + text_width(&mark) + 1))];
             prose(&spans, first, rest, room, lines, search.as_deref_mut());
@@ -678,6 +787,9 @@ pub fn answer_with_find(
                 search.as_deref_mut(),
             );
         }
+    }
+    for click in &mut clicks[first_click..] {
+        click.row -= start;
     }
     let mut found = body_links(&lines[start..], &links.0);
     if !links.0.is_empty() {
@@ -739,7 +851,7 @@ mod tests {
                 "En **Suisse romande**, *peut-être* ~~jamais~~ : 2 * 3 et a_b_c **",
                 80
             ),
-            ["  En Suisse romande, peut-être jamais : 2 * 3 et a_b_c **"]
+            ["   En Suisse romande, peut-être jamais : 2 * 3 et a_b_c **"]
         );
         let has = |text: &str, modifier| span(&lines, text).style.add_modifier.contains(modifier);
         assert!(has("Suisse romande", Modifier::BOLD));
@@ -760,24 +872,24 @@ mod tests {
         assert_eq!(
             rows(text, 90),
             [
-                "  Voir Watson [1] et encore [1], ou MétéoSuisse [2].",
+                "   Voir Watson [1] et encore [1], ou MétéoSuisse [2].",
                 "",
-                "  [1] https://www.watson.ch/fr/meteo",
-                "  [2] https://meteosuisse.ch",
+                "   [1] https://www.watson.ch/fr/meteo",
+                "   [2] https://meteosuisse.ch",
             ]
         );
         let lines = drawn(text, 90);
-        assert_eq!(span(&lines, "Watson").style.fg, Some(BLUE));
-        assert_eq!(span(&lines, "www.watson.ch").style.fg, Some(BLUE));
+        assert_eq!(span(&lines, "Watson").style.fg, Some(LINK));
+        assert_eq!(span(&lines, "www.watson.ch").style.fg, Some(LINK));
         assert_eq!(span(&lines, "/fr/meteo").style.fg, Some(FAINT));
         // Too narrow for the address: it is cut, its number stays.
-        let narrow = rows(text, 24);
+        let narrow = rows(text, 25);
         assert!(
-            narrow.contains(&"  [1] https://www.watso…".to_owned()),
+            narrow.contains(&"   [1] https://www.watso…".to_owned()),
             "{narrow:#?}"
         );
         // A bracket that is no link is text.
-        assert_eq!(rows("un [x] et [y](", 40), ["  un [x] et [y]("]);
+        assert_eq!(rows("un [x] et [y](", 40), ["   un [x] et [y]("]);
     }
 
     #[test]
@@ -790,25 +902,25 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let watson = "https://www.watson.ch/fr".to_owned();
-        // `  Voir Watson [1], puis https://a.ch ici.`, a blank row, `  [1] https://…`.
+        // `   Voir Watson [1], puis https://a.ch ici.`, a blank row, `   [1] https://…`.
         assert_eq!(
             found(
                 "Voir [Watson](https://www.watson.ch/fr), puis [https://a.ch](https://a.ch) ici.",
                 80
             ),
             [
-                (0, 7, 17, watson.clone()),
-                (0, 24, 36, "https://a.ch".to_owned()),
-                (2, 2, 30, watson.clone()),
+                (0, 8, 18, watson.clone()),
+                (0, 25, 37, "https://a.ch".to_owned()),
+                (2, 3, 31, watson.clone()),
             ]
         );
         // A label that wraps is the link on both rows; code in blue is not one.
         assert_eq!(
-            found("`code` et [un deux trois](https://www.watson.ch/fr)", 16),
+            found("`code` et [un deux trois](https://www.watson.ch/fr)", 17),
             [
-                (0, 10, 12, watson.clone()),
-                (1, 2, 16, watson.clone()),
-                (3, 2, 16, watson),
+                (0, 11, 13, watson.clone()),
+                (1, 3, 17, watson.clone()),
+                (3, 3, 17, watson),
             ]
         );
         assert!(found("du `code` et [1] sans lien", 80).is_empty());
@@ -823,7 +935,7 @@ mod tests {
             .collect();
         assert!(label.len() >= 2, "{lines:#?}");
         assert!(
-            label.iter().all(|span| span.style.fg == Some(BLUE)),
+            label.iter().all(|span| span.style.fg == Some(LINK)),
             "{lines:#?}"
         );
     }
@@ -843,48 +955,123 @@ mod tests {
         assert_eq!(
             rows(
                 "- un deux trois quatre\n  * dedans\n2) deux\n> cité\n---",
-                16
+                17
             ),
             [
-                "  • un deux",
-                "    trois quatre",
-                "    • dedans",
-                "  2. deux",
-                "  │ cité",
-                &format!("  {}", "─".repeat(14)),
+                "   • un deux",
+                "     trois quatre",
+                "     • dedans",
+                "   2. deux",
+                "   │ cité",
+                &format!("   {}", "─".repeat(14)),
             ]
         );
     }
 
     #[test]
-    fn a_table_is_a_framed_data_table_with_a_bold_header_and_numbers_on_the_right() {
+    fn a_table_is_a_full_grid_with_a_bold_header_and_numbers_on_the_right() {
         let text = "| Lieu | Neige | Min |\n|---|:-:|---|\n| **Jura** | jeudi | -1 °C |\n| Plaine | non | 4 °C |";
         assert_eq!(
             rows(text, 60),
             [
-                "  ╭──────────────────────╮",
-                "  │ Lieu    Neige    Min │",
-                "  ├──────────────────────┤",
-                "  │ Jura    jeudi  -1 °C │",
-                "  ├──────────────────────┤",
-                "  │ Plaine   non    4 °C │",
-                "  ╰──────────────────────╯",
+                "   ┌────────┬───────┬───────┐",
+                "   │ Lieu   │ Neige │   Min │",
+                "   ├────────┼───────┼───────┤",
+                "   │ Jura   │ jeudi │ -1 °C │",
+                "   ├────────┼───────┼───────┤",
+                "   │ Plaine │  non  │  4 °C │",
+                "   └────────┴───────┴───────┘",
+                "   ◇ tableau   [Copier TSV]   [Copier CSV]",
             ]
         );
         let lines = drawn(text, 60);
         let header = span(&lines, "Lieu").style;
         assert!(header.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(header.fg, Some(MUTED));
+        assert_eq!(header.fg, Some(TEXT));
+        // The grid is a dim `HINT`.
         let frame = lines
             .iter()
-            .find(|line| line.to_string().contains('╭'))
+            .find(|line| line.to_string().contains('┌'))
             .unwrap();
-        assert_eq!(frame.style.fg, Some(FAINT));
-        // Too wide: the widest column narrows and its cells wrap, inside the frame.
+        assert_eq!(frame.style.fg, Some(HINT));
+        assert!(frame.style.add_modifier.contains(Modifier::DIM));
+        // Too wide: the widest column narrows and its cells wrap, inside the grid.
         let wide = "| A | B |\n|---|---|\n| un deux trois quatre cinq | x |";
-        let shown = rows(wide, 24);
-        assert!(shown.iter().all(|row| text_width(row) <= 24), "{shown:#?}");
-        assert_eq!(shown[3], format!("  │ {:<15}  x │", "un deux trois"));
-        assert_eq!(shown[4], format!("  │ {:<15}    │", "quatre cinq"));
+        let shown = rows(wide, 25);
+        assert!(shown.iter().all(|row| text_width(row) <= 25), "{shown:#?}");
+        assert_eq!(shown[3], format!("   │ {:<14} │ x │", "un deux trois"));
+        assert_eq!(shown[4], format!("   │ {:<14} │   │", "quatre cinq"));
+    }
+
+    #[test]
+    fn a_table_and_a_block_of_code_end_on_buttons_that_copy_them() {
+        let text = "| a | b |\n|---|---|\n| 1, 2 | \"x\" |\n\n```python\nprint(1)\n```";
+        let mut lines = Vec::new();
+        let mut clicks = Vec::new();
+        answer_with_find(text, 100, &mut lines, None, &mut clicks);
+        let shown: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        let table = shown
+            .iter()
+            .position(|row| row.contains("◇ tableau"))
+            .unwrap();
+        assert_eq!(
+            shown[table].trim_end(),
+            "   ◇ tableau   [Copier TSV]   [Copier CSV]   [Copier Markdown]"
+        );
+        let code = shown
+            .iter()
+            .position(|row| row.contains("◇ python"))
+            .unwrap();
+        assert_eq!(shown[code].trim_end(), "   ◇ python   [Copier]");
+        assert_eq!(span(&lines, "◇ python").style.fg, Some(FAINT));
+        assert_eq!(span(&lines, "[Copier]").style.fg, Some(HINT));
+        let copies: Vec<(usize, &str)> = clicks
+            .iter()
+            .map(|button| (button.row, button.copy.as_str()))
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                (table, "a\tb\n1, 2\t\"x\""),
+                (table, "a,b\n\"1, 2\",\"\"\"x\"\"\""),
+                (table, "| a | b |\n|---|---|\n| 1, 2 | \"x\" |"),
+                (code, "print(1)"),
+            ]
+        );
+        // Each button is where it is drawn.
+        let button = &clicks[3];
+        let row: String = shown[code]
+            .chars()
+            .skip(button.from)
+            .take(button.to - button.from)
+            .collect();
+        assert_eq!(row, "[Copier]");
+        // Narrow, the last buttons are left out, then all of them.
+        let narrow = rows(text, 30);
+        assert!(
+            narrow.contains(&"   ◇ tableau   [Copier TSV]".to_owned()),
+            "{narrow:#?}"
+        );
+        assert!(rows(text, 14).contains(&"   ◇ tableau".to_owned()));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert!(rows(text, 100)
+                .contains(&"   ◇ table   [Copy TSV]   [Copy CSV]   [Copy Markdown]".to_owned()));
+        });
+    }
+
+    #[test]
+    fn headings_lose_their_marks_and_inline_code_its_backticks() {
+        let lines = drawn("## Comparaison\nAppelle `div` ici.", 60);
+        assert_eq!(
+            rows("## Comparaison\nAppelle `div` ici.", 60),
+            ["   Comparaison", "   Appelle div ici."]
+        );
+        let heading = span(&lines, "Comparaison").style;
+        assert_eq!(heading.fg, Some(HEADING));
+        assert!(heading.add_modifier.contains(Modifier::BOLD));
+        let code = span(&lines, "div").style;
+        assert_eq!(code.fg, Some(INLINE_CODE));
+        assert!(code.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(code.bg, None);
     }
 }

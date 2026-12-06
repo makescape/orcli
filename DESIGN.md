@@ -1,72 +1,167 @@
 # termorcli design
 
-termorcli is a full-screen terminal interface (ratatui). It reads like a calm instrument panel: a dark
-terminal, one warm accent, text that says where things stand. This file is the reference for the
-interface; `src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
+termorcli is a full-screen terminal interface (ratatui). It takes Grok CLI's look (xAI's `grok`
+1.0.104, measured on screen in `grok-rea/RAPPORT.md`): a canvas of its own painted under everything,
+neutral greys, the hues of Tokyo Night for what carries a meaning, and a grey selection. It keeps
+its own icon, its sidebar and its two languages. This file is the reference for the interface;
+`src/tui/theme.rs`, `src/tui/view.rs` and `assets/` implement it.
 
 ## Principles
 
-- **One accent.** Orange marks what can be acted on or what is ours: the selected row, a running
-  step. Everything else is text, muted text or faint text, and the few colours
-  that carry a meaning: the engine's own colour, green for done, red for risk, blue for what is named.
+- **A painted canvas.** termorcli paints its own background (`CANVAS`) under the whole screen, in
+  the dark palette as in the light one, as Grok does: no cell shows the terminal's own background.
+  Raised things are lighter greys over it (`SURFACE`, `PANEL`); there is no accent colour.
+- **Grey for structure, colour for meaning.** Text is one of five greys (`STRONG`, `TEXT`,
+  `MUTED`, `HINT`, `FAINT`). The few hues say something: the engine's own colour, green for done,
+  red for risk, yellow for a warning, blue for what is named, the mode's colour.
+- **A neutral selection.** The selected row of a list and the chosen answer of a card are bold
+  `STRONG` text on `SELECTED_BG`, a lighter grey: never a coloured background. (The open tab of
+  `/status` is only bold, as Grok's: see *Session status*.)
 - **Red means risk or failure, nothing else.** An error, a refused folder, a failed tool, and the
   `⏵⏵ bypass permissions on` line of `--yolo`.
 - **Nothing moves without a reason.** The screen is redrawn when something changes. Time alone redraws
   it only while a turn runs (spinner, seconds) or while a footer message waits, at 250 ms, and while
-  text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn. The cursor
-  is a steady bar: a blinking one restarts its blink at each frame and flickers.
-- **A background is never set without its foreground**, so a light terminal stays readable.
+  text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn.
+  Each frame is one synchronized update (mode 2026). The cursor is a steady bar: a blinking one
+  restarts its blink at each frame and flickers.
+- **A background is never set without its foreground**, so either palette stays readable.
 - **Both languages fit.** Every label exists in English (default) and French; layouts leave room for
   the longer of the two and truncate with `…` rather than wrap a label.
+- **Prose stays readable**: at most 100 columns of it, however wide the terminal (see *Reading
+  column*), where Grok spreads it over the whole width.
 - **Same on Windows, Linux and macOS.** Only Unicode that the default fonts of the three systems draw:
-  box drawing (rounded corners `╭╮╰╯` too), block elements (`▌ ▀ ▄ ━`), braille for the spinner,
-  `◆ ◇ ✓ ✗ ■ · › ▸ ▾ ⏵ ❚ ⏎ ⇧ ⇥` and the icons of the steps (`⌘ ▤ ✎ ⌕ ◍ ⑂ •`). Not `⏸`: Windows
-  Terminal draws it as a two-cell emoji over the space after it; no character of emoji presentation.
+  box drawing (rounded corners `╭╮╰╯`, the heavy `┃` and the dashed `┆` too), block elements
+  (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ◈ ✓ ✗ ■ ● ○ · • › ❯ ▸ ▾ ⏵ ❚ ⏎ ⇧ ⇥ ⇣`. The steps no
+  longer carry an icon of their kind: Grok's `◆` replaced them. Grok's own glyphs are in that list: `❯` is a dingbat as `✓ ✗` are, `◈`
+  and `●` geometric shapes as `◆ ○` are, `⇣` an arrow as `⇧ ⇥` are; none has an emoji
+  presentation. Not `⏸`: Windows Terminal draws it as a two-cell emoji over the space after it; no
+  character of emoji presentation.
 
 ## Colours
 
-| Token     | Hex       | Use                                                         |
-|-----------|-----------|-------------------------------------------------------------|
-| `ACCENT`  | `#E8A33D` | selected row (as background), a running step, headings of cards, the folder and a running session in the sidebar |
-| `TEXT`    | `#E2E2DE` | messages, values                                            |
-| `MUTED`   | `#8A8E96` | labels, hints, key help, a turn's model and effort, reasoning, a step's target |
-| `FAINT`   | `#585C64` | placeholders, folder line, separators, the composer's border, the guides of the steps' tree, a turn's footer, durations |
-| `SURFACE` | `#1E2025` | raised panels: the composer, a card, a dialog, a user's message, a code panel |
-| `GREEN`   | `#7EBE78` | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
-| `RED`     | `#E06C6C` | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
-| `BLUE`    | `#7AACE0` | code inside an answer, `[Image #N]` and `$name`, plan mode, the model and effort in the sidebar, Grok |
-| `YELLOW`  | `#E5C07B` | a session waiting for an answer, a context over 70 %       |
-| `VIOLET`  | `#B48EDE` | OpenCode                                                    |
-| `SELECTION` | `#3A4A66` | background of text selected with the mouse                |
+Two palettes, GrokNight (dark) and GrokDay (light). The dark values are measured on Grok's screen;
+the light ones are measured where GrokDay showed them (canvas, `STRONG`, `TEXT`, `MUTED`, `HINT`,
+`FAINT`, `BORDER`, `BORDER_DIM`, `YELLOW`, `LINK`) and inferred from them elsewhere (marked `*`).
+
+| Token         | Dark      | Light       | Use |
+|---------------|-----------|-------------|-----|
+| `CANVAS`      | `#141414` | `#EEEEEE`   | the painted background of the whole screen |
+| `SCROLL`      | `#111111` | `#E6E6E6`*  | the gutter of the conversation's scroll bar |
+| `SCROLL_THUMB`| `#191919` | `#DADADA`*  | the thumb of the conversation's scroll bar |
+| `SURFACE`     | `#242424` | `#E2E2E2`*  | raised: a user's message, menus, cards (permission, question), dialogs, the lists against the composer |
+| `SELECTED_BG` | `#363636` | `#D4D4D4`*  | the selected row, the chosen radio `(●)`, with bold `STRONG` text |
+| `PANEL`       | `#1C1C1C` | `#E8E8E8`*  | code blocks, a step's code and a command's output (in `STRONG`), the track of a menu's scroll bar |
+| `STRONG`      | `#E1E1E1` | `#262626`   | titles of cards and dialogs, values, a user's message, the text typed in the composer, a step's name, a command's output, key labels in menus |
+| `TEXT`        | `#C8C8C8` | `#444444`   | body text of answers, paths, the spinner, the key of a hint, the open tab of `/status` |
+| `MUTED`       | `#787878` | `#626262`   | labels, secondary text, a turn's model and effort, reasoning |
+| `HINT`        | `#6C6C6C` | `#767676`   | descriptions, timestamps, the action words of hints and (dimmed) the `│` between two, `… +N lines`, a turn's footer, the reasoning's row, a list's bullet, a step done that shows nothing more, a menu's argument hint, `[↓]` `[stop]` |
+| `FAINT`       | `#585858` | `#A5A5A5`   | placeholders, branch and folder lines, separators `·`, `$`, a block's footer `◇ python`, the frame of a modal and its rules (as measured on Grok's), the thumb of a menu's scroll bar |
+| `BORDER`      | `#505058` | `#A5A5AF`   | the composer's border (and the menus and find box against it) |
+| `BORDER_IDLE` | `#323237` | `#C9C9CF`*  | the composer's border while the focus is elsewhere or the reader is open |
+| `BORDER_DIM`  | `#333333` | `#CDCDCD`   | the opening card, the sidebar's edge |
+| `FOCUS`       | `#3C3C41` | `#BDBDC5`*  | the frame of a focused block |
+| `INLINE_CODE` | `#3A95AB` | `#186E82`*  | `inline code` in prose, bold, without its backticks |
+| `HEADING`     | `#7AA2F7` | `#34548A`*  | a heading of an answer, bold (the token `BLUE`) |
+| `LINK`        | `#7AA6DA` | `#2F64D2`   | a link's label and the host of an address, underlined as Grok's; a link of the sign-in box |
+| `YELLOW`      | `#E0AF68` | `#A27612`   | Grok's warn colour: warnings, announcements, a session waiting for an answer, a context over 70 %, `new activity` |
+| `RED`         | `#F7768E` | `#8C4351`*  | errors, failed steps and turns, deleted files, `--yolo`, a context over 90 % |
+| `GREEN`       | `#9ECE6A` | `#385F0D`*  | a step that succeeded, an added file, Codex, a session ready, an isolated worktree |
+| `BLUE`        | `#7AA2F7` | `#34548A`*  | what is named: model and effort in the sidebar, `[Image #N]` and `$name`, gauges, Grok |
+| `VIOLET`      | `#BB9AF7` | `#5A3E8E`*  | OpenCode; a step running, its `◆` and the bar of its live block (Grok's live colour) |
+| `ORANGE`      | `#FF9E64` | `#965027`*  | Claude, any other engine, a changed file |
+| `CYAN`        | `#7DCFFF` | `#0F4B6E`*  | a running session in the sidebar |
+| `SELECTION`   | `#33467C` | `#B9C6E6`*  | text selected with the mouse, the other matches of a search |
+| `DIFF_ADDED`  | `#063806` | `#D5EDD0`*  | background of an added line |
+| `DIFF_REMOVED`| `#3F0E15`*| `#F5D6DB`*  | background of a removed line |
+
+The dark hues are Tokyo Night's (enkia, MIT), as Grok's; the light ones are taken after Tokyo Night
+Light's.
+
+**Mode colours**: each mode but `ask` has a colour for its word on the composer's border, as Grok
+writes its mode there: plan `PLAN` `#C4A96F`, auto `AUTO_REVIEW` `#617FBE` (Grok's auto-review),
+yolo `RED`. Plan and yolo also tint the whole border in a darker one, as Grok tints it for plan:
+`PLAN_BORDER` `#726444`, `BYPASS_BORDER` `#8F4552`* (darkened as plan's is); auto keeps `BORDER`,
+as Grok's auto-review does (measured `#505058`). Light: `#80621E`*, `#C4B692`*; `#3D5A9A`*;
+`#D99AA6`*.
 
 **Engine colours** (`theme::Family`, read from the engine's id or name): Codex (or OpenAI) `GREEN`,
-Claude `ACCENT`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `ACCENT`. The engine's
-colour is its name in the composer, in the sidebar and in the header of its turns, and the spinner of
-its reasoning.
+Claude `ORANGE`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `ORANGE`. The
+engine's colour is its name in the composer, in the sidebar and in the header of its turns, and the
+spinner of its reasoning.
 
-The dark palette uses the terminal as its canvas when its background is dark or unknown.
-The light palette gives the canvas and raised panels light backgrounds and takes matching
-foreground, accent and selection colours from the same table. Code highlighting also follows
-the palette. Set `"theme": "dark"`, `"light"` or `"auto"` (default), or choose in `/theme`.
-Automatic mode uses the terminal's answer to an OSC 11 background query, falling back to dark.
+**Code highlighting** is termorcli's own syntect theme of the Tokyo Night palette (enkia, MIT),
+as Grok highlights code: keywords `#BB9AF7`, functions `#7AA2F7`, strings `#9ECE6A`, numbers and
+constants `#FF9E64`, operators and punctuation `#89DDFF`, brackets `#9ABDF5`, types and built-ins
+`#0DB9D7`, imports `#7DCFFF`, parameters `#E0AF68`, comments `#565F89`, plain text `#B2B2B2`; a
+comparison (`==`) is a keyword, and what changes the flow (`return`, `raise`, `break`) is an italic
+keyword, as Grok's. The light palette uses the same roles in Tokyo Night Light's hues. No file is
+taken from Grok.
+
+**Glyph language**, as Grok's: `❯` the prompt and the marker of a selected row (`!` in its
+place in shell mode), `◆` a step or the thinking, `◈` grouped steps, `◇` the footer of a block, `┃` the left bar of a live or failed block
+and of a card, `│` then `┆` the first and next lines of a command in an approval, `(●)` `(○)`
+radios, `[✗]` close, `▾` `›` open and closed (Grok's open mark is `⌄`, which is not in the glyphs
+of *Principles*: `▾` is the nearest allowed), `⇣` tokens received, `[stop]` `[↓]` buttons,
+`┌ ┐ └ ┘` and `│` the frame of the item the keyboard focuses in the conversation (box drawing,
+drawn by the three systems' default fonts).
+
+**Key hints** read `Key:action  │  Key:action`: the key bold `TEXT`, `:action` `HINT` and the `│`
+between two hints `HINT` dimmed, as Grok's. A key is written as Grok writes it, each word of a chord with a capital and a
+single character as it is (`Ctrl+c`, `Shift+Tab`, `Esc`, French `Maj+Entrée`, `Échap`), from the
+effective key map; a hint whose action has no key is left out, and the hints that do not fit go
+from the last, never cut. So do the keys of what takes the composer's place (a card, a question, a
+quick list). A modal says its own keys centred on its last row as Grok's do, `↑/↓ nav  |  Enter
+select  |  Esc close`: the key bold `TEXT` and written as in a hint (a choice of keys key by key,
+`e/Space/→`), what it does `HINT`, the `|` `FAINT`; the footer under it stays empty. What does not
+fit is left out from the end.
+
+Set `"theme": "dark"`, `"light"` or `"auto"` (default), or choose in `/theme`. Automatic mode uses
+the terminal's answer to an OSC 11 background query, falling back to dark.
+
+**Message times**: a user's message and an answer show the local time they were written at the
+right of their first row in `HINT`, as Grok's: `12:26 PM` in English, `12:26` in French. The time
+is the journal's (`tsMs` of the entry), so a message shows it once the journal has it, and a past
+session shows each one; a message the journal has not given a time to shows none, never a guess.
+Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status` Config lists it.
 
 ## Layout
 
-- **Opening screen**: three bands. On the first row, the folder and where the task will work, in
-  `FAINT`; a folder the harness refuses replaces it, in red. The input at the bottom, on the footer,
-  as wide as the screen less a column on each side. Between them, centred, a card (at most 88
-  columns, a square `FAINT` border, a row and two columns of margin): Bloub (24 × 12 cells) on its
-  left, then `▌termorcli` with its version in `MUTED`, its tagline in `MUTED`, and the keys that start
-  something, one a row, the action bold `TEXT` and its key `MUTED` against the right edge (send, new
-  line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low or too narrow for
-  it, the card when there is no room for its text.
-- **Session**: the conversation on the left, read as a chat, a status line, then the composer or a
-  permission card in its place. From 110 columns, a 40-column sidebar: the session (folder, engine,
-  model, effort, mode, place, state), its context, the files it changed, and the harness build at the
-  bottom. Its labels are `MUTED`; its values carry their meaning in colour: the folder `ACCENT`, the
-  engine in its colour, model and effort `BLUE`, mode `plan` `BLUE` and bypass `RED` (else `TEXT`),
-  place isolated worktree `GREEN` and the folder itself `ACCENT`, state ready `GREEN`, running
-  `ACCENT`, waiting for an answer `YELLOW`, stopped `RED`. Under the state, the engine's last rate
+- **Frame**, as Grok's: a blank row at the top, the first row, a blank row, then what the screen
+  shows; under the composer a blank row, the footer and a blank row. Each band (the first row, the
+  conversation, the status line, the composer, the footer) keeps two columns of margin on each side
+  of the screen. A terminal under 16 rows gives up the four blank rows. The docked sidebar takes
+  the whole height at the right; the footer is the conversation's column's.
+- **Opening screen**: three bands. On the first row (*First row*), as Grok's opening screen draws
+  it, the branch in `STRONG` dimmed and the folder in `FAINT`, then where the task will work
+  (` · isolated worktree`) in `FAINT`; a folder the harness refuses replaces the row, in red. The
+  input at the bottom, on the footer; the row above it is kept for a toast. Between them, centred
+  in height, a card as Grok's (as wide as the screen less three columns on each side, a rounded
+  `BORDER_DIM` border, a row and two columns of margin): Bloub (24 × 12 cells) on its left, then
+  `▌termorcli` bold `STRONG` with its version in `HINT`, its tagline in `MUTED`, and the keys that
+  start something, one a row, the action bold `STRONG` and its key bold `TEXT` against the right
+  edge (send, new line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low
+  or too narrow for it, the card when there is no room for its text. A menu of the message (`/`,
+  `$`, `@`) or a quick list open against the input takes the card away, as Grok's goes once `/`
+  is typed; closed, the card is back.
+- **First row**, as Grok's, in a session: the Git branch in `FAINT` (the short commit when detached, nothing
+  outside a repository; read from `HEAD`, a worktree's `.git` file followed, at most every two
+  seconds), then the folder shortened in `TEXT`: the home folder as `~`, every folder but the
+  last two by its first letter (`~/D/l/sandbox/termorch`). In a session, on the right: the context
+  `29k / 256k` (French `29 k / 256 k`) in `STRONG` once the activity knows it (`YELLOW` from 70 %,
+  `RED` from 90 %; the tokens alone without the window), then `│` in `FAINT` and `[Sidebar]`
+  (`[Panneau]`) in `HINT`, a click away from toggling the sidebar as `ctrl+b` does. The right side
+  goes first when the row cannot keep 24 columns of the folder, then the folder is cut.
+- **Session**: the first row, the conversation on the left, read as a chat, a status line, a row
+  for what is new below or a toast, then the composer or a permission card in its place. From 110
+  columns, a 40-column sidebar on the canvas, the screen's whole height, behind a `BORDER_DIM`
+  edge, its title on the first row's: the session's title in
+  bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context, the
+  files it changed, and the harness build at the bottom in `FAINT`. Its headings are bold `TEXT`,
+  its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
+  colour, model and effort `BLUE`, mode `plan` `PLAN`, `auto` `AUTO_REVIEW` and bypass `RED`,
+  place isolated worktree `GREEN`, state ready `GREEN`, running `CYAN`, waiting for an answer
+  `YELLOW`, stopped `RED`. A changed file's letter is `GREEN` when added, `RED` when deleted,
+  `ORANGE` otherwise, its path `TEXT`, its `+4` `GREEN` and `−1` `RED`. Under the state, the engine's last rate
   limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
   conversation. Without the sidebar (under 110 columns), the status line says `limit …` in the
   same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
@@ -75,25 +170,54 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
   cache (`cache.miss`, which it writes in French) is said in the language of the interface:
   `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`. Under the
+  changed)`; a notice of the harness is a `! ` row in `YELLOW`. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
-- **Sidebar visibility**: `ctrl+b`, `/sidebar` or `/panneau` toggles the docked sidebar and keeps
-  that choice for the next launch. Below 110 columns the same actions open or close a right-hand
-  panel over the conversation. Esc dismisses it without changing the saved choice or the draft.
+- **Sidebar visibility**: `ctrl+b`, `/sidebar`, `/panneau` or a click on `[Sidebar]` in the first
+  row toggles the docked sidebar and keeps that choice for the next launch. Below 110 columns the
+  same actions open or close a right-hand panel over the conversation, on `SURFACE` since it lies
+  over it, with `Esc:close` in the footer. Esc dismisses it without changing the saved choice or
+  the draft.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
   `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
   (French: `Outils utilisés  4`). The
-  value in `TEXT` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
-  `MUTED`, `…` while it is not known. They are read from the
+  value in `STRONG` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
+  `HINT`, `…` while it is not known. They are read from the
   task's journal when a turn ends and when a past session opens: the tokens of the last request to the
   model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
   the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
-- **Footer**: one row. The folder (or a message that goes after 5 s) on the left. When space runs
-  out, queued messages and the current mode have priority over shortcuts. Below 110 columns,
-  known context usage appears as `6% · 12,345` if it fits beside the shortcuts.
+- **Footer**, as Grok's: one row of key hints (`Key:action  │  …`, *Colours*) for the state the
+  screen is in, the messages in line counted first (`2 queued`):
+  - nothing typed: `Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`, then
+    `Tab:conversation` once there is a conversation to focus (last, so it goes first when the
+    row is short);
+  - the focus on the conversation, as Grok's scrollback: `Space:prompt  │  Enter:open  │
+    Ctrl+l:quote  │  ↑↓:move  │  Ctrl+o:tools` (French `Espace:saisie  │  Entrée:ouvrir  │
+    Ctrl+l:citer  │  ↑↓:déplacer  │  Ctrl+o:outils`);
+  - the reader, as Grok's: `Esc:close  │  Enter:quote  │  /:search  │  w:no wrap  │  r:raw  │
+    ↑↓:scroll` (`w:wrap` once wrapping is off, `r:rendered` once raw); while its search is
+    typed, `Enter:next match  │  Esc:end search`;
+  - a draft: `Enter:send  │  Shift+Enter:new line  │  Ctrl+g:editor  │  Ctrl+p:commands`;
+  - a turn running: `Esc:interrupt`, with a draft `Enter:steer turn` (or `queue`) and
+    `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
+  - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; a quick
+    list: the same without `Tab`, `Ctrl+f:favorite` in the model list and `Esc:back` for a list the
+    palette opened (its only place: its rules no longer say them, as Grok's); the sign-in:
+    `Esc:close`; a modal that says its own keys on its last row (the palette and its lists, help,
+    `/status`, the reports, confirmations…): nothing, as Grok's footer under a modal;
+  - a permission card, a question or a plan to decide: the keys of what takes the composer's
+    place, as Grok's footer says its approval's (`1–4:answer  │  Tab:next option  │  Esc:deny`;
+    see *Permission card*, *Question*, *Plan ready*); the card itself no longer has a row of
+    keys; find: `Enter:next match  │  Esc:close`; the shell: `Enter:run  │  Esc:leave shell`.
+  A message wins over the hints, in `STRONG`, for 5 s: what went wrong, what is under way
+  (`reading file lines…`); a confirmation is a toast instead. The address of a link under the
+  mouse wins over all. The folder moved to the first row, the mode to the composer's border and
+  the context to the first row: the footer no longer says them.
+- **Toasts**, as Grok's: a confirmation (`copied`, the effort `ctrl+t` chose, plan or build mode,
+  the language, a session renamed, exported, archived or restored) is `✓ text` in bold `TEXT`,
+  right-aligned on the row above the composer, for as long as a footer message stays.
 - **Alerts**: while the terminal is unfocused, a finished or failed turn or a new answer request
   rings the bell and sends a desktop notification with the session title. Focus reporting is
   requested from the terminal. Until it reports focus, only a turn of at least five seconds can
@@ -103,14 +227,20 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   prefixed with `!` when a card, question or plan choice waits. The terminal's previous title is
   restored on exit where its title stack is supported. Set `"terminal_title": false` to leave it alone.
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
-  input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
-  message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
+  input; with nothing left the footer says only `Ctrl+c:press again to quit` (`Ctrl+c:appuie
+  encore pour quitter`), as Grok's, and a second one while it stays quits. Any other key forgets
+  the first, and the footer its hint. `ctrl+d` on an empty input and `/quit` quit
   at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌termorcli`
-  (the bar `ACCENT`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
+  (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
-  or all, by last message or by creation), the search line, the sessions (how long ago, title, folder
-  when all are shown), a separator, the keys and `n / N`. Moving to the end or searching with
+  or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint
+  bars (`Enter:resume  │  Ctrl+e:preview  │  …`, then the archive keys on a second row) and `n / N`. Each session is one row as Grok's: `❯ title  ·  how long ago` (the marker on the
+  selected one, the title `TEXT`, the time `HINT`), its folder at the right edge when all are
+  shown; the selected one in the selected style. Under it, once a preview read it, the first
+  sentence of its last answer in `HINT` (a sentence ends at `.`, `!` or `?` and a space): the
+  picker reads only the sessions' creation and prompts, so a session not previewed has no such
+  line, never a guess. Moving to the end or searching with
   no matches reads older journal pages while keeping the selection. A session id can be opened
   directly, regardless of its position in that list. `ctrl+e` toggles the selected session's
   latest exchanges below its row. Enter always resumes the selected session. On a harness with
@@ -133,14 +263,30 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   Redo restores the conversation and files and clears an untouched restored prompt.
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
-- **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box in the input's place, as wide as it: from the input's first row down, moved up when
-  the screen ends before it does. In a session it stands on the footer, under the conversation;
-  on the opening screen too, with the card above it. Every box of a dialog opens there
-  (lists, reports, sign-in, confirmations, help); only a screen without an input, the list of
-  sessions, centers it a fifth of the way down. It has a filter line, at most 12 rows, then its keys in `FAINT`:
-  `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than
-  the screen, it shows what fits, `↑` `↓` scroll it and its last row says `↑↓ more · any key to
-  close`. A list opened from the palette says `esc back`: `esc`, `←`
+- **Dialogs**, as Grok's. Two kinds, replacing the box in the input's place of before:
+  - *Quick lists* (engine, model then its effort, speed, mode, language, theme, tool density), opened by their
+    command or a click on its label on the composer's border: drawn as the menus of the message are (see *Menus of the
+    message*), above the composer, which stays in view. Their first rule names the list in bold
+    `STRONG` and what is typed to filter it (`› type to filter` in `FAINT` until then), the cursor
+    after it; their last rule is a plain rule, their keys the footer's. A screen low above the
+    composer shows fewer of their rows, the selected one in view; one without even a row for them
+    (a few rows high), or without a composer (the list of sessions), opens them as modals.
+  - *Modals*: every other box (the palette, the lists it opens that are not quick lists, help,
+    `/status`, diagnosis, the reports of `/mcp` `/ps` `/rules`, the task changes, sign-in, a
+    sub-agent, confirmations, rename, a denial note, full details, the reader, which says its keys
+    in the footer and has a frame of its own as Grok's does: see *Reader*). A square frame centred on the
+    screen, up to its own width (84 columns for a list, 100 for a report, 140 for the task
+    changes), on the canvas: `┌─ Title ─────── [✗] ─┐`, the title bold `STRONG`, the frame and `[✗]`
+    in `FAINT` as Grok's (measured `#585858`). A click on `[✗]` closes it as its cancel key does
+    (back to the palette for a list it opened). A list has a blank row, `search:` in `HINT` and
+    what is typed, a rule across the frame, then its rows `◆ Label          hint`, the `◆` `FAINT`,
+    the label `STRONG`, the hint `HINT` four columns from the frame; `search:` three columns from
+    the frame and `◆` two, as Grok's; the selected row in the selected style to both edges. The palette, while nothing is typed, groups its rows in sections, each a
+    `Session ─────` header in bold `HINT` after a blank row: Session, Model & mode, Skills &
+    agents, Tools, then Custom commands. Its keys are centred on its last row. A list shows as
+    many rows as the screen leaves (at most 22) and scrolls to keep the selected one in view,
+    with its section's header when there is room.
+  A list opened from the palette says `esc back`: `esc`, `←`
   or Backspace on an empty filter return to the palette, on the row it was opened from, and a
   model's effort list returns there too. Opened by its own command or a click, a list closes.
   The engine list holds every engine the harness announces, its hint the provider then its state
@@ -149,25 +295,48 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   The mode list names the kernel's sandbox and what asks: code in ask, sensitive calls in auto,
   code without approval in read-only plan, and approval for secrets in yolo. The choices after a
   plan use the same build-mode hints.
+- **Help** (`/help`, `/aide`), as Grok's keyboard shortcuts: a modal titled `Keyboard shortcuts`
+  built from the keymap's single table (the keys in effect, configured ones included). `  / to
+  search` then a rule, then the groups, each `› Input (26)` closed and `▾ Input` open, its rows
+  `◆ What it does` with its keys against the right edge in `HINT`, written as a hint writes them
+  and joined by ` / ` (`Shift+Enter / Alt+Enter / Ctrl+j`), as Grok's: Essentials (open at
+  first), Input, Conversation, Lists cards and viewers, and Commands when a command has a key. An
+  action this harness does not offer is left out. `↑` `↓` move, `→`, `e` or `space` open the
+  group selected, `←` closes the group of the row selected, enter opens or closes a group. `/`
+  searches every key, what it does and its id in the configuration (`(undo)`, no longer shown):
+  the groups that match open on their matches; enter keeps
+  the search, Backspace on an empty one ends it, esc clears it, and esc again closes the help.
+  It scrolls to keep the selected row in view. It no longer closes on any key: its keys row
+  says `↑/↓ nav  |  e/Space/→ expand  |  ← collapse  |  / search  |  Esc close`.
 - **Sign-in** (`/login`, `/connexion`): the engine list again, titled for signing in, then a box
   `Sign in to <engine>` as wide as 70 columns. Claude and ChatGPT: one `TEXT` line saying a page opens
-  in the browser, then its link in `BLUE`, cut at the width of the box: one link over every row it
+  in the browser, then its link in `LINK`, cut at the width of the box: one link over every row it
   takes, underlined whole under the mouse, opened whole by `ctrl+click` and copied whole by `ctrl+y`;
-  `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`ACCENT`)
+  `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`TEXT`)
   for the code its page may give. A ChatGPT sign-in by device code (Linux) shows instead one `TEXT`
-  sentence `Ouvre <page> et saisis le code <code>`, the code alone on its row in bold `ACCENT`, and
+  sentence `Ouvre <page> et saisis le code <code>`, the code alone on its row in bold `STRONG`, and
   `ctrl+y` copies the code; no browser opens. Until the code comes, `en attente du code de
   connexion…` in `FAINT`, and no page to click. Once ChatGPT accepts it the code goes and the box
   says `Code accepté : connexion en cours…`, unless the sign-in failed: its error then. An engine billed to the API (OpenRouter): its key in the same
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in
   `FAINT` closes it. Engines that sign in through their own terminal (OpenCode) open nothing here:
   the footer says where to go.
-- **Diagnosis** (`/doctor`, `/diagnostic`): a box in the input's place as every dialog, as tall as four
+- **Diagnosis** (`/doctor`, `/diagnostic`): a modal as tall as four
   fifths of the screen at most, titled `Diagnosis`. `asking the harness…` until its answers
   are in, then the report of `termorcli doctor` in `TEXT`: the installation, then one block per engine,
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
-  usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
-  the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
+  usable and `RED` otherwise. Last, as `grok doctor` does, a block `Terminal` in bold: only what
+  the process observes, `unknown` otherwise. `program` (`TERM_PROGRAM`, `TERM`); `new line`:
+  whether Ctrl+Enter and Shift+Enter are told apart from Enter (the keyboard enhancement the
+  interface asked for and got; the Windows console reports modifiers; `termorcli doctor` asks
+  the terminal only when both standard input and output are one); `clipboard`: OSC 52, which no
+  terminal confirms, and unverified over SSH (`SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`);
+  `colours`: 24-bit when `COLORTERM` says `truecolor` or `24bit`; `multiplexer`: tmux, zellij or
+  screen from their variables. Each finding that can get in the way has a row `fix: …` in
+  `YELLOW` with the exact thing to do (`export COLORTERM=truecolor`, `set -g set-clipboard on` in
+  tmux…). `termorcli doctor --json` carries the same facts as `terminal`. A row too long goes on
+  under its value, in the same colour. The arrows, the page keys and the wheel scroll it; its
+  keys centred: `↑/↓ scroll  |  Esc close`.
 - **Task changes** (`/diff` or a click on a changed file in the sidebar): a list of files
   and their added and removed line counts beside the selected patch, with old and new line
   numbers. Additions and removals use green and red markers and tinted backgrounds. Known languages use the
@@ -176,12 +345,13 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   their own labels. A truncated patch reports the omitted changed lines the harness counts.
   `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
   and `esc` closes the viewer.
-- **Session status** (`/status`): a panel in the input's place, as a permission card is (the
-  accent bar on its left, the raised surface), so that it covers neither the conversation nor
-  the opening screen's card, which stays centered above it; `esc` gives the input back. Its
-  first row is four tabs,
-  `Status  Config  Usage  Stats` (`État  Réglages  Usage  Stats`), the open one as a selected
-  row is (`SELECTED` on `ACCENT`), the others in `MUTED`. `tab` goes to the next tab and around, `shift+tab` back, as do `→` and `←`; the tabs stay in place while the open one scrolls. The same for every engine: what
+- **Session status** (`/status`): a modal as Grok's `/context`, without a title: its first row is
+  four tabs, `Status  Config  Usage  Stats` (`État  Réglages  Usage  Stats`), the open one bold
+  `TEXT` as Grok's (measured `#C8C8C8`), the others `HINT`, then a rule across the frame, the open
+  tab, and its keys centred (`Tab/←→ tabs  |  ↑/↓ scroll  |  Esc close`, `Enter period` on
+  Stats). It is as tall as five
+  sixths of the screen; `[✗]` or `esc` gives the input back. `tab` goes to the next tab and around,
+  `shift+tab` back, as do `→` and `←`; the tabs stay in place while the open one scrolls. The same for every engine: what
   an engine does not report is left out, never guessed. Labels are bold `TEXT` in one column,
   values `TEXT`, what explains a value `MUTED`.
   - *Status*: termorcli's and the harness's versions, the session's name (`/rename to add a name`
@@ -190,35 +360,40 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
     turn`, in `YELLOW` when it is not the family named above: Claude Code's `default` may run
     Sonnet while its list describes Opus), the mode with what it asks for, and the context as a gauge of twenty cells
     with the share used and the tokens over the capacity; then the account with its plan, the
-    organization and the latest rate-limit notice in `YELLOW`.
+    organization and the latest rate-limit notice in `YELLOW`. Then, under `What fills the
+    context`, the engine's own breakdown of its context when its journal has one
+    (`engine.<id>.context`: Claude Code's `/context`, read between two turns), one row a category it
+    names: `◆ Messages  1.3k tokens  (0.5%)`, the share of the window it reported. An engine that
+    reports a total only (Codex, ACP agents) has no such rows: nothing is split or estimated here.
   - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
-    mouse, queuing during a turn, remapped keys), `(default)` in `FAINT` after one the file does
-    not set, then the path of `config.json`. Read only: the file is edited by hand.
+    mouse, queuing during a turn, message times, tool density, prompt to the top on send,
+    remapped keys), `(default)` in `FAINT` after one the file does not set, then the path of
+    `config.json`. Read only: the file is edited by hand, but for the density `/density` writes.
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
-    read together. Its first row names the engine in bold `ACCENT`, then its account and plan
+    read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
     the session (estimated cost, context, tool calls); each quota window of the account
     by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when termorcli
-    does not know it), a gauge up to fifty cells in `ACCENT`, `YELLOW` from 70% and `RED` from
-    90%, the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
+    does not know it), a gauge up to fifty cells as Grok's (`██████████░░░░░░░░░░`, filled in
+    `MUTED`, `YELLOW` from 70% and `RED` from 90%, the rest `░` in `FAINT`), the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
     the daemon's last 24 hours, 7 days and 30 days of that engine's provider, one row a model
     and a `Total` row when there are several: input tokens (cache reads and writes included),
     output tokens and the API-equivalent cost when it has a price.
   - *Stats*: the last 98 days as the daemon counted them. A map of one column a week and one row
-    a weekday from Monday, each day in four shades of `ACCENT` (`░░ ▒▒ ▓▓ ██`) of the busiest
+    a weekday from Monday, each day in four shades of `BLUE` (`░░ ▒▒ ▓▓ ██`) of the busiest
     one and `·` in `FAINT` for a day without a token, months above, a legend under. Then the
-    period of the numbers (98, 7 or 30 days, the chosen one bold `ACCENT`, `enter` goes to the
+    period of the numbers (98, 7 or 30 days, the chosen one bold `STRONG`, `enter` goes to the
     next): favorite model, total tokens, estimated cost, active days, most active day, longest
     and current streak, sessions over the 98 days, and the split between input, output and
     cache. It counts every engine; days are UTC days. Both are said under the numbers.
-- **MCP servers** (`/mcp`): a scrollable report of the folder's MCP declarations and the
+- **MCP servers** (`/mcp`): a scrollable report in a modal of the folder's MCP declarations and the
   session's journaled servers. Each server has its state and source, and the known tool
   names from the daemon. Opening the report does not start or probe servers.
 - **Project approval rules** (`/rules`, `/regles`): a list of the current project's saved
   approvals, available when the harness supports them. Each row names the tool and server.
   Enter opens a confirmation naming that rule. Enter again revokes it, and Esc returns to
   the list.
-- **Background jobs** (`/ps`, `/taches`): a scrollable report of the session's kernel jobs,
+- **Background jobs** (`/ps`, `/taches`): a scrollable report in a modal of the session's kernel jobs,
   with each command, state and last output line when the daemon includes it.
 - **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` at the
   end of its card, cut at the card's width. Nothing else changes on screen.
@@ -243,7 +418,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
   file and options give no value, the last engine, model and effort are recalled before
   the built-in defaults. A configuration error says which file and key caused it.
-- **Keys**: the `keys` object overrides one action at a time, for example
+- **Keys**: the `keys` object overrides one action at a time (the focus on the conversation
+  and the reader included: `focus_conversation`, `focus_prompt`, `focus_next`,
+  `focus_previous`, `focus_quote`, `reader_search`, `reader_wrap`, `reader_raw`), for example
   `"keys": {"commands": "f2", "undo": "ctrl+u", "clear_draft": ""}`. An empty string unbinds
   the action, including its default alternatives. A profile overrides individual actions.
   Keys use names such as `enter`, `pageup`, `f2` and `ctrl+shift+z`. A conflicting pair
@@ -257,37 +434,47 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 ## Components
 
-- **Composer** (the input): a `SURFACE` panel in a rounded `FAINT` border. The text, its
-  `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its placeholder
-  `Ask anything…` in `FAINT`. Then a blank row and the
-  toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
-  `TEXT` (with none chosen, the engine's default by its own name, `Opus 5.5`, never "default
-  model"; `…` while the list is read), the effort and speed in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
-  `❚❚ plan` in `BLUE`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
-  fits. A click on the engine, the model, the effort, the speed or the mode opens its list, as its
-  command does. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
+- **Composer** (the input), as Grok's: a rounded border on the canvas, as tall as its text (up to
+  8 rows) and its two borders. `❯ ` in `TEXT` before the first row, the rows that wrap under the
+  text. The text in `STRONG`, as Grok's; a command typed at its start (`/`, `/mo`, `/model`, to
+  the first space), its `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its
+  placeholder `Ask anything…` in `FAINT`. What the next turn runs with is on the bottom border at
+  the right: `─ Codex · GPT-6.2-Sol (high, Fast) · plan ─╯`, the engine bold in its colour, the
+  model, effort and speed in `MUTED` (with no model chosen, the engine's default by its own name,
+  `Opus 5.5`, never "default model"; `…` while the list is read), `·` in `FAINT`, then the mode's
+  word in its colour (*Colours*): `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`;
+  `ask`, Grok's Normal, has no word. Plan and yolo tint the whole border (`PLAN_BORDER`,
+  `BYPASS_BORDER`); `ask` and auto keep `BORDER`, as Grok's auto-review. A border too short gives up the
+  speed, then the effort, then the engine, then cuts the model; the mode's word stays. A click on
+  the engine, the model, the effort, the speed or the mode opens its list, as its command does;
+  in `ask` the mode's list is `/mode` or the palette. While the focus is elsewhere
+  (`composer_idle`, set by the conversation's focus) or behind the reader, as Grok's: the border `BORDER_IDLE`, the
+  prompt `FOCUS`, the placeholder `BORDER`, the labels `FAINT` and the text `MUTED` (the nearest
+  greys of the palette to Grok's `#414141`, `#4E4E4E` and `#5C5C5C`). How to send is in the footer, no longer on the
+  input. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
   Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
   the chosen speed per engine, independently of effort, and applies Fast only to models that offer it.
-  `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in the footer.
+  `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in a toast.
   The model list puts favorites first, then recent models, then the remaining choices in catalog
   order. `ctrl+f` toggles `◆` on the highlighted model and keeps it selected. Favorites and
   recents are kept per engine, and a model becomes recent when a turn is sent with it.
-  `/plan` switches plan and build (the last other mode, `auto` at first) and the footer says which;
-  no key does.
+  `/plan` or `shift+tab` switches plan and build (the last other mode, `auto` at first) and a
+  toast says which.
   During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
-  into that turn and the conversation displays the harness's projected message. The toolbar
-  says `steer turn` or `queue` during the turn. Attachments and file ranges wait in the queue.
+  into that turn and the conversation displays the harness's projected message. The footer
+  says `Enter:steer turn` or `Enter:queue` during the turn. Attachments and file ranges wait in the queue.
   If the harness reports busy, unsupported, unavailable or rejected, the follow-up waits in
   the queue and the footer says so. Uncertain delivery is reported without retrying the message.
   Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
   turn to send a new one.
   When the harness supports user shell commands, typing `!` first on an empty draft enters
-  shell mode. The toolbar starts with `! Shell` in `ACCENT` and Enter runs the command in the
+  shell mode. The prompt becomes `!` and the border's left says `! Shell`, both bold `YELLOW`,
+  the footer `Enter:run  │  Esc:leave shell`, and Enter runs the command in the
   open session through the harness. Esc cancels the draft, and Backspace leaves shell mode
   when the line is empty. The harness asks for permission as for a cell and gives the reason
   if it refuses the command. The conversation shows its projected step and output.
 - **Plan**: the plan a turn proposes, when the harness sets it apart from the model's other text
-  (a `plan` block): its Markdown between two rules as wide as the conversation, the first `BLUE`
+  (a `plan` block): its Markdown between two rules as wide as the conversation, the first bold `PLAN`
   and titled `Plan`, the last `FAINT`.
 - **Context compaction**: one muted row, `context compacted`, with the before and after
   token counts when the journal has them. Click the row or use `ctrl+o` to show the journaled
@@ -295,11 +482,14 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `/compact` or `/compacter` asks the harness to compact an open idle session. The status line
   spins while the harness reports it running. The same folded row appears when the summary is
   committed. The footer shows the harness's refusal or says when the harness is too old.
-- **Question** (the model asks during a turn): in the composer's place, as a permission card is,
-  and after any card. A title in `ACCENT` (`Question 2/3 · <header>`), the question, its options
-  one per row with their description in `MUTED` (`[x]` / `[ ]` before each when several may be
-  checked), then the row `Other:` for a free answer; the row under the cursor is drawn as the
-  selected row of a list. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
+- **Question** (the model asks during a turn): in the composer's place, in a permission card's
+  chrome (the `┃` bar on `SURFACE`), and after any card. `›  Question 2/3 · <header>` as a card's
+  question (bold italic `TEXT`), the question in `STRONG`, its options one per row with their
+  description in `HINT`, each a radio `(●)` `(○)` (`[x]` / `[ ]` when several may be checked),
+  then the row `Other:` for a free answer; the row under the cursor is drawn as the selected row
+  of a list; its keys are the footer's (`↑/↓:choose  │  text:your own answer  │  Enter:confirm
+  │  Esc:skip`, then `Tab:next` and `Shift+Tab:previous` for several). No digits: what is typed
+  goes to `Other:`. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
   `Other:`. For a single question, `enter` sends the answer. For several, `tab` moves forward,
   `shift+tab` returns to the previous question, and `enter` accepts the current answer and moves
   forward. The selected rows, checked boxes and typed text stay when revisiting a question. After
@@ -310,14 +500,14 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   Once answered or skipped, the conversation keeps one `·` row in `MUTED` per question:
   `<question> → <answer>`, or `→ skipped`.
 - **Plan ready**: a turn sent in plan mode that ends well, with no message queued, shows in the
-  composer's place (never over the conversation: the plan stays readable above) a list titled
-  `Plan ready` in `BLUE`. Claude Code and Codex must have produced a plan block in that turn.
+  composer's place (never over the conversation: the plan stays readable above), in a card's
+  chrome, a list titled `›  Plan ready` in bold italic `PLAN`, its choices as radios. Claude Code and Codex must have produced a plan block in that turn.
   Engines without plan blocks offer the choice after any successful plan turn. The choices are
   `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
   stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep
-  the list and do their own work (scrolling the conversation).
+  the list and do their own work (scrolling the conversation). Its keys are the footer's.
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
@@ -334,15 +524,24 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   or `$EDITOR`, with collapsed text expanded. A successful edit replaces the draft and keeps
   images whose markers remain. If the editor is missing or fails, the draft stays and the
   footer says why.
-- **Status line** of a running turn, one blank row above the composer: the spinner in `ACCENT`, then in `MUTED`
-  `<engine> is working · 4 s · esc to interrupt`. Until the turn shows anything (text, reasoning, a
-  step), its first words say what it waits for, read from the task's journal twice a second:
-  `preparing the session` (the task, its worktree, its sandbox), `starting <engine>` (the engine's
-  own program, seconds on a first turn), then `<engine> is waiting for the model`. Before these
-  words, a bar of those three steps, four cells each: `━` `ACCENT` for the steps done, a light
-  running along the current one, `─` `FAINT` for the steps to come.
+- **Status line** of a running turn, as Grok's, one row above the composer (the toast's row
+  between): on the left, a column in, the spinner, then what the turn does now in `TEXT` with the seconds of
+  that activity in `HINT` (`Thinking… 1.1s`; Codex `Reasoning…`; `Running run_code` and what the
+  step acts on in `HINT`, cut first; `<engine> is writing`; `<engine> is working` without
+  seconds when nothing dates it), then `· n queued`. On the right, in `HINT`: the turn's time
+  (`4.0s`), `⇣2.86k` the tokens the model sent in this turn once its engine reported them
+  (Codex's requests, Claude Code's turn; nothing while unknown), then `[↓]` while the conversation
+  goes on under the view (*Reading position*), then `[stop]` (`[arrêt]`), which stops the turn as
+  esc does: `12s ⇣30.8k [↓][stop]`; the right side is left out when the row is too short. Until the
+  turn shows anything (text, reasoning, a step), its first words say what it waits for, read from
+  the task's journal twice a second: `preparing the session` (the task, its worktree, its
+  sandbox), `starting <engine>` (the engine's own program, seconds on a first turn), then
+  `<engine> is waiting for the model`. Before these words, a bar of those three steps, four cells
+  each: `━` `TEXT` for the steps done, a light (bold `STRONG`) running along the current one, `─`
+  `FAINT` for the steps to come. How to interrupt is in the footer.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
-  (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
+  (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │
+  ↑:edit`). The status line of a
   running turn adds `· n queued`. On Linux and macOS termorcli asks the terminal to report
   Ctrl+Enter apart from Enter; a terminal that cannot sends it as Ctrl+J, a new line.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
@@ -351,18 +550,26 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   came, at least 80 characters a second, and never more than 250 ms after it came. Characters are
   revealed whole. The committed message, or the end of the turn, shows it whole at once. Each item's
   lines are kept until it changes, so a frame wraps only the text that moved.
-- **Menus of the message** (`/`, `$`, `@`), as Codex and OpenCode show theirs: the character
+- **Menus of the message** (`/`, `$`, `@`), as Grok shows its own: the character
   typed stays in the composer with what follows it, and a list opens against the composer, above
-  it (under it when the screen leaves no room above), as wide as it, in the composer's rounded
-  `FAINT` border, at most 8 rows: a name in `TEXT`, then what it is in `MUTED`, the row selected
-  drawn as the selected row of a list. What is typed after the character filters the list: a name
+  it, as wide as it, between two rules `─` in the
+  surface's grey on the canvas (Grok's are `#242424`), the number of matches at the right end of
+  the first in `HINT` (`17`; `4/5`, the selected file of all, for `@`). At most 8 rows (fewer when
+  the screen leaves fewer above the composer, the selected one kept in view), on `SURFACE` to both
+  edges: each entry `  name   what it is`, the name `STRONG`, what it is `HINT` from one column,
+  the selected one `❯ name` in the selected style from its marker to the end of the row, its two
+  first columns on `SURFACE`, as Grok's. More entries than rows: a scroll track in the last
+  column, `PANEL`, its thumb `FAINT`, after a column of surface. A description too long for its
+  column wraps to three rows at most, the last ending with `…`. A command that takes a value hints
+  it after its name in `HINT` (`/model [model]`, `/rename [title]`, `/export [path] [--json]
+  [--force]`). In a file, the letters typed are bold `BLUE`. What is typed after the character filters the list: a name
   typed whole first, then the names that start so, then a word of a description. `↑` `↓` choose,
   `esc` closes and leaves the text, a space ends the name and closes, Backspace over the character
   closes. `/` opens the commands at the start of an empty message, each by its slash name in the
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
   completes `/name `, `enter` runs the command selected and takes its text out of the composer;
   with no command of that name, `enter` sends the line as a message. The lists a command then
-  opens (engine, model, mode) stay dialogs. A value after `/mode`, `/model`, `/effort`,
+  opens (engine, model, mode) are quick lists (see *Dialogs*), in the same place. A value after `/mode`, `/model`, `/effort`,
   `/engine` or `/lang` applies that choice directly. A space after one of these names
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
@@ -383,9 +590,10 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   Esc returns to the scope list. Enter sends the review in the daemon's read-only plan
   mode and asks for findings by severity, with file and line references. The composer
   keeps its draft and the review ends without the choice to build a plan.
-- **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
-  model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
-  language, diagnosis, help, quit). Each row's hint is its slash name, the same in every
+- **Palette** (`ctrl+p`): a modal titled `Commands`, as Grok's: the session (new, resume), what
+  the next turn runs with (engine, model, effort, mode, plan / build), skills and agents, then the
+  rest (apply, tools, find, copy, language, theme, tool density, diagnosis, help, quit), in those sections while nothing
+  is typed (see *Dialogs*). Each row's hint is its slash name, the same in every
   language as in Claude Code and Codex (only the description is translated; a French name typed
   whole, `/nouveau`, still runs its command), or its key (`shift+tab`,
   `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
@@ -429,60 +637,113 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   input, the selection then goes with Backspace or Delete, or is replaced by typed text; a placeholder
   it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
   conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
-  stays at hand with shift held. Set `"mouse": false` to leave all mouse events to the terminal.
+  stays at hand with shift held. A click without a drag on a block's `[Copy]` button copies it.
+  Set `"mouse": false` to leave all mouse events to the terminal.
   In tmux with mouse off, termorcli also leaves them to the terminal.
+- **Prompt to the top on send**, as Grok's "Snap prompt to top on send": a message sent goes
+  to the top of the conversation (its block's first row on the conversation's first row) and
+  its answer fills the page under it, blank rows under it until it does; what was above is
+  scrolled away. The view then stays there, reading the answer from its start: what comes
+  past the bottom says `new activity · ↓ back to bottom` as below, and `ctrl+end`, a click on
+  that row or scrolling to the end follow the end again. Scrolling up from it keeps the blank
+  rows until the conversation fills the screen. Set `"snap_prompt_to_top": false` in
+  `config.json` (or a profile) to leave the conversation where it is, following its end;
+  `/status` Config lists it.
 - **Reading position**: the conversation follows its end while the reader is at the bottom.
   Scrolling up keeps the first visible item's row in place as text streams, the terminal resizes,
-  or a step opens or closes. When new activity arrives below, the row above the composer says
-  `new activity · ↓ back to bottom` in `ACCENT` (`nouvelle activité · ↓ retour en bas`).
+  or a step opens or closes. While the conversation goes on under the view, the status line says
+  `[↓]` in `HINT` at its right, as Grok's (before `[stop]` while a turn runs); a click on it
+  follows the end again, as `ctrl+end`. When new activity arrives below, the row above the composer says
+  `new activity · ↓ back to bottom` in `YELLOW` (`nouvelle activité · ↓ retour en bas`).
   Click it, press `ctrl+end`, or scroll down to the end to follow again.
+- **Scroll bar**, as Grok's: while the conversation is taller than its rows, the screen's margin
+  right of it (its last column, the column before the sidebar's edge when it shows) is a gutter in
+  `SCROLL` along the conversation's rows, with a thumb in `SCROLL_THUMB` where the view is; it goes
+  once the whole conversation fits.
 - **Find in session** (`F3`, `/find`, `/chercher`): replaces the composer with
   `find in session…` (`chercher dans la session…`). As the reader types, it highlights
-  case-insensitive matches in prompts and answers, with the current one in `ACCENT` and the others
-  on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
+  case-insensitive matches in prompts and answers, with the current one drawn as the selected row and the
+  others on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
   Enter and Shift+Enter go to the next and previous match, wrapping at either end. Esc returns
   to the draft with its cursor and to the reading position from before the search.
-- **User message**: on the left, as the thread always read: an `ACCENT` `▌` then the message on
-  `SURFACE` across the reading column, wrapped; its `[Image #N]` and known `$name` in `BLUE`.
-  Right-aligned bubbles were tried and left out: the user prefers one reading column.
+- **User message**, as Grok's: a `SURFACE` block across the conversation (two columns from the
+  screen's edges), a blank row of it above and below, then `❯ ` in `TEXT` three columns in and the
+  message in `STRONG`, wrapped within the
+  reading column under its first character; its `[Image #N]` and known `$name` in `BLUE`; the time
+  it was sent at the right of its first row (*Message times*). The `▌` bar it had is gone: the
+  block and `❯` say it. Right-aligned bubbles were tried and left out: the user prefers one
+  reading column.
+- **Conversation's columns**, as Grok's: everything but a user's block starts under its `❯`, three
+  columns in (an answer's prose, a step's `◆`, a turn's footer); a live or failed block's `┃` is on
+  the block's edge and its rows follow two columns after it, under the same column.
 - **Turn header**: before what the model does first in a turn, `◆ Codex · GPT-6.2-Sol · high`: `◆`
   and the engine bold in the engine's colour, the model and the effort in `MUTED`. The answer, its
   reasoning and its steps follow it with no blank row. A past session's turns name the engine only.
-- **Reasoning**, as Grok shows it: while the model reasons, the thinking orb then `Thinking… 4s`
-  (the label and the seconds `MUTED`), then its last three lines in `MUTED` italic behind a `│` in
-  `FAINT`. The orb (`src/tui/orb.rs`) is a sphere of 26 dots turning about every six seconds, in
-  braille, 4 columns by 2 rows, in the engine's colour, beside the label and the first line. Once anything else comes, one row: `▸ Thought for 6s` (French
-  `▸ Réflexion : 6 s`), timed from its first delta to the first item after it. Codex reasons
-  (`Reasoning…`, `▸ Reasoned for 6s`, `Raisonnement`); the others think. A reasoning committed
-  without deltas says no time. `ctrl+o` or a click on its row opens it (`▾`) on its whole text
-  behind the rule. An engine that sends no reasoning shows none.
-- **Task list** (Claude Code's `TodoWrite` and Codex's live checklist): a step `tasks  1/3`, then one row a task under it,
-  shown open or not: `✓` `GREEN` and the text `FAINT` crossed out once done, `▸` `ACCENT` and what
+- **Reasoning**, as Grok shows it: while the model reasons, a live block behind a `┃` in `FAINT`:
+  the thinking orb then `◆ Thinking… 4s` (`◆` and the seconds `HINT`, the word bold `HINT`), then
+  its last three lines in `MUTED`, after a `…` in `HINT` when earlier ones are left out. The orb
+  (`src/tui/orb.rs`) is a sphere of 26 dots turning about every six seconds, in braille, 4 columns
+  by 2 rows, in the engine's colour, beside the label and the first line (it stays: it is
+  termorcli's, Grok has none). Once anything else comes, one row: `◆ Thought for 2.5s ›`
+  (French `◆ Réflexion : 2,5 s ›`), `◆` and the time `HINT`, the word bold `HINT`, timed from its
+  first delta to the first item after it, with its tenth under ten seconds. Codex reasons
+  (`Reasoning…`, `Reasoned for 2.5s`, `Raisonnement`); the others think. A reasoning committed
+  without deltas says no time. `ctrl+o` or a click on its row opens it (`›` becomes `▾`) on its
+  whole text, in `MUTED` italic behind a `│` in `FAINT`. An engine that sends no reasoning shows
+  none.
+- **Task list** (Claude Code's `TodoWrite` and Codex's live checklist): a step `◆ tasks 1/3`, then one row a task under it,
+  shown open or not: `✓` `GREEN` and the text `FAINT` crossed out once done, `▸` `STRONG` and what
   it says while under way in bold, `○` and the text `MUTED` still to do.
-- **Steps** (tool calls) as a tree, one row each: the state (the spinner in `ACCENT` while it
-  runs, `✓` `GREEN`, `✗` `RED`), the icon of its kind (`⌘` run or shell, `▤` read, `✎` write, edit or
-  patch, `⌕` search, grep or glob, `◍` web or fetch, `⑂` delegate or sub-agent, `•` other, read from
-  its name), the name bold in `TEXT`, its target in `MUTED` (its main argument, or for code the `title`
-  the model gave the cell, else the line
-  that says what the cell does: the comment it opens with, else its first statement past the
-  imports and past the text of a long string, a command it runs shown as `$ git log -3`; cut
-  with `…`), and its duration at the right edge in `FAINT` (from the call to its result,
-  on the client's clock). Steps in a row form a tree, as BoardUI's tree view with its guide lines:
-  each on a `├─` branch, the last on `└─`, what a step shows open or a failed step's reason hanging
-  behind a `│` guide, all in `FAINT`, no blank row between them. A failed step says
-  why on a `╰` row in `RED`. A click on a step, or `ctrl+o` for all, opens it: its input on a code
-  panel (Python for `run_code`, highlighted), its output, its error in `RED`. A Grok web step is
-  `BLUE`. Code that calls a helper of the harness is a step named for it, with what it acts on:
-  `skill operator-diagrams`, `write_file src/main.rs`, `grep fn main`. Code that searches the web or fetches pages (`termorcharness.web_search("…")`, `.fetch(…)`)
-  is a web step, named `web_search` with what it looks for or `fetch` with the hosts of its pages,
-  and says what it brought back before its duration: `6 results · 20s`, `2 pages · 2.8s`. Opened, a
-  search lists what it found, one row each (rank in `FAINT`, title, host in `BLUE`). A long output
-  shows its first and last lines around `… N lines hidden` in `ACCENT` (`… N lignes masquées`).
-  Click the row or press `ctrl+shift+o` for the last visible opened step with hidden lines to show
-  its full retained output. A page keeps its output within the reading column. The sub-agents of a
-  `delegate` call are rows under it, indented, each with its state and
-  its last step (`✓ Revue  finished: …`); opened, every step of each. Sub-agents without a call of
-  the turn gather under a `⑂ sub-agents` step of their own.
+- **Steps** (tool calls), as Grok's, one row each: `◆ name target`, the name bold `STRONG`, its
+  target in `MUTED` (a file an edit changes in `ORANGE`), all of it in `HINT` once a step that
+  shows nothing more under its row (no command, no edit, nothing opened) is done, as Grok's
+  `◆ Read calc.py`: its main argument, or for code the
+  `title` the model gave the cell, else the line that says what the cell does: the comment it opens
+  with, else its first statement past the imports and past the text of a long string, a command it
+  runs shown as `$ git log -3`; cut with `…`. Its duration at the right edge in `FAINT` (from the
+  call to its result, on the client's clock). While it runs, `◆ Running name `target`` (French
+  `◆ Exécution de name `target``), `◆` in `VIOLET` and the word bold `HINT` on a row of its own;
+  nothing of a step moves, the status line spins. Once done, `◆` is `GREEN` for a command that
+  succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT` for any other step, `RED` for one that
+  failed. Steps of one row follow each other with no
+  blank row; a step that shows more than its row is parted from its neighbours by one. The tree of
+  guides (`├─ └─ │`) and the icons of the kinds (`⌘ ▤ ✎ ⌕ ◍ ⑂`) were left out: Grok's `◆` says a
+  step, its name says its kind. A Grok web step's name is bold `BLUE`. Code that calls a helper of
+  the harness is a step named for it, with what it acts on: `skill operator-diagrams`, `write_file
+  src/main.rs`, `grep fn main`. Code that searches the web or fetches pages
+  (`termorcharness.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
+  looks for or `fetch` with the hosts of its pages, and says what it brought back before its
+  duration: `6 results · 20s`, `2 pages · 2.8s`.
+  - *A command* (a shell, a `Bash`, code that runs), running or opened, or *any step that
+    failed*, stands behind a `┃` on all its rows, as Grok's: `VIOLET` while it runs (a live block,
+    its `◆` `VIOLET` and `Running` bold `STRONG`, as measured on Grok's), `RED` once failed,
+    `GREEN` once it succeeded; what it runs in `STRONG` there, as Grok's `Running`/`Ran <title>`.
+    Under its row: `$ command` (`$` `FAINT`, the command highlighted as
+    shell, its next lines two columns in), or its code highlighted; then a blank row and its output
+    in `STRONG` on `PANEL` across the row; then, once failed, a blank row and `exit code 1` in
+    `RED` (French `code de sortie 1`) when its error or its output says one, else its error, else
+    why in words (`refused`, `timed out`…). Closed, a failed command shows its first four lines of
+    command and its first lines of error; opened, all.
+  - *Long output*: its first two and its last three lines around `… +225 lines` (French `… +225
+    lignes`) in `HINT` on `PANEL`. A click on that row, or `ctrl+shift+o` for the last visible
+    step with hidden lines, shows its whole retained output. A web page keeps six lines at each
+    end and its output within the reading column.
+  - *An edit* (Claude Code's `old_string` and `new_string`, one or several, a file's `content`, a
+    unified `diff` or `patch`, alone or for each of `changes`, a patch in Codex's format) shows its
+    diff under its row, as Grok's, open or not: a blank row, then each line four columns in with
+    its old and new line numbers where the edit gives them (a unified diff's hunks, a new file's
+    lines), else its `+` or `-`, in `HINT` for a line kept, `GREEN` added, `RED` removed, then its
+    code highlighted by the file's language, an added line on `DIFF_ADDED` and a removed one on
+    `DIFF_REMOVED` to the right edge. Line numbers are never guessed: the strings of an edit do not
+    say where in the file they are. Closed, its first twelve rows then `… +N lines` (a click shows
+    all); opened, all, in the place of its input. Several files: each path in `ORANGE` above its
+    rows.
+  - Any other step opened shows its input on a labelled code panel (Python for `run_code`,
+    highlighted), its output on `PANEL`, its error in `RED`. Opened, a search lists what it found,
+    one row each (rank in `FAINT`, title, host in `LINK`). The sub-agents of a `delegate` call are
+    rows under it, two columns in, each with its `◆` and its last step (`◆ Revue finished: …`);
+    opened, every step of each. Sub-agents without a call of the turn gather under a `◆
+    sub-agents` step of their own.
 - **Session sub-agents** (`/agents`): a list of the current session's sub-agents with their
   name, engine, state and last step. Enter opens only that agent's steps and follows new
   activity. Arrows and page keys read earlier steps, End returns to the live tail, and Esc
@@ -490,27 +751,94 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   When targeted interruptions are available, `ctrl+x` on a running agent in the list opens a
   confirmation naming it. Enter asks the harness to stop that agent, and the footer gives the
   harness's answer. The agent's existing finished step determines when its state changes.
-- **Exploration**: three or more consecutive successful reads, searches or listings in one turn
-  share one row, for example `▸ explored · 4 reads, 2 searches` (`▸ exploration · 4 lectures,
-  2 recherches`). Click it or press `ctrl+o` to see the individual steps. A failed or running step
-  stays visible on its own and ends the run.
-- **Turn footer**: the last row of a turn, in `FAINT`: `✓ done in 12s · 3 tools · 11.2k tokens ·
-  $0.02` (French `✓ terminé en 12 s · 3 outils · 11,2 k jetons · 0,02 $`): the turn's time, the
-  tools it called, the context of its last request and what the turn cost, as the activity says
-  them (completed when the journal is read after it). `■ stopped after 4s` in `FAINT`, `✗ failed
-  after 4s` in `RED`.
+- **Grouped steps**, as Grok's default density (*Tool density* `grouped`): three or more consecutive steps of one turn that
+  succeeded and read, searched, listed, edited or ran a command share one row: `◈ Edited 2 files,
+  explored 1 directory, 4 files, 2 searches, ran 1 command +16 -2 ›` (French `◈ Modifié 2
+  fichiers, exploré 1 dossier, 4 fichiers, 2 recherches, lancé 1 commande +16 -2 ›`): `◈` in
+  `HINT`, each verb bold `MUTED` and what it counts `MUTED`, the lines the edits added `GREEN` and
+  removed `RED`, `›` `FAINT` (`▾` once open). Click it or press `ctrl+o` to see the individual
+  steps. A failed or running step, a web step, a shell the user ran, a task list and a delegation
+  stay visible on their own and end the run.
+- **Tool density** (`/density`, `/densité`), as Grok's `/density` in three levels (Grok has
+  five): a quick list `Tool density` (`Densité des outils`), each level with what it shows, the
+  one in effect selected.
+  - `Detailed` (`Détaillée`): every step on its own row, opened as `ctrl+o` or a click opens it
+    (an edit's diff whole, a command's `$ command` and output): no `◈` row.
+  - `Grouped` (`Groupée`, the default): as *Grouped steps* above.
+  - `Compact` (`Compacte`): two or more consecutive steps that succeeded, of any kind, share
+    one `◈` row, its counts as above plus `used 2 tools` (`utilisé 2 outils`) for a web step, a
+    delegation or any other tool, and the `+16 -2` of the edits.
+  In each, a step that failed or still runs stands alone and ends the run, as do a shell the
+  user ran and a task list (their own state, which a count would hide). The choice applies at
+  once: the whole conversation is drawn again, the steps clicked open or closed back to the
+  level's default. Chosen in the list, it is written to `config.json` as `"density":
+  "detailed" | "grouped" | "compact"` (the other keys kept, rewritten in alphabetical order; a
+  file that does not parse is left as it is and the footer says why) and a toast says `Tool
+  density: Compact`; a profile's `density` still wins at the next launch. Never written
+  otherwise.
+- **Keyboard focus on the conversation**, as Grok's scrollback focus: `Tab` on an empty
+  composer with no menu, list or card open (`focus_conversation`, remappable; Tab keeps
+  completing in a menu and switching tabs in `/status`) gives the focus to the conversation,
+  on the last item whose top is on screen. The items are the user's messages, the answers,
+  plans, reasonings, steps, a context compaction, and a group's `◈` row (its steps one by one
+  once it is open). The focused one is framed one column outside the conversation, Grok's way:
+  `┌` `┐` on the row above it, `└` `┘` on the row under it, `│` beside its rows, all in `FOCUS`;
+  it is scrolled into view with its frame, from its top when taller than the screen. The
+  composer dims (`composer_idle`, see *Composer*) and the footer says the focus's keys. `↑` `↓`
+  (or `k` `j`, `focus_previous` `focus_next`) go from item to item and stop at either end;
+  `Space` (`focus_prompt`), `Esc` or `Tab` again give the focus back to the composer, as does a click or
+  any text typed (it goes to the composer); `Enter` opens the item: a message, an answer or a
+  plan in the reader, a step, a reasoning, a compaction or a group opens or closes as a click
+  on its row does. `Ctrl+l` (`focus_quote`, Grok's add to chat) puts the item in the draft as a
+  quote, at its end on a line of its own: `> ` before each line of a message, an answer, a plan
+  or a reasoning as written, of a step's name and target, of a group's row; the focus stays,
+  a toast says `quoted in the draft`, and `ctrl+z` takes it back out. `ctrl+o`, the page keys,
+  `ctrl+end`, `F3`, `ctrl+p` and `shift+tab` keep their work (the last three give the focus
+  back first). A card or a question that comes gives the keys back to it; an item that goes
+  (the conversation read again) passes the focus to the one before it.
+- **Reader**, as Grok's message reader: a modal with rounded corners and no title, only `[✗]`,
+  from under the first row down to the composer's middle row, three columns in from the screen's
+  edges, with the message alone in it, two columns from its frame: an answer or a plan drawn as
+  the conversation draws it (its prose within the reading column), a message in `STRONG`. Behind
+  it, as Grok's: the first row in `FAINT`, the composer idle (*Composer*) with its sides and its
+  bottom border showing under the reader, and the conversation through its margins (not the focus
+  frame). Its keys are in the footer, as Grok's: the arrows,
+  the page keys, `Home`, `End` and the wheel scroll; `/` (`reader_search`) searches it, case
+  ignored, on a last row `/ query   2 of 5` under a rule (`no match`, `aucun résultat`), the
+  matches on `SELECTION` and the current one in the selected style, `Enter` the next one,
+  `Esc` ends the search; `w` (`reader_wrap`) stops wrapping long lines, cut at the edge, `←`
+  `→` scrolling them (prose keeps its reading column), and back; `r` (`reader_raw`) shows the
+  Markdown as written, and back; `Enter` quotes the whole message in the draft (as `Ctrl+l`)
+  and gives the focus back to the composer; `Esc` or `[✗]` close it, the focus back on the
+  item. Grok's filter (`f`) and selection (`v`) are left out: the mouse selects text.
+- **Turn footer**, as Grok's: the last row of a turn, in `HINT`: `Worked for 1m 01s · 3 tools ·
+  11.2k tokens · $0.02` (French `A travaillé 1 min 01 s · 3 outils · 11,2 k jetons · 0,02 $`):
+  the turn's time, then, after `·`, the tools it called, the context of its last request and what
+  the turn cost, as the activity says them (completed when the journal is read after it). A
+  stopped turn: `Turn cancelled by user in 5.0s.` in `HINT` (French `Tour annulé par
+  l’utilisateur en 5,0 s.`); a failed one: `Turn failed after 4s.` in `RED` (`Échec du tour
+  après 4 s.`).
 - **Reading column**: prose (an answer, a user's message, a page a web step read) is at most 100
   columns wide, however wide the terminal: a line read from one edge of a wide screen to the other is
-  lost on the way back. Code panels, steps and the turn's footer keep the conversation's width.
-- **Answer**: read as Markdown (`src/tui/markdown.rs`), its marks never shown. `**bold**` bold,
-  `*italic*` italic, `~~struck~~` crossed out, a heading bold. A list item after `•` (or its number)
-  in `MUTED`, what wraps hanging under its text, a nested item at its depth. A quote in `MUTED`
-  behind a `│` in `FAINT`. A rule (`---`) as `─` in `FAINT`. A table as a shadcn data table: a
-  rounded frame in `FAINT`, the header bold in `MUTED`, a `├─┤` rule under it and between two rows,
-  no bar between columns (two spaces), each column as wide as its widest cell; the alignment of the
-  rule row (`:-:`, `--:`) kept, a column of numbers on the right; too wide for the reading column,
-  its widest columns narrow and their cells wrap. A mark without its pair stays
-  as text, so text being written never loses characters.
+  lost on the way back. Steps, their output and the turn's footer keep the conversation's width; a
+  user's block spans it too, its text within the column; a code block spans the reading column, or
+  more when a row of code is longer.
+- **Answer**: read as Markdown (`src/tui/markdown.rs`), its marks never shown. Its body in
+  `TEXT`, the time it was written at the right of its first row (*Message times*). `**bold**`
+  bold, `*italic*` italic, `~~struck~~` crossed out, a heading bold `HEADING` without its `#`. A
+  list item after `•` (or its number) in `HINT`, as Grok's, what wraps hanging under its text, a nested item
+  at its depth. A quote in `MUTED` behind a `│` in `FAINT`. A rule (`---`) as `─` in `FAINT`. A
+  table as Grok's: a full grid in dim `HINT` (`┌┬┐`, `├┼┤` under the header and between two
+  rows, `└┴┘`, a `│` between two columns), the header bold `TEXT`, each column as wide as its
+  widest cell; the alignment of the rule row (`:-:`, `--:`) kept, a column of numbers on the right;
+  too wide for the reading column, its widest columns narrow and their cells wrap. Under it, its
+  footer: `◇ table   [Copy TSV]   [Copy CSV]   [Copy Markdown]` (French `◇ tableau   [Copier
+  TSV]   [Copier CSV]   [Copier Markdown]`), `◇ table` in `FAINT`, the buttons in `HINT`, the last
+  ones left out when the row is too narrow (Grok's `[Copy HTML]` is not offered). A click on a
+  button copies the table, as tab- or comma-separated cells as they read (a cell with a comma or a
+  quote quoted) or as it was written, through the same terminal channel as a selection, and the
+  footer says `copied`. A mark without its pair stays as text, so text being written never loses
+  characters.
 - **Copy an answer** (`/copy`, `/copier`): sends the last finished answer's original Markdown
   to the clipboard through the same terminal channel as a mouse selection. With fenced code,
   `Copy to clipboard` offers `whole answer` first and then one choice per block, with its language
@@ -522,43 +850,65 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   `.md` or `.json` in the session folder. Give a path to choose its location, with
   quotes around a path containing spaces. An existing file needs `--force`. The footer
   gives the path written or the reason the export failed.
-- **Links** of an answer: `[label](address)` is its label in `BLUE` then its number ` [1]` in
-  `FAINT`; the addresses come under the answer after a blank row, one a row, `[1] https://host/path`
-  with the host in `BLUE` and the rest `FAINT`. An address is whole when the conversation is wide
+- **Links** of an answer: `[label](address)` is its label in `LINK` underlined, as Grok's, then
+  its number ` [1]` in `FAINT`; the addresses come under the answer after a blank row, one a row,
+  `[1] https://host/path` with the host in `LINK` underlined and the rest `FAINT`. An address is whole when the conversation is wide
   enough (the terminal then opens it on its own click), cut with `…` otherwise. The same address has
-  one number; an address that is its own label is just `BLUE`.
+  one number; an address that is its own label is just `LINK`.
 - **Opening a link**: termorcli captures the mouse, so it does what the terminal would. The mouse over
   a link (a label and its number, an address under the answer, a result of an opened web search from
-  its title to its host) underlines it and the footer says `ctrl+click opens <address>` in `BLUE`;
+  its title to its host) underlines all of it and the footer says `ctrl+click opens <address>` in `LINK`;
   a click with ctrl held opens the page in the system's browser and the footer says `opened
   <address>`. Only `http` and `https` addresses open. The mouse moving redraws the screen only when
   it comes over a link or leaves one.
-- **Code block** of an answer: a neutral panel on `SURFACE` after the indent, as wide as its longest
-  row (at least 24 columns, never wider than the conversation), one column of margin each side, so a
-  short block is not a wide box; its first row names the language in `FAINT`, then the code highlighted
-  by its fence's language (syntect, the grammars `bat` uses, theme `base16-ocean.dark`; TypeScript and
-  JSX read as JavaScript), then a margin row. An unknown language is plain `TEXT`. A block still being
-  written is drawn as far as it goes. `inline code` in prose is `BLUE` on `SURFACE`, without its
-  backticks.
-- **Permission card**: replaces the composer; a `SURFACE` panel with a thick `ACCENT` bar on its left; `Permission requested` in bold `ACCENT`, the tool and its
-  summary, its code, then the answers as buttons, the chosen one in the selected style.
+- **Code block** of an answer, as Grok's: its code on `PANEL` without a frame, a label or a
+  margin row, from the indent across the reading column (further when a row of code is longer,
+  never past the conversation), highlighted by its fence's language (syntect, the grammars `bat`
+  uses, termorcli's Tokyo Night theme of *Colours*; TypeScript and JSX read as JavaScript). An
+  unknown language is plain `TEXT`. A row too long goes on under its indentation, not at the
+  left edge (Grok wraps at column 0 and loses it). Under it, its footer: `◇ python   [Copy]`
+  (French `[Copier]`), `◇ python` in `FAINT` (`◇ code` without a language), `[Copy]` in `HINT`;
+  a click copies the bare code and the footer says `copied`; `/copy` stays for the keyboard. A
+  block still being written is drawn as far as it goes. `inline code` in prose is bold
+  `INLINE_CODE` on the canvas, without its backticks or a background.
+- **Permission card**, as Grok's approval: replaces the composer; a `SURFACE` panel with a `┃` bar
+  in `TEXT` on its left, its rows two columns after it, a blank row above and under them. Its
+  question is what the request does, as Grok's: `›  Run pytest, then check` (`›` `HINT`, the
+  summary the harness gives bold italic `TEXT`, `(2 waiting)` in `MUTED`; `Permission requested:
+  <tool>` without a summary), then right under it what it runs, alone: a shell's command (a
+  string, or its words joined) highlighted as shell, a cell's code as its language (Python when
+  it names none), any other input as JSON in `TEXT`, on `SURFACE`: the first line behind `│`, the
+  next ones behind `┆`, and `·` where a line too long for the card goes on (the bars `HINT`).
+  Then a blank row and the answers the daemon offers, one radio row each,
+  numbered from 1 without a gap (Grok skips some numbers; termorcli does not): `1 (●) Allow (y)`
+  chosen in the selected style to both edges, `2 (○) Whole turn (t)` otherwise (the digit `TEXT`,
+  `(○)` `HINT`, the label `STRONG`; a refusal not chosen all `HINT`, as Grok's `No, reject`). A digit chooses and answers at once; the letter after each
+  label still does, and `↑` `↓` `tab` move, `enter` answers the chosen one, `esc` denies. The
+  rule a harness proposes (`Always for this project: <tool> on <server> (p)`) is the last
+  numbered row, as Grok's `Always allow`; no answer of the daemon goes without a digit (Grok's
+  `always-approve` row has none: termorcli's daemon offers no such answer, and `--yolo` is a mode
+  asked before the session, never an answer here). Its keys are the footer's, as Grok's: `1–4:answer  │
+  Tab:next option  │  Ctrl+n:deny with a note  │  p:this project  │  Ctrl+f:details  │
+  Esc:deny`, each only when it works here; those that do not fit the row go from the last.
   The input preview takes up to eight wrapped rows. When the harness offers the full payload,
-  a cut preview says `ctrl+f full details`. The details box scrolls like Diagnosis, highlights
+  a cut preview says `┆ … ctrl+f full details`. The details box scrolls like Diagnosis, highlights
   code with the answer's palette and labels a payload the harness had to truncate. Esc returns
   to the same selected answer.
-  When the harness provides a write preview, the destination and unified diff take the
-  input's place above the answers. Added and removed rows use the diff colours, and hunk
-  ranges supply old and new line numbers. Binary files and unavailable diffs have their
+  When the harness provides a write preview, the destination and the diff take the
+  input's place above the answers, drawn as the conversation draws an edit (*Steps*), as Grok's:
+  no `---`, `+++` or `@@` rows, the hunks' old and new line numbers in `GREEN`, `RED` or `HINT`
+  instead of the signs, the code highlighted by the path's language, an added or removed line on
+  its background to two columns from the card's edge. Binary files and unavailable diffs have their
   own labels. The details box holds the complete available diff and the original input.
-  When denial notes are available, `ctrl+n` beside Deny opens a single line titled
+  When denial notes are available, `ctrl+n` opens a single line titled
   `Tell the model why`. Enter sends the refusal with that note, Esc returns to the card,
   and `n` still refuses immediately without a note.
   A rule proposed by the harness adds `Always for this project` with the exact tool and server.
-  Select it or press `p` to approve the request and save that rule.
-- **Selected row**: dark text on an `ACCENT` background, bold.
-- **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
-  blink) in `ACCENT`, one per 250 ms tick, with the engine's name and the seconds of the turn in
-  `MUTED`. Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
+  Select it, press its digit or `p` to approve the request and save that rule.
+- **Selected row**: bold `STRONG` text on `SELECTED_BG`, a neutral grey, as Grok's; in a menu
+  against the composer, from its `❯` on.
+- **Spinner**: Grok's six-dot braille wheel (`⠋⠙⠹⠸⠼⠴⠦⠧`) in `TEXT`, one frame per 250 ms tick,
+  before what the turn does (*Status line*). Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
   With `"reduced_motion": true`, `NO_MOTION`, `TERMORCLI_SCREEN_READER` or `SCREEN_READER` set,
   the indicators are static and streamed text appears as soon as it arrives.
 
@@ -566,14 +916,14 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 The opening screen shows Bloub (Jérémy Perret, MIT, `assets/bloub-LICENSE`) at rest: its round body,
 its two eyes cut out of it, looking around at random and blinking now and then. Its colours are Bloub's
-own, not the palette above: a cream body (`#F9F9F9`) on a dark terminal and an ink one (`#0A0A0C`) on a
+own, not the palette above: a cream body (`#F9F9F9`) on the dark canvas and an ink one (`#0A0A0C`) on the
 light one, as Bloub's icon does. No rings, no other state.
 
 - `assets/bloub.bin`: frames on a 24 × 24 pixel grid, for each of the two palettes: the head turned to
   each look of a grid (7 yaws by 5 pitches), its eyes open, half shut and shut. `tools/bloub/render.ts`
   makes it from Bloub's own engine (its `idle` state), at a pinned commit: change the script and run it
   again, never the file. termorcli embeds the file and draws it with `▀`/`▄`, two pixels a cell
-  (`src/tui/icon.rs`); an empty pixel shows the terminal.
+  (`src/tui/icon.rs`); an empty pixel shows the canvas.
 - Bloub holds a look 1.8 s, turns its eyes to another one drawn at random in 0.3 s, and blinks in one
   hold out of three. The opening screen redraws every 50 ms for it, and only then. With reduced motion,
   its eyes stay open, straight ahead.

@@ -63,6 +63,14 @@ pub enum Action {
     FileRange,
     ShellMode,
     AgentInterrupt,
+    FocusConversation,
+    FocusPrompt,
+    FocusNext,
+    FocusPrevious,
+    FocusQuote,
+    ReaderSearch,
+    ReaderWrap,
+    ReaderRaw,
 }
 
 use Action::*;
@@ -79,9 +87,60 @@ pub enum Scope {
     FileMention,
     Composer,
     Agent,
+    /// The focus is on the conversation, an item framed.
+    Conversation,
+    /// A message opened in the reader.
+    Reader,
+}
+
+/// The groups the help lists the keys in, as Grok's shortcuts do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Essentials,
+    Input,
+    Conversation,
+    Lists,
+    Commands,
+}
+
+impl Category {
+    pub const ALL: [Category; 5] = [
+        Category::Essentials,
+        Category::Input,
+        Category::Conversation,
+        Category::Lists,
+        Category::Commands,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Essentials => tr!("Essentials", "Essentiel"),
+            Category::Input => tr!("Input", "Saisie"),
+            Category::Conversation => tr!("Conversation", "Conversation"),
+            Category::Lists => tr!("Lists, cards and viewers", "Listes, cartes et visionneuses"),
+            Category::Commands => tr!("Commands", "Commandes"),
+        }
+    }
 }
 
 impl Action {
+    /// The help's group of the action.
+    pub fn category(self) -> Category {
+        match self {
+            Submit | Newline | Cancel | Commands | Plan | Interrupt | QuitEmpty | Details
+            | Sidebar => Category::Essentials,
+            MoreOutput | Find | Follow | ScrollUp | ScrollDown | PageUp | PageDown
+            | FocusConversation | FocusPrompt | FocusNext | FocusPrevious | FocusQuote => {
+                Category::Conversation
+            }
+            Command(_) => Category::Commands,
+            _ => match self.scope() {
+                Scope::Shared | Scope::Composer | Scope::FileMention => Category::Input,
+                _ => Category::Lists,
+            },
+        }
+    }
+
     fn scope(self) -> Scope {
         match self {
             SessionSort | SessionPreview | SessionRename | SessionFolders
@@ -92,8 +151,10 @@ impl Action {
             ReportClose => Scope::Report,
             CardDetails | CardDenyNote | CardAllowProject => Scope::Card,
             FileRange => Scope::FileMention,
-            ShellMode => Scope::Composer,
+            ShellMode | FocusConversation => Scope::Composer,
             AgentInterrupt => Scope::Agent,
+            FocusPrompt | FocusNext | FocusPrevious | FocusQuote => Scope::Conversation,
+            ReaderSearch | ReaderWrap | ReaderRaw => Scope::Reader,
             _ => Scope::Shared,
         }
     }
@@ -118,6 +179,9 @@ impl Action {
                 | (Complete | Plan, SessionFolders)
                 | (Complete, QuestionNext)
                 | (Plan, QuestionPrevious)
+                // The conversation takes the focus from an empty composer with no menu
+                // open, where there is nothing to complete.
+                | (Complete, FocusConversation)
         )
     }
 }
@@ -136,7 +200,7 @@ macro_rules! bindings {
 }
 
 bindings! {
-    "submit" => Submit, ["enter"], "send, or queue during a turn", "envoyer, ou mettre en file";
+    "submit" => Submit, ["enter"], "Send, or queue during a turn", "Envoyer, ou mettre en file";
     "force" => Force, ["ctrl+enter", "ctrl+shift+enter"], "Interrupt and send now", "Interrompre et envoyer";
     "newline" => Newline, ["shift+enter", "alt+enter", "ctrl+j"], "Insert a new line", "Insérer une nouvelle ligne";
     "cancel" => Cancel, ["esc"], "Interrupt or close", "Interrompre ou fermer";
@@ -191,6 +255,14 @@ bindings! {
     "question_check" => QuestionCheck, ["space"], "Check a question’s option", "Cocher une option de la question";
     "diff_previous_hunk" => DiffPreviousHunk, ["["], "Previous diff hunk", "Bloc précédent du diff";
     "diff_next_hunk" => DiffNextHunk, ["]"], "Next diff hunk", "Bloc suivant du diff";
+    "focus_conversation" => FocusConversation, ["tab"], "Move the focus to the conversation (empty draft)", "Passer le focus à la conversation (saisie vide)";
+    "focus_prompt" => FocusPrompt, ["space"], "Give the focus back to the composer", "Rendre le focus à la saisie";
+    "focus_next" => FocusNext, ["j"], "Focus the next item of the conversation", "Aller à l’élément suivant de la conversation";
+    "focus_previous" => FocusPrevious, ["k"], "Focus the previous item of the conversation", "Aller à l’élément précédent de la conversation";
+    "focus_quote" => FocusQuote, ["ctrl+l"], "Quote the focused item in the draft", "Citer l’élément sélectionné dans la saisie";
+    "reader_search" => ReaderSearch, ["/"], "Search the message open in the reader", "Chercher dans le message ouvert";
+    "reader_wrap" => ReaderWrap, ["w"], "Wrap long lines in the reader, or not", "Replier ou non les lignes longues du lecteur";
+    "reader_raw" => ReaderRaw, ["r"], "Show the reader's Markdown as written", "Afficher le Markdown du lecteur tel qu’écrit";
     "new" => Command("new"), [], "New session", "Nouvelle session";
     "resume" => Command("resume"), [], "Resume a session", "Reprendre une session";
     "fork" => Command("fork"), [], "Fork the session", "Bifurquer la session";
@@ -215,6 +287,7 @@ bindings! {
     "login" => Command("login"), [], "Sign in to a provider", "Se connecter à un fournisseur";
     "lang" => Command("lang"), [], "Choose a language", "Choisir la langue";
     "theme" => Command("theme"), [], "Choose a theme", "Choisir le thème";
+    "density" => Command("density"), [], "Choose how many steps show", "Choisir la densité des étapes";
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";
     "status" => Command("status"), [], "Show session status", "Afficher l’état de la session";
     "mcp" => Command("mcp"), [], "Show MCP servers", "Afficher les serveurs MCP";
@@ -435,6 +508,12 @@ impl Keys {
         Ok(())
     }
 
+    /// The terminal sends keys that share a control byte alike (Ctrl+Enter as Enter or
+    /// Ctrl+J): it did not take the keyboard enhancement termorcli asked for.
+    pub fn legacy(&self) -> bool {
+        self.legacy
+    }
+
     pub fn validate(&self, legacy: bool) -> Result<(), String> {
         for (at, entry) in self.entries.iter().enumerate() {
             for &key in &entry.active {
@@ -559,6 +638,15 @@ impl Keys {
         )
     }
 
+    /// The key event of `action`'s first key, as if it were pressed.
+    pub fn event(&self, action: Action) -> Option<KeyEvent> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.binding.1 == action)?;
+        entry.active.first().map(|key| key.event())
+    }
+
     pub fn label(&self, action: Action) -> Option<String> {
         let entry = self
             .entries
@@ -598,7 +686,7 @@ impl Keys {
     pub fn help<'a>(
         &'a self,
         available: impl Fn(Action) -> bool + 'a,
-    ) -> impl Iterator<Item = (String, String)> + 'a {
+    ) -> impl Iterator<Item = (Category, String, String, &'static str)> + 'a {
         self.entries
             .iter()
             .filter(move |entry| {
@@ -611,14 +699,21 @@ impl Keys {
                     .iter()
                     .copied()
                     .filter(|key| self.distinct(*key))
-                    .map(Chord::label)
+                    .map(|key| super::modal::hint_key(&key.label()))
                     .collect::<Vec<_>>();
+                // The keys as Grok writes them (`Shift+Enter / Alt+Enter`), and what the
+                // action does, without its id: the configuration's name for it.
                 let label = match (entry.active.is_empty(), keys.is_empty()) {
                     (true, _) => tr!("unbound", "sans raccourci").to_owned(),
                     (_, true) => tr!("unavailable here", "indisponible ici").to_owned(),
-                    _ => keys.join(", "),
+                    _ => keys.join(" / "),
                 };
-                (label, format!("{} ({id})", description()))
+                (
+                    entry.binding.1.category(),
+                    label,
+                    description().to_owned(),
+                    id,
+                )
             })
     }
 }
@@ -657,7 +752,9 @@ mod tests {
         assert!(!keys.removed_in(Scope::Question, space));
         assert!(keys
             .help(|_| true)
-            .any(|(key, what)| key == "F7" && what.contains("(session_preview)")));
+            .any(|(category, key, what, _)| category == Category::Lists
+                && key == "F7"
+                && what.contains("aperçu de la session")));
     }
 
     #[test]

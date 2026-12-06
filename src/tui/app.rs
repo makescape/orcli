@@ -12,11 +12,12 @@ use super::files;
 use super::keymap::{self, Action as KeyAction};
 use super::markdown;
 use super::paste::{self, Image};
+use super::reader::{self, Reader};
 use super::sessions::{self, Past, Resume};
 use super::shrink;
 use super::status::{self, StatusRead, StatusReport};
 use super::theme::{self, Family};
-use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Transcript};
+use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Target, Transcript};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -390,8 +391,6 @@ pub struct Drawn {
     pub conversation: Option<Area>,
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
-    /// The first row /status shows, once kept within its text.
-    pub status_scroll: Option<usize>,
     pub changed_files: Vec<(Area, String)>,
     /// First row, last possible first row, and rows per page in the agent dialog.
     pub agent_scroll: (usize, usize, usize),
@@ -399,6 +398,8 @@ pub struct Drawn {
     pub toolbar: Vec<(Area, &'static str)>,
     /// The rows of the conversation a click opens or closes, with their item.
     pub opens: Vec<(u16, Action)>,
+    /// The buttons of the conversation's blocks (`[Copy]`), with what each copies.
+    pub buttons: Vec<(Area, String)>,
     pub more_output: Option<usize>,
     /// What leads to a page on screen: the mouse over one underlines it, and a click with
     /// ctrl held opens it.
@@ -407,6 +408,8 @@ pub struct Drawn {
     pub hovered: Option<String>,
     /// Read from the frame's own cells when a selection of the conversation ends.
     pub copy: Option<String>,
+    /// The `[✗]` of the modal on screen: a click there closes it, as its cancel key does.
+    pub close: Option<Area>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -414,6 +417,12 @@ pub struct ReadingPosition {
     pub anchor: Option<Anchor>,
     pub new_activity: bool,
     pub revision: usize,
+    /// A message was just sent (`"snap_prompt_to_top"`): the next frame puts this item,
+    /// the prompt, at the top of the conversation.
+    pub snap: Option<usize>,
+    /// The anchor was set by a snap: the prompt stays at the top even while what follows
+    /// it is shorter than the screen, blank rows under it.
+    pub snapped: bool,
 }
 
 pub struct Find {
@@ -518,6 +527,9 @@ pub struct App {
     metadata_epoch: u64,
     starting: bool,
     pub session_preview: Option<(String, sessions::Preview)>,
+    /// The first sentence of each session's last answer, once a preview read it: the
+    /// picker says it under the session's row.
+    pub session_outcomes: HashMap<String, String>,
     preview_generation: u32,
     titles_path: Option<PathBuf>,
     /// The engine and instance of the model list asked last (`sync_models`).
@@ -634,6 +646,9 @@ pub struct App {
     phase_asked: Option<usize>,
     /// What the task had cost when the turn started: the turn's own cost is the rest.
     turn_usd: Option<f64>,
+    /// The last activity event known when the turn started: what the engine reports
+    /// after it belongs to the turn.
+    turn_seq: u64,
     /// The footer of the last turn still takes the activity read after it.
     footer_open: bool,
     pub turns: u32,
@@ -650,7 +665,6 @@ pub struct App {
     /// A plan turn just ended: the row selected among what to do with the plan.
     pub plan_offer: Option<usize>,
     /// Rows of the help scrolled past, when it is taller than the screen.
-    pub help_scroll: usize,
     pub dialog: Option<Dialog>,
     fork_points: Vec<sessions::ForkPoint>,
     pub changes: Vec<Change>,
@@ -660,8 +674,19 @@ pub struct App {
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
+    /// The footer's message is a confirmation (`copied`): drawn as a toast, `✓ copied`,
+    /// right-aligned above the composer rather than in the footer.
+    toast: bool,
     /// A first Ctrl+C asked to quit: until this tick, a second one does.
     quit_armed: Option<usize>,
+    /// The focus is away from the composer (on the conversation): its border turns
+    /// `BORDER_IDLE` and its text dims, as Grok's does.
+    pub composer_idle: bool,
+    /// What the keyboard focuses in the conversation, framed: `None` while the focus is
+    /// on the composer.
+    pub focused: Option<Target>,
+    /// The focus moved: the next frame brings the focused item into view.
+    pub focus_seek: bool,
     pub lost: bool,
     pub quit: bool,
     /// The past session this one continues; its task is in the journal.
@@ -848,6 +873,7 @@ impl App {
             metadata_epoch: 0,
             starting: false,
             session_preview: None,
+            session_outcomes: HashMap::new(),
             preview_generation: 0,
             titles_path,
             models_key: None,
@@ -928,6 +954,7 @@ impl App {
             phase: None,
             phase_asked: Some(0),
             turn_usd: None,
+            turn_seq: 0,
             footer_open: false,
             turns: 0,
             cards: VecDeque::new(),
@@ -939,7 +966,6 @@ impl App {
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
-            help_scroll: 0,
             dialog: None,
             fork_points: Vec::new(),
             changes: Vec::new(),
@@ -948,7 +974,11 @@ impl App {
             expanded: false,
             tick: 0,
             flash: None,
+            toast: false,
             quit_armed: None,
+            composer_idle: false,
+            focused: None,
+            focus_seek: false,
             lost: false,
             quit: false,
             past: None,
@@ -1457,6 +1487,29 @@ impl App {
 
     pub fn flash(&mut self, text: impl Into<String>) {
         self.flash = Some((text.into(), self.tick + FLASH_TICKS));
+        self.toast = false;
+    }
+
+    /// A confirmation, for as long as a footer message stays: `✓ text` above the composer.
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.flash(text);
+        self.toast = true;
+    }
+
+    /// The footer's message when it is a confirmation, drawn as a toast.
+    pub fn toast_text(&self) -> Option<&str> {
+        self.flash_text().filter(|_| self.toast)
+    }
+
+    /// A first Ctrl+C asked to quit and a second one, now, would.
+    pub fn quit_pending(&self) -> bool {
+        self.quit_armed.is_some_and(|until| self.tick < until)
+    }
+
+    /// The tokens the model sent during the running turn, as its engine reported them
+    /// (`⇣` on the status line); `None` until it reported any.
+    pub fn turn_received(&self) -> Option<u64> {
+        activity::received(&self.activity_events, self.turn_seq)
     }
 
     pub fn flash_text(&self) -> Option<&str> {
@@ -1994,8 +2047,10 @@ impl App {
             return;
         };
         let tx = self.tx.clone();
+        let keyboard = !self.keys.legacy();
         std::thread::spawn(move || {
-            let report = crate::doctor::collect(&|method, params| daemon.call(method, params));
+            let mut report = crate::doctor::collect(&|method, params| daemon.call(method, params));
+            report["terminal"] = crate::doctor::terminal(Some(keyboard));
             let _ = tx.send(Msg::Reply(Call::Doctor, Ok(report)));
         });
     }
@@ -2038,6 +2093,17 @@ impl App {
                     "kinds": ["task.model_selected", format!("engine.{engine}.model_not_restored")],
                     "limit": 1,
                 })));
+                // What fills the context, as the engine reported it after its last turn
+                // (Claude Code's `/context`); nothing for an engine that does not say.
+                reads.push((
+                    StatusRead::Context,
+                    "harness_journal",
+                    json!({
+                        "taskId": task,
+                        "kind": format!("engine.{engine}.context"),
+                        "limit": 1,
+                    }),
+                ));
             }
         }
         self.dialog = Some(Dialog::Report(Report {
@@ -2642,7 +2708,7 @@ impl App {
             .map_or(0, |at| (at + 1) % efforts.len());
         let effort = &efforts[at];
         self.pick(PickerKind::Effort, Choice::new(effort, effort, ""));
-        self.flash(trf!(
+        self.toast(trf!(
             "Reasoning effort: {effort}",
             "Effort de raisonnement : {effort}"
         ));
@@ -2742,6 +2808,10 @@ impl App {
     pub fn update(&mut self, msg: Msg) {
         if self.sidebar_overlay && matches!(msg, Msg::Term(Event::Mouse(_) | Event::Paste(_))) {
             return;
+        }
+        // A paste goes to the composer, which takes the focus back, as typed text does.
+        if self.dialog.is_none() && matches!(msg, Msg::Term(Event::Paste(_))) {
+            self.leave_focus();
         }
         let pending = self.clipboard_read.map(|id| (id, self.draft_position()));
         let revision = self.editor.revision;
@@ -3931,6 +4001,7 @@ impl App {
                             StatusRead::Account => status.account = value,
                             StatusRead::Usage => status.usage = value,
                             StatusRead::Journal => status.journal = value,
+                            StatusRead::Context => status.context = value,
                         }
                     }
                 }
@@ -4144,7 +4215,7 @@ impl App {
                 }
             },
             (Call::SessionArchive(archived), answer) => match answer {
-                Ok(_) => self.flash(if archived {
+                Ok(_) => self.toast(if archived {
                     tr!("session archived", "session archivée")
                 } else {
                     tr!("session restored", "session restaurée")
@@ -4205,7 +4276,7 @@ impl App {
                 let path = export.path.display();
                 match result {
                     Ok(entries) => match export.write(&entries) {
-                        Ok(()) => self.flash(trf!("Exported to {path}", "Exporté vers {path}")),
+                        Ok(()) => self.toast(trf!("Exported to {path}", "Exporté vers {path}")),
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                             self.flash(trf!(
                                 "{path} already exists. Use --force to overwrite it.",
@@ -4262,7 +4333,13 @@ impl App {
                 if let Some((id, preview)) = &mut self.session_preview {
                     if *id == task {
                         *preview = match result {
-                            Ok(entries) => sessions::Preview::Loaded(sessions::preview(&entries)),
+                            Ok(entries) => {
+                                let exchanges = sessions::preview(&entries);
+                                if let Some(outcome) = sessions::outcome(&exchanges) {
+                                    self.session_outcomes.insert(task, outcome);
+                                }
+                                sessions::Preview::Loaded(exchanges)
+                            }
                             Err(error) => sessions::Preview::Error(error),
                         };
                     }
@@ -4488,6 +4565,7 @@ impl App {
                         report.scroll = report.scroll.saturating_sub(WHEEL_ROWS)
                     }
                     Some(Dialog::Report(report)) => report.scroll += WHEEL_ROWS,
+                    Some(Dialog::Reader(reader)) => reader.wheel(up, WHEEL_ROWS),
                     Some(Dialog::Agent { offset, .. }) => {
                         let (first, last, _) = self.drawn.borrow().agent_scroll;
                         let next = if up {
@@ -4504,9 +4582,27 @@ impl App {
                     self.read_older_if_needed();
                 }
             }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.dialog.is_some()
+                    && self
+                        .drawn
+                        .borrow()
+                        .close
+                        .is_some_and(|area| area.contains(column, row)) =>
+            {
+                self.drag = None;
+                // The reader closes at once, whether a search is typed in it or not.
+                if matches!(self.dialog, Some(Dialog::Reader(_))) {
+                    self.dialog = None;
+                } else if let Some(cancel) = self.keys.event(KeyAction::Cancel) {
+                    self.key(cancel);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
                 self.screen_selection = None;
                 self.drag = None;
+                // A click gives the keyboard back to the composer, as Grok's does.
+                self.leave_focus();
                 let back = self
                     .drawn
                     .borrow()
@@ -4534,8 +4630,11 @@ impl App {
                         .map(|(_, command)| *command);
                     (drawn.input, drawn.conversation, tool)
                 };
-                // A part of the toolbar opens its list, as its command does.
-                if let Some(command) = tool.filter(|_| self.cards.is_empty()) {
+                // A label of the composer's border opens its list, as its command does;
+                // the sidebar's toggle works whatever waits.
+                if let Some(command) =
+                    tool.filter(|command| self.cards.is_empty() || *command == "sidebar")
+                {
                     return self.command(command);
                 }
                 if let Some(at) = input.and_then(|area| self.input_index(&area, column, row)) {
@@ -4609,9 +4708,19 @@ impl App {
                 Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
                     self.copy_screen.set(true);
                 }
-                // A click without a drag on the row of a reasoning or a step opens or
-                // closes it.
+                // A click without a drag on a block's button copies what it holds; on the
+                // row of a reasoning or a step, it opens or closes it.
                 Some(Drag::Screen { area, from }) if from == (column, row) => {
+                    let copy = self
+                        .drawn
+                        .borrow()
+                        .buttons
+                        .iter()
+                        .find(|(button, _)| button.contains(column, row))
+                        .map(|(_, copy)| copy.clone());
+                    if let Some(copy) = copy.filter(|_| area.contains(column, row)) {
+                        return self.copied(copy);
+                    }
                     let found = self
                         .drawn
                         .borrow()
@@ -4662,10 +4771,10 @@ impl App {
         })
     }
 
-    /// `text` goes to the clipboard after the next frame, and the footer says so.
+    /// `text` goes to the clipboard after the next frame, and a toast says so.
     pub fn copied(&mut self, text: String) {
         *self.copy.borrow_mut() = Some(text);
-        self.flash(tr!("copied", "copié"));
+        self.toast(tr!("copied", "copié"));
     }
 
     fn copy_answer(&mut self) {
@@ -4710,12 +4819,7 @@ impl App {
             return;
         };
         let last = rows.total.saturating_sub(*height);
-        let first = self
-            .reading
-            .anchor
-            .and_then(|anchor| rows.row(anchor))
-            .unwrap_or(last)
-            .min(last);
+        let first = self.first_row(rows, *height);
         let next = if up {
             first.saturating_sub(count)
         } else {
@@ -4726,7 +4830,215 @@ impl App {
             self.follow_conversation();
         } else {
             self.reading.anchor = rows.anchor(next);
+            // Up from a snapped prompt with blank rows under it keeps them until the
+            // conversation fills the screen.
+            self.reading.snapped = next > last;
         }
+    }
+
+    /// The first row of the conversation on screen, as the last frame drew it: the
+    /// anchor's row, or the end when it follows; a snapped prompt may stand past the end.
+    fn first_row(&self, rows: &Rows, height: usize) -> usize {
+        let last = rows.total.saturating_sub(height);
+        match self.reading.anchor.and_then(|anchor| rows.row(anchor)) {
+            Some(row) if self.reading.snapped => row.min(rows.total.saturating_sub(1)),
+            Some(row) => row.min(last),
+            None => last,
+        }
+    }
+
+    /// Tab on an empty composer, as Grok's: the focus goes to the conversation, on the last
+    /// item whose top is on screen, framed; the composer dims.
+    fn enter_focus(&mut self) {
+        let target = {
+            let drawn = self.drawn.borrow();
+            let fallback;
+            let (rows, height) = match &drawn.viewport {
+                Some((rows, height)) => (rows, *height),
+                None => {
+                    fallback = self
+                        .transcript
+                        .rows(usize::from(drawn.columns.max(40)), self.expanded);
+                    (&fallback, usize::MAX)
+                }
+            };
+            let units = self.transcript.units(rows);
+            let first = self.first_row(rows, height.min(rows.total));
+            let end = first.saturating_add(height);
+            units
+                .iter()
+                .rev()
+                .find(|unit| (first..end).contains(&unit.rows.start))
+                .or(units.last())
+                .map(|unit| unit.target)
+        };
+        // Nothing to read yet (the opening screen): Tab does nothing, as before.
+        let Some(target) = target else {
+            return;
+        };
+        self.focused = Some(target);
+        self.focus_seek = true;
+        self.composer_idle = true;
+    }
+
+    /// The focus goes back to the composer.
+    pub fn leave_focus(&mut self) {
+        self.focused = None;
+        self.focus_seek = false;
+        self.composer_idle = false;
+    }
+
+    /// The keys while the conversation has the focus: the arrows (or `j` `k`) go from one
+    /// item to the next, Enter opens the item, the quote key puts it in the draft, Space or
+    /// Esc give the focus back to the composer. Text typed goes to the composer.
+    fn focus_key(&mut self, action: Option<KeyAction>, key: KeyEvent, ctrl: bool) {
+        use KeyAction::*;
+        match action {
+            Some(FocusPrompt | Cancel | FocusConversation) => self.leave_focus(),
+            Some(Up | FocusPrevious) => self.move_focus(false),
+            Some(Down | FocusNext) => self.move_focus(true),
+            Some(Submit) => self.open_focused(),
+            Some(FocusQuote) => self.quote_focused(),
+            Some(Details) => self.expanded = !self.expanded,
+            Some(MoreOutput) => {
+                if let Some(at) = self.drawn.borrow().more_output {
+                    self.transcript.act(super::transcript::Action::Output(at));
+                }
+            }
+            Some(ScrollUp) => self.scroll_conversation(true, 1),
+            Some(ScrollDown) => self.scroll_conversation(false, 1),
+            Some(PageUp) => self.scroll_conversation(true, 10),
+            Some(PageDown) => self.scroll_conversation(false, 10),
+            Some(Follow) => {
+                self.follow_conversation();
+                self.focused = None;
+                self.enter_focus();
+            }
+            Some(Plan) => self.toggle_plan(),
+            Some(CycleEffort) => self.cycle_effort(),
+            Some(Find) => {
+                self.leave_focus();
+                self.open_find();
+            }
+            Some(Commands) => {
+                self.leave_focus();
+                self.open_commands(String::new());
+            }
+            Some(Command(id)) => {
+                self.leave_focus();
+                self.command(id);
+            }
+            None if !ctrl => {
+                if let KeyCode::Char(ch) = key.code {
+                    self.leave_focus();
+                    self.type_character(ch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The units of the conversation as the last frame laid it out.
+    fn focus_units(&self) -> Vec<transcript::Unit> {
+        let drawn = self.drawn.borrow();
+        match &drawn.viewport {
+            Some((rows, _)) => self.transcript.units(rows),
+            None => self.transcript.units(
+                &self
+                    .transcript
+                    .rows(usize::from(drawn.columns.max(40)), self.expanded),
+            ),
+        }
+    }
+
+    /// The next item of the conversation, or the one before: the focus stops at either end.
+    fn move_focus(&mut self, down: bool) {
+        let units = self.focus_units();
+        let Some(focused) = self.focused else {
+            return;
+        };
+        let at = units
+            .iter()
+            .position(|unit| unit.target == focused)
+            .or_else(|| {
+                units
+                    .iter()
+                    .rposition(|unit| unit.target.item() <= focused.item())
+            })
+            .unwrap_or(0);
+        let next = match down {
+            true => (at + 1).min(units.len().saturating_sub(1)),
+            false => at.saturating_sub(1),
+        };
+        if let Some(unit) = units.get(next) {
+            self.focused = Some(unit.target);
+        }
+        self.focus_seek = true;
+    }
+
+    /// Enter on the focused item: a message, an answer or a plan opens in the reader; a
+    /// step, a reasoning or a group opens or closes, as `ctrl+o` does for all of them.
+    fn open_focused(&mut self) {
+        let Some(target) = self.focused else {
+            return;
+        };
+        let opened = match (target, self.transcript.items.get(target.item())) {
+            (Target::Item(_), Some(Item::User(text))) => Some((reader::Kind::User, text)),
+            (Target::Item(_), Some(Item::Assistant { text, .. })) => {
+                Some((reader::Kind::Answer, text))
+            }
+            (Target::Item(_), Some(Item::Plan(text))) => Some((reader::Kind::Plan, text)),
+            _ => None,
+        };
+        match opened {
+            Some((kind, text)) => {
+                self.dialog = Some(Dialog::Reader(Reader::new(kind, text.clone())));
+            }
+            None => {
+                self.transcript.toggle_target(target);
+                self.focus_seek = true;
+            }
+        }
+    }
+
+    /// The focused item goes into the draft as a quote; the focus stays on it.
+    fn quote_focused(&mut self) {
+        let Some(target) = self.focused else {
+            return;
+        };
+        let text = {
+            let drawn = self.drawn.borrow();
+            match &drawn.viewport {
+                Some((rows, _)) => self.transcript.quoted(target, rows),
+                None => {
+                    let rows = self
+                        .transcript
+                        .rows(usize::from(drawn.columns.max(40)), self.expanded);
+                    self.transcript.quoted(target, &rows)
+                }
+            }
+        };
+        match text {
+            Some(text) => {
+                self.insert_quote(&text);
+                self.toast(tr!("quoted in the draft", "cité dans la saisie"));
+            }
+            None => self.flash(tr!("nothing to quote here", "rien à citer ici")),
+        }
+    }
+
+    /// `text` as a `> ` quote at the end of the draft, on a line of its own, the cursor
+    /// under it. Undo takes it back out.
+    fn insert_quote(&mut self, text: &str) {
+        self.remember_edit(self.snapshot());
+        self.history_at = None;
+        self.draft = None;
+        self.editor.forget_selection();
+        self.editor.place(self.editor.text().len());
+        if !self.editor.is_empty() && !self.editor.text().ends_with('\n') {
+            self.editor.insert('\n');
+        }
+        self.editor.insert_str(&reader::quote(text));
     }
 
     fn open_find(&mut self) {
@@ -4805,13 +5117,15 @@ impl App {
             }
             Some(Dialog::Diff(_)) => keymap::Scope::Diff,
             Some(Dialog::Report(_)) => keymap::Scope::Report,
+            Some(Dialog::Reader(_)) => keymap::Scope::Reader,
             None if !self.cards.is_empty() => keymap::Scope::Card,
             None if self.cards.is_empty() && !self.questions.is_empty() => keymap::Scope::Question,
+            None if self.focused.is_some() && self.find.is_none() => keymap::Scope::Conversation,
+            // An empty composer: `!` enters the shell, the focus can go to the conversation.
             None if self.find.is_none()
                 && self.history_search.is_none()
                 && !self.shell_mode
-                && self.editor.is_empty()
-                && self.supports("userShellProtocol") =>
+                && self.editor.is_empty() =>
             {
                 keymap::Scope::Composer
             }
@@ -4826,8 +5140,9 @@ impl App {
             _ => keymap::Scope::Shared,
         };
         let action = self.keys.action_in(scope, key);
-        if action != Some(Interrupt) {
-            self.quit_armed = None;
+        // Any other key forgets the first Ctrl+C, and the footer stops saying a second quits.
+        if action != Some(Interrupt) && self.quit_armed.take().is_some() {
+            self.flash = None;
         }
         if action.is_none() && self.keys.removed_in(scope, key) {
             return;
@@ -4863,6 +5178,18 @@ impl App {
         }
         if self.dialog.is_some() {
             return self.dialog_key(dialog_key, key, action);
+        }
+        if self.focused.is_some() {
+            // A card or a question takes the keys back: it waits for an answer.
+            if self.cards.is_empty() && self.questions.is_empty() && self.find.is_none() {
+                // The key that gave the focus to the conversation gives it back.
+                let action = match self.keys.action_in(keymap::Scope::Composer, key) {
+                    Some(FocusConversation) => Some(FocusConversation),
+                    _ => action,
+                };
+                return self.focus_key(action, key, ctrl);
+            }
+            self.leave_focus();
         }
         if action == Some(Follow) {
             return self.follow_conversation();
@@ -4944,7 +5271,7 @@ impl App {
                 Some(Up) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
                 }
-                Some(Down | Complete) => {
+                Some(Down | Complete | FocusConversation) => {
                     return self.plan_offer = Some((selected + 1) % rows.len())
                 }
                 Some(Submit) => {
@@ -4973,6 +5300,13 @@ impl App {
             }
         }
         match action {
+            Some(FocusConversation) => self.enter_focus(),
+            // An older harness runs no shell: the character is text.
+            Some(ShellMode) if !self.supports("userShellProtocol") => {
+                if let KeyCode::Char(ch) = key.code {
+                    self.type_character(ch);
+                }
+            }
             Some(ShellMode) => {
                 self.plan_offer = None;
                 self.history_at = None;
@@ -5160,13 +5494,13 @@ impl App {
                 BYPASS => "yolo",
                 mode => mode,
             };
-            self.flash(trf!(
+            self.toast(trf!(
                 "build mode ({mode}): the next turn may change files",
                 "mode construction ({mode}) : le prochain tour peut modifier les fichiers"
             ));
         } else {
             self.build_mode = std::mem::replace(&mut self.settings.mode, PLAN.to_owned());
-            self.flash(tr!(
+            self.toast(tr!(
                 "plan mode: the next turn reads and plans, and changes nothing",
                 "mode plan : le prochain tour lit et planifie, sans rien modifier"
             ));
@@ -5539,6 +5873,7 @@ impl App {
             PickerKind::Mode => "mode",
             PickerKind::Lang => "lang",
             PickerKind::Theme => "theme",
+            PickerKind::Density => "density",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
             PickerKind::Copy => "copy",
@@ -6147,6 +6482,15 @@ impl App {
         self.history_at = None;
         self.draft = None;
         self.transcript.push(Item::User(text.clone()));
+        // As Grok's "Snap prompt to top on send": the prompt goes to the top of the
+        // conversation and its answer fills the page under it.
+        if self.settings.chrome.snap_prompt_to_top != Some(false) {
+            self.reading = ReadingPosition {
+                snap: Some(self.transcript.items.len() - 1),
+                revision: self.transcript.revision,
+                ..ReadingPosition::default()
+            };
+        }
         self.transcript.begin_turn(self.head());
         (self.busy, self.ran, self.stop_asked) = (true, false, false);
         self.turn_started = Some(Instant::now());
@@ -6156,6 +6500,12 @@ impl App {
         (self.waiting, self.phase, self.phase_asked) = (true, None, Some(self.tick));
         // A new task has spent nothing yet; a past one, what its journal says once read.
         self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
+        self.turn_seq = self
+            .activity_events
+            .iter()
+            .filter_map(|event| event["seq"].as_u64())
+            .max()
+            .unwrap_or(0);
         self.footer_open = false;
         match &self.task {
             Some(_) => self.send_turn(params),
@@ -7289,7 +7639,7 @@ impl App {
                 }
             }
         }
-        self.flash(tr!("session renamed", "session renommée"));
+        self.toast(tr!("session renamed", "session renommée"));
     }
 
     fn rename_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
@@ -7451,6 +7801,10 @@ impl App {
             }
             "details" => self.expanded = !self.expanded,
             "sidebar" => self.toggle_sidebar(),
+            // `[stop]` on the status line: as esc stops a turn.
+            "stop" => self.stop(),
+            // `[↓]` on the status line: back to the end of the conversation, as ctrl+end.
+            "follow" => self.follow_conversation(),
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),
@@ -7477,6 +7831,23 @@ impl App {
                 };
                 self.dialog = Some(Dialog::Picker(picker));
             }
+            "density" => {
+                let choices = chrome::Density::ALL
+                    .iter()
+                    .map(|density| Choice::new(density.id(), density.name(), density.description()))
+                    .collect();
+                let mut picker = Picker::new(
+                    PickerKind::Density,
+                    tr!("Tool density", "Densité des outils"),
+                    choices,
+                );
+                let current = self.settings.chrome.density.unwrap_or_default();
+                picker.selected = chrome::Density::ALL
+                    .iter()
+                    .position(|density| *density == current)
+                    .unwrap_or_default();
+                self.dialog = Some(Dialog::Picker(picker));
+            }
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "status" => self.open_status(),
@@ -7500,7 +7871,7 @@ impl App {
             "export" => {
                 self.export("");
             }
-            "help" => self.dialog = Some(Dialog::Help),
+            "help" => self.dialog = Some(Dialog::Help(Default::default())),
             "quit" => self.quit = true,
             _ => {}
         }
@@ -7527,6 +7898,20 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent, action: Option<KeyAction>) {
+        if let Some(Dialog::Reader(reader)) = &mut self.dialog {
+            match reader.key(action, raw) {
+                reader::Outcome::Stay => {}
+                // Back to the conversation, the focus where it was.
+                reader::Outcome::Close => self.dialog = None,
+                reader::Outcome::Quote => {
+                    let text = reader.text.clone();
+                    self.dialog = None;
+                    self.insert_quote(&text);
+                    self.leave_focus();
+                }
+            }
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::ConfirmUndo)) {
             match action {
                 Some(KeyAction::Cancel) => self.dialog = None,
@@ -7598,19 +7983,10 @@ impl App {
             (KeyCode::Tab, true) => KeyEvent::new(KeyCode::Enter, key.modifiers),
             _ => key,
         };
+        if matches!(self.dialog, Some(Dialog::Help(_))) {
+            return super::help::key(self, key, action);
+        }
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
-            // The help scrolls when it is taller than the screen, and closes on any other
-            // key; the view keeps the scroll within its rows.
-            match key.code {
-                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
-                KeyCode::Down => self.help_scroll += 1,
-                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
-                KeyCode::PageDown => self.help_scroll += 10,
-                _ => {
-                    self.dialog = None;
-                    self.help_scroll = 0;
-                }
-            }
             return;
         };
         match key.code {
@@ -7797,7 +8173,7 @@ impl App {
                 } else {
                     Lang::En
                 });
-                self.flash(tr!("Language: English", "Langue : français"));
+                self.toast(tr!("Language: English", "Langue : français"));
             }
             PickerKind::Theme => {
                 self.settings.chrome.theme = Some(match choice.id.as_str() {
@@ -7805,6 +8181,32 @@ impl App {
                     "light" => theme::Preference::Light,
                     _ => theme::Preference::Auto,
                 });
+            }
+            PickerKind::Density => {
+                let Some(density) = chrome::Density::of(&choice.id) else {
+                    return;
+                };
+                self.settings.chrome.density = Some(density);
+                // Chosen in the list, it is kept for the next sessions: `config.json` says
+                // `"density"` from now on.
+                let saved = match &self.settings.user {
+                    Some(user) => crate::config::set(
+                        &user.join("config.json"),
+                        "density",
+                        Value::from(density.id()),
+                    ),
+                    None => Ok(()),
+                };
+                let name = density.name();
+                match saved {
+                    Ok(()) => {
+                        self.toast(trf!("Tool density: {name}", "Densité des outils : {name}"))
+                    }
+                    Err(error) => self.flash(trf!(
+                        "Tool density: {name}, not saved: {error}",
+                        "Densité des outils : {name}, non enregistrée : {error}"
+                    )),
+                }
             }
             // The `$` typed is replaced by the name, a space after it.
             PickerKind::Skill => {
@@ -8087,6 +8489,17 @@ impl App {
             }
             KeyCode::Enter => self.card_selected.min(refuse),
             KeyCode::Esc => refuse,
+            // The digit of an answer, as the card numbers them from 1, chooses and answers.
+            KeyCode::Char(digit @ '1'..='9') => {
+                let at = digit as usize - '1' as usize;
+                if at == answers.len() && count > answers.len() {
+                    return self.allow_project();
+                }
+                if at >= answers.len() {
+                    return;
+                }
+                at
+            }
             KeyCode::Char(ch) => match answers.iter().position(|answer| answer.1 == ch) {
                 Some(at) => at,
                 None => return,
@@ -8548,7 +8961,7 @@ mod tests {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
             let sent = app.sent.borrow();
-            let calls = &sent[sent.len() - 3..];
+            let calls = &sent[sent.len() - 4..];
             assert_eq!(calls[0].0, "harness_usage_summary");
             let start = calls[0].1["sinceMs"].as_i64().unwrap();
             let end = calls[0].1["untilMs"].as_i64().unwrap();
@@ -8565,6 +8978,12 @@ mod tests {
                 )
             );
             assert_eq!(calls[2].1["taskId"], "desk-existing");
+            // What fills the context is read from the task's journal, never estimated.
+            assert_eq!(calls[3].0, "harness_journal");
+            assert_eq!(calls[3].1["taskId"], "desk-existing");
+            assert!(calls[3].1["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("engine.") && kind.ends_with(".context")));
             drop(sent);
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
@@ -8577,7 +8996,7 @@ mod tests {
             panic!("status did not open");
         };
         let status = report.status.unwrap();
-        assert_eq!(status.pending, 3);
+        assert_eq!(status.pending, 4);
         assert!(status.account.is_null());
     }
 
@@ -12075,7 +12494,7 @@ mod tests {
             let mut app = app();
             app.editor.set("/help".into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(matches!(app.dialog, Some(Dialog::Help)));
+            assert!(matches!(app.dialog, Some(Dialog::Help(_))));
         });
     }
 

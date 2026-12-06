@@ -371,6 +371,17 @@ fn start_trace(options: &Options) {
 /// waited for 300 s a call.
 const DOCTOR_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Whether the terminal takes the keyboard enhancement the interface asks for (Ctrl+Enter
+/// told apart from Enter); `None` without a terminal on both ends to ask, or when it does
+/// not answer.
+fn keyboard_enhancement() -> Option<bool> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return None;
+    }
+    ratatui::crossterm::terminal::supports_keyboard_enhancement().ok()
+}
+
 /// `termorcli doctor`: the diagnosis on a daemon of its own. While a session holds the data
 /// folder that daemon stops at once: its log says why, and `/doctor` there gives the report.
 fn doctor(options: &Options) -> Result<(), String> {
@@ -392,8 +403,9 @@ fn doctor(options: &Options) -> Result<(), String> {
              dedans : un seul harness par dossier de données."
         ));
     }
-    let report =
+    let mut report =
         doctor::collect(&|method, params| daemon.call_within(method, params, DOCTOR_CALL_LIMIT));
+    report["terminal"] = doctor::terminal(keyboard_enhancement());
     if options.json {
         say(report);
         return Ok(());

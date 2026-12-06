@@ -23,6 +23,8 @@ pub enum PickerKind {
     /// The language of the interface.
     Lang,
     Theme,
+    /// How many of a turn's steps the conversation shows (`/density`).
+    Density,
     /// A skill or an agent to name in the message (`$`).
     Skill,
     /// A file or a folder of the session's folder to name in the message (`@`).
@@ -276,7 +278,9 @@ pub enum Dialog {
         picker: Picker,
         action: Confirmation,
     },
-    Help,
+    Help(super::help::Help),
+    /// A message of the conversation opened whole.
+    Reader(super::reader::Reader),
 }
 
 pub enum Confirmation {
@@ -511,6 +515,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ("lang", "Language / Langue", "/lang"),
         ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
+            "density",
+            tr!("Tool density", "Densité des outils"),
+            "/density",
+        ),
+        (
             "doctor",
             tr!(
                 "Diagnose the engines and the harness",
@@ -590,6 +599,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("export", &["export", "exporter"]),
     ("lang", &["lang", "langue", "language"]),
     ("theme", &["theme", "thème"]),
+    ("density", &["density", "densite", "densité"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
     ("mcp", &["mcp"]),
@@ -672,6 +682,39 @@ pub fn slash_parts(line: &str) -> (&str, Option<&str>) {
     match line.split_once(char::is_whitespace) {
         Some((name, args)) => (name, Some(args.trim_start())),
         None => (line, None),
+    }
+}
+
+/// What a slash command takes after its name, as the menu of `/` hints it.
+pub fn slash_argument(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "engine" => tr!("[engine]", "[moteur]"),
+        "model" => tr!("[model]", "[modèle]"),
+        "effort" => tr!("[effort]", "[effort]"),
+        "mode" => tr!("[mode]", "[mode]"),
+        "lang" => tr!("[language]", "[langue]"),
+        "rename" => tr!("[title]", "[titre]"),
+        "export" => tr!("[path] [--json] [--force]", "[chemin] [--json] [--force]"),
+        _ => return None,
+    })
+}
+
+/// The section of the palette a command belongs to, its header shown before the first of
+/// them while nothing is typed: the session, what the next turn runs with, what the message
+/// may name, the rest, then the custom commands.
+pub fn palette_section(id: &str) -> &'static str {
+    match id {
+        "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "diff" => {
+            tr!("Session", "Session")
+        }
+        "engine" | "model" | "effort" | "speed" | "mode" | "plan" => {
+            tr!("Model & mode", "Modèle et mode")
+        }
+        "skills" | "agents" | "init" | "review" => {
+            tr!("Skills & agents", "Compétences et agents")
+        }
+        _ if id.starts_with("custom:") => tr!("Custom commands", "Commandes personnalisées"),
+        _ => tr!("Tools", "Outils"),
     }
 }
 
@@ -815,6 +858,9 @@ mod tests {
                     ("/panneau", "sidebar"),
                     ("/theme", "theme"),
                     ("/thème", "theme"),
+                    ("/density", "density"),
+                    ("/densité", "density"),
+                    ("/densite", "density"),
                 ] {
                     assert_eq!(command_of(alias), Some(id), "{alias}");
                 }
@@ -842,7 +888,7 @@ mod tests {
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
                 "model", "effort", "speed", "mode", "plan", "skills", "agents", "init", "review",
                 "apply", "details", "sidebar", "find", "copy", "export", "login", "lang", "theme",
-                "doctor", "status", "mcp", "rules", "ps", "editor", "help", "quit"
+                "density", "doctor", "status", "mcp", "rules", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {
