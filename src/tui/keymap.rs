@@ -63,6 +63,14 @@ pub enum Action {
     FileRange,
     ShellMode,
     AgentInterrupt,
+    FocusConversation,
+    FocusPrompt,
+    FocusNext,
+    FocusPrevious,
+    FocusQuote,
+    ReaderSearch,
+    ReaderWrap,
+    ReaderRaw,
 }
 
 use Action::*;
@@ -79,6 +87,10 @@ pub enum Scope {
     FileMention,
     Composer,
     Agent,
+    /// The focus is on the conversation, an item framed.
+    Conversation,
+    /// A message opened in the reader.
+    Reader,
 }
 
 /// The groups the help lists the keys in, as Grok's shortcuts do.
@@ -117,7 +129,8 @@ impl Action {
         match self {
             Submit | Newline | Cancel | Commands | Plan | Interrupt | QuitEmpty | Details
             | Sidebar => Category::Essentials,
-            MoreOutput | Find | Follow | ScrollUp | ScrollDown | PageUp | PageDown => {
+            MoreOutput | Find | Follow | ScrollUp | ScrollDown | PageUp | PageDown
+            | FocusConversation | FocusPrompt | FocusNext | FocusPrevious | FocusQuote => {
                 Category::Conversation
             }
             Command(_) => Category::Commands,
@@ -138,8 +151,10 @@ impl Action {
             ReportClose => Scope::Report,
             CardDetails | CardDenyNote | CardAllowProject => Scope::Card,
             FileRange => Scope::FileMention,
-            ShellMode => Scope::Composer,
+            ShellMode | FocusConversation => Scope::Composer,
             AgentInterrupt => Scope::Agent,
+            FocusPrompt | FocusNext | FocusPrevious | FocusQuote => Scope::Conversation,
+            ReaderSearch | ReaderWrap | ReaderRaw => Scope::Reader,
             _ => Scope::Shared,
         }
     }
@@ -164,6 +179,9 @@ impl Action {
                 | (Complete | Plan, SessionFolders)
                 | (Complete, QuestionNext)
                 | (Plan, QuestionPrevious)
+                // The conversation takes the focus from an empty composer with no menu
+                // open, where there is nothing to complete.
+                | (Complete, FocusConversation)
         )
     }
 }
@@ -237,6 +255,14 @@ bindings! {
     "question_check" => QuestionCheck, ["space"], "Check a question’s option", "Cocher une option de la question";
     "diff_previous_hunk" => DiffPreviousHunk, ["["], "Previous diff hunk", "Bloc précédent du diff";
     "diff_next_hunk" => DiffNextHunk, ["]"], "Next diff hunk", "Bloc suivant du diff";
+    "focus_conversation" => FocusConversation, ["tab"], "Move the focus to the conversation (empty draft)", "Passer le focus à la conversation (saisie vide)";
+    "focus_prompt" => FocusPrompt, ["space"], "Give the focus back to the composer", "Rendre le focus à la saisie";
+    "focus_next" => FocusNext, ["j"], "Focus the next item of the conversation", "Aller à l’élément suivant de la conversation";
+    "focus_previous" => FocusPrevious, ["k"], "Focus the previous item of the conversation", "Aller à l’élément précédent de la conversation";
+    "focus_quote" => FocusQuote, ["ctrl+l"], "Quote the focused item in the draft", "Citer l’élément sélectionné dans la saisie";
+    "reader_search" => ReaderSearch, ["/"], "Search the message open in the reader", "Chercher dans le message ouvert";
+    "reader_wrap" => ReaderWrap, ["w"], "Wrap long lines in the reader, or not", "Replier ou non les lignes longues du lecteur";
+    "reader_raw" => ReaderRaw, ["r"], "Show the reader's Markdown as written", "Afficher le Markdown du lecteur tel qu’écrit";
     "new" => Command("new"), [], "New session", "Nouvelle session";
     "resume" => Command("resume"), [], "Resume a session", "Reprendre une session";
     "fork" => Command("fork"), [], "Fork the session", "Bifurquer la session";
@@ -261,6 +287,7 @@ bindings! {
     "login" => Command("login"), [], "Sign in to a provider", "Se connecter à un fournisseur";
     "lang" => Command("lang"), [], "Choose a language", "Choisir la langue";
     "theme" => Command("theme"), [], "Choose a theme", "Choisir le thème";
+    "density" => Command("density"), [], "Choose how many steps show", "Choisir la densité des étapes";
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";
     "status" => Command("status"), [], "Show session status", "Afficher l’état de la session";
     "mcp" => Command("mcp"), [], "Show MCP servers", "Afficher les serveurs MCP";

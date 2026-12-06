@@ -12,6 +12,7 @@
 //! come in: a live item keeps all the text received and shows a part of it that grows each
 //! frame (see [`Transcript::advance`]). Each item's lines are kept until it changes, so a
 //! frame wraps only the text that moved.
+use super::chrome::Density;
 use super::find::{Cells, Hit, Matcher};
 use super::markdown::{self, Button, Link, MEASURE};
 use super::theme::{
@@ -269,6 +270,30 @@ struct Drawn {
     hits: Vec<Hit>,
 }
 
+/// What the keyboard can focus in the conversation: an item (a message, an answer, a
+/// plan, a reasoning, a step), or the `◈` row of the steps grouped from the item at its
+/// index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Item(usize),
+    Group(usize),
+}
+
+impl Target {
+    pub fn item(self) -> usize {
+        match self {
+            Target::Item(at) | Target::Group(at) => at,
+        }
+    }
+}
+
+/// A target of the focus and the rows it takes in the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    pub target: Target,
+    pub rows: Range<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Item(usize),
@@ -314,6 +339,16 @@ impl Rows {
         Some(Anchor {
             item,
             row: row - self.items.get(item)?.range.start,
+        })
+    }
+
+    /// The first row of the item at `item`, past the blank row before it: where the
+    /// conversation starts to show it.
+    pub fn top_of(&self, item: usize) -> Option<Anchor> {
+        let rows = self.items.get(item)?;
+        Some(Anchor {
+            item,
+            row: usize::from(rows.blank),
         })
     }
 
@@ -369,6 +404,8 @@ pub struct Transcript {
     hide_times: bool,
     /// The lines each edit added and removed, by its item, once read.
     edit_counts: RefCell<HashMap<usize, (usize, usize)>>,
+    /// How many steps show on their own row (`/density`).
+    density: Density,
 }
 
 /// `12:26 PM` (`12:26` in French): the local time of `ms`, milliseconds since the epoch.
@@ -744,6 +781,9 @@ struct Group {
     listings: usize,
     edits: usize,
     runs: usize,
+    /// Steps of any other kind (a web step, a delegation…), which only the compact
+    /// density folds.
+    others: usize,
     added: usize,
     removed: usize,
     open: bool,
@@ -751,18 +791,24 @@ struct Group {
 
 impl Group {
     /// Whether `item` joins the run; an edit adds the lines it added and removed, given by
-    /// `changed` (read once from its input, then kept).
-    fn count(&mut self, item: &Item, changed: impl FnOnce() -> (usize, usize)) -> bool {
+    /// `changed` (read once from its input, then kept). `any`: a step of any kind that
+    /// succeeded joins (the compact density), not only one that read, searched, listed,
+    /// edited or ran.
+    fn count(&mut self, item: &Item, any: bool, changed: impl FnOnce() -> (usize, usize)) -> bool {
         let Item::Tool(tool) = item else {
             return false;
         };
         if tool.status.as_deref() != Some("ok")
-            || tool.web
             || tool.name == USER_SHELL
             || tool.name == TODO_WRITE
-            || !tool.agents.is_empty()
         {
             return false;
+        }
+        if tool.web || !tool.agents.is_empty() {
+            if any {
+                self.others += 1;
+            }
+            return any;
         }
         match Kind::of(&tool.name) {
             Kind::Read => self.reads += 1,
@@ -775,6 +821,7 @@ impl Group {
                 self.removed += removed;
             }
             Kind::Run => self.runs += 1,
+            _ if any => self.others += 1,
             _ => return false,
         }
         true
@@ -815,6 +862,9 @@ impl Group {
             tr!("commands", "commandes"),
         ) {
             parts.push((tr!("ran", "lancé"), ran));
+        }
+        if let Some(used) = count(self.others, tr!("tool", "outil"), tr!("tools", "outils")) {
+            parts.push((tr!("used", "utilisé"), used));
         }
         let mut spans = vec![Span::styled("  ◈ ", theme::fg(HINT))];
         for (at, (verb, what)) in parts.into_iter().enumerate() {
@@ -1058,7 +1108,23 @@ impl Transcript {
     /// not clicked closed.
     fn open(&self, at: usize, expanded: bool) -> bool {
         let shell = matches!(self.items.get(at), Some(Item::Tool(tool)) if tool.name == USER_SHELL);
-        (expanded || shell) != self.toggled.contains(&at)
+        // The detailed density shows every step opened: an edit's diff, a command's output.
+        let detailed =
+            self.density == Density::Detailed && self.items.get(at).is_some_and(Item::is_step);
+        (expanded || shell || detailed) != self.toggled.contains(&at)
+    }
+
+    /// How many steps show on their own row. A new density draws the conversation again
+    /// from its default: the steps clicked open or closed, and the groups, are forgotten.
+    pub fn set_density(&mut self, density: Density) {
+        if self.density == density {
+            return;
+        }
+        self.density = density;
+        let items = &self.items;
+        self.toggled
+            .retain(|at| !items.get(*at).is_some_and(Item::is_step));
+        self.exploration_toggled.clear();
     }
 
     /// A click on the row of a reasoning or of a step: it opens, or closes.
@@ -1895,14 +1961,22 @@ impl Transcript {
                 collapsed = None;
                 hidden_by = None;
                 let mut run = Group::default();
+                // Detailed: no group; grouped: three steps that read, searched, listed,
+                // edited or ran; compact: two steps of any kind.
+                let (any, least) = match self.density {
+                    Density::Detailed => (false, usize::MAX),
+                    Density::Grouped => (false, 3),
+                    Density::Compact => (true, 2),
+                };
                 let len = self.items[at..]
                     .iter()
                     .enumerate()
                     .take_while(|(offset, item)| {
-                        run.count(item, || self.changed_lines(at + offset))
+                        least != usize::MAX
+                            && run.count(item, any, || self.changed_lines(at + offset))
                     })
                     .count();
-                if len >= 3 {
+                if len >= least {
                     group_end = at + len;
                     run.open = expanded != self.exploration_toggled.contains(&at);
                     collapsed = (!run.open).then_some(at);
@@ -1991,6 +2065,83 @@ impl Transcript {
             }
         }
         window
+    }
+
+    /// What the keyboard can focus, in the order of the conversation, with the rows each
+    /// takes (its blank row before it left out): the messages, answers, plans, reasonings
+    /// and steps on screen, and the `◈` row of a group. A step a closed group hides is not
+    /// one; an open group's steps are, under its row.
+    pub fn units(&self, rows: &Rows) -> Vec<Unit> {
+        let mut units = Vec::new();
+        for (at, item_rows) in rows.items.iter().enumerate() {
+            if item_rows.hidden_by.is_some() {
+                continue;
+            }
+            let mut body = item_rows.range.start + usize::from(item_rows.blank);
+            if let Some(group) = &item_rows.exploration {
+                units.push(Unit {
+                    target: Target::Group(at),
+                    rows: body..body + 1,
+                });
+                body += 1;
+                if !group.open {
+                    continue;
+                }
+            }
+            let focusable = match &self.items[at] {
+                Item::User(_)
+                | Item::Plan(_)
+                | Item::Reasoning(_)
+                | Item::Tool(_)
+                | Item::Agents(_)
+                | Item::Compacted { .. } => true,
+                Item::Assistant { text, .. } => !text.trim().is_empty(),
+                _ => false,
+            };
+            if focusable && body < item_rows.range.end {
+                units.push(Unit {
+                    target: Target::Item(at),
+                    rows: body..item_rows.range.end,
+                });
+            }
+        }
+        units
+    }
+
+    /// What Enter on `target` does when it is not a message: a step, a reasoning or a
+    /// summary opens or closes as a click on its row does; a group shows or hides its steps.
+    pub fn toggle_target(&mut self, target: Target) {
+        match target {
+            Target::Group(at) => self.act(Action::Exploration(at)),
+            Target::Item(at) => self.act(Action::Item(at)),
+        }
+    }
+
+    /// The text `target` quotes: a message, an answer or a plan as written, a reasoning's
+    /// text, a step's name and what it acted on, a group's row.
+    pub fn quoted(&self, target: Target, rows: &Rows) -> Option<String> {
+        let text = match (target, self.items.get(target.item())?) {
+            (Target::Group(_), _) => {
+                let group = rows.items.get(target.item())?.exploration.as_ref()?;
+                let line = group.line(usize::MAX);
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                text.trim().trim_end_matches(['›', '▾']).trim().to_owned()
+            }
+            (_, Item::User(text) | Item::Plan(text)) => text.clone(),
+            (_, Item::Assistant { text, .. }) => text.clone(),
+            (_, Item::Reasoning(reasoning)) => reasoning.text.clone(),
+            (_, Item::Tool(tool)) => match tool.target.is_empty() {
+                true => tool.name.clone(),
+                false => format!("{} {}", tool.name, tool.target),
+            },
+            (_, Item::Compacted { summary, .. }) => summary.clone(),
+            _ => return None,
+        };
+        Some(text).filter(|text| !text.trim().is_empty())
     }
 
     /// Every item as lines `width` columns wide.
@@ -4252,5 +4403,163 @@ mod tests {
         let open = rows(&transcript, 80, false);
         assert!(open[1].starts_with("  ◆ Edit calc.py"), "{open:#?}");
         assert!(open.iter().any(|row| row.contains("raise ValueError")));
+    }
+
+    /// A turn of steps: two that succeed (a web search and a read), one that fails, then an
+    /// edit and a command that succeed, and one that still runs.
+    fn mixed_steps() -> Transcript {
+        let mut transcript = Transcript::default();
+        for (id, name, input) in [
+            ("w", "web_search", json!({ "query": "ratatui" })),
+            ("r", "Read", json!({ "path": "calc.py" })),
+            ("f", "Bash", json!({ "command": "false" })),
+            (
+                "e",
+                "Edit",
+                json!({ "file_path": "calc.py", "old_string": "a", "new_string": "a\nb" }),
+            ),
+            ("x", "Bash", json!({ "command": "echo ok" })),
+            ("z", "Bash", json!({ "command": "sleep 9" })),
+        ] {
+            transcript.entries(&json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "id": id, "name": name, "input": input },
+            ] }]));
+        }
+        transcript.entries(&json!([{ "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "w", "status": "ok", "output": "1. A" },
+            { "type": "tool_result", "toolUseId": "r", "status": "ok" },
+            { "type": "tool_result", "toolUseId": "f", "status": "error", "error": "exit code 1" },
+            { "type": "tool_result", "toolUseId": "e", "status": "ok" },
+            { "type": "tool_result", "toolUseId": "x", "status": "ok", "output": "ok" },
+        ] }]));
+        transcript
+    }
+
+    #[test]
+    fn the_density_folds_runs_of_successes_and_keeps_failures_and_running_steps_alone() {
+        let mut transcript = mixed_steps();
+        // Grouped (the default): no run of three that read, searched, edited or ran.
+        let grouped = rows(&transcript, 80, false);
+        assert!(!grouped.iter().any(|row| row.contains('◈')), "{grouped:#?}");
+        // Compact: any two successes in a row share a row; the failure and the step that
+        // runs stand alone between them.
+        transcript.set_density(Density::Compact);
+        let compact = rows(&transcript, 80, false);
+        let folded: Vec<&String> = compact.iter().filter(|row| row.contains('◈')).collect();
+        assert_eq!(
+            folded,
+            [
+                "  ◈ Exploré 1 fichier, utilisé 1 outil ›",
+                "  ◈ Modifié 1 fichier, lancé 1 commande +1 ›"
+            ],
+            "{compact:#?}"
+        );
+        assert!(
+            compact.iter().any(|row| row.contains("false")),
+            "{compact:#?}"
+        );
+        assert!(
+            compact.iter().any(|row| row.contains("Exécution de Bash")),
+            "{compact:#?}"
+        );
+        with(Lang::En, || {
+            let compact = rows(&transcript, 80, false);
+            assert!(
+                compact.contains(&"  ◈ Explored 1 file, used 1 tool ›".to_owned()),
+                "{compact:#?}"
+            );
+        });
+        // Detailed: every step on its row, opened: the edit's diff and the output show.
+        transcript.set_density(Density::Detailed);
+        let detailed = rows(&transcript, 80, false);
+        assert!(
+            !detailed.iter().any(|row| row.contains('◈')),
+            "{detailed:#?}"
+        );
+        assert!(detailed
+            .iter()
+            .any(|row| row.starts_with("  ◆ Edit calc.py")));
+        assert!(
+            detailed
+                .iter()
+                .any(|row| row.contains("+  b") || row.ends_with(" b")),
+            "{detailed:#?}"
+        );
+        assert!(
+            detailed.iter().any(|row| row.contains("$ echo ok")),
+            "{detailed:#?}"
+        );
+        // A step clicked closed stays closed in this density, and is forgotten in the next.
+        let edit = transcript
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Tool(tool) if tool.name == "Edit"))
+            .unwrap();
+        transcript.toggle(edit);
+        assert!(!transcript.open(edit, false));
+        transcript.set_density(Density::Grouped);
+        transcript.set_density(Density::Detailed);
+        assert!(transcript.open(edit, false));
+    }
+
+    #[test]
+    fn the_focus_goes_through_messages_steps_and_groups_and_quotes_them() {
+        let mut transcript = Transcript::default();
+        transcript.push(Item::User("Lis calc.py".into()));
+        for (id, name) in [("a", "Read"), ("b", "Grep"), ("c", "Read")] {
+            transcript.entries(&json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "id": id, "name": name, "input": { "path": "calc.py" } },
+            ] }]));
+        }
+        transcript.entries(&json!([{ "role": "tool", "content": [
+            { "type": "tool_result", "toolUseId": "a", "status": "ok" },
+            { "type": "tool_result", "toolUseId": "b", "status": "ok" },
+            { "type": "tool_result", "toolUseId": "c", "status": "ok" },
+        ] }]));
+        transcript.push(Item::Assistant {
+            text: "Fait.".into(),
+            live: false,
+        });
+        let laid = transcript.rows(80, false);
+        let units = transcript.units(&laid);
+        let targets: Vec<Target> = units.iter().map(|unit| unit.target).collect();
+        assert_eq!(
+            targets,
+            [Target::Item(0), Target::Group(1), Target::Item(4)],
+            "{units:#?}"
+        );
+        // The group's row is one row; the user's block is its rows, without the blank before.
+        assert_eq!(units[1].rows.len(), 1);
+        assert_eq!(
+            transcript.quoted(Target::Group(1), &laid).as_deref(),
+            Some("◈ Exploré 2 fichiers, 1 recherche")
+        );
+        assert_eq!(
+            transcript.quoted(Target::Item(4), &laid).as_deref(),
+            Some("Fait.")
+        );
+        // Opened, the group's steps can be focused one by one under its row.
+        transcript.toggle_target(Target::Group(1));
+        let laid = transcript.rows(80, false);
+        let targets: Vec<Target> = transcript
+            .units(&laid)
+            .iter()
+            .map(|unit| unit.target)
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                Target::Item(0),
+                Target::Group(1),
+                Target::Item(1),
+                Target::Item(2),
+                Target::Item(3),
+                Target::Item(4)
+            ]
+        );
+        assert_eq!(
+            transcript.quoted(Target::Item(2), &laid).as_deref(),
+            Some("Grep calc.py")
+        );
     }
 }

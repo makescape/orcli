@@ -69,6 +69,11 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
                     .queue_during_turn
                     .or(defaults.chrome.queue_during_turn),
                 timestamps: layer.chrome.timestamps.or(defaults.chrome.timestamps),
+                density: layer.chrome.density.or(defaults.chrome.density),
+                snap_prompt_to_top: layer
+                    .chrome
+                    .snap_prompt_to_top
+                    .or(defaults.chrome.snap_prompt_to_top),
                 keys: defaults
                     .chrome
                     .keys
@@ -87,6 +92,46 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
         .validate(false)
         .map_err(|why| invalid(path, "keys", &why))?;
     Ok(defaults)
+}
+
+/// Sets `key` to `value` at the top of the file at `path`, keeping its other keys (in the
+/// order `serde_json` writes them: alphabetical). A file that does not parse is left as it
+/// is and the error says why; nothing is written when the value is already there. The new
+/// text replaces the old one in one rename, so an interrupted write leaves the old file.
+pub fn set(path: &Path, key: &str, value: Value) -> Result<(), String> {
+    let mut file: Value = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|error| invalid(path, "$", &error.to_string()))?
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(error) => return Err(invalid(path, "$", &error.to_string())),
+    };
+    let Some(root) = file.as_object_mut() else {
+        return Err(invalid(
+            path,
+            "$",
+            tr!("expected an object", "objet attendu"),
+        ));
+    };
+    if root.get(key) == Some(&value) {
+        return Ok(());
+    }
+    root.insert(key.to_owned(), value);
+    let mut text = serde_json::to_string_pretty(&file).expect("a JSON value serializes");
+    text.push('\n');
+    let failed = |error: std::io::Error| invalid(path, key, &error.to_string());
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(failed)?;
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let fresh = path.with_extension(format!("json.{}.{unique}", std::process::id()));
+    std::fs::write(&fresh, text).map_err(failed)?;
+    std::fs::rename(&fresh, path).map_err(|error| {
+        let _ = std::fs::remove_file(&fresh);
+        failed(error)
+    })
 }
 
 fn object<'a>(value: &'a Value, path: &Path, key: &str) -> Result<&'a Map<String, Value>, String> {
@@ -149,6 +194,13 @@ fn read_layer(
                 defaults.chrome.queue_during_turn = Some(boolean(value, path, &key)?)
             }
             "timestamps" => defaults.chrome.timestamps = Some(boolean(value, path, &key)?),
+            "density" => {
+                let ids = chrome::Density::ALL.map(chrome::Density::id);
+                defaults.chrome.density = chrome::Density::of(&choice(&ids)?);
+            }
+            "snap_prompt_to_top" => {
+                defaults.chrome.snap_prompt_to_top = Some(boolean(value, path, &key)?)
+            }
             "keys" => {
                 for (action, value) in object(value, path, &key)? {
                     let name = format!("{key}.{action}");
@@ -209,6 +261,45 @@ mod tests {
             panic!("a timestamps that is no boolean was accepted");
         };
         assert!(error.contains("timestamps"), "{error}");
+    }
+
+    #[test]
+    fn density_and_snapping_are_read_and_density_is_written_keeping_the_rest() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{ "theme": "dark", "snap_prompt_to_top": false, "keys": { "commands": "f2" } }"#,
+        )
+        .unwrap();
+        let read = load(&path, None).unwrap().chrome;
+        assert_eq!(read.density, None);
+        assert_eq!(read.snap_prompt_to_top, Some(false));
+        set(&path, "density", Value::from("compact")).unwrap();
+        let read = load(&path, None).unwrap().chrome;
+        assert_eq!(read.density, Some(chrome::Density::Compact));
+        assert_eq!(read.theme, Some(theme::Preference::Dark));
+        assert_eq!(read.keys.len(), 1);
+        // A file that does not parse is left alone, and the error names it.
+        std::fs::write(&path, "{ oops").unwrap();
+        let error = set(&path, "density", Value::from("detailed")).unwrap_err();
+        assert!(error.contains("config.json"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ oops");
+        // A missing file is created with the one key.
+        let fresh = directory.path().join("new").join("config.json");
+        set(&fresh, "density", Value::from("detailed")).unwrap();
+        assert_eq!(
+            load(&fresh, None).unwrap().chrome.density,
+            Some(chrome::Density::Detailed)
+        );
+        std::fs::write(&path, r#"{ "density": "dense" }"#).unwrap();
+        let Err(error) = load(&path, None) else {
+            panic!("an unknown density was accepted");
+        };
+        assert!(
+            error.contains("density") && error.contains("compact"),
+            "{error}"
+        );
     }
 
     #[test]

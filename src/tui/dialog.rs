@@ -23,6 +23,8 @@ pub enum PickerKind {
     /// The language of the interface.
     Lang,
     Theme,
+    /// How many of a turn's steps the conversation shows (`/density`).
+    Density,
     /// A skill or an agent to name in the message (`$`).
     Skill,
     /// A file or a folder of the session's folder to name in the message (`@`).
@@ -277,6 +279,8 @@ pub enum Dialog {
         action: Confirmation,
     },
     Help(super::help::Help),
+    /// A message of the conversation opened whole.
+    Reader(super::reader::Reader),
 }
 
 pub enum Confirmation {
@@ -511,6 +515,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ("lang", "Language / Langue", "/lang"),
         ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
         (
+            "density",
+            tr!("Tool density", "Densité des outils"),
+            "/density",
+        ),
+        (
             "doctor",
             tr!(
                 "Diagnose the engines and the harness",
@@ -590,6 +599,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("export", &["export", "exporter"]),
     ("lang", &["lang", "langue", "language"]),
     ("theme", &["theme", "thème"]),
+    ("density", &["density", "densite", "densité"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
     ("mcp", &["mcp"]),
@@ -848,6 +858,9 @@ mod tests {
                     ("/panneau", "sidebar"),
                     ("/theme", "theme"),
                     ("/thème", "theme"),
+                    ("/density", "density"),
+                    ("/densité", "density"),
+                    ("/densite", "density"),
                 ] {
                     assert_eq!(command_of(alias), Some(id), "{alias}");
                 }
@@ -875,7 +888,7 @@ mod tests {
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
                 "model", "effort", "speed", "mode", "plan", "skills", "agents", "init", "review",
                 "apply", "details", "sidebar", "find", "copy", "export", "login", "lang", "theme",
-                "doctor", "status", "mcp", "rules", "ps", "editor", "help", "quit"
+                "density", "doctor", "status", "mcp", "rules", "ps", "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {

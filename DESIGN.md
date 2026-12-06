@@ -95,7 +95,9 @@ light palette uses the same roles in Tokyo Night Light's hues. No file is taken 
 **Glyph language**, as Grok's: `❯` the prompt and the marker of a selected row (`!` in its
 place in shell mode), `◆` a step or the thinking, `◈` grouped steps, `◇` the footer of a block, `┃` the left bar of a live or failed block
 and of a card, `│` then `┆` the first and next lines of a command in an approval, `(●)` `(○)`
-radios, `[✗]` close, `▾` `›` open and closed, `⇣` tokens received, `[stop]` `[↓]` buttons.
+radios, `[✗]` close, `▾` `›` open and closed, `⇣` tokens received, `[stop]` `[↓]` buttons,
+`┌ ┐ └ ┘` and `│` the frame of the item the keyboard focuses in the conversation (box drawing,
+drawn by the three systems' default fonts).
 
 **Key hints** read `Key:action  │  Key:action`: the key bold `TEXT`, `:action` and the `│` between
 two hints `HINT`. A key is written as Grok writes it, each word of a chord with a capital and a
@@ -173,7 +175,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
 - **Footer**, as Grok's: one row of key hints (`Key:action  │  …`, *Colours*) for the state the
   screen is in, the messages in line counted first (`2 queued`):
-  - nothing typed: `Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`;
+  - nothing typed: `Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`, then
+    `Tab:conversation` once there is a conversation to focus (last, so it goes first when the
+    row is short);
+  - the focus on the conversation, as Grok's scrollback: `Space:prompt  │  Enter:open  │
+    Ctrl+l:quote  │  ↑↓:move  │  Ctrl+o:tools` (French `Espace:saisie  │  Entrée:ouvrir  │
+    Ctrl+l:citer  │  ↑↓:déplacer  │  Ctrl+o:outils`);
+  - the reader, as Grok's: `Esc:close  │  Enter:quote  │  /:search  │  w:no wrap  │  r:raw  │
+    ↑↓:scroll` (`w:wrap` once wrapping is off, `r:rendered` once raw); while its search is
+    typed, `Enter:next match  │  Esc:end search`;
   - a draft: `Enter:send  │  Shift+Enter:new line  │  Ctrl+g:editor  │  Ctrl+p:commands`;
   - a turn running: `Esc:interrupt`, with a draft `Enter:steer turn` (or `queue`) and
     `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
@@ -236,7 +246,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
 - **Dialogs**, as Grok's. Two kinds, replacing the box in the input's place of before:
-  - *Quick lists* (engine, model then its effort, speed, mode, language, theme), opened by their
+  - *Quick lists* (engine, model then its effort, speed, mode, language, theme, tool density), opened by their
     command or a click on its label on the composer's border: drawn as the menus of the message are (see *Menus of the
     message*), above the composer, which stays in view. Their first rule names the list in bold
     `STRONG` and what is typed to filter it (`› type to filter` in `FAINT` until then), the cursor
@@ -245,7 +255,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     sessions), they open as modals.
   - *Modals*: every other box (the palette, the lists it opens that are not quick lists, help,
     `/status`, diagnosis, the reports of `/mcp` `/ps` `/rules`, the task changes, sign-in, a
-    sub-agent, confirmations, rename, a denial note, full details). A square frame centred on the
+    sub-agent, confirmations, rename, a denial note, full details, the reader, which says its keys
+    in the footer as Grok's does: see *Reader*). A square frame centred on the
     screen, up to its own width (84 columns for a list, 100 for a report, 140 for the task
     changes), on the canvas: `┌─ Title ─────── [✗] ─┐`, the title bold `STRONG`, the frame and `[✗]`
     in `FAINT` as Grok's (measured `#585858`). A click on `[✗]` closes it as its cancel key does
@@ -334,8 +345,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     names: `◆ Messages  1.3k tokens  (0.5%)`, the share of the window it reported. An engine that
     reports a total only (Codex, ACP agents) has no such rows: nothing is split or estimated here.
   - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
-    mouse, queuing during a turn, message times, remapped keys), `(default)` in `FAINT` after one the file does
-    not set, then the path of `config.json`. Read only: the file is edited by hand.
+    mouse, queuing during a turn, message times, tool density, prompt to the top on send,
+    remapped keys), `(default)` in `FAINT` after one the file does not set, then the path of
+    `config.json`. Read only: the file is edited by hand, but for the density `/density` writes.
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
     read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
@@ -385,7 +397,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
   file and options give no value, the last engine, model and effort are recalled before
   the built-in defaults. A configuration error says which file and key caused it.
-- **Keys**: the `keys` object overrides one action at a time, for example
+- **Keys**: the `keys` object overrides one action at a time (the focus on the conversation
+  and the reader included: `focus_conversation`, `focus_prompt`, `focus_next`,
+  `focus_previous`, `focus_quote`, `reader_search`, `reader_wrap`, `reader_raw`), for example
   `"keys": {"commands": "f2", "undo": "ctrl+u", "clear_draft": ""}`. An empty string unbinds
   the action, including its default alternatives. A profile overrides individual actions.
   Keys use names such as `enter`, `pageup`, `f2` and `ctrl+shift+z`. A conflicting pair
@@ -552,7 +566,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   keeps its draft and the review ends without the choice to build a plan.
 - **Palette** (`ctrl+p`): a modal titled `Commands`, as Grok's: the session (new, resume), what
   the next turn runs with (engine, model, effort, mode, plan / build), skills and agents, then the
-  rest (apply, tools, find, copy, language, diagnosis, help, quit), in those sections while nothing
+  rest (apply, tools, find, copy, language, theme, tool density, diagnosis, help, quit), in those sections while nothing
   is typed (see *Dialogs*). Each row's hint is its slash name, the same in every
   language as in Claude Code and Codex (only the description is translated; a French name typed
   whole, `/nouveau`, still runs its command), or its key (`shift+tab`,
@@ -600,6 +614,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   stays at hand with shift held. A click without a drag on a block's `[Copy]` button copies it.
   Set `"mouse": false` to leave all mouse events to the terminal.
   In tmux with mouse off, termorcli also leaves them to the terminal.
+- **Prompt to the top on send**, as Grok's "Snap prompt to top on send": a message sent goes
+  to the top of the conversation (its block's first row on the conversation's first row) and
+  its answer fills the page under it, blank rows under it until it does; what was above is
+  scrolled away. The view then stays there, reading the answer from its start: what comes
+  past the bottom says `new activity · ↓ back to bottom` as below, and `ctrl+end`, a click on
+  that row or scrolling to the end follow the end again. Scrolling up from it keeps the blank
+  rows until the conversation fills the screen. Set `"snap_prompt_to_top": false` in
+  `config.json` (or a profile) to leave the conversation where it is, following its end;
+  `/status` Config lists it.
 - **Reading position**: the conversation follows its end while the reader is at the bottom.
   Scrolling up keeps the first visible item's row in place as text streams, the terminal resizes,
   or a step opens or closes. When new activity arrives below, the row above the composer says
@@ -687,7 +710,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   When targeted interruptions are available, `ctrl+x` on a running agent in the list opens a
   confirmation naming it. Enter asks the harness to stop that agent, and the footer gives the
   harness's answer. The agent's existing finished step determines when its state changes.
-- **Grouped steps**, as Grok's default density: three or more consecutive steps of one turn that
+- **Grouped steps**, as Grok's default density (*Tool density* `grouped`): three or more consecutive steps of one turn that
   succeeded and read, searched, listed, edited or ran a command share one row: `◈ Edited 2 files,
   explored 1 directory, 4 files, 2 searches, ran 1 command +16 -2 ›` (French `◈ Modifié 2
   fichiers, exploré 1 dossier, 4 fichiers, 2 recherches, lancé 1 commande +16 -2 ›`): `◈` in
@@ -695,6 +718,57 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   removed `RED`, `›` `FAINT` (`▾` once open). Click it or press `ctrl+o` to see the individual
   steps. A failed or running step, a web step, a shell the user ran, a task list and a delegation
   stay visible on their own and end the run.
+- **Tool density** (`/density`, `/densité`), as Grok's `/density` in three levels (Grok has
+  five): a quick list `Tool density` (`Densité des outils`), each level with what it shows, the
+  one in effect selected.
+  - `Detailed` (`Détaillée`): every step on its own row, opened as `ctrl+o` or a click opens it
+    (an edit's diff whole, a command's `$ command` and output): no `◈` row.
+  - `Grouped` (`Groupée`, the default): as *Grouped steps* above.
+  - `Compact` (`Compacte`): two or more consecutive steps that succeeded, of any kind, share
+    one `◈` row, its counts as above plus `used 2 tools` (`utilisé 2 outils`) for a web step, a
+    delegation or any other tool, and the `+16 -2` of the edits.
+  In each, a step that failed or still runs stands alone and ends the run, as do a shell the
+  user ran and a task list (their own state, which a count would hide). The choice applies at
+  once: the whole conversation is drawn again, the steps clicked open or closed back to the
+  level's default. Chosen in the list, it is written to `config.json` as `"density":
+  "detailed" | "grouped" | "compact"` (the other keys kept, rewritten in alphabetical order; a
+  file that does not parse is left as it is and the footer says why) and a toast says `Tool
+  density: Compact`; a profile's `density` still wins at the next launch. Never written
+  otherwise.
+- **Keyboard focus on the conversation**, as Grok's scrollback focus: `Tab` on an empty
+  composer with no menu, list or card open (`focus_conversation`, remappable; Tab keeps
+  completing in a menu and switching tabs in `/status`) gives the focus to the conversation,
+  on the last item whose top is on screen. The items are the user's messages, the answers,
+  plans, reasonings, steps, a context compaction, and a group's `◈` row (its steps one by one
+  once it is open). The focused one is framed one column outside the conversation, Grok's way:
+  `┌` `┐` on the row above it, `└` `┘` on the row under it, `│` beside its rows, all in `FOCUS`;
+  it is scrolled into view with its frame, from its top when taller than the screen. The
+  composer dims (`composer_idle`, see *Composer*) and the footer says the focus's keys. `↑` `↓`
+  (or `k` `j`, `focus_previous` `focus_next`) go from item to item and stop at either end;
+  `Space` (`focus_prompt`), `Esc` or `Tab` again give the focus back to the composer, as does a click or
+  any text typed (it goes to the composer); `Enter` opens the item: a message, an answer or a
+  plan in the reader, a step, a reasoning, a compaction or a group opens or closes as a click
+  on its row does. `Ctrl+l` (`focus_quote`, Grok's add to chat) puts the item in the draft as a
+  quote, at its end on a line of its own: `> ` before each line of a message, an answer, a plan
+  or a reasoning as written, of a step's name and target, of a group's row; the focus stays,
+  a toast says `quoted in the draft`, and `ctrl+z` takes it back out. `ctrl+o`, the page keys,
+  `ctrl+end`, `F3`, `ctrl+p` and `shift+tab` keep their work (the last three give the focus
+  back first). A card or a question that comes gives the keys back to it; an item that goes
+  (the conversation read again) passes the focus to the one before it.
+- **Reader**, as Grok's message reader: a modal (*Dialogs*' square frame, `[✗]`) over the whole
+  screen but its first row and the footer, titled `Your message`, `Answer` or `Plan` (`Ton
+  message`, `Réponse`, `Plan`), with the message alone in it: an answer or a plan drawn as the
+  conversation draws it (its prose within the reading column), a message in `STRONG`. What is
+  behind it is cleared to the canvas: neither the focus frame nor the composer shows beside it
+  (Grok's shows both through its margins). Its keys are in the footer, as Grok's: the arrows,
+  the page keys, `Home`, `End` and the wheel scroll; `/` (`reader_search`) searches it, case
+  ignored, on a last row `/ query   2 of 5` under a rule (`no match`, `aucun résultat`), the
+  matches on `SELECTION` and the current one in the selected style, `Enter` the next one,
+  `Esc` ends the search; `w` (`reader_wrap`) stops wrapping long lines, cut at the edge, `←`
+  `→` scrolling them (prose keeps its reading column), and back; `r` (`reader_raw`) shows the
+  Markdown as written, and back; `Enter` quotes the whole message in the draft (as `Ctrl+l`)
+  and gives the focus back to the composer; `Esc` or `[✗]` close it, the focus back on the
+  item. Grok's filter (`f`) and selection (`v`) are left out: the mouse selects text.
 - **Turn footer**, as Grok's: the last row of a turn, in `HINT`: `Worked for 1m 01s · 3 tools ·
   11.2k tokens · $0.02` (French `A travaillé 1 min 01 s · 3 outils · 11,2 k jetons · 0,02 $`):
   the turn's time, then, after `·`, the tools it called, the context of its last request and what

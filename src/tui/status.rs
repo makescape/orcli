@@ -984,6 +984,17 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
             switch(chrome.timestamps, true),
         ),
         (
+            tr!("Tool density", "Densité des outils").to_owned(),
+            value(
+                chrome.density.map(chrome::Density::name),
+                chrome::Density::default().name(),
+            ),
+        ),
+        (
+            tr!("Prompt to the top on send", "Message en haut à l’envoi").to_owned(),
+            switch(chrome.snap_prompt_to_top, true),
+        ),
+        (
             tr!("Remapped keys", "Touches reconfigurées").to_owned(),
             said(chrome.keys.len().to_string(), TEXT),
         ),

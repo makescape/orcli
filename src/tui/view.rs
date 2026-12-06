@@ -227,7 +227,20 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             confirm_box(frame, area, title, message, &app.keys);
         }
         // Drawn below: it keeps its scroll within its rows.
-        Some(Dialog::Help(_)) | None => {}
+        Some(Dialog::Help(_)) | Some(Dialog::Reader(_)) | None => {}
+    }
+    // The reader takes the whole screen but the first row and the footer, as Grok's.
+    if let Some(Dialog::Reader(reader)) = &mut app.dialog {
+        let below_top = Rect {
+            y: main.y + 1,
+            height: main.height.saturating_sub(1),
+            ..main
+        };
+        // Nothing of the session shows beside it either: the focus frame, the composer's
+        // border (Grok's reader lets both through its margins).
+        frame.render_widget(Clear, below_top);
+        frame.render_widget(Block::new().style(theme::on_canvas(TEXT)), below_top);
+        super::reader::draw(frame, below_top, reader);
     }
     if matches!(app.dialog, Some(Dialog::Help(_))) {
         super::help::draw(frame, area, app);
@@ -515,6 +528,7 @@ fn quick(kind: PickerKind) -> bool {
             | PickerKind::Mode
             | PickerKind::Lang
             | PickerKind::Theme
+            | PickerKind::Density
     )
 }
 
@@ -1301,6 +1315,8 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     app.transcript.set_tick(app.motion_tick());
     app.transcript
         .show_times(app.settings.chrome.timestamps != Some(false));
+    app.transcript
+        .set_density(app.settings.chrome.density.unwrap_or_default());
     let finding = app.finding();
     let query = app
         .find
@@ -1312,12 +1328,36 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     let rows = app.transcript.rows(width, app.expanded);
     let shown = usize::from(area.height);
     let most = rows.total.saturating_sub(shown);
-    let mut first = app
-        .reading
-        .anchor
-        .and_then(|anchor| rows.row(anchor))
-        .unwrap_or(most)
-        .min(most);
+    // A message just sent: its prompt at the top, what answers it under it.
+    if let Some(item) = app.reading.snap.take() {
+        app.reading.anchor = rows.top_of(item);
+        app.reading.snapped = app.reading.anchor.is_some();
+    }
+    let anchored = app.reading.anchor.and_then(|anchor| rows.row(anchor));
+    let mut first = match anchored {
+        Some(row) if app.reading.snapped => row.min(rows.total.saturating_sub(1)),
+        Some(row) => row.min(most),
+        None => most,
+    };
+    let focus = focused_unit(app, &rows);
+    if let Some(unit) = focus
+        .as_ref()
+        .filter(|_| std::mem::take(&mut app.focus_seek))
+    {
+        // The item focused comes into view with its frame's rows; one taller than the
+        // screen shows from its top.
+        let top = unit.rows.start.saturating_sub(1);
+        let bottom = unit.rows.end + 1;
+        if top < first || bottom > first + shown {
+            first = match top < first || bottom - top > shown {
+                true => top,
+                false => bottom - shown,
+            }
+            .min(most);
+            app.reading.snapped = false;
+            app.reading.anchor = (first < most).then(|| rows.anchor(first)).flatten();
+        }
+    }
     let mut highlights = Vec::new();
     if let Some(find) = app.find.as_mut().filter(|_| finding) {
         highlights = app.transcript.hits(&rows);
@@ -1349,6 +1389,10 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     app.reading.revision = app.transcript.revision;
     let window = app.transcript.window(&rows, first, shown);
     frame.render_widget(Paragraph::new(window.lines), area);
+    // The focus frame is not drawn under a dialog: Grok's shows through its reader.
+    if let Some(unit) = focus.filter(|_| app.dialog.is_none()) {
+        focus_frame(frame, area, &unit.rows, first);
+    }
     if let Some(find) = &app.find {
         let buffer = frame.buffer_mut();
         for (index, hit) in highlights.into_iter().enumerate() {
@@ -1426,7 +1470,64 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
         height: area.height,
     });
     drawn.viewport = Some((rows, shown));
-    most - first
+    most.saturating_sub(first)
+}
+
+/// The item the keyboard focuses, as laid out in `rows`. One that is gone (the
+/// conversation was read again, a group closed over it) gives the focus to the nearest
+/// before it; none left, or a card or a question that waits, gives it back to the
+/// composer.
+fn focused_unit(app: &mut App, rows: &transcript::Rows) -> Option<transcript::Unit> {
+    let focused = app.focused?;
+    // A card or a question waits for an answer: the keys go back to it.
+    if !app.cards.is_empty() || !app.questions.is_empty() {
+        app.leave_focus();
+        return None;
+    }
+    let units = app.transcript.units(rows);
+    let unit = units
+        .iter()
+        .find(|unit| unit.target == focused)
+        .or_else(|| {
+            units
+                .iter()
+                .rev()
+                .find(|unit| unit.target.item() <= focused.item())
+        })
+        .or(units.first())
+        .cloned();
+    match &unit {
+        Some(unit) => app.focused = Some(unit.target),
+        None => app.leave_focus(),
+    }
+    unit
+}
+
+/// Grok's focus frame: corners `┌ ┐` on the row above the item and `└ ┘` on the row
+/// under it, `│` beside its rows, one column outside the conversation on each side, in
+/// `FOCUS`. What falls outside the conversation's rows is left out.
+fn focus_frame(frame: &mut Frame, area: Rect, rows: &std::ops::Range<usize>, first: usize) {
+    if area.x == 0 || area.right() >= frame.area().right() {
+        return;
+    }
+    let (left, right) = (area.x - 1, area.right());
+    let style = theme::on_canvas(theme::FOCUS);
+    let buffer = frame.buffer_mut();
+    let shown = first..first + usize::from(area.height);
+    let mut mark = |row: usize, glyphs: (&str, &str)| {
+        if shown.contains(&row) {
+            let y = area.y + (row - first) as u16;
+            buffer[(left, y)].set_symbol(glyphs.0).set_style(style);
+            buffer[(right, y)].set_symbol(glyphs.1).set_style(style);
+        }
+    };
+    if let Some(above) = rows.start.checked_sub(1) {
+        mark(above, ("┌", "┐"));
+    }
+    for row in rows.clone() {
+        mark(row, ("│", "│"));
+    }
+    mark(rows.end, ("└", "┘"));
 }
 
 /// The conversation's cells selected with the mouse, on the selection's background; when the
@@ -2556,7 +2657,27 @@ fn state_hints(app: &App) -> Vec<Hint> {
             key(KeyAction::Submit, choose),
             key(KeyAction::Cancel, close),
         ]),
+        // The reader says its keys in the footer, as Grok's does.
+        Some(Dialog::Reader(reader)) => {
+            hints.extend(
+                super::reader::hints(reader, keys)
+                    .into_iter()
+                    .map(|(key, what)| Some((modal::hint_key(&key), what))),
+            );
+            if !reader.search.as_ref().is_some_and(|search| search.typing) {
+                hints.push(nav(tr!("scroll", "défiler")));
+            }
+        }
         Some(_) => hints.push(key(KeyAction::Cancel, close)),
+        // The focus on the conversation, as Grok's scrollback: `Space:prompt  │  Enter:open
+        // │  Ctrl+l:quote  │  ↑↓:move`.
+        None if app.focused.is_some() => hints.extend([
+            key(KeyAction::FocusPrompt, tr!("prompt", "saisie")),
+            key(KeyAction::Submit, tr!("open", "ouvrir")),
+            key(KeyAction::FocusQuote, tr!("quote", "citer")),
+            nav(tr!("move", "déplacer")),
+            key(KeyAction::Details, tr!("tools", "outils")),
+        ]),
         // A card, a question or a plan says its own keys, drawn before the footer.
         None if !app.cards.is_empty()
             || !app.questions.is_empty()
@@ -2603,6 +2724,10 @@ fn state_hints(app: &App) -> Vec<Hint> {
             key(KeyAction::Commands, tr!("commands", "commandes")),
             key(KeyAction::Details, tr!("tools", "outils")),
             key(KeyAction::Interrupt, tr!("quit", "quitter")),
+            // Last: it goes first when the row is short.
+            (!app.transcript.is_empty())
+                .then(|| key(KeyAction::FocusConversation, "conversation"))
+                .flatten(),
         ]),
     }
     hints.into_iter().flatten().collect()

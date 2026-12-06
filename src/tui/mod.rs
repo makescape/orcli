@@ -36,6 +36,7 @@ mod modal;
 mod orb;
 mod paste;
 mod ranges;
+mod reader;
 mod reports;
 pub(crate) mod sessions;
 mod shrink;
@@ -949,9 +950,11 @@ mod tests {
             assert_eq!(footer(&mut app), "Ctrl+c:press again to quit");
             press(&mut app, KeyCode::Char('x'));
             press(&mut app, KeyCode::Backspace);
+            // A conversation to read: Tab gives it the focus.
             assert_eq!(
                 footer(&mut app),
-                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
+                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit  │  \
+                 Tab:conversation"
             );
         });
     }
@@ -4236,6 +4239,298 @@ mod tests {
             app.update(Msg::Daemon(Incoming::Event(event)));
         }
         app
+    }
+
+    /// The rows of the frame's corners in column `x`, by glyph, in `FOCUS`.
+    fn frame_marks(buffer: &ratatui::buffer::Buffer, x: u16) -> Vec<(u16, String)> {
+        (0..buffer.area.height)
+            .filter(|&y| buffer[(x, y)].fg == theme::FOCUS)
+            .filter(|&y| ["┌", "┐", "└", "┘", "│"].contains(&buffer[(x, y)].symbol()))
+            .map(|y| (y, buffer[(x, y)].symbol().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn tab_focuses_the_conversation_item_by_item_inside_a_frame() {
+        let mut app = a_turn(("codex", "Codex"));
+        let footer = |app: &mut App| screen(app, 100, 30).last().unwrap().trim().to_owned();
+        screen(&mut app, 100, 30);
+        assert!(!app.composer_idle);
+        press(&mut app, KeyCode::Tab);
+        // The last item on screen, the answer, framed one column outside the conversation.
+        let answer = app
+            .transcript
+            .items
+            .iter()
+            .rposition(|item| matches!(item, Item::Assistant { .. }))
+            .unwrap();
+        assert_eq!(app.focused, Some(transcript::Target::Item(answer)));
+        assert!(app.composer_idle);
+        let buffer = frame(&mut app, 100, 30);
+        let (_, y) = locate(&buffer, "C'est 42.").unwrap();
+        let left = frame_marks(&buffer, 0);
+        assert_eq!(left.first(), Some(&(y - 1, "┌".to_owned())), "{left:?}");
+        assert!(left.contains(&(y, "│".to_owned())), "{left:?}");
+        assert_eq!(left.last().map(|mark| mark.1.as_str()), Some("└"));
+        let right = frame_marks(&buffer, 98);
+        assert_eq!(right.first(), Some(&(y - 1, "┐".to_owned())), "{right:?}");
+        assert_eq!(right.last().map(|mark| mark.1.as_str()), Some("┘"));
+        // The composer dims, and the footer says the keys of the focus.
+        let (x, prompt) = locate(&buffer, "❯ Demande").unwrap();
+        assert_eq!(buffer[(x, prompt)].fg, theme::FOCUS);
+        assert_eq!(
+            footer(&mut app),
+            "Espace:saisie  │  Entrée:ouvrir  │  Ctrl+l:citer  │  ↑↓:déplacer  │  Ctrl+o:outils"
+        );
+        // Up goes to the step, then to the reasoning; `j` comes back down.
+        press(&mut app, KeyCode::Up);
+        let step = app
+            .transcript
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Tool(_)))
+            .unwrap();
+        assert_eq!(app.focused, Some(transcript::Target::Item(step)));
+        let buffer = frame(&mut app, 100, 30);
+        let (_, y) = locate(&buffer, "run_code").unwrap();
+        assert!(frame_marks(&buffer, 0).contains(&(y, "│".to_owned())));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.focused, Some(transcript::Target::Item(0)));
+        // The first stays the first.
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.focused, Some(transcript::Target::Item(0)));
+        press(&mut app, KeyCode::Char('j'));
+        assert_ne!(app.focused, Some(transcript::Target::Item(0)));
+        // Enter on a step opens it, as ctrl+o does for one; again closes it.
+        app.focused = Some(transcript::Target::Item(step));
+        let closed = screen(&mut app, 100, 30);
+        press(&mut app, KeyCode::Enter);
+        let opened = screen(&mut app, 100, 30);
+        let rows = |shown: &[String]| shown.iter().filter(|row| !row.trim().is_empty()).count();
+        assert!(rows(&opened) > rows(&closed), "{opened:#?}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(screen(&mut app, 100, 30), closed);
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(
+                footer(&mut app),
+                "Space:prompt  │  Enter:open  │  Ctrl+l:quote  │  ↑↓:move  │  Ctrl+o:tools"
+            );
+        });
+        // Space gives the focus back; the frame goes.
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.focused, None);
+        assert!(!app.composer_idle);
+        assert!(frame_marks(&frame(&mut app, 100, 30), 0).is_empty());
+        // Esc too, Tab again, and text typed goes to the composer.
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focused, None);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.focused.is_some());
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focused, None);
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "s");
+        assert_eq!((app.focused, app.editor.text()), (None, "s"));
+        // With a draft, Tab is not the focus.
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focused, None);
+    }
+
+    #[test]
+    fn the_focus_key_can_be_moved_and_tab_still_completes_a_menu() {
+        let (tx, _rx) = channel();
+        let mut settings = settings();
+        settings.chrome.keys.insert(
+            "focus_conversation".into(),
+            keymap::override_key("focus_conversation", "f6").unwrap(),
+        );
+        let mut app = App::new(None, tx, settings);
+        app.update(engines());
+        app.task = Some("desk".into());
+        app.transcript.push(Item::User("salut".into()));
+        screen(&mut app, 100, 30);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focused, None);
+        press(&mut app, KeyCode::F(6));
+        assert_eq!(app.focused, Some(transcript::Target::Item(0)));
+        press(&mut app, KeyCode::Esc);
+        // A `/` menu open: Tab completes the command, as before.
+        type_text(&mut app, "/aid");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focused, None);
+        assert_eq!(app.editor.text(), "/help ");
+    }
+
+    #[test]
+    fn enter_reads_a_message_whole_and_quotes_it_in_the_draft() {
+        let mut app = a_turn(("codex", "Codex"));
+        screen(&mut app, 100, 30);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Reader(_))));
+        let buffer = frame(&mut app, 100, 30);
+        let shown = screen(&mut app, 100, 30);
+        assert!(has(&shown, "Réponse"), "{shown:#?}");
+        assert!(has(&shown, "C'est 42."), "{shown:#?}");
+        // The focus frame does not show through, nor beside, the reader; nor the composer.
+        assert!(frame_marks(&buffer, 0).is_empty() && frame_marks(&buffer, 98).is_empty());
+        assert!(!has(&shown, "╭") && !has(&shown, "Codex · …"), "{shown:#?}");
+        assert_eq!(unpainted(&buffer), Vec::new());
+        assert_eq!(
+            shown.last().unwrap().trim(),
+            "Échap:fermer  │  Entrée:citer  │  /:chercher  │  w:sans repli  │  r:brut  │  \
+             ↑↓:défiler"
+        );
+        // A search inside it.
+        type_text(&mut app, "/42");
+        let searched = screen(&mut app, 100, 30);
+        assert!(
+            has(&searched, "/ 42") && has(&searched, "1 sur 1"),
+            "{searched:#?}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(!has(&screen(&mut app, 100, 30), "1 sur 1"));
+        // `r` shows it as written.
+        press(&mut app, KeyCode::Char('r'));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let shown = screen(&mut app, 100, 30);
+            assert!(has(&shown, "Answer"), "{shown:#?}");
+            assert!(
+                shown
+                    .last()
+                    .unwrap()
+                    .trim()
+                    .starts_with("Esc:close  │  Enter:quote  │  /:search"),
+                "{shown:#?}"
+            );
+        });
+        // Esc closes it, the focus still on the answer.
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none());
+        assert!(app.focused.is_some());
+        // Enter again, then Enter quotes it and gives the composer back.
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.editor.text(), "> C'est 42.\n\n");
+        assert_eq!(app.focused, None);
+        assert!(!app.composer_idle);
+        // The quote key adds the focused item under what is typed, and stays on it.
+        app.editor.set("et aussi".into());
+        press(&mut app, KeyCode::Esc);
+        app.editor.take();
+        app.editor.set("et aussi".into());
+        app.focused = Some(transcript::Target::Item(0));
+        app.composer_idle = true;
+        press_ctrl(&mut app, 'l');
+        assert_eq!(app.editor.text(), "et aussi\n> vérifie\n\n");
+        assert_eq!(app.focused, Some(transcript::Target::Item(0)));
+        assert!(has(&screen(&mut app, 100, 30), "✓ cité dans la saisie"));
+        // Undone in one step.
+        press_ctrl(&mut app, 'z');
+        assert_eq!(app.editor.text(), "et aussi");
+    }
+
+    #[test]
+    fn density_is_chosen_in_a_list_saved_and_applied_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = a_turn(("codex", "Codex"));
+        app.settings.user = Some(directory.path().to_owned());
+        // Two successes in a row: grouped leaves them alone, compact folds them.
+        let task = app.task.clone().unwrap();
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "entries", "taskId": task,
+            "entries": [
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "r1", "name": "Read", "input": { "path": "a.py" } },
+                    { "type": "tool_use", "id": "r2", "name": "Read", "input": { "path": "b.py" } },
+                ] },
+                { "role": "tool", "content": [
+                    { "type": "tool_result", "toolUseId": "r1", "status": "ok" },
+                    { "type": "tool_result", "toolUseId": "r2", "status": "ok" },
+                ] },
+            ] }),
+        )));
+        assert!(!has(&screen(&mut app, 100, 30), "◈"));
+        app.editor.set("/densité".into());
+        press(&mut app, KeyCode::Enter);
+        let list = screen(&mut app, 100, 30);
+        assert!(has(&list, "Densité des outils"), "{list:#?}");
+        assert!(has(&list, "❯ Groupée"), "{list:#?}");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.chrome.density, Some(chrome::Density::Compact));
+        let shown = screen(&mut app, 100, 30);
+        assert!(has(&shown, "◈ Exploré 2 fichiers ›"), "{shown:#?}");
+        assert!(has(&shown, "✓ Densité des outils : Compacte"), "{shown:#?}");
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(directory.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved, json!({ "density": "compact" }));
+        // Detailed opens every step.
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.editor.set("/density".into());
+            press(&mut app, KeyCode::Enter);
+            let list = screen(&mut app, 100, 30);
+            assert!(has(&list, "Tool density"), "{list:#?}");
+            assert!(has(&list, "Every step on its own row"), "{list:#?}");
+        });
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.chrome.density, Some(chrome::Density::Detailed));
+        assert!(has(&screen(&mut app, 100, 40), "print(40 + 2)"));
+    }
+
+    #[test]
+    fn a_message_sent_goes_to_the_top_and_its_answer_fills_the_page() {
+        let mut app = a_turn(("codex", "Codex"));
+        for at in 0..30 {
+            app.transcript.push(Item::Info(format!("ligne {at}")));
+        }
+        screen(&mut app, 100, 30);
+        type_text(&mut app, "deuxième question");
+        press(&mut app, KeyCode::Enter);
+        let shown = screen(&mut app, 100, 30);
+        // The prompt on the conversation's first rows, blank rows under it.
+        let prompt = shown
+            .iter()
+            .position(|row| row.contains("❯ deuxième question"))
+            .unwrap();
+        assert!(prompt <= 3, "{shown:#?}");
+        assert!(!has(&shown, "ligne 29"), "{shown:#?}");
+        // Its answer comes under it; more than a page says so, without moving.
+        let task = app.task.clone().unwrap();
+        let long: String = (0..40).map(|at| format!("Ligne {at}.\n\n")).collect();
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "entries", "taskId": task,
+            "entries": [{ "role": "assistant", "content": [{ "type": "text", "text": long }] }] }),
+        )));
+        let shown = screen(&mut app, 100, 30);
+        assert!(has(&shown, "❯ deuxième question"), "{shown:#?}");
+        assert!(has(&shown, "Ligne 0."), "{shown:#?}");
+        assert!(
+            has(&shown, "nouvelle activité · ↓ retour en bas"),
+            "{shown:#?}"
+        );
+        // Off: the conversation stays at its end (the first turn snapped: back to it).
+        let mut app = a_turn(("codex", "Codex"));
+        app.settings.chrome.snap_prompt_to_top = Some(false);
+        for at in 0..30 {
+            app.transcript.push(Item::Info(format!("ligne {at}")));
+        }
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::End,
+            KeyModifiers::CONTROL,
+        ))));
+        screen(&mut app, 100, 30);
+        type_text(&mut app, "deuxième question");
+        press(&mut app, KeyCode::Enter);
+        let shown = screen(&mut app, 100, 30);
+        assert!(has(&shown, "ligne 29"), "{shown:#?}");
     }
 
     /// The cells of `buffer` whose background is the terminal's own, by their position.
