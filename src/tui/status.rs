@@ -436,6 +436,10 @@ impl StatusReport {
     fn status_tab(&self, app: &App) -> Vec<Line<'static>> {
         let [model, effort, speed] = app.status_selection(&self.journal);
         let placement = match app.settings.placement.as_deref() {
+            _ if app.own_folder.is_some() => Some(tr!(
+                "no project, a folder of its own",
+                "sans projet, un dossier à part"
+            )),
             Some("worktree") => Some(tr!("isolated worktree", "worktree isolé")),
             Some("folder") => Some(tr!("in the folder itself", "dans le dossier lui-même")),
             other => other,
@@ -477,7 +481,13 @@ impl StatusReport {
             ),
             (
                 tr!("Folder", "Dossier").to_owned(),
-                said(app.settings.folder.display().to_string(), TEXT),
+                said(
+                    match app.own_folder.as_ref().and_then(|own| own.path.clone()) {
+                        Some(path) => path,
+                        None => app.settings.folder.display().to_string(),
+                    },
+                    TEXT,
+                ),
             ),
         ];
         if let Some(placement) = placement {

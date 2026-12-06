@@ -178,6 +178,23 @@ impl Prepared {
     }
 }
 
+/// A session without a project, as termorcharness makes one: a task working in its own
+/// folder (`sessions/<task>` in the harness's data, `harness_session_folder`), used when the
+/// harness refuses the folder termorcli was launched in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnFolder {
+    /// The task the folder is made for: the harness grants it to that task only.
+    pub task: String,
+    /// Where it is, once the harness made it.
+    pub path: Option<String>,
+    /// Why the launch folder was refused, as the harness said it.
+    pub reason: String,
+    /// `harness_session_folder` was asked: the folder may exist in the harness's data.
+    asked: bool,
+    /// A start was sent there: the folder is a session's, never removed by termorcli.
+    used: bool,
+}
+
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
@@ -229,6 +246,12 @@ pub enum Call {
     /// answer is for another engine or instance.
     Models(u32),
     Start,
+    /// The first message's start in the folder of its own made for this task.
+    StartOwn(String),
+    /// The folder of its own made for this task (`harness_session_folder`).
+    SessionFolder(String),
+    /// A past session deleted from the resume screen.
+    SessionDeleted(String),
     Send,
     Steer(String),
     UserShell(String),
@@ -488,6 +511,9 @@ struct ModelOrder {
     recent: Vec<String>,
 }
 
+/// How long quitting waits, in all, for the harness to delete what termorcli leaves unused.
+const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
@@ -495,8 +521,18 @@ pub struct App {
     pub keys: keymap::Keys,
     /// The user chose the placement: what the harness says of the folder does not replace it.
     placement_given: bool,
-    /// Why the harness would refuse a task in the folder, as it said it.
+    /// Why the harness would refuse a task in the folder, as it said it, when no folder of
+    /// its own could take its place either.
     pub folder_error: Option<String>,
+    /// Past sessions whose deletion the harness has not answered yet: out of the list.
+    deleting: HashSet<String>,
+    /// The folder of its own the session works in, the launch folder refused.
+    pub own_folder: Option<OwnFolder>,
+    /// The first message's start, waiting for the folder of its own to exist.
+    own_start: Option<Value>,
+    /// What the last `harness_start` in the launch folder asked: started again in a folder
+    /// of its own when the harness refuses that folder as the task opens.
+    started: Option<Value>,
     /// The engines the harness announced, as it described them.
     pub engines: Vec<Value>,
     /// What each engine that signs in read of its sign-in, by id (`destination`).
@@ -853,6 +889,10 @@ impl App {
             tx,
             placement_given: settings.placement.is_some(),
             folder_error: None,
+            deleting: HashSet::new(),
+            own_folder: None,
+            own_start: None,
+            started: None,
             settings,
             keys,
             engines: Vec::new(),
@@ -1308,6 +1348,7 @@ impl App {
                     == self.sessions_archived
             })
             .filter(|past| all || sessions::same_folder(&past.repo, folder))
+            .filter(|past| !self.deleting.contains(&past.id))
             .cloned()
             .collect();
         if self.sessions_by_created {
@@ -1340,6 +1381,17 @@ impl App {
 
     fn show_sessions(&mut self, filter: String) {
         self.dialog = Some(Dialog::Picker(self.session_picker(filter)));
+    }
+
+    /// The sessions sorted again, and the resume list redrawn when it is open.
+    fn refresh_session_list(&mut self) {
+        self.sort_sessions();
+        if let Some(Dialog::Picker(picker)) = &self.dialog {
+            if picker.kind == PickerKind::Session {
+                let filter = picker.filter.clone();
+                self.show_sessions(filter);
+            }
+        }
     }
 
     /// The keys of the session screen that the other lists do not have.
@@ -1382,6 +1434,10 @@ impl App {
                 self.toggle_session_preview();
                 return true;
             }
+            Some(KeyAction::SessionDelete) => {
+                self.confirm_delete_session();
+                return true;
+            }
             Some(KeyAction::SessionRename) => {
                 let Some(Dialog::Picker(picker)) = &self.dialog else {
                     return true;
@@ -1408,6 +1464,36 @@ impl App {
         self.show_sessions(filter);
         self.read_older_if_needed();
         true
+    }
+
+    /// Asks before deleting the selected session: the harness removes its conversation,
+    /// its worktree and what was not committed there. The open session is not deleted here.
+    fn confirm_delete_session(&mut self) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        let Some(choice) = picker.chosen() else {
+            return;
+        };
+        if self.task.as_deref() == Some(choice.id.as_str()) {
+            self.flash(tr!(
+                "this session is open: leave it (/new) before deleting it",
+                "cette session est ouverte : quitte-la (/new) avant de la supprimer"
+            ));
+            return;
+        }
+        let label = choice.label;
+        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+            self.dialog = Some(Dialog::Confirm {
+                title: tr!("Delete this session?", "Supprimer cette session ?"),
+                message: trf!(
+                    "{label}: its conversation, its worktree and its uncommitted changes are deleted for good.",
+                    "{label} : sa conversation, son worktree et ses changements non commités sont supprimés pour de bon."
+                ),
+                picker,
+                action: Confirmation::DeleteSession { task: choice.id },
+            });
+        }
     }
 
     /// Continues a past session: its conversation on screen, its folder, its engine; the
@@ -1453,6 +1539,16 @@ impl App {
         self.settings.placement = Some(past.placement.clone());
         self.placement_given = true;
         self.folder_error = None;
+        // Another session than the one without a project works where it worked.
+        if self
+            .own_folder
+            .as_ref()
+            .is_some_and(|own| own.task != past.id)
+        {
+            self.abandon_own();
+            self.own_folder = None;
+        }
+        self.own_start = None;
         let state = self.states.get(&past.id).map(String::as_str);
         self.closed = !matches!(state, Some("starting" | "running" | "idle"));
         self.sync_models();
@@ -1471,6 +1567,104 @@ impl App {
     fn check_folder(&self) {
         let params = json!({ "folder": self.settings.folder });
         self.call(Call::Folder, "harness_folder_kind", params);
+    }
+
+    /// The harness refused the launch folder (`reason`, as it said it): the session works
+    /// without a project, in a folder the harness makes for the task that will start there.
+    /// Each new task asks for its own: the harness grants the folder to that task only.
+    fn work_alone(&mut self, reason: String) {
+        self.abandon_own();
+        self.own_folder = None;
+        self.drop_prepared();
+        self.own_folder = Some(OwnFolder {
+            task: new_task_id(),
+            path: None,
+            reason,
+            asked: false,
+            used: false,
+        });
+        self.folder_error = None;
+        // Where a task of this session works: a folder, in place.
+        self.settings.placement = Some("folder".into());
+    }
+
+    /// Asks the harness for the folder of its own, once: only when a task is prepared or
+    /// started there, so that a session that never starts leaves nothing in its data.
+    fn ask_own_folder(&mut self) {
+        let Some(own) = self.own_folder.as_mut().filter(|own| !own.asked) else {
+            return;
+        };
+        own.asked = true;
+        let task = own.task.clone();
+        let params = json!({ "taskId": task });
+        self.call(Call::SessionFolder(task), "harness_session_folder", params);
+    }
+
+    /// The folder of its own made but never started in: the harness removes it with its task
+    /// (`harness_delete` takes the session folder away first, even for a task it never ran).
+    fn abandon_own(&mut self) {
+        let prepared = self
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.task.as_str());
+        if let Some(own) = &self.own_folder {
+            if own.asked && !own.used && prepared != Some(own.task.as_str()) {
+                let params = json!({ "taskId": own.task });
+                self.call(Call::DeletePrepared, "harness_delete", params);
+            }
+        }
+    }
+
+    /// Whether `error` is the harness refusing the launch folder: it names that folder.
+    /// Any other error (a timeout, a lost connection, an account) stays what it is.
+    fn names_folder(&self, error: &str) -> bool {
+        let folder = &self.settings.folder;
+        let named = |path: &std::path::Path| error.contains(&path.display().to_string());
+        named(folder) || std::fs::canonicalize(folder).is_ok_and(|real| named(&real))
+    }
+
+    /// Whether the harness refused the launch folder as the first task opened there, worked
+    /// in place or in a worktree of a repository moved or removed since.
+    fn refused_here(&self, error: &str) -> bool {
+        self.own_folder.is_none() && self.started.is_some() && self.names_folder(error)
+    }
+
+    /// The first task was refused in the launch folder as it opened: the same start goes
+    /// to a folder of its own, and the turn on screen goes on.
+    fn start_alone(&mut self, reason: String) {
+        if let Some(params) = self.started.take() {
+            self.work_alone(reason);
+            self.launch(params);
+        }
+    }
+
+    /// Sends the first message's start: in the launch folder, or in the folder of its own,
+    /// once it exists (the start waits for it until then).
+    fn launch(&mut self, mut params: Value) {
+        let Some(own) = self.own_folder.clone() else {
+            params["repo"] = json!(self.settings.folder);
+            params["placement"] = json!(self.settings.placement);
+            self.task = params["taskId"].as_str().map(str::to_owned);
+            self.started = Some(params.clone());
+            self.call(Call::Start, "harness_start", params);
+            return;
+        };
+        params["taskId"] = json!(own.task);
+        self.task = Some(own.task.clone());
+        match own.path {
+            Some(path) => {
+                params["repo"] = json!(path);
+                params["placement"] = json!("folder");
+                if let Some(own) = &mut self.own_folder {
+                    own.used = true;
+                }
+                self.call(Call::StartOwn(own.task), "harness_start", params);
+            }
+            None => {
+                self.own_start = Some(params);
+                self.ask_own_folder();
+            }
+        }
     }
 
     fn call(&self, call: Call, method: &'static str, params: Value) {
@@ -3337,7 +3531,7 @@ impl App {
         let wanted = (|| {
             // The list of past sessions is open: one of them may be what runs next.
             let resuming = self.settings.resume.is_some()
-                || matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session);
+                || matches!(&self.dialog, Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. }) if picker.kind == PickerKind::Session);
             let fresh = self.task.is_none()
                 && self.past.is_none()
                 && !resuming
@@ -3353,8 +3547,19 @@ impl App {
             if described["enabled"] == false {
                 return None;
             }
-            Some((engine, self.instance(), self.settings.placement.clone()?))
+            Some((engine, self.instance()))
         })();
+        // Without a project, preparing is what makes the folder: asked, then prepared there.
+        let place = match &self.own_folder {
+            Some(own) => own.path.as_ref().map(|_| "folder".to_owned()),
+            None => self.settings.placement.clone(),
+        };
+        if wanted.is_some() && place.is_none() {
+            self.ask_own_folder();
+        }
+        let wanted = wanted
+            .zip(place)
+            .map(|((engine, instance), place)| (engine, instance, place));
         let kept = match (&self.prepared, &wanted) {
             (Some(prepared), Some((engine, instance, placement))) => {
                 prepared.is_for(engine, instance, &Some(placement.clone()))
@@ -3369,10 +3574,18 @@ impl App {
         let Some((engine, instance, placement)) = wanted else {
             return;
         };
-        let task = new_task_id();
+        // A session without a project is prepared in its folder, under the task it was made for.
+        let (task, repo) = match &self.own_folder {
+            Some(OwnFolder {
+                task,
+                path: Some(path),
+                ..
+            }) => (task.clone(), json!(path)),
+            _ => (new_task_id(), json!(self.settings.folder)),
+        };
         let mut params = json!({
             "taskId": task,
-            "repo": self.settings.folder,
+            "repo": repo,
             "engine": engine,
             "placement": placement,
             "permissionMode": self.settings.mode,
@@ -3463,8 +3676,35 @@ impl App {
     /// termorcli leaves: the task prepared and never used is removed before the daemon
     /// goes, rather than at the next harness that opens the data folder.
     pub fn leave(&mut self) {
-        if let (Some(prepared), Some(daemon)) = (self.prepared.take(), &self.daemon) {
-            let _ = daemon.call("harness_delete", json!({ "taskId": prepared.task }));
+        let mut gone: Vec<String> = self.prepared.take().map(|p| p.task).into_iter().collect();
+        // A folder of its own made and never started in goes too.
+        if let Some(own) = &self.own_folder {
+            if own.asked && !own.used && !gone.contains(&own.task) {
+                gone.push(own.task.clone());
+            }
+        }
+        // Bounded, the writes included: a daemon that does not answer or no longer reads
+        // never holds termorcli's exit, and its drop then ends it. A task prepared ahead and
+        // left so is swept by the harness as it opens next; a folder of its own never
+        // prepared there is not, and stays in its data.
+        let deadline = Instant::now() + LEAVE_WAIT;
+        let mut answers = Vec::new();
+        for task in gone {
+            let params = json!({ "taskId": task });
+            #[cfg(test)]
+            self.sent
+                .borrow_mut()
+                .push(("harness_delete", params.clone()));
+            if let Some(daemon) = &self.daemon {
+                answers.push(daemon.call_detached("harness_delete", params, LEAVE_WAIT));
+            }
+        }
+        for answer in answers {
+            let _ = answer.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        // Ended here, not on drop: a call still in flight holds the daemon past the exit.
+        if let Some(daemon) = &self.daemon {
+            daemon.shutdown();
         }
     }
 
@@ -3473,6 +3713,13 @@ impl App {
         if let Some(prepared) = self.prepared.take() {
             let params = json!({ "taskId": prepared.task });
             self.call(Call::DeletePrepared, "harness_delete", params);
+            // Its folder of its own goes with it: the next task gets another.
+            if let Some(own) = self.own_folder.take() {
+                match own.task == prepared.task {
+                    true => self.work_alone(own.reason),
+                    false => self.own_folder = Some(own),
+                }
+            }
         }
     }
 
@@ -3575,6 +3822,17 @@ impl App {
                     self.read_compactions();
                 }
                 self.refresh_agents_picker();
+            }
+            "status"
+                if self.mine(event)
+                    && event["state"] == "failed"
+                    && self.past.is_none()
+                    && self.turns == 0
+                    && event["error"]
+                        .as_str()
+                        .is_some_and(|error| self.refused_here(error)) =>
+            {
+                self.start_alone(event["error"].as_str().unwrap_or_default().to_owned());
             }
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
@@ -3717,7 +3975,11 @@ impl App {
         if !self.placement_given {
             self.settings.placement = None;
         }
-        self.check_folder();
+        // Without a project, the task that failed used its folder: the next one gets another.
+        match self.own_folder.as_ref().map(|own| own.reason.clone()) {
+            Some(reason) => self.work_alone(reason),
+            None => self.check_folder(),
+        }
     }
 
     fn reply(&mut self, call: Call, result: Result<Value, String>) {
@@ -3910,7 +4172,49 @@ impl App {
                     self.settings.placement = info["kind"].as_str().map(str::to_owned);
                 }
             }
+            (Call::Folder, Err(error)) if self.names_folder(&error) => self.work_alone(error),
             (Call::Folder, Err(error)) => self.folder_error = Some(error),
+            (Call::SessionFolder(task), result)
+                if self.own_folder.as_ref().is_some_and(|own| own.task == task) =>
+            {
+                match result {
+                    Ok(path) => {
+                        if let Some(own) = &mut self.own_folder {
+                            own.path = path.as_str().map(str::to_owned);
+                        }
+                        self.settings.placement = Some("folder".into());
+                        if let Some(params) = self.own_start.take() {
+                            self.launch(params);
+                        }
+                    }
+                    // No folder of its own either: the refusal is said as before.
+                    Err(error) => {
+                        let reason = self.own_folder.take().map(|own| own.reason);
+                        self.folder_error = Some(match reason {
+                            Some(reason) => format!("{reason} · {error}"),
+                            None => error.clone(),
+                        });
+                        if self.own_start.take().is_some() {
+                            self.transcript.push(Item::Error(error));
+                            self.start_failed();
+                            self.restore_sent();
+                        }
+                    }
+                }
+            }
+            (Call::SessionFolder(_), _) => {}
+            (Call::SessionDeleted(task), answer) => {
+                self.deleting.remove(&task);
+                match answer {
+                    Ok(_) => {
+                        self.all_sessions.retain(|past| past.id != task);
+                        self.toast(tr!("session deleted", "session supprimée"));
+                    }
+                    // Kept: its row comes back.
+                    Err(error) => self.flash(error),
+                }
+                self.refresh_session_list();
+            }
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
                 (self.engines_listed, self.engines_error) = (true, None);
@@ -4381,7 +4685,15 @@ impl App {
                     self.close_turn(Outcome::Failed);
                 }
             }
+            // The launch folder's start, refused: the folder of its own took its place.
+            (Call::Start, _) if self.own_folder.is_some() => {}
+            (Call::Start, Err(error)) if self.refused_here(&error) => self.start_alone(error),
             (Call::Start, Err(error)) => {
+                self.transcript.push(Item::Error(error));
+                self.start_failed();
+                self.restore_sent();
+            }
+            (Call::StartOwn(task), Err(error)) if self.task.as_ref() == Some(&task) => {
                 self.transcript.push(Item::Error(error));
                 self.start_failed();
                 self.restore_sent();
@@ -5929,6 +6241,18 @@ impl App {
         if !self.busy {
             return;
         }
+        // A start waiting for the folder of its own: nothing ran, so nothing is stopped.
+        if self.own_start.take().is_some() {
+            self.busy = false;
+            (self.task, self.task_instance, self.title) = (None, None, None);
+            self.close_turn(Outcome::Stopped);
+            // No task ran: no status of it will come to send what Ctrl+Enter put first.
+            match self.forcing {
+                true => self.drain(),
+                false => self.restore_queue(),
+            }
+            return;
+        }
         self.busy = false;
         self.halting = true;
         self.turns += u32::from(self.ran);
@@ -6534,17 +6858,14 @@ impl App {
             }
         };
         params["taskId"] = json!(task);
-        params["repo"] = json!(self.settings.folder);
         params["engine"] = json!(engine);
-        params["placement"] = json!(placement);
         if let Some(instance) = &instance {
             params["instance"] = json!(instance);
         }
         self.remember_engine(&engine);
         self.title = text.lines().next().map(str::to_owned);
         self.task_instance = Some(instance);
-        self.task = Some(task);
-        self.call(Call::Start, "harness_start", params);
+        self.launch(params);
     }
 
     /// The parameters of a turn carrying `text`, its pasted images in `images` (never as
@@ -7244,6 +7565,16 @@ impl App {
                     "harness_interrupt_agent",
                     json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
                 ),
+                Confirmation::DeleteSession { task } => {
+                    self.call(
+                        Call::SessionDeleted(task.clone()),
+                        "harness_delete",
+                        json!({ "taskId": task }),
+                    );
+                    // Out of the list at once: neither resumed nor deleted twice meanwhile.
+                    self.deleting.insert(task);
+                    self.refresh_session_list();
+                }
             }
         }
     }
@@ -7695,6 +8026,10 @@ impl App {
                 self.cancel_range_send();
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+                    // Without a project, the new session gets a folder of its own too.
+                    if let Some(own) = self.own_folder.clone().filter(|own| own.task == task) {
+                        self.work_alone(own.reason);
+                    }
                 }
                 // A turn stopped on the task left behind ends there: its idle no longer
                 // concerns this session, whose messages go at once.
@@ -10466,20 +10801,330 @@ mod tests {
     }
 
     #[test]
-    fn the_harness_says_where_a_task_works_and_a_refused_folder_starts_nothing() {
+    fn a_refused_folder_gives_the_session_a_folder_of_its_own_and_a_message_starts_there() {
         let mut app = app();
         (app.settings.placement, app.placement_given) = (None, false);
-        app.update(Msg::Reply(Call::Folder, Err("trop gros".into())));
+        let refusal = "/projets/demo est trop gros pour une tâche sans git : initialise git ou choisis un sous-dossier";
+        app.update(Msg::Reply(Call::Folder, Err(refusal.into())));
+        assert_eq!(app.folder_error, None);
+        assert_eq!(app.own_folder.as_ref().unwrap().reason, refusal);
+        // Made only once a session starts there.
+        assert!(calls_of(&app, "harness_session_folder").is_empty());
+        // No other step: the first message starts in the folder of its own.
         type_text(&mut app, "salut");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.task.is_none() && !app.busy && app.home());
-        assert_eq!(app.flash_text(), Some("trop gros"));
-        assert_eq!(app.editor.text(), "salut");
-        // The folder was put right since: the answer clears the refusal.
-        app.update(Msg::Reply(Call::Folder, Ok(json!({ "kind": "folder" }))));
-        assert_eq!(app.folder_error, None);
+        let asked = calls_of(&app, "harness_session_folder");
+        let task = asked[0]["taskId"].as_str().unwrap().to_owned();
+        let path = format!("/données/sessions/{task}");
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!(path)),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(
+            (
+                &started[0]["taskId"],
+                &started[0]["repo"],
+                &started[0]["placement"]
+            ),
+            (&json!(task), &json!(path), &json!("folder"))
+        );
+        assert!(app.busy && app.task.as_deref() == Some(task.as_str()));
+    }
+
+    #[test]
+    fn a_folder_refused_as_the_task_opens_sends_the_same_message_to_a_folder_of_its_own() {
+        let mut app = app();
+        (app.settings.placement, app.placement_given) = (Some("folder".into()), false);
+        type_text(&mut app, "salut");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.task.is_some() && app.busy);
+        assert_eq!(calls_of(&app, "harness_start")[0]["repo"], "/projets/demo");
+        let refusal =
+            "/projets/demo contient /home, que le sandbox doit refuser : lancement refusé";
+        app.update(Msg::Reply(Call::Start, Err(refusal.into())));
+        // The turn goes on: no error, the message is not handed back.
+        assert!(app.busy && app.editor.is_empty());
+        assert!(!app
+            .transcript
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Error(_))));
+        let task = calls_of(&app, "harness_session_folder")[0]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!("/données/sessions/x")),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 2);
+        assert_eq!(
+            (
+                &started[1]["taskId"],
+                &started[1]["repo"],
+                &started[1]["placement"],
+                &started[1]["consigne"]
+            ),
+            (
+                &json!(task),
+                &json!("/données/sessions/x"),
+                &json!("folder"),
+                &json!("salut")
+            )
+        );
+    }
+
+    /// A refused launch folder and a first message waiting for the folder of its own.
+    fn waiting_for_own_folder() -> (App, String) {
+        let mut app = app();
+        (app.settings.placement, app.placement_given) = (None, false);
+        let refusal = "/projets/demo est trop gros pour une tâche sans git";
+        app.update(Msg::Reply(Call::Folder, Err(refusal.into())));
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = calls_of(&app, "harness_session_folder")[0]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (app, task)
+    }
+
+    #[test]
+    fn esc_while_the_folder_of_its_own_is_made_cancels_the_start_waiting_for_it() {
+        let (mut app, task) = waiting_for_own_folder();
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.busy && app.task.is_none());
+        app.update(Msg::Reply(
+            Call::SessionFolder(task),
+            Ok(json!("/données/sessions/x")),
+        ));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert!(calls_of(&app, "harness_stop").is_empty());
+    }
+
+    #[test]
+    fn a_folder_check_that_fails_without_naming_the_folder_stays_an_error() {
+        let mut app = app();
+        (app.settings.placement, app.placement_given) = (None, false);
+        app.update(Msg::Reply(Call::Folder, Err("délai dépassé".into())));
+        assert_eq!(app.folder_error.as_deref(), Some("délai dépassé"));
+        assert!(app.own_folder.is_none());
+        send_text(&mut app, "salut");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert!(calls_of(&app, "harness_session_folder").is_empty());
+    }
+
+    #[test]
+    fn a_repository_gone_before_the_first_message_sends_it_to_a_folder_of_its_own() {
+        let mut app = app();
+        send_text(&mut app, "salut");
+        assert_eq!(calls_of(&app, "harness_start")[0]["placement"], "worktree");
+        let refusal = "/projets/demo n’est plus un dépôt git";
+        app.update(Msg::Reply(Call::Start, Err(refusal.into())));
+        assert!(app.busy && app.editor.is_empty());
+        let task = calls_of(&app, "harness_session_folder")[0]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!("/données/sessions/x")),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(
+            (
+                &started[1]["taskId"],
+                &started[1]["placement"],
+                &started[1]["consigne"]
+            ),
+            (&json!(task), &json!("folder"), &json!("salut"))
+        );
+    }
+
+    #[test]
+    fn a_refused_folder_left_unused_leaves_no_session_folder_behind() {
+        // Resuming from a refused folder makes no folder of its own.
+        let mut app = app();
+        let refusal = "/projets/demo est trop gros pour une tâche sans git";
+        app.update(Msg::Reply(Call::Folder, Err(refusal.into())));
+        app.command("resume");
+        app.leave();
+        assert!(calls_of(&app, "harness_session_folder").is_empty());
+        assert!(calls_of(&app, "harness_delete").is_empty());
+        // One made for a start stopped before it ran goes when termorcli quits.
+        let (mut app, task) = waiting_for_own_folder();
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.leave();
+        assert_eq!(
+            calls_of(&app, "harness_delete"),
+            [json!({ "taskId": task })]
+        );
+    }
+
+    #[test]
+    fn ctrl_enter_while_the_folder_of_its_own_is_made_sends_the_new_message_there() {
+        let (mut app, task) = waiting_for_own_folder();
+        type_text(&mut app, "autre");
+        press(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!("/données/sessions/x")),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(
+            (&started[0]["taskId"], &started[0]["consigne"]),
+            (&json!(task), &json!("autre"))
+        );
+        assert!(app.busy);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_waits_a_bounded_time_for_a_daemon_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = crate::daemon::tests::script(dir.path(), "cat >/dev/null\n");
+        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        let mut app = app();
+        app.daemon = Some(Arc::new(daemon));
+        app.prepared = Some(Prepared {
+            task: "desk-prepared".into(),
+            engine: "codex".into(),
+            instance: None,
+            placement: "worktree".into(),
+        });
+        let started = Instant::now();
+        app.leave();
+        let waited = started.elapsed();
+        assert!(waited < std::time::Duration::from_secs(10), "{waited:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_is_bounded_even_when_the_daemon_no_longer_reads_its_input() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reads nothing for half a minute: a write past its pipe's buffer blocks until then.
+        let program = crate::daemon::tests::script(dir.path(), "sleep 30\n");
+        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        // A call larger than the pipe holds, stuck in its write with the input locked.
+        let _stuck = daemon.call_detached(
+            "harness_status",
+            json!({ "pad": "x".repeat(1 << 20) }),
+            std::time::Duration::from_secs(60),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut app = app();
+        app.daemon = Some(Arc::new(daemon));
+        app.prepared = Some(Prepared {
+            task: "desk-prepared".into(),
+            engine: "codex".into(),
+            instance: None,
+            placement: "worktree".into(),
+        });
+        let started = Instant::now();
+        app.leave();
+        let waited = started.elapsed();
+        // The cleanup's two seconds, then the daemon's ten to exit before it is killed.
+        assert!(waited < std::time::Duration::from_secs(14), "{waited:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_ends_a_daemon_that_an_ordinary_call_stuck_writing_still_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reads nothing and never exits by itself.
+        let program = crate::daemon::tests::script(dir.path(), "sleep 60\n");
+        let daemon = Arc::new(Daemon::spawn(&program, dir.path(), |_| {}).unwrap());
+        let pid = daemon.id().to_string();
+        let mut app = app();
+        app.daemon = Some(daemon);
+        // An ordinary call larger than the pipe holds: its thread keeps the daemon.
+        let pad = "x".repeat(1 << 20);
+        app.call(Call::Status, "harness_status", json!({ "pad": pad }));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        app.leave();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the daemon {pid} still runs");
+    }
+
+    /// The resume screen, open on two past sessions.
+    fn resume_screen() -> App {
+        let mut app = app();
+        app.command("resume");
+        let created = json!([
+            { "kind": "task.created", "taskId": "desk-a", "tsMs": 2,
+                "payload": { "repo": "/projets/demo", "engine": "codex" } },
+            { "kind": "task.created", "taskId": "desk-b", "tsMs": 1,
+                "payload": { "repo": "/projets/demo", "engine": "codex" } },
+        ]);
+        app.update(Msg::SessionsPage(
+            app.sessions_asked.get(),
+            Ok(sessions::Page {
+                sessions: sessions::read(&created, &json!([])),
+                before: None,
+            }),
+        ));
+        app
+    }
+
+    #[test]
+    fn deleting_a_session_from_resume_asks_first_then_calls_harness_delete() {
+        let mut app = resume_screen();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let Some(Dialog::Confirm { title, message, .. }) = &app.dialog else {
+            panic!("no confirmation");
+        };
+        assert_eq!(*title, "Supprimer cette session ?");
+        assert!(message.contains("worktree") && message.contains("non commités"));
+        assert!(calls_of(&app, "harness_delete").is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_delete"),
+            [json!({ "taskId": "desk-a" })]
+        );
+        // Out of the list before the harness answers: Enter resumes the other one.
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("the list is gone");
+        };
+        assert_eq!(picker.chosen().unwrap().id, "desk-b");
+        app.update(Msg::Reply(
+            Call::SessionDeleted("desk-a".into()),
+            Ok(json!(null)),
+        ));
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("the list is gone");
+        };
+        let ids: Vec<_> = picker
+            .choices
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect();
+        assert_eq!(ids, ["desk-b"]);
+    }
+
+    #[test]
+    fn cancelling_the_deletion_of_a_session_deletes_nothing() {
+        let mut app = resume_screen();
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+            let Some(Dialog::Confirm { title, message, .. }) = &app.dialog else {
+                panic!("no confirmation");
+            };
+            assert_eq!(*title, "Delete this session?");
+            assert!(message.contains("its worktree and its uncommitted changes are deleted"));
+        });
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_delete").is_empty());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session)
+        );
     }
 
     #[cfg(windows)]

@@ -50,6 +50,7 @@ pub enum Action {
     SessionFolders,
     SessionArchiveFilter,
     SessionArchiveToggle,
+    SessionDelete,
     ModelFavorite,
     QuestionNext,
     QuestionPrevious,
@@ -144,7 +145,7 @@ impl Action {
     fn scope(self) -> Scope {
         match self {
             SessionSort | SessionPreview | SessionRename | SessionFolders
-            | SessionArchiveFilter | SessionArchiveToggle => Scope::Session,
+            | SessionArchiveFilter | SessionArchiveToggle | SessionDelete => Scope::Session,
             ModelFavorite => Scope::Model,
             QuestionNext | QuestionPrevious | QuestionCheck => Scope::Question,
             DiffPreviousHunk | DiffNextHunk => Scope::Diff,
@@ -246,6 +247,7 @@ bindings! {
     "session_folders" => SessionFolders, ["tab", "shift+tab"], "Toggle the resume picker’s folders", "Alterner entre les dossiers dans la reprise";
     "session_archive_filter" => SessionArchiveFilter, ["ctrl+t"], "Switch between active and archived sessions", "Alterner entre les sessions actives et archivées";
     "session_archive_toggle" => SessionArchiveToggle, ["ctrl+a"], "Archive or restore the selected session", "Archiver ou restaurer la session sélectionnée";
+    "session_delete" => SessionDelete, ["ctrl+x"], "Delete the selected session", "Supprimer la session sélectionnée";
     "model_favorite" => ModelFavorite, ["ctrl+f"], "Toggle the selected model as a favorite", "Ajouter ou retirer le modèle des favoris";
     "card_details" => CardDetails, ["ctrl+f"], "Open full permission details", "Afficher les détails complets de l’autorisation";
     "card_deny_note" => CardDenyNote, ["ctrl+n"], "Deny with a note", "Refuser avec une note";

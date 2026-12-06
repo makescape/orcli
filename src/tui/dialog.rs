@@ -293,6 +293,10 @@ pub enum Confirmation {
         turn: u64,
         agent: String,
     },
+    /// A past session deleted from the resume screen (`harness_delete`).
+    DeleteSession {
+        task: String,
+    },
 }
 
 /// A report opened by `/doctor` or `/status`, with its current scroll position.

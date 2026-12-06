@@ -2217,7 +2217,14 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         width: area.width.saturating_sub(2 * SIDE),
         height: area.height.saturating_sub(under),
     };
-    top_row(frame, header, app, Vec::new(), true, false);
+    let alone = match app.own_folder {
+        Some(_) => vec![Span::styled(
+            tr!(" · no project", " · sans projet"),
+            theme::fg(FAINT),
+        )],
+        None => Vec::new(),
+    };
+    top_row(frame, header, app, alone, true, false);
     // What waits for an answer takes the place of the input, under the conversation: a
     // permission first, then a question of the model, then what to do with a plan.
     // The card's rows: its bar, two columns, then its text up to a column before its edge.
@@ -2363,15 +2370,30 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         1,
     )
     .intersection(area);
-    match &app.folder_error {
-        Some(error) => frame.render_widget(
+    match (&app.folder_error, &app.own_folder) {
+        (Some(error), _) => frame.render_widget(
             Paragraph::new(Line::styled(
                 truncate(error, usize::from(first.width)),
                 theme::fg(RED),
             )),
             first,
         ),
-        None => {
+        // The launch folder refused: the harness's reason, cut first, then where the
+        // session works instead.
+        (None, Some(own)) => {
+            let words = tr!(
+                " · working in a folder of its own: cd into a project to work there",
+                " · travail dans un dossier à part : va dans un projet pour y travailler"
+            );
+            let room = usize::from(first.width);
+            let reason = own.reason.lines().next().unwrap_or_default();
+            let line = match room.checked_sub(width(words) + 1) {
+                Some(left) => format!("{}{words}", truncate(reason, left.max(1))),
+                None => truncate(&format!("{reason}{words}"), room),
+            };
+            frame.render_widget(Paragraph::new(Line::styled(line, theme::fg(MUTED))), first);
+        }
+        (None, None) => {
             let place = Span::styled(format!(" · {place}"), theme::fg(FAINT));
             top_row(frame, first, app, vec![place], false, true);
         }
@@ -2591,6 +2613,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         _ => (tr!("ready", "prêt"), GREEN),
     };
     let (place, place_color) = match app.settings.placement.as_deref() {
+        _ if app.own_folder.is_some() => (tr!("no project", "sans projet"), STRONG),
         Some("worktree") => (tr!("isolated worktree", "worktree isolé"), GREEN),
         Some(_) => (tr!("folder", "dossier"), STRONG),
         None => ("…", STRONG),
@@ -3177,7 +3200,7 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let [head, list, foot] = Layout::vertical([
         Constraint::Length(5),
         Constraint::Min(1),
-        Constraint::Length(2 + u16::from(can_archive)),
+        Constraint::Length(3),
     ])
     .areas(area);
     let mut filters = options(
@@ -3412,8 +3435,9 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         Line::styled("─".repeat(usize::from(foot.width)), theme::fg(FAINT)),
         bar(&keys, keys_room),
     ];
+    let mut kept = Vec::new();
     if can_archive {
-        let archive_keys = bound(&[
+        kept.extend([
             (
                 KeyAction::SessionArchiveFilter,
                 if app.sessions_archived {
@@ -3431,11 +3455,12 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
                 },
             ),
         ]);
-        keys.push(bar(
-            &archive_keys,
-            usize::from(foot.width).saturating_sub(1),
-        ));
     }
+    kept.push((KeyAction::SessionDelete, tr!("delete", "supprimer")));
+    keys.push(bar(
+        &bound(&kept),
+        usize::from(foot.width).saturating_sub(1),
+    ));
     frame.render_widget(Paragraph::new(keys), foot);
     frame.render_widget(
         Paragraph::new(Line::styled(format!("{count} "), theme::fg(FAINT)).right_aligned()),
