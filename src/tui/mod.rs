@@ -588,6 +588,40 @@ mod tests {
     }
 
     #[test]
+    fn status_takes_the_place_of_the_input_and_covers_nothing() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        // On the opening screen the name stays above it and the hints under it.
+        app.editor.set("/status".into());
+        press(&mut app, KeyCode::Enter);
+        let home = screen(&mut app, 100, 40);
+        let at = |rows: &[String], text: &str| {
+            let found = rows.iter().position(|row| row.contains(text));
+            found.unwrap_or_else(|| panic!("{text}: {rows:#?}"))
+        };
+        assert!(at(&home, "▌termorcli") < at(&home, "État   Réglages   Usage   Stats"));
+        assert!(at(&home, "échap fermer") < at(&home, "/ commandes"));
+        assert!(!has(&home, "Demande quelque chose…"), "{home:#?}");
+        assert!(!has(&home, "État de la session"), "{home:#?}");
+        // In a session it sits under the conversation, which stays whole above it.
+        press(&mut app, KeyCode::Esc);
+        app.task = Some("desk-status".into());
+        app.transcript.push(Item::User("salut".into()));
+        app.editor.set("/status".into());
+        press(&mut app, KeyCode::Enter);
+        let session = screen(&mut app, 100, 40);
+        assert!(at(&session, "▌ salut") < at(&session, "État   Réglages   Usage   Stats"));
+        assert!(
+            at(&session, "┃ Identifiant  desk-status") > 20,
+            "{session:#?}"
+        );
+        // Closed, the input is back.
+        press(&mut app, KeyCode::Esc);
+        assert!(has(&screen(&mut app, 100, 40), "⏎ envoyer"));
+    }
+
+    #[test]
     fn status_shows_reported_context_quotas_and_usage_by_period() {
         use super::status::{StatusRead, DAY_MS, SLOT_MS};
         let (tx, _) = channel();
@@ -648,7 +682,6 @@ mod tests {
         let status = tab(
             &mut app,
             &[
-                "État de la session",
                 "Version        termorcli",
                 "Session        /rename pour lui donner un nom",
                 "Identifiant    desk-status",

@@ -303,6 +303,13 @@ pub struct Report {
     pub scroll: usize,
 }
 
+impl Report {
+    /// The report is /status itself, not a command's answer nor a card's details.
+    pub fn shows_status(&self) -> bool {
+        self.status.is_some() && self.command.is_none() && self.card.is_none()
+    }
+}
+
 /// How a provider signs in from the app.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SignInKind {

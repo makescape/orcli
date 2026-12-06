@@ -152,8 +152,12 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             &app.keys,
         ),
         Some(Dialog::Report(report)) => {
-            let scroll = report_box(frame, area, report, app);
-            if let Some(Dialog::Report(report)) = &mut app.dialog {
+            // /status is drawn in the input's place, with the session or the home screen.
+            let scroll = match report.shows_status() {
+                true => app.drawn.borrow().status_scroll,
+                false => Some(report_box(frame, area, report, app)),
+            };
+            if let (Some(scroll), Some(Dialog::Report(report))) = (scroll, &mut app.dialog) {
                 report.scroll = scroll;
             }
         }
@@ -1314,18 +1318,26 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     let room = usize::from(area.width.saturating_sub(4)).max(1);
     let finding = app.finding();
     let queue = queue_lines(app, usize::from(area.width));
+    let status = status_panel(
+        app,
+        room,
+        usize::from(area.height).saturating_sub(queue.len() + 5),
+    );
     let card = match (
+        status,
         app.cards.front(),
         app.questions.front(),
         app.plan_offer.filter(|_| !finding),
     ) {
-        (Some(card), _, _) => Some(card_lines(
+        // Asked for by the user, and closed by one key: it comes first.
+        (Some(status), _, _, _) => Some(status),
+        (None, Some(card), _, _) => Some(card_lines(
             card,
             room,
             usize::from(area.height).saturating_sub(queue.len() + 5),
             app,
         )),
-        (None, Some(request), _) => Some(question_lines(
+        (None, None, Some(request), _) => Some(question_lines(
             request,
             &mut app.asking,
             room,
@@ -1335,8 +1347,8 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
                 .max(1),
             &app.keys,
         )),
-        (None, None, Some(selected)) => Some(plan_lines(selected, room, &app.keys)),
-        (None, None, None) => None,
+        (None, None, None, Some(selected)) => Some(plan_lines(selected, room, &app.keys)),
+        (None, None, None, None) => None,
     };
     let low = match &card {
         Some(lines) => lines.len() as u16 + 2,
@@ -1429,7 +1441,16 @@ fn centered(text: impl Into<Line<'static>>) -> Line<'static> {
 
 fn home(frame: &mut Frame, area: Rect, app: &App) {
     let box_width = area.width.saturating_sub(4).min(78);
-    let height = input_height(app, box_width);
+    // /status opens where the input is, and the block stays centered around it.
+    let status = status_panel(
+        app,
+        usize::from(box_width.saturating_sub(4)).max(1),
+        usize::from(area.height).saturating_sub(9),
+    );
+    let height = match &status {
+        Some(lines) => lines.len() as u16 + 2,
+        None => input_height(app, box_width),
+    };
     // The bot, the name, the input and the hints, centered as one block; the bot goes
     // first when the terminal is too low for all of it.
     let below = 3 + height + 4;
@@ -1461,7 +1482,13 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         head.intersection(area),
     );
     let field = Rect::new(left, top + 3, box_width, height).intersection(area);
-    input(frame, field, app);
+    match status {
+        Some(lines) => {
+            let inner = panel(frame, field);
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+        None => input(frame, field, app),
+    }
     let place = match app.settings.placement.as_deref() {
         Some("worktree") => tr!("isolated worktree", "worktree isolé"),
         Some(_) => tr!("in the folder itself", "dans le dossier lui-même"),
@@ -2860,9 +2887,6 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             &app.keys,
         );
     }
-    if let (None, Some(status)) = (&report.command, &report.status) {
-        return status_box(frame, area, status, report.scroll, room, app);
-    }
     let (title, text) = match (&report.command, &report.answers) {
         (Some(command), _) => (command.kind.title(), command.lines()),
         (_, Some(answers)) => {
@@ -2912,23 +2936,18 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
     scrollable_report(frame, area, title, rows, report.scroll, &app.keys)
 }
 
-/// `/status`: its tabs stay in place, the open one scrolls under them.
-fn status_box(
-    frame: &mut Frame,
-    area: Rect,
-    status: &super::status::StatusReport,
-    offset: usize,
-    room: usize,
-    app: &App,
-) -> usize {
+/// `/status`, when it is open: its tabs, the open one scrolled within `most` rows, and its
+/// keys. It takes the place of the input, as a card does, so it covers nothing.
+fn status_panel(app: &App, room: usize, most: usize) -> Option<Vec<Line<'static>>> {
+    let Some(Dialog::Report(report)) = &app.dialog else {
+        return None;
+    };
+    let status = report.status.as_ref().filter(|_| report.shows_status())?;
     let rows = status.rows(app, sessions::now_ms(), room);
-    // As a report, with two more rows: the tabs and the blank one under them.
-    let most = area.height.saturating_sub(area.height / 5 + 2);
-    let height = most.min(rows.len().min(usize::from(u16::MAX) - 6) as u16 + 6);
-    let title = tr!("Session status", "État de la session");
-    let inner = overlay(frame, area, REPORT_WIDTH, height, title);
-    let shown = usize::from(inner.height.saturating_sub(4));
-    let scroll = offset.min(rows.len().saturating_sub(shown));
+    // The tabs and the blank row under them, then a blank row and the keys.
+    let shown = rows.len().min(most.saturating_sub(4)).max(1);
+    let scroll = report.scroll.min(rows.len().saturating_sub(shown));
+    app.drawn.borrow_mut().status_scroll = Some(scroll);
     let mut lines = vec![status.tabs(), Line::default()];
     lines.extend(rows.into_iter().skip(scroll).take(shown));
     lines.resize(shown + 2, Line::default());
@@ -2953,8 +2972,7 @@ fn status_box(
         &[(KeyAction::Cancel, tr!("close", "fermer"))],
     ));
     lines.push(Line::styled(hints.join(" · "), theme::on_surface(FAINT)));
-    frame.render_widget(Paragraph::new(lines), inner);
-    scroll
+    Some(lines)
 }
 
 fn card_payload_lines(app: &App, room: usize) -> Vec<Line<'static>> {
