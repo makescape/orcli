@@ -744,6 +744,10 @@ pub struct App {
     pub past: Option<Past>,
     /// The task is closed: the next message resumes it rather than sends to it.
     closed: bool,
+    /// The engine changed in this session: its task is closing, and the harness has not said
+    /// so yet (`status` `closed`). A resume sent meanwhile waits here, else it is refused as
+    /// still open.
+    engine_switch: Option<Option<Value>>,
     /// The `task.created` events read, waiting for the turns that title them.
     created: Option<Value>,
     /// The sessions the list shows, in its order: of this folder or of all, by last
@@ -791,14 +795,6 @@ pub struct App {
     at_typed: bool,
     /// The folder whose files are being listed: another `@` on it does not start one more.
     files_listing: Option<PathBuf>,
-}
-
-/// Why the engine cannot change once the session started.
-fn engine_locked() -> &'static str {
-    tr!(
-        "the engine holds for the whole session: /new first",
-        "le moteur vaut pour toute la session : /nouveau d’abord"
-    )
 }
 
 /// What a command that waits for the turn to end says meanwhile.
@@ -1017,6 +1013,7 @@ impl App {
             shell_mode: false,
             shell_pending: None,
             shell_snap: false,
+            engine_switch: None,
             forcing: false,
             turn_started: None,
             turn_sent_ms: 0,
@@ -1541,6 +1538,7 @@ impl App {
     /// next message resumes its task.
     fn open_past(&mut self, past: Past) {
         self.cancel_range_send();
+        self.engine_switch = None;
         if let Some(task) = self.task.take() {
             self.call(Call::Close, "harness_close", json!({ "taskId": task }));
         }
@@ -4220,6 +4218,12 @@ impl App {
                         self.start_failed();
                         self.refused_start();
                     }
+                    // Closed for a change of engine: what was sent meanwhile goes now.
+                    Some("closed") if self.engine_switch.is_some() => {
+                        if let Some(Some(params)) = self.engine_switch.take() {
+                            self.call(Call::Resume, "harness_resume", params);
+                        }
+                    }
                     // A task of the journal stays: the next message resumes it.
                     Some(state @ ("failed" | "closed")) => {
                         self.turn_ended(match state {
@@ -5028,6 +5032,12 @@ impl App {
             (Call::CatalogJournal, Err(_)) => {
                 if !matches!(self.catalog, Catalog::Loaded(_)) {
                     self.catalog = Catalog::Loaded(Vec::new());
+                }
+            }
+            // The harness had no such open task: nothing to wait for before resuming it.
+            (Call::Close, Err(_)) if self.engine_switch.is_some() => {
+                if let Some(Some(params)) = self.engine_switch.take() {
+                    self.call(Call::Resume, "harness_resume", params);
                 }
             }
             (Call::Resume, Err(error)) => {
@@ -6783,6 +6793,40 @@ impl App {
             .then_some((self.task.as_deref()?, self.transcript.live_user_turn?))
     }
 
+    /// Whether the engine of an open session may change now: between two turns, with no
+    /// shell command, follow-up or earlier change still waiting.
+    fn can_switch_engine(&self) -> bool {
+        !self.busy
+            && !self.halting
+            && self.steering.is_none()
+            && self.shell_pending.is_none()
+            && self.engine_switch.is_none()
+    }
+
+    /// The session's task goes on another engine, already chosen: closed now if it is
+    /// open, reopened on that engine by the next message (`send_turn`).
+    fn switch_engine(&mut self, from: &str) {
+        let Some(task) = self.task.clone() else {
+            return;
+        };
+        if !self.closed {
+            self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+            self.engine_switch = Some(None);
+            self.closed = true;
+        }
+        // The new engine's own account or key, never the former one's.
+        if let Some(past) = &mut self.past {
+            (past.account, past.instance) = (None, None);
+        }
+        self.task_instance =
+            Some(self.instance_for(self.settings.engine.as_deref().unwrap_or_default()));
+        let to = self.engine_name();
+        self.transcript.push(Item::Info(trf!(
+            "engine changed: {from} → {to}, the next message resumes the session with a summary",
+            "moteur changé : {from} → {to}, le prochain message reprend la session avec un résumé"
+        )));
+    }
+
     fn submit_shell(&mut self) {
         if self.shell_pending.is_some() || self.editor.text().trim().is_empty() {
             return;
@@ -7315,15 +7359,23 @@ impl App {
             Some(_) if self.closed => {
                 params["taskId"] = json!(task);
                 params["engine"] = json!(engine);
-                if let Some(past) = &self.past {
-                    if let Some(account) = &past.account {
-                        params["account"] = json!(account);
-                    }
-                    if let Some(instance) = &past.instance {
-                        params["instance"] = json!(instance);
-                    }
+                if let Some(account) = self.past.as_ref().and_then(|past| past.account.as_ref()) {
+                    params["account"] = json!(account);
+                }
+                // The past session's instance, else the task's: after a change of engine,
+                // the one chosen with it (`switch_engine`).
+                let instance = self.past.as_ref().and_then(|past| past.instance.as_ref());
+                if let Some(instance) =
+                    instance.or(self.task_instance.as_ref().and_then(Option::as_ref))
+                {
+                    params["instance"] = json!(instance);
                 }
                 self.closed = false;
+                // Not closed yet in the harness: it goes once it is.
+                if let Some(waiting) = &mut self.engine_switch {
+                    *waiting = Some(params);
+                    return;
+                }
                 self.call(Call::Resume, "harness_resume", params);
             }
             _ => {
@@ -8419,6 +8471,7 @@ impl App {
             "new" if self.busy => self.flash(busy()),
             "new" => {
                 self.cancel_range_send();
+                self.engine_switch = None;
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                     // Without a project, the new session gets a folder of its own too.
@@ -8450,7 +8503,7 @@ impl App {
                 }
                 self.sync_models();
             }
-            "engine" if self.task.is_some() => self.flash(engine_locked()),
+            "engine" if self.task.is_some() && !self.can_switch_engine() => self.flash(busy()),
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
                 // says so, rather than missing from the list.
@@ -8838,7 +8891,10 @@ impl App {
                 self.choose_login(&choice.id);
             }
             // The session may have started since the list opened.
-            PickerKind::Engine if self.task.is_some() => self.flash(engine_locked()),
+            PickerKind::Engine if self.task.is_some() && !self.can_switch_engine() => {
+                self.flash(busy())
+            }
+            PickerKind::Engine if self.settings.engine.as_deref() == Some(choice.id.as_str()) => {}
             PickerKind::Engine => {
                 let engine = self.engines.iter().find(|engine| engine["id"] == choice.id);
                 if engine.is_some_and(|engine| engine["enabled"] == false) {
@@ -8860,8 +8916,12 @@ impl App {
                         choice.label
                     ));
                 }
+                let from = self.task.is_some().then(|| self.engine_name());
                 self.remember_engine(&choice.id);
                 self.settings.engine = Some(choice.id);
+                if let Some(from) = from {
+                    self.switch_engine(&from);
+                }
                 self.settings.model = None;
                 self.settings.effort = None;
                 self.recall_choice();
@@ -10637,6 +10697,80 @@ mod tests {
         ));
         send_text(&mut unread, "salut");
         assert_eq!(calls_of(&unread, "harness_start").len(), 1);
+    }
+
+    /// Issue #52: the engine was locked for the whole session. Between two turns it now
+    /// changes: the task closes, and the next message reopens it on the new engine, once
+    /// the harness said it closed, without the former engine's account.
+    #[test]
+    fn the_engine_changes_between_turns_and_the_next_message_resumes_on_it() {
+        let mut app = claude_app();
+        account(&mut app, 1, Ok(json!({ "connected": true })));
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        let task = running(&mut app);
+        let codex = || Choice::new("codex", "Codex", "");
+        // During a turn: refused, nothing closed.
+        app.pick(PickerKind::Engine, codex());
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        assert_eq!(app.flash_text(), Some(busy()));
+        assert!(calls_of(&app, "harness_close").is_empty());
+        idle(&mut app, &task);
+        app.pick(PickerKind::Engine, codex());
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert_eq!(calls_of(&app, "harness_close")[0]["taskId"], json!(task));
+        let said = |app: &App, text: &str| {
+            app.transcript
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Info(info) if info.contains(text)))
+        };
+        assert!(said(&app, "moteur changé : Claude → ChatGPT"));
+        // Sent before the harness said the task closed: it waits, then goes.
+        send_text(&mut app, "encore");
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        assert!(calls_of(&app, "harness_send").is_empty());
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "closed" }),
+        );
+        let resumed = calls_of(&app, "harness_resume");
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0]["taskId"], json!(task));
+        assert_eq!(resumed[0]["engine"], "codex");
+        assert_eq!(resumed[0]["consigne"], "encore");
+        assert!(resumed[0].get("account").is_none(), "{}", resumed[0]);
+        assert!(!said(&app, "session fermée par le harness"));
+        assert!(app.busy);
+    }
+
+    /// A past session opened by `/resume` changes engine before its first message too: no
+    /// task to close, its account stays behind.
+    #[test]
+    fn a_past_session_resumes_on_the_engine_chosen_before_its_first_message() {
+        let mut app = claude_app();
+        account(&mut app, 1, Ok(json!({ "connected": true })));
+        app.task = Some("desk-past".into());
+        app.closed = true;
+        app.past = Some(Past {
+            id: "desk-past".into(),
+            engine: "claude".into(),
+            engine_named: true,
+            instance: None,
+            account: Some("claude-pro".into()),
+            repo: PathBuf::from("/projets/demo"),
+            placement: "worktree".into(),
+            at_ms: 0,
+            created_ms: 0,
+            title: "passée".into(),
+            turns: 1,
+        });
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        assert!(calls_of(&app, "harness_close").is_empty());
+        send_text(&mut app, "suite");
+        let resumed = calls_of(&app, "harness_resume");
+        assert_eq!(resumed.len(), 1, "{:?}", app.flash_text());
+        assert_eq!(resumed[0]["engine"], "codex");
+        assert!(resumed[0].get("account").is_none(), "{}", resumed[0]);
     }
 
     #[test]

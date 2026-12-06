@@ -320,6 +320,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   The engine list holds every engine the harness announces, its hint the provider then its state
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
   the footer says why. A model list the harness refused opens nothing: the footer gives its reason.
+  Another engine may be chosen in a session too, between two turns (during one, or while a shell
+  command or a follow-up waits, the footer says to wait): the task closes (`harness_close`), the
+  conversation says `engine changed: ChatGPT → Claude, the next message resumes the session with a
+  summary` in `MUTED`, and the next message reopens the task on that engine (`harness_resume`,
+  the engine's default model and account, never the former engine's). The harness journals
+  `task.engine_changed` and gives the new engine a summary of the turns, not the former engine's
+  own conversation. A message sent before the harness said the task closed waits for it.
   The mode list names the kernel's sandbox and what asks: code in ask, sensitive calls in auto,
   code without approval in read-only plan, and approval for secrets in yolo. The choices after a
   plan use the same build-mode hints.
