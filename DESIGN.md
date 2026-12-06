@@ -86,8 +86,13 @@ as Grok's auto-review does (measured `#505058`). Light: `#80621E`*, `#C4B692`*; 
 
 **Engine colours** (`theme::Family`, read from the engine's id or name): Codex (or OpenAI) `GREEN`,
 Claude `ORANGE`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `ORANGE`. The
-engine's colour is its name in the composer, in the sidebar and in the header of its turns, and the
-spinner of its reasoning.
+engine's colour is its name in the composer and in the sidebar, the mark and the model of its turns'
+header, and the spinner of its reasoning.
+
+**The engine's name**, outside the engine lists, is its provider as the harness names it
+(`providerName`: `Claude`, `ChatGPT`, `OpenRouter`), never the program behind it (`Claude Code`,
+`Codex`), which would read as another application than termorcli; an engine without one keeps its
+name. The engine lists and the sign-in name the program, its provider in the hint.
 
 **Code highlighting** is termorcli's own syntect theme of the Tokyo Night palette (enkia, MIT),
 as Grok highlights code: keywords `#BB9AF7`, functions `#7AA2F7`, strings `#9ECE6A`, numbers and
@@ -465,7 +470,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   text. The text in `STRONG`, as Grok's; a command typed at its start (`/`, `/mo`, `/model`, to
   the first space), its `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its
   placeholder `Ask anything…` in `FAINT`. What the next turn runs with is on the bottom border at
-  the right: `─ Codex · GPT-6.2-Sol (high, Fast) · plan ─╯`, the engine bold in its colour, the
+  the right: `─ ChatGPT · GPT-6.2-Sol (high, Fast) · plan ─╯`, the engine bold in its colour, the
   model, effort and speed in `MUTED` (with no model chosen, the engine's default by its own name,
   `Opus 5.5`, never "default model"; `…` while the list is read), `·` in `FAINT`, then the mode's
   word in its colour (*Colours*): `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`;
@@ -724,9 +729,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Conversation's columns**, as Grok's: everything but a user's block starts under its `❯`, three
   columns in (an answer's prose, a step's `◆`, a turn's footer); a live or failed block's `┃` is on
   the block's edge and its rows follow two columns after it, under the same column.
-- **Turn header**: before what the model does first in a turn, `◆ Codex · GPT-6.2-Sol · high`: `◆`
-  and the engine bold in the engine's colour, the model and the effort in `MUTED`. The answer, its
-  reasoning and its steps follow it with no blank row. A past session's turns name the engine only.
+- **Turn header**: before what the model does first in a turn, `◆ GPT-6.2-Sol · high`: `◆` and the
+  model bold in the engine's colour, the effort in `MUTED`; the engine is not repeated (the composer
+  and the sidebar name it). The answer, its reasoning and its steps follow it with no blank row. A
+  past session's turns, whose model is not journaled, and a turn sent before the model list was
+  read name the engine instead: `◆ ChatGPT`.
 - **Reasoning**, as Grok shows it: while the model reasons, a live block behind a `┃` in `FAINT`:
   the thinking orb then `◆ Thinking… 4s` (`◆` and the seconds `HINT`, the word bold `HINT`), then
   its last three lines in `MUTED`, after a `…` in `HINT` when earlier ones are left out. The orb

@@ -458,7 +458,7 @@ fn mode_look(mode: &str) -> (Option<(String, Style)>, Color) {
 }
 
 /// The composer's bottom border: `! Shell` on its left in shell mode; on its right
-/// `─ Codex · GPT-6.2-Sol (high, fast) · plan ─╯`, each part a click away from its list.
+/// `─ ChatGPT · GPT-6.2-Sol (high, fast) · plan ─╯`, each part a click away from its list.
 /// When the border is too short, the speed goes first, then the effort, then the engine,
 /// then the model is cut; the mode's word stays.
 fn border_labels(

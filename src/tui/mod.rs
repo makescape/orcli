@@ -969,13 +969,13 @@ mod tests {
                 "██████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  35 % utilisé",
                 "Réinitialisation dans 1 h 00 min",
                 "Réinitialisé il y a 1 h",
-                "Codex · cli · Pro",
+                "ChatGPT · cli · Pro",
                 "Dernières 24 heures",
                 "sol  16 entrants · 4 sortants",
                 "7 derniers jours",
                 "sol  47 entrants · 10 sortants",
                 "30 derniers jours",
-                "Codex seulement. Stats compte tous les moteurs.",
+                "ChatGPT seulement. Stats compte tous les moteurs.",
             ],
         );
         // Another provider's tokens are not this engine's: only Stats counts them.
@@ -1170,7 +1170,7 @@ mod tests {
         // What the next turn runs with is on the composer's border, as Grok writes it;
         // `ask`, Grok's Normal, has no word.
         let border = screen.iter().rfind(|row| row.contains('╰')).unwrap();
-        assert!(border.ends_with("─ Codex · … ─╯"), "{border}");
+        assert!(border.ends_with("─ ChatGPT · … ─╯"), "{border}");
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert_eq!(
             footer_row(&screen).trim(),
@@ -1187,7 +1187,7 @@ mod tests {
             let screen = screen(&mut app, 100, 30);
             assert!(has(&screen, "❯ Ask anything…"), "{screen:#?}");
             assert!(has(&screen, "a coding agent in your terminal"));
-            assert!(has(&screen, "─ Codex · … ─╯"));
+            assert!(has(&screen, "─ ChatGPT · … ─╯"));
             assert!(has(&screen, "/projets/demo · isolated worktree"));
             for row in ["Send", "New line", "Commands", "Resume a session", "Quit"] {
                 assert!(has(&screen, row), "{row}");
@@ -1523,7 +1523,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
-        assert!(has(&home, "─ Codex · … · plan ─╯"), "{home:#?}");
+        assert!(has(&home, "─ ChatGPT · … · plan ─╯"), "{home:#?}");
         let buffer = terminal.backend().buffer().clone();
         let border = (0..30u16)
             .find(|&y| buffer[(2, y)].symbol() == "╰")
@@ -1565,7 +1565,7 @@ mod tests {
             .unwrap();
         assert_eq!(buffer[(2, border)].fg, theme::BORDER);
         let built = screen(&mut app, 160, 30);
-        assert!(has(&built, "─ Codex · … ─╯"), "{built:#?}");
+        assert!(has(&built, "─ ChatGPT · … ─╯"), "{built:#?}");
     }
 
     #[test]
@@ -1591,7 +1591,7 @@ mod tests {
                 "· ⏵⏵ bypass permissions on ─╯",
                 theme::BYPASS_BORDER,
             ),
-            ("ask", "─ Codex · … ─╯", theme::BORDER),
+            ("ask", "─ ChatGPT · … ─╯", theme::BORDER),
         ] {
             app.settings.mode = mode.into();
             let (color, row) = border_of(&mut app);
@@ -1606,7 +1606,7 @@ mod tests {
         let (x, y) = locate(&buffer, "❯ Demande").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::FOCUS);
         assert_eq!(buffer[(x + 2, y)].fg, theme::BORDER);
-        let (x, y) = locate(&buffer, "Codex · … · plan").unwrap();
+        let (x, y) = locate(&buffer, "ChatGPT · … · plan").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::FAINT);
         theme::with(theme::Palette::Light, || {
             assert_eq!(
@@ -1951,12 +1951,12 @@ mod tests {
             ),
         ));
         let home = screen(&mut app, 100, 30);
-        assert!(has(&home, "─ Codex · GPT-Sol (high) ─╯"), "{home:#?}");
+        assert!(has(&home, "─ ChatGPT · GPT-Sol (high) ─╯"), "{home:#?}");
         // Not chosen: the model's own default, as it will run.
         app.settings.effort = None;
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 130, 30);
-        assert!(has(&wide, "─ Codex · GPT-Sol (low) ─╯"), "{wide:#?}");
+        assert!(has(&wide, "─ ChatGPT · GPT-Sol (low) ─╯"), "{wide:#?}");
         // A border too short gives up the effort, then the engine, and keeps the mode.
         app.settings.mode = "plan".into();
         let narrow = screen(&mut app, 30, 30);
@@ -3514,13 +3514,13 @@ mod tests {
         }];
         let wide = screen(&mut app, 130, 30);
         assert!(has(&wide, " ajoute un test "), "{wide:#?}");
-        assert!(has(&wide, "◆ Codex"));
+        assert!(has(&wide, "◆ ChatGPT"), "{wide:#?}");
         assert!(has(&wide, "◆ run_code print(1)"));
-        assert!(has(&wide, "Codex travaille"));
+        assert!(has(&wide, "ChatGPT travaille"));
         // A blank row parts the status line from the composer.
         let at = wide
             .iter()
-            .position(|row| row.contains("Codex travaille"))
+            .position(|row| row.contains("ChatGPT travaille"))
             .unwrap();
         assert!(
             !wide[at + 1].contains('─') && wide[at + 2].contains('╭'),
@@ -3531,20 +3531,20 @@ mod tests {
         // Before a turn shows anything, the status line says what it waits for.
         for (phase, said) in [
             (app::Phase::Preparing, "préparation de la session"),
-            (app::Phase::Starting, "démarrage de Codex"),
-            (app::Phase::Model, "Codex attend le modèle"),
+            (app::Phase::Starting, "démarrage de ChatGPT"),
+            (app::Phase::Model, "ChatGPT attend le modèle"),
         ] {
             app.phase = Some(phase);
             let waiting = screen(&mut app, 130, 30);
             assert!(has(&waiting, said), "{waiting:#?}");
-            assert!(!has(&waiting, "Codex travaille"));
+            assert!(!has(&waiting, "ChatGPT travaille"));
         }
         // A bar says how far it got: the session ready, the engine starting, the model to
         // come.
         app.phase = Some(app::Phase::Starting);
         let waiting = screen(&mut app, 130, 30);
         assert!(
-            has(&waiting, "━━━━━━━━──── démarrage de Codex"),
+            has(&waiting, "━━━━━━━━──── démarrage de ChatGPT"),
             "{waiting:#?}"
         );
         let buffer = frame(&mut app, 130, 30);
@@ -5247,7 +5247,7 @@ mod tests {
         // Each label of the border opens its list; `auto` has its word there.
         app.settings.mode = "auto".into();
         for (part, title) in [
-            ("Codex", "Moteur"),
+            ("ChatGPT", "Moteur"),
             ("…", "Modèle"),
             ("auto", "Mode de permissions"),
         ] {
@@ -5273,7 +5273,7 @@ mod tests {
         ));
         let shown = screen(&mut app, 100, 30);
         assert!(
-            has(&shown, "─ Codex · Sol (high, Standard) · auto ─╯"),
+            has(&shown, "─ ChatGPT · Sol (high, Standard) · auto ─╯"),
             "{shown:#?}"
         );
         let buffer = frame(&mut app, 100, 30);
@@ -5293,7 +5293,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         // The engine in its colour, the mode in its own; the keys of a draft in the footer.
         let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "Codex · Sol").unwrap();
+        let (x, y) = locate(&buffer, "ChatGPT · Sol").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::GREEN);
         let (x, y) = locate(&buffer, "auto ─╯").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::AUTO_REVIEW);
@@ -5388,8 +5388,8 @@ mod tests {
         let buffer = frame(&mut app, 130, 30);
         let (x, y) = locate(&buffer, "Dossier  demo").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::STRONG);
-        assert_eq!(colour(&mut app, "Moteur   Codex"), theme::HINT);
-        let (x, y) = locate(&buffer, "Moteur   Codex").unwrap();
+        assert_eq!(colour(&mut app, "Moteur   ChatGPT"), theme::HINT);
+        let (x, y) = locate(&buffer, "Moteur   ChatGPT").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::GREEN);
         assert_eq!(buffer[(x + 9, y + 1)].fg, theme::BLUE);
         assert_eq!(colour(&mut app, "worktree isolé"), theme::GREEN);
