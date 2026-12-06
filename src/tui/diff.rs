@@ -246,13 +246,13 @@ impl Viewer {
                 let (color, surface) = match row.kind.as_str() {
                     "+" => (theme::GREEN, theme::DIFF_ADDED),
                     "-" => (theme::RED, theme::DIFF_REMOVED),
-                    _ => (theme::FAINT, theme::SURFACE),
+                    _ => (theme::FAINT, theme::CANVAS),
                 };
                 let surface = theme::color(surface);
                 let mut spans = vec![
                     Span::styled(
                         format!("{:>5} {:>5} ", number(row.a), number(row.b)),
-                        theme::on_surface(theme::FAINT),
+                        theme::on_canvas(theme::FAINT),
                     ),
                     Span::styled(format!("{} ", row.kind), theme::fg(color).bg(surface)),
                 ];

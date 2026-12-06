@@ -390,8 +390,6 @@ pub struct Drawn {
     pub conversation: Option<Area>,
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
-    /// The first row /status shows, once kept within its text.
-    pub status_scroll: Option<usize>,
     pub changed_files: Vec<(Area, String)>,
     /// First row, last possible first row, and rows per page in the agent dialog.
     pub agent_scroll: (usize, usize, usize),
@@ -407,6 +405,8 @@ pub struct Drawn {
     pub hovered: Option<String>,
     /// Read from the frame's own cells when a selection of the conversation ends.
     pub copy: Option<String>,
+    /// The `[✗]` of the modal on screen: a click there closes it, as its cancel key does.
+    pub close: Option<Area>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -518,6 +518,9 @@ pub struct App {
     metadata_epoch: u64,
     starting: bool,
     pub session_preview: Option<(String, sessions::Preview)>,
+    /// The first sentence of each session's last answer, once a preview read it: the
+    /// picker says it under the session's row.
+    pub session_outcomes: HashMap<String, String>,
     preview_generation: u32,
     titles_path: Option<PathBuf>,
     /// The engine and instance of the model list asked last (`sync_models`).
@@ -650,7 +653,6 @@ pub struct App {
     /// A plan turn just ended: the row selected among what to do with the plan.
     pub plan_offer: Option<usize>,
     /// Rows of the help scrolled past, when it is taller than the screen.
-    pub help_scroll: usize,
     pub dialog: Option<Dialog>,
     fork_points: Vec<sessions::ForkPoint>,
     pub changes: Vec<Change>,
@@ -848,6 +850,7 @@ impl App {
             metadata_epoch: 0,
             starting: false,
             session_preview: None,
+            session_outcomes: HashMap::new(),
             preview_generation: 0,
             titles_path,
             models_key: None,
@@ -939,7 +942,6 @@ impl App {
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
-            help_scroll: 0,
             dialog: None,
             fork_points: Vec::new(),
             changes: Vec::new(),
@@ -2038,6 +2040,17 @@ impl App {
                     "kinds": ["task.model_selected", format!("engine.{engine}.model_not_restored")],
                     "limit": 1,
                 })));
+                // What fills the context, as the engine reported it after its last turn
+                // (Claude Code's `/context`); nothing for an engine that does not say.
+                reads.push((
+                    StatusRead::Context,
+                    "harness_journal",
+                    json!({
+                        "taskId": task,
+                        "kind": format!("engine.{engine}.context"),
+                        "limit": 1,
+                    }),
+                ));
             }
         }
         self.dialog = Some(Dialog::Report(Report {
@@ -3931,6 +3944,7 @@ impl App {
                             StatusRead::Account => status.account = value,
                             StatusRead::Usage => status.usage = value,
                             StatusRead::Journal => status.journal = value,
+                            StatusRead::Context => status.context = value,
                         }
                     }
                 }
@@ -4262,7 +4276,13 @@ impl App {
                 if let Some((id, preview)) = &mut self.session_preview {
                     if *id == task {
                         *preview = match result {
-                            Ok(entries) => sessions::Preview::Loaded(sessions::preview(&entries)),
+                            Ok(entries) => {
+                                let exchanges = sessions::preview(&entries);
+                                if let Some(outcome) = sessions::outcome(&exchanges) {
+                                    self.session_outcomes.insert(task, outcome);
+                                }
+                                sessions::Preview::Loaded(exchanges)
+                            }
                             Err(error) => sessions::Preview::Error(error),
                         };
                     }
@@ -4502,6 +4522,19 @@ impl App {
                 }
                 if !up {
                     self.read_older_if_needed();
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.dialog.is_some()
+                    && self
+                        .drawn
+                        .borrow()
+                        .close
+                        .is_some_and(|area| area.contains(column, row)) =>
+            {
+                self.drag = None;
+                if let Some(cancel) = self.keys.event(KeyAction::Cancel) {
+                    self.key(cancel);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
@@ -7500,7 +7533,7 @@ impl App {
             "export" => {
                 self.export("");
             }
-            "help" => self.dialog = Some(Dialog::Help),
+            "help" => self.dialog = Some(Dialog::Help(Default::default())),
             "quit" => self.quit = true,
             _ => {}
         }
@@ -7598,19 +7631,10 @@ impl App {
             (KeyCode::Tab, true) => KeyEvent::new(KeyCode::Enter, key.modifiers),
             _ => key,
         };
+        if matches!(self.dialog, Some(Dialog::Help(_))) {
+            return super::help::key(self, key, action);
+        }
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
-            // The help scrolls when it is taller than the screen, and closes on any other
-            // key; the view keeps the scroll within its rows.
-            match key.code {
-                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
-                KeyCode::Down => self.help_scroll += 1,
-                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
-                KeyCode::PageDown => self.help_scroll += 10,
-                _ => {
-                    self.dialog = None;
-                    self.help_scroll = 0;
-                }
-            }
             return;
         };
         match key.code {
@@ -8087,6 +8111,17 @@ impl App {
             }
             KeyCode::Enter => self.card_selected.min(refuse),
             KeyCode::Esc => refuse,
+            // The digit of an answer, as the card numbers them from 1, chooses and answers.
+            KeyCode::Char(digit @ '1'..='9') => {
+                let at = digit as usize - '1' as usize;
+                if at == answers.len() && count > answers.len() {
+                    return self.allow_project();
+                }
+                if at >= answers.len() {
+                    return;
+                }
+                at
+            }
             KeyCode::Char(ch) => match answers.iter().position(|answer| answer.1 == ch) {
                 Some(at) => at,
                 None => return,
@@ -8548,7 +8583,7 @@ mod tests {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
             let sent = app.sent.borrow();
-            let calls = &sent[sent.len() - 3..];
+            let calls = &sent[sent.len() - 4..];
             assert_eq!(calls[0].0, "harness_usage_summary");
             let start = calls[0].1["sinceMs"].as_i64().unwrap();
             let end = calls[0].1["untilMs"].as_i64().unwrap();
@@ -8565,6 +8600,12 @@ mod tests {
                 )
             );
             assert_eq!(calls[2].1["taskId"], "desk-existing");
+            // What fills the context is read from the task's journal, never estimated.
+            assert_eq!(calls[3].0, "harness_journal");
+            assert_eq!(calls[3].1["taskId"], "desk-existing");
+            assert!(calls[3].1["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("engine.") && kind.ends_with(".context")));
             drop(sent);
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
@@ -8577,7 +8618,7 @@ mod tests {
             panic!("status did not open");
         };
         let status = report.status.unwrap();
-        assert_eq!(status.pending, 3);
+        assert_eq!(status.pending, 4);
         assert!(status.account.is_null());
     }
 
@@ -12075,7 +12116,7 @@ mod tests {
             let mut app = app();
             app.editor.set("/help".into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(matches!(app.dialog, Some(Dialog::Help)));
+            assert!(matches!(app.dialog, Some(Dialog::Help(_))));
         });
     }
 

@@ -27,10 +27,12 @@ mod editor;
 mod export;
 mod files;
 mod find;
+mod help;
 mod history;
 mod icon;
 pub(crate) mod keymap;
 mod markdown;
+mod modal;
 mod orb;
 mod paste;
 mod ranges;
@@ -552,7 +554,7 @@ mod tests {
             has(&report, "→ inutilisable : ses modèles sont refusés"),
             "{report:#?}"
         );
-        assert!(has(&report, "↑↓ défiler · échap fermer"), "{report:#?}");
+        assert!(has(&report, "↑/↓ défiler  |  échap fermer"), "{report:#?}");
         // The verdict that runs on to a second row keeps its red; the usable one is green.
         let colour = |text: &str| {
             let (y, row) = report
@@ -588,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dialog_opens_in_the_place_of_the_input() {
+    fn a_quick_list_opens_above_the_input_between_two_rules() {
         let (tx, _) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
@@ -596,61 +598,111 @@ mod tests {
             let found = rows.iter().position(|row| row.contains(text));
             found.unwrap_or_else(|| panic!("{text}: {rows:#?}"))
         };
-        // On the opening screen: the input is at the bottom, so it stands on the footer,
-        // as wide as the input, the card left above.
+        // On the opening screen: against the input, which stays in view, the card above.
         app.editor.set("/mode".into());
         press(&mut app, KeyCode::Enter);
         let home = screen(&mut app, 100, 36);
-        assert_eq!(at(&home, "échap fermer"), 33, "{home:#?}");
-        assert!(home[34].starts_with(" └"), "{home:#?}");
-        assert!(at(&home, "▌termorcli") < at(&home, "┌ Mode de permissions "));
-        assert!(!has(&home, "Demande quelque chose…"), "{home:#?}");
-        // In a session: it stands on the footer, where the input is, under the conversation.
+        let top = at(&home, "Mode de permissions");
+        assert!(home[top].starts_with(" ── Mode de permissions  › tape pour filtrer"));
+        assert!(home[top].ends_with("4─"), "{home:#?}");
+        assert_eq!(at(&home, "❯ ask"), top + 1, "{home:#?}");
+        assert_eq!(at(&home, "échap:fermer"), top + 5, "{home:#?}");
+        assert!(home[top + 5].ends_with("entrée:choisir  │  échap:fermer ─"));
+        assert_eq!(at(&home, "Demande quelque chose…"), top + 7, "{home:#?}");
+        assert!(at(&home, "▌termorcli") < top);
+        // Typed letters filter it, on its first rule.
+        type_text(&mut app, "yo");
+        let filtered = screen(&mut app, 100, 36);
+        assert!(has(&filtered, "Mode de permissions  › yo"), "{filtered:#?}");
+        assert!(has(&filtered, "❯ yolo") && !has(&filtered, "auto   En sandbox"));
+        // The cursor stands after what is typed.
+        let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let (x, y) = locate(terminal.backend().buffer(), "› yo").unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (x + 4, y));
+        assert!(
+            filtered[at(&filtered, "› yo")].ends_with("1─"),
+            "{filtered:#?}"
+        );
+        // In a session: above the input, under the conversation.
         press(&mut app, KeyCode::Esc);
         app.task = Some("desk-status".into());
         app.transcript.push(Item::User("salut".into()));
         app.editor.set("/mode".into());
         press(&mut app, KeyCode::Enter);
         let session = screen(&mut app, 100, 24);
-        assert_eq!(at(&session, "échap fermer"), 21, "{session:#?}");
-        assert!(session[22].starts_with(" └"), "{session:#?}");
-        assert!(at(&session, "▌ salut") < at(&session, "┌ Mode de permissions "));
-        assert!(!has(&session, "⏎ envoyer"), "{session:#?}");
+        assert!(at(&session, "▌ salut") < at(&session, "Mode de permissions"));
+        assert!(has(&session, "⏎ envoyer"), "{session:#?}");
+        press(&mut app, KeyCode::Esc);
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.editor.set("/mode".into());
+            press(&mut app, KeyCode::Enter);
+            let english = screen(&mut app, 100, 24);
+            assert!(
+                has(&english, "Permission mode  › type to filter"),
+                "{english:#?}"
+            );
+            assert!(has(&english, "enter:choose  │  esc:close"), "{english:#?}");
+        });
     }
 
     #[test]
-    fn status_takes_the_place_of_the_input_and_covers_nothing() {
+    fn status_opens_as_a_modal_that_its_close_button_closes() {
+        use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let (tx, _) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
-        // On the opening screen the card stays above it, and it ends on the footer.
-        app.editor.set("/status".into());
-        press(&mut app, KeyCode::Enter);
-        let home = screen(&mut app, 100, 40);
-        let at = |rows: &[String], text: &str| {
-            let found = rows.iter().position(|row| row.contains(text));
-            found.unwrap_or_else(|| panic!("{text}: {rows:#?}"))
-        };
-        assert!(at(&home, "▌termorcli") < at(&home, "État   Réglages   Usage   Stats"));
-        assert!(at(&home, "Reprendre une session") < at(&home, "État   Réglages   Usage   Stats"));
-        assert_eq!(at(&home, "échap fermer"), 37, "{home:#?}");
-        assert!(!has(&home, "Demande quelque chose…"), "{home:#?}");
-        assert!(!has(&home, "État de la session"), "{home:#?}");
-        // In a session it sits under the conversation, which stays whole above it.
-        press(&mut app, KeyCode::Esc);
         app.task = Some("desk-status".into());
         app.transcript.push(Item::User("salut".into()));
         app.editor.set("/status".into());
         press(&mut app, KeyCode::Enter);
-        let session = screen(&mut app, 100, 40);
-        assert!(at(&session, "▌ salut") < at(&session, "État   Réglages   Usage   Stats"));
+        let buffer = frame(&mut app, 100, 40);
+        let rows = screen(&mut app, 100, 40);
+        // A square frame, its tabs on the first row under a rule, its keys centred last.
+        let (close_x, close_y) = locate(&buffer, "[✗]").expect("a close button");
+        assert!(rows[usize::from(close_y)].trim_start().starts_with('┌'));
+        assert!(rows[usize::from(close_y)].ends_with("[✗] ─┐"), "{rows:#?}");
+        let tabs = usize::from(close_y) + 1;
         assert!(
-            at(&session, "┃ Identifiant  desk-status") > 20,
-            "{session:#?}"
+            rows[tabs].contains("│  État  Réglages  Usage  Stats"),
+            "{rows:#?}"
         );
-        // Closed, the input is back.
-        press(&mut app, KeyCode::Esc);
+        assert!(rows[tabs + 1].contains("│───"), "{rows:#?}");
+        assert!(has(
+            &rows,
+            "tab/←→ onglets  |  ↑/↓ défiler  |  échap fermer"
+        ));
+        // The open tab is bold strong text, the others a hint; all on the canvas.
+        let (x, y) = locate(&buffer, "État").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::STRONG);
+        assert_eq!(buffer[(x, y)].bg, theme::CANVAS);
+        assert!(buffer[(x, y)]
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD));
+        let (x, y) = locate(&buffer, "Réglages").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::HINT);
+        // A click on [✗] closes it, as esc does: the input is back.
+        app.update(Msg::Term(Event::Mouse(
+            ratatui::crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: close_x + 1,
+                row: close_y,
+                modifiers: KeyModifiers::NONE,
+            },
+        )));
+        assert!(app.dialog.is_none());
         assert!(has(&screen(&mut app, 100, 40), "⏎ envoyer"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.editor.set("/status".into());
+            press(&mut app, KeyCode::Enter);
+            let english = screen(&mut app, 100, 40);
+            assert!(
+                has(&english, "│  Status  Config  Usage  Stats"),
+                "{english:#?}"
+            );
+            assert!(has(&english, "tab/←→ tabs  |  ↑/↓ scroll  |  esc close"));
+        });
     }
 
     #[test]
@@ -699,14 +751,23 @@ mod tests {
                   "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 2 }
             ]
         }))));
+        // What fills the context, as Claude Code's last report after a turn says it.
+        app.update(Msg::Reply(
+            Call::StatusReport(1, StatusRead::Context),
+            Ok(json!([{ "kind": "engine.codex.context", "payload": {
+                "categories": [
+                    { "name": "System prompt", "tokens": 1300 },
+                    { "id": "messages", "tokens": 0 },
+                    { "name": "sans nombre" }
+                ],
+                "maxTokens": 256_000
+            } }])),
+        ));
         // Four tabs, the first one open; the arrows go from one to the next and around.
         let tab = |app: &mut App, rows: &[&str]| {
             let report = screen(app, 120, 55);
-            assert!(
-                has(&report, "État   Réglages   Usage   Stats"),
-                "{report:#?}"
-            );
-            assert!(has(&report, "tab ←→ onglets"), "{report:#?}");
+            assert!(has(&report, "État  Réglages  Usage  Stats"), "{report:#?}");
+            assert!(has(&report, "tab/←→ onglets"), "{report:#?}");
             for row in rows {
                 assert!(has(&report, row), "{row}: {report:#?}");
             }
@@ -723,10 +784,14 @@ mod tests {
                 "██░░░░░░░░░░░░░░░░░░  12 % utilisé (12 k / 100 k)",
                 "cli (Pro)",
                 "seven_day: allowed_warning",
+                "Ce qui remplit le contexte",
+                "◆ System prompt  1,3 k jetons  (0,5 %)",
+                "◆ messages       0 jetons  (0,0 %)",
             ],
         );
+        assert!(!has(&status, "sans nombre"), "{status:#?}");
         assert!(!has(&status, "entrée période"), "{status:#?}");
-        assert!(has(&status, "tab ←→ onglets"), "{status:#?}");
+        assert!(has(&status, "tab/←→ onglets"), "{status:#?}");
         // The engine said another model answered than the one named: told, in its words.
         assert!(
             has(&status, "Dernier tour   claude-sonnet-5-5"),
@@ -866,29 +931,77 @@ mod tests {
             } }),
             )));
             let with_card = screen(&mut app, 100, 30);
-            assert!(has(&with_card, "Permission requested"), "{with_card:#?}");
-            assert!(has(
-                &with_card,
-                "Allow (y)   Whole turn (t)   Whole task (T)   Deny (n)"
-            ));
-            press(&mut app, KeyCode::Char('n'));
+            for row in [
+                "┃ ›  Permission requested",
+                "┃ run_code · Run 1 line",
+                "┃ 1 (●) Allow (y)",
+                "┃ 2 (○) Whole turn (t)",
+                "┃ 4 (○) Deny (n)",
+                "┃ 1–4:answer  │  tab:next option  │  esc:deny",
+            ] {
+                assert!(has(&with_card, row), "{row}: {with_card:#?}");
+            }
+            // The question bold and italic, the chosen answer in the selected style.
+            let buffer = frame(&mut app, 100, 30);
+            let (x, y) = locate(&buffer, "Permission requested").unwrap();
+            let bold_italic = ratatui::style::Modifier::BOLD | ratatui::style::Modifier::ITALIC;
+            assert!(buffer[(x, y)].modifier.contains(bold_italic));
+            let (x, y) = locate(&buffer, "(●) Allow").unwrap();
+            assert_eq!(buffer[(x, y)].bg, theme::SELECTED_BG);
+            assert_eq!(buffer[(x + 4, y)].fg, theme::STRONG);
+            // Its digit chooses and answers: the third, the whole task.
+            press(&mut app, KeyCode::Char('3'));
+            assert!(app.cards.is_empty());
             app.editor.set("/help".into());
             press(&mut app, KeyCode::Enter);
-            // Tall enough for every key: the help scrolls on a shorter screen.
-            let help = screen(&mut app, 100, 60);
-            assert!(has(&help, "send, or queue during a turn"), "{help:#?}");
-            assert!(has(&help, "ctrl+enter") && has(&help, "any key to close"));
-            // Taller than the screen, the help scrolls and says so.
-            let short = screen(&mut app, 100, 14);
-            assert!(has(&short, "↑↓ more · any key to close"), "{short:#?}");
-            let first = short.iter().find(|row| row.contains("enter")).cloned();
-            press(&mut app, KeyCode::Down);
-            let scrolled = screen(&mut app, 100, 14);
-            assert_ne!(
-                scrolled.iter().find(|row| row.contains("enter")).cloned(),
-                first
+            // Grok's shortcuts: groups with their count, Essentials open.
+            let help = screen(&mut app, 100, 40);
+            for row in [
+                "┌─ Keyboard shortcuts ─",
+                "/ to search",
+                "▾ Essentials",
+                "◆ send, or queue during a turn (submit)",
+                "› Input (",
+                "› Conversation (",
+                "nav  |  e/space/→ expand  |  ← collapse  |  / search  |  esc close",
+            ] {
+                assert!(has(&help, row), "{row}: {help:#?}");
+            }
+            assert!(!has(&help, "Interrupt and send now"), "{help:#?}");
+            // `/` searches every group, esc ends the search, then closes.
+            type_text(&mut app, "/interrupt and");
+            let found = screen(&mut app, 100, 40);
+            assert!(
+                has(&found, "◆ Interrupt and send now (force)"),
+                "{found:#?}"
             );
+            assert!(
+                has(&found, "▾ Input") && !has(&found, "Essentials"),
+                "{found:#?}"
+            );
+            press(&mut app, KeyCode::Esc);
             assert!(app.dialog.is_some());
+            // ← closes the group of the row selected, → opens the group selected.
+            press(&mut app, KeyCode::Left);
+            let closed = screen(&mut app, 100, 40);
+            assert!(has(&closed, "› Essentials (") && !has(&closed, "(submit)"));
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Right);
+            let opened = screen(&mut app, 100, 40);
+            assert!(
+                has(&opened, "▾ Input") && has(&opened, "ctrl+enter"),
+                "{opened:#?}"
+            );
+            press(&mut app, KeyCode::Left);
+            assert!(has(&screen(&mut app, 100, 40), "› Input ("));
+            // Taller than the screen, it keeps the selected row in view.
+            for _ in 0..40 {
+                press(&mut app, KeyCode::Down);
+            }
+            let short = screen(&mut app, 100, 14);
+            assert!(has(&short, "esc close"), "{short:#?}");
+            press(&mut app, KeyCode::Esc);
+            assert!(app.dialog.is_none());
         });
     }
 
@@ -1076,7 +1189,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let confirm = screen(&mut app, 100, 30);
         assert!(
-            has(&confirm, "entrée à nouveau pour envoyer"),
+            has(&confirm, "entrée:à nouveau pour envoyer"),
             "{confirm:#?}"
         );
         assert_eq!(app.questions.len(), 1);
@@ -1266,6 +1379,15 @@ mod tests {
         let rows = screen(&mut app, 110, 22);
         assert!(has(&rows, "2 / 2"));
         assert!(has(&rows, "Toi: Question ancienne") && has(&rows, "Assistant: Réponse ancienne"));
+        // The first sentence of its last answer stays under its row, the preview closed.
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        ))));
+        let rows = screen(&mut app, 110, 22);
+        let at = rows.iter().position(|row| row.contains("❯ ")).unwrap();
+        assert_eq!(rows[at + 1].trim(), "Réponse ancienne", "{rows:#?}");
+        assert!(!has(&rows, "Assistant:"), "{rows:#?}");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.task.as_deref(), Some("desk-old"));
     }
@@ -1805,7 +1927,7 @@ mod tests {
         // Away from it nothing is underlined, and under another dialog nothing is a link.
         mouse(&mut app, MouseEventKind::Moved, 0, 0);
         assert!(!underlined(&frame(&mut app, 100, 30), x, y));
-        app.dialog = Some(Dialog::Help);
+        app.dialog = Some(Dialog::Help(Default::default()));
         frame(&mut app, 100, 30);
         mouse(&mut app, MouseEventKind::Moved, tail_x, tail_y);
         assert!(app.hover.is_none());
@@ -3070,11 +3192,16 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.dialog, Some(dialog::Dialog::Picker(_))));
         press(&mut app, KeyCode::F(4));
-        assert!(matches!(app.dialog, Some(dialog::Dialog::Help)));
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Help(_))));
+        // The help searches its keys: the configured one, and the one left unbound.
+        type_text(&mut app, "/(undo)");
         let help = screen(&mut app, 100, 60);
         assert!(help
             .iter()
             .any(|row| row.contains("F6") && row.contains("(undo)")));
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "/clear_draft");
+        let help = screen(&mut app, 100, 60);
         assert!(help
             .iter()
             .any(|row| row.contains("sans raccourci") && row.contains("(clear_draft)")));
@@ -3303,7 +3430,7 @@ mod tests {
         };
         assert!(has(
             &screen(&mut app, 100, 30),
-            "ctrl+n refuser avec une note"
+            "ctrl+n:refuser avec une note"
         ));
         app.update(note_key());
         assert!(has(&screen(&mut app, 100, 30), "Dis au modèle pourquoi"));
@@ -3362,12 +3489,19 @@ mod tests {
                 "projectRule": { "tool": "read", "server": "docs", "endpointSha256": "digest" }
             })),
         ));
+        let card = screen(&mut app, 100, 30);
         assert!(has(
-            &screen(&mut app, 100, 30),
-            "Toujours pour ce projet : read sur docs (p)"
+            &card,
+            "┃ 3 (○) Toujours pour ce projet : read sur docs (p)"
         ));
-        press(&mut app, KeyCode::Left);
-        press(&mut app, KeyCode::Enter);
+        assert!(has(
+            &card,
+            "1–3:répondre  │  tab:option suivante  │  p:ce projet"
+        ));
+        // A digit past the answers chooses nothing; the rule's own digit saves it.
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.cards.len(), 1);
+        press(&mut app, KeyCode::Char('3'));
         assert_eq!(
             app.sent.borrow().last().unwrap(),
             &(
@@ -3616,10 +3750,17 @@ mod tests {
             &screen_with_card,
             "run_code · Exécuter 1 ligne de Python"
         ));
-        assert!(has(
-            &screen_with_card,
-            "Autoriser (o)   Tout le tour (t)   Toute la tâche (T)   Refuser (n)"
-        ));
+        // The answers the daemon offers, as radios numbered from 1, the first chosen.
+        for row in [
+            "┃ 1 (●) Autoriser (o)",
+            "┃ 2 (○) Tout le tour (t)",
+            "┃ 3 (○) Toute la tâche (T)",
+            "┃ 4 (○) Refuser (n)",
+            "┃ 1–4:répondre  │  tab:option suivante  │  échap:refuser",
+            "┃ │ print(1)",
+        ] {
+            assert!(has(&screen_with_card, row), "{row}: {screen_with_card:#?}");
+        }
         assert!(!has(&screen_with_card, "Demande quelque chose…"));
         press(&mut app, KeyCode::Char('n'));
         app.update(Msg::Term(Event::Key(KeyEvent::new(
@@ -3629,10 +3770,14 @@ mod tests {
         type_text(&mut app, "mot");
         let palette = screen(&mut app, 100, 30);
         assert!(
-            has(&palette, "Commandes") && has(&palette, "› mot"),
+            has(&palette, "┌─ Commandes ─") && has(&palette, "│  chercher : mot"),
             "{palette:#?}"
         );
-        assert!(has(&palette, "Changer de moteur") && !has(&palette, "Quitter"));
+        assert!(has(&palette, "◆ Changer de moteur") && !has(&palette, "Quitter"));
+        assert!(has(
+            &palette,
+            "↑/↓ naviguer  |  entrée choisir  |  échap fermer"
+        ));
         // A slash typed in the input opens the commands as a menu against it, above: the
         // slash stays in the input, and the conversation is not covered by a dialog.
         press(&mut app, KeyCode::Esc);
@@ -3640,9 +3785,18 @@ mod tests {
         let menu = screen(&mut app, 100, 30);
         let at = |text: &str| menu.iter().position(|row| row.contains(text)).unwrap();
         assert!(has(&menu, "│ /mo"), "{menu:#?}");
-        assert!(has(&menu, "/engine   Changer de moteur"), "{menu:#?}");
+        // Between two rules, the count of matches on the first, each argument hinted.
         assert!(
-            at("/mode     Mode de permissions") < at("│ /mo "),
+            has(&menu, "/engine [moteur]   Changer de moteur"),
+            "{menu:#?}"
+        );
+        assert!(
+            has(&menu, "❯ /model [modèle]    Changer de modèle"),
+            "{menu:#?}"
+        );
+        assert!(menu[at("❯ /model") - 1].ends_with("─4─"), "{menu:#?}");
+        assert!(
+            at("/mode [mode]       Mode de permissions") < at("│ /mo "),
             "{menu:#?}"
         );
         assert!(
@@ -3752,7 +3906,60 @@ mod tests {
             assert!(session.dialog.is_some());
             let buffer = frame(&mut session, 100, 30);
             assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} palette");
+            // Every modal and the inline lists sit on it too, their frame on the canvas.
+            press(&mut session, KeyCode::Esc);
+            for command in ["/help", "/status", "/mode", "/diagnostic"] {
+                session.editor.set(command.into());
+                press(&mut session, KeyCode::Enter);
+                let buffer = frame(&mut session, 100, 30);
+                assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} {command}");
+                if let Some((x, y)) = locate(&buffer, "┐") {
+                    assert_eq!(buffer[(x, y)].bg, canvas, "{palette:?} {command}");
+                }
+                session.dialog = None;
+            }
         }
+    }
+
+    #[test]
+    fn a_modal_is_centred_with_its_title_close_button_and_sections() {
+        let mut app = a_turn(("codex", "Codex"));
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        ))));
+        let rows = screen(&mut app, 120, 40);
+        let top = rows
+            .iter()
+            .position(|row| row.contains("┌─ Commandes ─"))
+            .unwrap();
+        let bottom = rows.iter().rposition(|row| row.contains('┘')).unwrap();
+        // Centred: as many columns on its left as on its right, give or take one.
+        let left = rows[top].find('┌').unwrap();
+        let right = 120 - rows[top].chars().count();
+        assert!(left.abs_diff(right) <= 1, "{left} {right}: {rows:#?}");
+        assert!(rows[top].ends_with("[✗] ─┐"), "{rows:#?}");
+        assert!(rows[top + 2].contains("chercher :"), "{rows:#?}");
+        assert!(rows[top + 3].contains("│───"), "{rows:#?}");
+        assert!(rows[top + 4].contains("Session ───"), "{rows:#?}");
+        assert!(rows[top + 5].contains("◆ Nouvelle session") && rows[top + 5].contains("/new"));
+        assert!(has(&rows, "Modèle et mode ───"), "{rows:#?}");
+        assert!(rows[bottom - 1].contains("↑/↓ naviguer  |  entrée choisir  |  échap fermer"));
+        // Typed, the sections go: the matches alone.
+        type_text(&mut app, "modèle");
+        let found = screen(&mut app, 120, 40);
+        assert!(!has(&found, "Session ───") && has(&found, "◆ Changer de modèle"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.dialog = None;
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('p'),
+                KeyModifiers::CONTROL,
+            ))));
+            let english = screen(&mut app, 120, 40);
+            assert!(has(&english, "┌─ Commands ─") && has(&english, "search:"));
+            assert!(has(&english, "Model & mode ───"), "{english:#?}");
+            assert!(has(&english, "↑/↓ nav  |  enter select  |  esc close"));
+        });
     }
 
     #[test]
@@ -3763,9 +3970,13 @@ mod tests {
             KeyModifiers::CONTROL,
         ))));
         let buffer = frame(&mut app, 100, 30);
+        // Its marker stays faint; its label is bold strong text.
         let selected = (0..30u16)
             .flat_map(|y| (0..100u16).map(move |x| (x, y)))
-            .find(|&at| buffer[at].bg == theme::SELECTED_BG)
+            .find(|&at| {
+                buffer[at].bg == theme::SELECTED_BG
+                    && buffer[at].symbol().chars().all(char::is_alphanumeric)
+            })
             .expect("a selected row");
         assert_eq!(buffer[selected].fg, theme::STRONG);
         assert!(buffer[selected]
@@ -3902,10 +4113,12 @@ mod tests {
         let (x, y) = locate(&buffer, "app_file.rs").unwrap();
         assert!(locate(&buffer, "…").is_some());
         assert!(locate(&buffer, "long_parent_name").is_none());
-        let underlined = ratatui::style::Modifier::UNDERLINED;
-        assert!(buffer[(x, y)].modifier.contains(underlined));
-        assert!(buffer[(x + 4, y)].modifier.contains(underlined));
-        assert!(!buffer[(x + 1, y)].modifier.contains(underlined));
+        // The letters typed in blue and bold, as Grok marks them; the row is selected.
+        assert_eq!(buffer[(x, y)].fg, theme::BLUE);
+        assert_eq!(buffer[(x + 4, y)].fg, theme::BLUE);
+        assert_eq!(buffer[(x + 1, y)].fg, theme::STRONG);
+        assert_eq!(buffer[(x + 1, y)].bg, theme::SELECTED_BG);
+        assert!(locate(&buffer, "❯").is_some_and(|(_, row)| row == y));
     }
 
     #[test]
