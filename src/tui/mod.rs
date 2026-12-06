@@ -175,9 +175,10 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
 
     let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced, mouse);
     drop(pause);
-    app.leave();
+    // The terminal is given back first: the cleanup below never holds it.
     disable_input(enhanced, mouse);
     ratatui::restore();
+    app.leave();
     if let Some(epilogue) = epilogue(&app) {
         println!("{epilogue}");
     }
@@ -672,6 +673,39 @@ mod tests {
             );
             assert!(has(&english, "Enter:choose  │  Esc:close"), "{english:#?}");
         });
+    }
+
+    #[test]
+    fn a_refused_folder_is_said_once_without_red_and_the_session_says_it_has_no_project() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let refusal = "/projets/demo est trop gros pour une tâche sans git";
+        app.update(Msg::Reply(Call::Folder, Err(refusal.into())));
+        let home = screen(&mut app, 160, 24);
+        assert!(
+            has(&home, &format!("{refusal} · travail dans un dossier à part : va dans un projet pour y travailler")),
+            "{home:#?}"
+        );
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let english = screen(&mut app, 160, 24);
+            assert!(
+                has(
+                    &english,
+                    "· working in a folder of its own: cd into a project to work there"
+                ),
+                "{english:#?}"
+            );
+        });
+        let task = app.own_folder.as_ref().unwrap().task.clone();
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!("/données/sessions/x")),
+        ));
+        app.task = Some(task);
+        app.transcript.push(Item::User("salut".into()));
+        let session = screen(&mut app, 80, 24);
+        assert!(has(&session, "· sans projet"), "{session:#?}");
     }
 
     #[test]

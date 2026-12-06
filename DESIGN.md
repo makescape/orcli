@@ -133,7 +133,21 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the whole height at the right; the footer is the conversation's column's.
 - **Opening screen**: three bands. On the first row (*First row*), as Grok's opening screen draws
   it, the branch in `STRONG` dimmed and the folder in `FAINT`, then where the task will work
-  (` · isolated worktree`) in `FAINT`; a folder the harness refuses replaces the row, in red. The
+  (` · isolated worktree`) in `FAINT`. A folder the harness refuses (too big without git, one the
+  sandbox must not grant, a task's own worktree…), at `harness_folder_kind` or at the first
+  `harness_start` (a repository moved or removed since included), never stops termorcli: the
+  session works without a project, in a folder of its own the harness gives it
+  (`harness_session_folder`, `sessions/<task>` in its data), and the row
+  says so once in `MUTED`: the harness's reason as received, cut first, then `· working in a
+  folder of its own: cd into a project to work there` (`· travail dans un dossier à part : va
+  dans un projet pour y travailler`). A message sent then goes there with no other step; one the
+  harness refused at its start goes there by itself, unless Esc stops it first. A refusal is
+  an answer that names the folder; any other error (a timeout, a lost connection) and a folder
+  the harness cannot give either are said in red in the row's place, as before. The folder of
+  its own is asked for only when a task is prepared or started there, and one made but never
+  started in is deleted when termorcli leaves it (another session resumed, termorcli quit).
+  Quitting gives the harness two seconds for that, after the terminal is given back: a folder
+  a daemon that does not answer keeps stays in its data, swept by nothing. The
   input at the bottom, on the footer; the row above it is kept for a toast. Between them, centred
   in height, a card as Grok's (as wide as the screen less three columns on each side, a rounded
   `BORDER_DIM` border, a row and two columns of margin): Bloub (24 × 12 cells) on its left, then
@@ -146,7 +160,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **First row**, as Grok's, in a session: the Git branch in `FAINT` (the short commit when detached, nothing
   outside a repository; read from `HEAD`, a worktree's `.git` file followed, at most every two
   seconds), then the folder shortened in `TEXT`: the home folder as `~`, every folder but the
-  last two by its first letter (`~/D/l/sandbox/termorch`). In a session, on the right: the context
+  last two by its first letter (`~/D/l/sandbox/termorch`), then ` · no project` (` · sans
+  projet`) in `FAINT` for a session working in a folder of its own. In a session, on the right: the context
   `29k / 256k` (French `29 k / 256 k`) in `STRONG` once the activity knows it (`YELLOW` from 70 %,
   `RED` from 90 %; the tokens alone without the window), then `│` in `FAINT` and `[Sidebar]`
   (`[Panneau]`) in `HINT`, a click away from toggling the sidebar as `ctrl+b` does. The right side
@@ -159,7 +174,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   files it changed, and the harness build at the bottom in `FAINT`. Its headings are bold `TEXT`,
   its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
   colour, model and effort `BLUE`, mode `plan` `PLAN`, `auto` `AUTO_REVIEW` and bypass `RED`,
-  place isolated worktree `GREEN`, state ready `GREEN`, running `CYAN`, waiting for an answer
+  place isolated worktree `GREEN` (`no project`, `sans projet`, for a folder of its own), state ready `GREEN`, running `CYAN`, waiting for an answer
   `YELLOW`, stopped `RED`. A changed file's letter is `GREEN` when added, `RED` when deleted,
   `ORANGE` otherwise, its path `TEXT`, its `+4` `GREEN` and `−1` `RED`. Under the state, the engine's last rate
   limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
@@ -246,6 +261,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   latest exchanges below its row. Enter always resumes the selected session. On a harness with
   session metadata, `ctrl+t` switches between active and archived sessions. `ctrl+a` archives the
   selected active session or restores the selected archived session. Its conversation stays stored.
+  `ctrl+x` (the key that stops a sub-agent in `/agents`, after a confirmation too) deletes the
+  selected session, on the archive keys' row (`Ctrl+x:delete`, `Ctrl+x:supprimer`): a confirmation
+  first, `Delete this session?` naming it and saying that its conversation, its worktree and its
+  uncommitted changes are deleted for good (`Supprimer cette session ?`). Enter calls
+  `harness_delete` and the list loses the row at once, so it can be neither resumed nor deleted
+  again meanwhile; it comes back if the harness refuses. Esc keeps it. The open session is not deleted
+  from there: the footer says to leave it first.
 - **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
   a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
   The rename box starts with the existing title, Enter saves and Esc cancels. The harness
@@ -355,7 +377,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   an engine does not report is left out, never guessed. Labels are bold `TEXT` in one column,
   values `TEXT`, what explains a value `MUTED`.
   - *Status*: termorcli's and the harness's versions, the session's name (`/rename to add a name`
-    in `MUTED` without one), its id, folder and placement; then the engine, the model with its
+    in `MUTED` without one), its id, folder and placement (a session without a project names its
+    own folder, and its placement says `no project, a folder of its own`, `sans projet, un dossier
+    à part`); then the engine, the model with its
     effort and speed, the model that answered the last turn as the engine reported it (`Last
     turn`, in `YELLOW` when it is not the family named above: Claude Code's `default` may run
     Sonnet while its list describes Opus), the mode with what it asks for, and the context as a gauge of twenty cells

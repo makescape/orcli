@@ -116,14 +116,19 @@ impl Client {
     /// Closes the daemon's stdin: it exits by itself, as when its client goes away. A
     /// write stuck on a daemon that no longer reads holds the input: then nothing is
     /// closed here, and the daemon is killed past its wait, which ends that write.
-    pub fn close(&self) {
+    /// Whether it could: `false` while a write holds the input.
+    pub fn close(&self) -> bool {
         let input = match self.input.try_lock() {
             Ok(input) => Some(input),
             Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
-        if let Some(mut input) = input {
-            input.take();
+        match input {
+            Some(mut input) => {
+                input.take();
+                true
+            }
+            None => false,
         }
     }
 

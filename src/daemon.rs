@@ -4,7 +4,7 @@ use crate::client::{Client, CALL_LIMIT};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long the daemon gets to exit by itself once its stdin is closed.
@@ -24,7 +24,8 @@ pub enum Incoming {
 }
 
 pub struct Daemon {
-    child: Child,
+    /// Behind a lock so that `shutdown` ends it while calls in flight still hold the daemon.
+    child: Mutex<Child>,
     client: Arc<Client>,
     log: PathBuf,
     data: PathBuf,
@@ -108,7 +109,7 @@ impl Daemon {
             on_incoming(Incoming::Closed);
         });
         Ok(Self {
-            child,
+            child: Mutex::new(child),
             client,
             log,
             data: data.to_owned(),
@@ -141,8 +142,9 @@ impl Daemon {
                 // Refused, or silent: killed now, never waited for as a daemon that may
                 // still answer (`Drop` gives that one ten seconds).
                 self.client.close();
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                let child = self.child.get_mut().unwrap_or_else(|p| p.into_inner());
+                let _ = child.kill();
+                let _ = child.wait();
                 if data_in_use(&self.data) {
                     let data = self.data.display();
                     return Err(trf!(
@@ -177,6 +179,23 @@ impl Daemon {
         self.client
             .call(method, params, CALL_LIMIT)
             .map_err(|error| self.with_log(error))
+    }
+
+    /// One call on a thread of its own, answered on the receiver within `limit`: the caller
+    /// never waits on the write either, which a daemon that stopped reading can hold. The
+    /// thread keeps the connection, not the daemon, whose drop still ends it.
+    pub fn call_detached(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> mpsc::Receiver<Result<Value, String>> {
+        let (sender, answer) = mpsc::channel();
+        let (client, method) = (self.client.clone(), method.to_owned());
+        std::thread::spawn(move || {
+            let _ = sender.send(client.call(&method, params, limit));
+        });
+        answer
     }
 
     /// A lost connection names the log.
@@ -350,18 +369,47 @@ pub fn log_tail(data: &Path, lines: usize) -> Vec<String> {
         .collect()
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.client.close();
+impl Daemon {
+    /// Ends the daemon: its stdin closed, it gets `EXIT_WAIT` to exit, then it is killed.
+    /// A write in progress holds the input: closing is tried again within that time, so a
+    /// healthy write finishes and the daemon still exits by itself; one stuck on a daemon
+    /// that no longer reads ends when the daemon is killed. Runs whoever still holds the
+    /// daemon (a call in flight keeps it alive past termorcli's exit otherwise); again on
+    /// drop, where it finds the process already gone.
+    pub fn shutdown(&self) {
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = Instant::now() + EXIT_WAIT;
+        let mut closed = false;
         while Instant::now() < deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
+            closed = closed || self.client.close();
+            if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// How the process ended, once `shutdown` reaped it.
+    #[cfg(test)]
+    pub fn status(&self) -> Option<std::process::ExitStatus> {
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        child.try_wait().ok().flatten()
+    }
+
+    #[cfg(test)]
+    pub fn id(&self) -> u32 {
+        self.child.lock().unwrap_or_else(|p| p.into_inner()).id()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -433,6 +481,27 @@ pub(crate) mod tests {
         std::fs::write(&program, format!("#!/bin/sh\n{reply}cat >/dev/null\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         program
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_waits_for_a_write_in_progress_and_lets_the_daemon_exit_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        // Starts reading a second late, then exits on its own once its stdin closes.
+        let program = script(dir.path(), "sleep 1\ncat >/dev/null\n");
+        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        // A healthy write larger than the pipe holds: it holds the input until read.
+        let _writing = daemon.call_detached(
+            "harness_status",
+            json!({ "pad": "x".repeat(1 << 20) }),
+            Duration::from_secs(30),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        daemon.shutdown();
+        assert!(started.elapsed() < EXIT_WAIT, "{:?}", started.elapsed());
+        let status = daemon.status().expect("the daemon ended");
+        assert!(status.success(), "killed instead of exiting: {status:?}");
     }
 
     /// A fake `termorcharnessd` of `script` (a shell script body), in `dir`.
