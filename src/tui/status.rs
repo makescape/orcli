@@ -1,16 +1,72 @@
-//! The session, quota windows and historical usage shown by /status.
-use super::{activity, app::App, sessions};
+//! The four tabs of /status: the session, the settings, the quotas and usage, and the
+//! history of the last weeks. Everything is read from the daemon; nothing is edited here.
+use super::theme::{self, ACCENT, FAINT, GREEN, MUTED, RED, TEXT, YELLOW};
+use super::wrap::{pad, width};
+use super::{activity, app::App, chrome, dialog, sessions};
+use ratatui::style::{Color, Modifier};
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const SLOT_MS: i64 = 15 * 60_000;
 pub const DAY_MS: i64 = 24 * 60 * 60_000;
+/// What /status reads of the past: fourteen whole weeks, under the daemon's 100 days.
+pub const HISTORY_DAYS: i64 = 98;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StatusRead {
     Account,
     Usage,
     Journal,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Tab {
+    #[default]
+    Status,
+    Config,
+    Usage,
+    Stats,
+}
+
+const TABS: [Tab; 4] = [Tab::Status, Tab::Config, Tab::Usage, Tab::Stats];
+
+impl Tab {
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Status => tr!("Status", "État"),
+            Tab::Config => tr!("Config", "Réglages"),
+            Tab::Usage => tr!("Usage", "Usage"),
+            Tab::Stats => tr!("Stats", "Stats"),
+        }
+    }
+}
+
+/// The days the numbers of the Stats tab count.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Period {
+    #[default]
+    All,
+    Week,
+    Month,
+}
+
+impl Period {
+    fn days(self) -> i64 {
+        match self {
+            Period::All => HISTORY_DAYS,
+            Period::Week => 7,
+            Period::Month => 30,
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Period::All => trf!("Last {HISTORY_DAYS} days", "{HISTORY_DAYS} derniers jours"),
+            Period::Week => tr!("Last 7 days", "7 derniers jours").to_owned(),
+            Period::Month => tr!("Last 30 days", "30 derniers jours").to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -20,27 +76,85 @@ pub struct StatusReport {
     pub account: Value,
     pub usage: Value,
     pub journal: Value,
+    pub tab: Tab,
+    pub period: Period,
 }
+
+type Spans = Vec<Span<'static>>;
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str().filter(|text| !text.is_empty())
 }
 
-fn section(lines: &mut Vec<String>, title: &str, rows: Vec<String>) {
-    if !rows.is_empty() {
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines.push(title.to_owned());
-        lines.extend(rows);
-    }
+fn said(text: impl Into<String>, color: Color) -> Spans {
+    vec![Span::styled(text.into(), theme::on_surface(color))]
 }
 
-fn named_rows<const N: usize>(entries: [(&str, Option<String>); N]) -> Vec<String> {
-    entries
-        .into_iter()
-        .filter_map(|(label, value)| Some(format!("  {label}  {}", value?)))
+fn heading(title: &str) -> Line<'static> {
+    Line::styled(
+        title.to_owned(),
+        theme::on_surface(TEXT).add_modifier(Modifier::BOLD),
+    )
+}
+
+/// Rows `label  value`, the values in one column. A row without a label nor a value is a
+/// blank one, between two groups.
+fn fields(rows: Vec<(String, Spans)>) -> Vec<Line<'static>> {
+    let column = rows.iter().map(|row| width(&row.0)).max().unwrap_or(0) + 2;
+    rows.into_iter()
+        .map(|(label, value)| {
+            if label.is_empty() && value.is_empty() {
+                return Line::default();
+            }
+            let label = Span::styled(
+                pad(&label, column),
+                theme::on_surface(TEXT).add_modifier(Modifier::BOLD),
+            );
+            Line::from([vec![label], value].concat())
+        })
         .collect()
+}
+
+fn group(lines: &mut Vec<Line<'static>>, title: Option<&str>, rows: Vec<Line<'static>>) {
+    if rows.is_empty() {
+        return;
+    }
+    if !lines.is_empty() {
+        lines.push(Line::default());
+    }
+    lines.extend(title.map(heading));
+    lines.extend(rows);
+}
+
+/// A gauge of `cells` cells, `used` percent of it filled: red from 90, yellow from 70.
+fn bar(used: f64, cells: usize) -> Spans {
+    let used = used.clamp(0.0, 100.0);
+    let filled = ((used / 100.0 * cells as f64).round() as usize).min(cells);
+    let color = match used {
+        used if used >= 90.0 => RED,
+        used if used >= 70.0 => YELLOW,
+        _ => ACCENT,
+    };
+    vec![
+        Span::styled("█".repeat(filled), theme::on_surface(color)),
+        Span::styled("░".repeat(cells - filled), theme::on_surface(FAINT)),
+    ]
+}
+
+/// `1.2k`, `3.4M`, `5.6B`: a count in three figures.
+fn short(value: u64) -> String {
+    let (scaled, unit) = match value {
+        0..=999 => return value.to_string(),
+        1_000..=999_999 => (value as f64 / 1e3, "k"),
+        1_000_000..=999_999_999 => (value as f64 / 1e6, "M"),
+        _ => (value as f64 / 1e9, tr!("B", "Md")),
+    };
+    let figure = format!("{scaled:.1}");
+    let figure = figure
+        .strip_suffix(".0")
+        .unwrap_or(&figure)
+        .replace('.', tr!(".", ","));
+    trf!("{figure}{unit}", "{figure} {unit}")
 }
 
 fn reset(at: i64, now: i64) -> String {
@@ -49,77 +163,99 @@ fn reset(at: i64, now: i64) -> String {
         return trf!("reset {ago}", "réinitialisé {ago}");
     }
     let minutes = at.saturating_sub(now).saturating_add(59_999) / 60_000;
-    let (hours, minutes) = (minutes / 60, minutes % 60);
-    if hours == 0 {
-        trf!(
-            "reset in {minutes} min",
+    let (days, hours, minutes) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
+    match (days, hours) {
+        (0, 0) => trf!(
+            "resets in {minutes} min",
             "réinitialisation dans {minutes} min"
-        )
-    } else {
-        trf!(
-            "reset in {hours} h {minutes:02} min",
+        ),
+        (0, _) => trf!(
+            "resets in {hours} h {minutes:02} min",
             "réinitialisation dans {hours} h {minutes:02} min"
-        )
+        ),
+        _ => trf!(
+            "resets in {days} d {hours} h",
+            "réinitialisation dans {days} j {hours} h"
+        ),
     }
 }
 
-fn account_rows(account: &Value, limit: Option<&str>, now: i64) -> Vec<String> {
-    let identity = |field| text(account, field).map(str::to_owned);
-    let mut rows = named_rows([
-        (
-            tr!("Account", "Compte"),
-            identity("email").or_else(|| identity("account")),
-        ),
-        (
-            tr!("Organization", "Organisation"),
-            identity("organization"),
-        ),
-        (tr!("Plan", "Abonnement"), identity("plan")),
-        (
-            tr!("Latest limit notice", "Dernier avis de quota"),
-            limit.map(str::to_owned),
-        ),
-    ]);
-    if let Some(note) = identity("note") {
-        rows.push(format!("  {note}"));
-    }
-    let mut windows = Vec::new();
-    for window in account["windows"].as_array().into_iter().flatten() {
-        let Some(name) = text(window, "limit").or_else(|| text(window, "id")) else {
-            continue;
-        };
-        let at = window["resetsAtMs"].as_i64();
-        let left = window["used"]
-            .as_f64()
-            .filter(|_| at.is_none_or(|at| at > now))
-            .map(|used| {
-                let left = (100.0 - used).clamp(0.0, 100.0);
-                trf!("{left:.0}% left", "{left:.0} % restants")
-            });
-        let details = [left, at.map(|at| reset(at, now))]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        if !details.is_empty() {
-            windows.push(format!("  {name}  {}", details.join(" · ")));
+/// A quota window as the provider names it, said in words when termorcli knows it.
+fn limit_name(raw: &str) -> String {
+    let model = |model: &str| {
+        let mut name = model.replace('_', " ");
+        if let Some(first) = name.get_mut(..1) {
+            first.make_ascii_uppercase();
         }
+        name
+    };
+    match raw {
+        "five_hour" | "primary" => tr!("5-hour limit", "Limite sur 5 heures").to_owned(),
+        "seven_day" | "secondary" => tr!("Weekly limit", "Limite de la semaine").to_owned(),
+        raw => match raw.strip_prefix("seven_day_") {
+            Some(of) => {
+                let model = model(of);
+                trf!("Weekly limit ({model})", "Limite de la semaine ({model})")
+            }
+            None => raw.to_owned(),
+        },
     }
-    if !windows.is_empty() && account["live"] == false {
-        if let Some(observed) = account["observedAtMs"].as_i64() {
-            let ago = sessions::ago(observed, now);
-            rows.push(trf!("  Quotas observed {ago}", "  Quotas relevés {ago}"));
-        }
-    }
-    rows.extend(windows);
-    rows
 }
 
-fn usage_rows(usage: &Value, days: i64) -> Vec<String> {
+/// Days since 1970-01-01 as `(year, month, day)`, in the proleptic Gregorian calendar.
+fn civil(days: i64) -> (i64, usize, i64) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month as usize, day)
+}
+
+fn month(month: usize) -> &'static str {
+    let names: [&str; 12] = match crate::i18n::lang() {
+        crate::i18n::Lang::En => [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ],
+        crate::i18n::Lang::Fr => [
+            "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
+            "nov.", "déc.",
+        ],
+    };
+    names[(month + 11) % 12]
+}
+
+fn date(days: i64) -> String {
+    let (_, at, day) = civil(days);
+    let month = month(at);
+    trf!("{month} {day}", "{day} {month}")
+}
+
+/// What a period used: per provider, then per model under it.
+struct Used {
+    label: String,
+    model: bool,
+    input: u64,
+    output: u64,
+    usd: Option<f64>,
+}
+
+fn used(usage: &Value, days: i64) -> Vec<Used> {
     let Some(until) = usage["untilMs"].as_i64() else {
         return Vec::new();
     };
     let from = until.saturating_sub(days * DAY_MS);
-    let mut totals: BTreeMap<(&str, Option<&str>), (u64, u64)> = BTreeMap::new();
+    // Per provider (no model), then per model of a provider: input, output, cost.
+    type Totals<'a> = BTreeMap<(&'a str, Option<&'a str>), (u64, u64, Option<f64>)>;
+    let mut totals: Totals = BTreeMap::new();
     for bucket in usage["buckets"].as_array().into_iter().flatten() {
         let (Some(slot), Some(provider), Some(input), Some(output)) = (
             bucket["slotStartMs"].as_i64(),
@@ -151,98 +287,623 @@ fn usage_rows(usage: &Value, days: i64) -> Vec<String> {
             let total = totals.entry(key).or_default();
             total.0 = total.0.saturating_add(input);
             total.1 = total.1.saturating_add(output);
+            if let Some(usd) = bucket["costUsd"].as_f64() {
+                total.2 = Some(total.2.unwrap_or(0.0) + usd);
+            }
         }
     }
     totals
         .into_iter()
-        .map(|((provider, model), (input, output))| {
-            let (input, output) = (activity::count(input), activity::count(output));
-            let label =
-                model.map_or_else(|| format!("  {provider}"), |model| format!("    {model}"));
-            trf!(
-                "{label}  {input} input tokens · {output} output tokens",
-                "{label}  {input} jetons entrants · {output} jetons sortants"
-            )
+        .map(|((provider, model), (input, output, usd))| Used {
+            label: model.unwrap_or(provider).to_owned(),
+            model: model.is_some(),
+            input,
+            output,
+            usd,
         })
         .collect()
 }
 
+fn used_rows(usage: &Value, days: i64) -> Vec<Line<'static>> {
+    let rows = used(usage, days)
+        .into_iter()
+        .map(|row| {
+            let label = match row.model {
+                true => format!("  {}", row.label),
+                false => row.label,
+            };
+            let (input, output) = (short(row.input), short(row.output));
+            let mut value = said(
+                trf!(
+                    "{input} in · {output} out",
+                    "{input} entrants · {output} sortants"
+                ),
+                if row.model { MUTED } else { TEXT },
+            );
+            if let Some(usd) = row.usd {
+                let cost = activity::dollars(usd);
+                value.extend(said(format!(" · {cost}"), MUTED));
+            }
+            (label, value)
+        })
+        .collect();
+    fields(rows)
+}
+
 impl StatusReport {
-    pub fn lines(&self, app: &App, now: i64) -> Vec<String> {
+    /// The next tab, or the previous one, around the ends.
+    pub fn turn(&mut self, forward: bool) {
+        let at = TABS.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        let step = if forward { 1 } else { TABS.len() - 1 };
+        self.tab = TABS[(at + step) % TABS.len()];
+    }
+
+    /// The next period of the Stats tab; the other tabs have none.
+    pub fn next_period(&mut self) {
+        if self.tab == Tab::Stats {
+            self.period = match self.period {
+                Period::All => Period::Week,
+                Period::Week => Period::Month,
+                Period::Month => Period::All,
+            };
+        }
+    }
+
+    pub fn on_stats(&self) -> bool {
+        self.tab == Tab::Stats
+    }
+
+    /// The row of tabs, the open one highlighted.
+    pub fn tabs(&self) -> Line<'static> {
+        let mut spans = Vec::new();
+        for tab in TABS {
+            let style = match tab == self.tab {
+                true => theme::selected(),
+                false => theme::on_surface(MUTED),
+            };
+            spans.push(Span::styled(format!(" {} ", tab.name()), style));
+            spans.push(Span::styled(" ", theme::on_surface(TEXT)));
+        }
+        Line::from(spans)
+    }
+
+    /// The open tab, for a box `room` columns wide.
+    pub fn rows(&self, app: &App, now: i64, room: usize) -> Vec<Line<'static>> {
+        let mut lines = match self.tab {
+            Tab::Status => self.status_tab(app),
+            Tab::Config => config_tab(app),
+            Tab::Usage => self.usage_tab(app, now, room),
+            Tab::Stats => self.stats_tab(),
+        };
+        if self.pending > 0 && self.tab != Tab::Config {
+            lines.push(Line::default());
+            lines.push(Line::from(said(
+                tr!("asking the harness…", "interrogation du harness…"),
+                MUTED,
+            )));
+        }
+        lines
+    }
+
+    fn status_tab(&self, app: &App) -> Vec<Line<'static>> {
         let [model, effort, speed] = app.status_selection(&self.journal);
         let placement = match app.settings.placement.as_deref() {
             Some("worktree") => Some(tr!("isolated worktree", "worktree isolé")),
             Some("folder") => Some(tr!("in the folder itself", "dans le dossier lui-même")),
             other => other,
         };
-        let mode = if app.settings.mode == "full" {
-            "yolo"
-        } else {
-            &app.settings.mode
-        };
-        let mut lines = Vec::new();
-        section(
-            &mut lines,
-            tr!("Session", "Session"),
-            named_rows([
-                (
-                    tr!("Engine", "Moteur"),
-                    app.settings.engine.as_ref().map(|_| app.engine_name()),
-                ),
-                (tr!("Model", "Modèle"), model),
-                (tr!("Effort", "Effort"), effort),
-                (tr!("Speed", "Vitesse"), speed),
-                (tr!("Mode", "Mode"), Some(mode.to_owned())),
-                (
-                    tr!("Folder", "Dossier"),
-                    Some(app.settings.folder.display().to_string()),
-                ),
-                (
-                    tr!("Placement", "Emplacement"),
-                    placement.map(str::to_owned),
-                ),
-            ]),
-        );
-        section(
-            &mut lines,
-            tr!("Context", "Contexte"),
-            named_rows([
-                (
-                    tr!("Tokens", "Jetons"),
-                    app.activity.tokens.map(activity::count),
-                ),
-                (
-                    tr!("Used", "Utilisé"),
-                    app.activity
-                        .percent()
-                        .map(|used| trf!("{used}%", "{used} %")),
-                ),
-                (
-                    tr!("Capacity", "Capacité"),
-                    app.activity.window.map(activity::count),
-                ),
-            ]),
-        );
-        let limit = app.transcript.limit.as_deref();
-        section(
-            &mut lines,
-            tr!("Account and quotas", "Compte et quotas"),
-            account_rows(&self.account, limit, now),
-        );
-        for (days, title) in [
+        let harness = app.harness_version.as_deref().unwrap_or("?");
+        let mut session = vec![
             (
-                1,
-                tr!("Usage · last 24 hours", "Usage · dernières 24 heures"),
+                tr!("Version", "Version").to_owned(),
+                said(
+                    format!(
+                        "termorcli {} · harness {harness}",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    TEXT,
+                ),
             ),
-            (7, tr!("Usage · last 7 days", "Usage · 7 derniers jours")),
-            (30, tr!("Usage · last 30 days", "Usage · 30 derniers jours")),
-        ] {
-            section(&mut lines, title, usage_rows(&self.usage, days));
+            (
+                tr!("Session", "Session").to_owned(),
+                match app.title.as_deref().filter(|title| !title.is_empty()) {
+                    Some(title) => said(title, TEXT),
+                    None => said(
+                        tr!("/rename to add a name", "/rename pour lui donner un nom"),
+                        MUTED,
+                    ),
+                },
+            ),
+            (
+                tr!("Session ID", "Identifiant").to_owned(),
+                match &app.task {
+                    Some(task) => said(task.clone(), TEXT),
+                    None => said(
+                        tr!(
+                            "starts with the first message",
+                            "commence au premier message"
+                        ),
+                        MUTED,
+                    ),
+                },
+            ),
+            (
+                tr!("Folder", "Dossier").to_owned(),
+                said(app.settings.folder.display().to_string(), TEXT),
+            ),
+        ];
+        if let Some(placement) = placement {
+            session.push((
+                tr!("Placement", "Emplacement").to_owned(),
+                said(placement, TEXT),
+            ));
         }
-        if self.pending > 0 {
-            lines.push(String::new());
-            lines.push(tr!("asking the harness…", "interrogation du harness…").to_owned());
+        let mut engine = Vec::new();
+        if app.settings.engine.is_some() {
+            engine.push((
+                tr!("Engine", "Moteur").to_owned(),
+                said(app.engine_name(), TEXT),
+            ));
+        }
+        let chosen: Vec<String> = [model, effort, speed].into_iter().flatten().collect();
+        if !chosen.is_empty() {
+            engine.push((
+                tr!("Model", "Modèle").to_owned(),
+                said(chosen.join(" · "), TEXT),
+            ));
+        }
+        let mode = dialog::modes()
+            .into_iter()
+            .find(|mode| mode.0 == app.settings.mode);
+        let mut permissions = said(mode.map_or(app.settings.mode.as_str(), |mode| mode.1), TEXT);
+        if let Some(mode) = mode {
+            permissions.extend(said(format!(" · {}", mode.2), MUTED));
+        }
+        engine.push((tr!("Mode", "Mode").to_owned(), permissions));
+        if let Some(used) = app.activity.percent() {
+            let mut context = bar(used as f64, 20);
+            let detail = match (app.activity.tokens, app.activity.window) {
+                (Some(tokens), Some(window)) => {
+                    let (tokens, window) = (short(tokens), short(window));
+                    format!(" ({tokens} / {window})")
+                }
+                _ => String::new(),
+            };
+            context.extend(said(
+                trf!("  {used}% used{detail}", "  {used} % utilisé{detail}"),
+                TEXT,
+            ));
+            engine.push((tr!("Context", "Contexte").to_owned(), context));
+        }
+        let identity = |field| text(&self.account, field).map(str::to_owned);
+        let mut account = Vec::new();
+        if let Some(name) = identity("email").or_else(|| identity("account")) {
+            let mut value = said(name, TEXT);
+            if let Some(plan) = identity("plan") {
+                value.extend(said(format!(" ({plan})"), MUTED));
+            }
+            account.push((tr!("Account", "Compte").to_owned(), value));
+        }
+        if let Some(organization) = identity("organization") {
+            account.push((
+                tr!("Organization", "Organisation").to_owned(),
+                said(organization, TEXT),
+            ));
+        }
+        if let Some(limit) = app.transcript.limit.as_deref() {
+            account.push((
+                tr!("Limit notice", "Avis de quota").to_owned(),
+                said(limit, YELLOW),
+            ));
+        }
+        let mut rows = Vec::new();
+        for group in [session, engine, account] {
+            if !rows.is_empty() && !group.is_empty() {
+                rows.push((String::new(), Vec::new()));
+            }
+            rows.extend(group);
+        }
+        let mut lines = fields(rows);
+        if let Some(note) = identity("note") {
+            lines.push(Line::from(said(note, MUTED)));
         }
         lines
     }
+
+    fn usage_tab(&self, app: &App, now: i64, room: usize) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let mut session = Vec::new();
+        if let Some(usd) = app.activity.usd {
+            session.push((
+                tr!("Estimated cost", "Coût estimé").to_owned(),
+                said(activity::dollars(usd), TEXT),
+            ));
+        }
+        if let Some(tokens) = app.activity.tokens {
+            let tokens = activity::count(tokens);
+            let of = app.activity.window.map(activity::count);
+            let value = match of {
+                Some(window) => trf!("{tokens} / {window} tokens", "{tokens} / {window} jetons"),
+                None => trf!("{tokens} tokens", "{tokens} jetons"),
+            };
+            session.push((tr!("Context", "Contexte").to_owned(), said(value, TEXT)));
+        }
+        if let Some(tools) = app.activity.tools {
+            session.push((
+                tr!("Tool calls", "Appels d’outils").to_owned(),
+                said(tools.to_string(), TEXT),
+            ));
+        }
+        group(&mut lines, Some(tr!("Session", "Session")), fields(session));
+
+        let cells = room.saturating_sub(18).clamp(10, 50);
+        let mut limits = Vec::new();
+        for window in self.account["windows"].as_array().into_iter().flatten() {
+            let Some(name) = text(window, "limit").or_else(|| text(window, "id")) else {
+                continue;
+            };
+            let at = window["resetsAtMs"].as_i64();
+            let used = window["used"]
+                .as_f64()
+                .filter(|_| at.is_none_or(|at| at > now));
+            if used.is_none() && at.is_none() {
+                continue;
+            }
+            if !limits.is_empty() {
+                limits.push(Line::default());
+            }
+            limits.push(heading(&limit_name(name)));
+            if let Some(used) = used {
+                let mut gauge = bar(used, cells);
+                let shown = used.clamp(0.0, 100.0);
+                gauge.extend(said(
+                    trf!("  {shown:.0}% used", "  {shown:.0} % utilisé"),
+                    TEXT,
+                ));
+                limits.push(Line::from(gauge));
+            }
+            if let Some(at) = at {
+                let mut text = reset(at, now);
+                if let Some(first) = text.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                limits.push(Line::from(said(text, MUTED)));
+            }
+        }
+        if !limits.is_empty() && self.account["live"] == false {
+            if let Some(observed) = self.account["observedAtMs"].as_i64() {
+                let ago = sessions::ago(observed, now);
+                limits.push(Line::from(said(
+                    trf!("Quotas observed {ago}", "Quotas relevés {ago}"),
+                    MUTED,
+                )));
+            }
+        }
+        group(&mut lines, None, limits);
+
+        for (days, title) in [
+            (1, tr!("Last 24 hours", "Dernières 24 heures")),
+            (7, tr!("Last 7 days", "7 derniers jours")),
+            (30, tr!("Last 30 days", "30 derniers jours")),
+        ] {
+            group(&mut lines, Some(title), used_rows(&self.usage, days));
+        }
+        if lines.is_empty() && self.pending == 0 {
+            lines.push(Line::from(said(
+                tr!("nothing used yet", "rien de consommé pour l’instant"),
+                MUTED,
+            )));
+        }
+        lines
+    }
+
+    fn stats_tab(&self) -> Vec<Line<'static>> {
+        let Some(until) = self.usage["untilMs"].as_i64() else {
+            return Vec::new();
+        };
+        let today = (until - 1).div_euclid(DAY_MS);
+        let first = today - HISTORY_DAYS + 1;
+        let since = today - self.period.days() + 1;
+        let mut days: BTreeMap<i64, u64> = BTreeMap::new();
+        let mut models: BTreeMap<&str, u64> = BTreeMap::new();
+        let (mut input, mut output, mut read, mut written) = (0u64, 0u64, 0u64, 0u64);
+        let mut usd: Option<f64> = None;
+        for bucket in self.usage["buckets"].as_array().into_iter().flatten() {
+            let Some(day) = bucket["slotStartMs"]
+                .as_i64()
+                .map(|slot| slot.div_euclid(DAY_MS))
+                .filter(|day| (first..=today).contains(day))
+            else {
+                continue;
+            };
+            let count = |field: &str| bucket[field].as_u64().unwrap_or(0);
+            let parts = [
+                count("input"),
+                count("output"),
+                count("cacheRead"),
+                count("cacheWrite") + count("cacheWriteLong"),
+            ];
+            let tokens: u64 = parts.iter().sum();
+            *days.entry(day).or_default() += tokens;
+            if day < since {
+                continue;
+            }
+            input += parts[0];
+            output += parts[1];
+            read += parts[2];
+            written += parts[3];
+            if let Some(model) = text(bucket, "model") {
+                *models.entry(model).or_default() += tokens;
+            }
+            if let Some(cost) = bucket["costUsd"].as_f64() {
+                usd = Some(usd.unwrap_or(0.0) + cost);
+            }
+        }
+        let mut lines = heatmap(&days, first, today);
+
+        let mut periods = Vec::new();
+        for period in [Period::All, Period::Week, Period::Month] {
+            if !periods.is_empty() {
+                periods.extend(said(" · ", FAINT));
+            }
+            let style = match period == self.period {
+                true => theme::on_surface(ACCENT).add_modifier(Modifier::BOLD),
+                false => theme::on_surface(MUTED),
+            };
+            periods.push(Span::styled(period.name(), style));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(periods));
+
+        let active: Vec<(i64, u64)> = (since..=today)
+            .filter_map(|day| Some((day, *days.get(&day).filter(|tokens| **tokens > 0)?)))
+            .collect();
+        let used = |day: i64| days.get(&day).is_some_and(|tokens| *tokens > 0);
+        let mut longest = 0;
+        let mut run = 0;
+        for day in since..=today {
+            run = if used(day) { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        // A day not started yet does not break the run that ended yesterday.
+        let last = if used(today) { today } else { today - 1 };
+        let current = (first..=last).rev().take_while(|day| used(*day)).count();
+        let streak = |days: usize| match days {
+            1 => tr!("1 day", "1 jour").to_owned(),
+            days => trf!("{days} days", "{days} jours"),
+        };
+        let figure = |text: String| said(text, ACCENT);
+        let mut numbers = Vec::new();
+        if let Some((model, _)) = models.iter().max_by_key(|(_, tokens)| **tokens) {
+            numbers.push((
+                tr!("Favorite model", "Modèle préféré").to_owned(),
+                figure((*model).to_owned()),
+            ));
+        }
+        numbers.push((
+            tr!("Total tokens", "Jetons au total").to_owned(),
+            figure(short(input + output + read + written)),
+        ));
+        if let Some(usd) = usd {
+            numbers.push((
+                tr!("Estimated cost", "Coût estimé").to_owned(),
+                figure(activity::dollars(usd)),
+            ));
+        }
+        let span = self.period.days();
+        numbers.push((
+            tr!("Active days", "Jours actifs").to_owned(),
+            figure(format!("{}/{span}", active.len())),
+        ));
+        if let Some((day, _)) = active.iter().max_by_key(|(_, tokens)| *tokens) {
+            numbers.push((
+                tr!("Most active day", "Jour le plus actif").to_owned(),
+                figure(date(*day)),
+            ));
+        }
+        numbers.push((
+            tr!("Longest streak", "Plus longue série").to_owned(),
+            figure(streak(longest)),
+        ));
+        numbers.push((
+            tr!("Current streak", "Série en cours").to_owned(),
+            figure(streak(current)),
+        ));
+        if self.period == Period::All {
+            let tasks: u64 = self.usage["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|provider| provider["tasks"].as_u64())
+                .sum();
+            if tasks > 0 {
+                numbers.push((
+                    tr!("Sessions", "Sessions").to_owned(),
+                    figure(tasks.to_string()),
+                ));
+            }
+        }
+        lines.push(Line::default());
+        lines.extend(fields(numbers));
+        let (input, output, read, written) =
+            (short(input), short(output), short(read), short(written));
+        lines.push(Line::from(said(
+            trf!(
+                "Input {input} · Output {output} · Cache read {read} · Cache write {written}",
+                "Entrée {input} · Sortie {output} · Cache lu {read} · Cache écrit {written}"
+            ),
+            MUTED,
+        )));
+        lines.push(Line::from(said(
+            tr!(
+                "Days are counted in UTC, from this machine's harness only.",
+                "Les jours sont comptés en UTC, d’après le harness de cette machine seulement."
+            ),
+            FAINT,
+        )));
+        lines
+    }
+}
+
+/// One column a week, one row a weekday from Monday: the tokens of each day, in four
+/// shades of the busiest one.
+fn heatmap(days: &BTreeMap<i64, u64>, first: i64, today: i64) -> Vec<Line<'static>> {
+    const LABELS: usize = 5;
+    // 1970-01-01 was a Thursday: Monday is 0.
+    let monday = first - (first + 3).rem_euclid(7);
+    let weeks = ((today - monday) / 7 + 1) as usize;
+    let most = days.values().copied().max().unwrap_or(0);
+
+    let mut months = vec![' '; LABELS + weeks * 2];
+    let mut free = 0;
+    for week in 0..weeks {
+        let (_, at, day) = civil(monday + week as i64 * 7);
+        let column = LABELS + week * 2;
+        // The first column names its month when enough of it follows to hold the name.
+        if (day <= 7 || (week == 0 && day <= 14)) && column >= free {
+            let name = month(at);
+            for (offset, letter) in name.chars().enumerate() {
+                if let Some(cell) = months.get_mut(column + offset) {
+                    *cell = letter;
+                }
+            }
+            free = column + name.chars().count() + 1;
+        }
+    }
+    let months: String = months.into_iter().collect();
+    let mut lines = vec![Line::from(said(months.trim_end().to_owned(), MUTED))];
+
+    let names = [
+        tr!("Mon", "lun."),
+        "",
+        tr!("Wed", "mer."),
+        "",
+        tr!("Fri", "ven."),
+        "",
+        "",
+    ];
+    for (weekday, name) in names.into_iter().enumerate() {
+        let mut spans = said(pad(name, LABELS), MUTED);
+        for week in 0..weeks {
+            let day = monday + (week * 7 + weekday) as i64;
+            let tokens = days.get(&day).copied().unwrap_or(0);
+            let (cell, color) = match () {
+                () if day < first || day > today => ("  ", FAINT),
+                () if tokens == 0 => ("· ", FAINT),
+                () => (shade(tokens, most), ACCENT),
+            };
+            spans.push(Span::styled(cell, theme::on_surface(color)));
+        }
+        lines.push(Line::from(spans));
+    }
+    let mut legend = said(
+        format!("{}{} ", " ".repeat(LABELS), tr!("Less", "Moins")),
+        MUTED,
+    );
+    for cell in ["░░", "▒▒", "▓▓", "██"] {
+        legend.push(Span::styled(cell, theme::on_surface(ACCENT)));
+        legend.extend(said(" ", MUTED));
+    }
+    legend.extend(said(tr!("More", "Plus"), MUTED));
+    lines.push(Line::default());
+    lines.push(Line::from(legend));
+    lines
+}
+
+fn shade(tokens: u64, most: u64) -> &'static str {
+    match tokens.saturating_mul(4).div_ceil(most.max(1)) {
+        0 | 1 => "░░",
+        2 => "▒▒",
+        3 => "▓▓",
+        _ => "██",
+    }
+}
+
+/// The settings in effect, as `config.json` and its profile gave them.
+fn config_tab(app: &App) -> Vec<Line<'static>> {
+    let chrome = &app.settings.chrome;
+    let default = tr!(" (default)", " (par défaut)");
+    let value = |set: Option<&str>, otherwise: &str| match set {
+        Some(set) => said(set.to_owned(), TEXT),
+        None => [said(otherwise.to_owned(), TEXT), said(default, FAINT)].concat(),
+    };
+    let switch = |set: Option<bool>, otherwise: bool| {
+        let name = |on: bool| {
+            if on {
+                tr!("on", "oui")
+            } else {
+                tr!("off", "non")
+            }
+        };
+        let mut spans = value(set.map(name), name(otherwise));
+        let on = set.unwrap_or(otherwise);
+        spans[0].style = theme::on_surface(if on { GREEN } else { MUTED });
+        spans
+    };
+    let rows = vec![
+        (
+            tr!("Language", "Langue").to_owned(),
+            said(tr!("English", "Français"), TEXT),
+        ),
+        (
+            tr!("Theme", "Thème").to_owned(),
+            value(
+                chrome.theme.map(|theme| match theme {
+                    theme::Preference::Auto => "auto",
+                    theme::Preference::Dark => tr!("dark", "sombre"),
+                    theme::Preference::Light => tr!("light", "clair"),
+                }),
+                "auto",
+            ),
+        ),
+        (
+            tr!("Alerts", "Alertes").to_owned(),
+            value(
+                chrome.alerts.map(|alerts| match alerts {
+                    chrome::Alerts::Desktop => tr!("desktop", "bureau"),
+                    chrome::Alerts::Bell => tr!("bell", "cloche"),
+                    chrome::Alerts::Off => tr!("off", "aucune"),
+                }),
+                tr!("desktop", "bureau"),
+            ),
+        ),
+        (
+            tr!("Terminal title", "Titre du terminal").to_owned(),
+            switch(chrome.terminal_title, true),
+        ),
+        (
+            tr!("Reduced motion", "Animations réduites").to_owned(),
+            switch(chrome.reduced_motion, false),
+        ),
+        (
+            tr!("Mouse", "Souris").to_owned(),
+            switch(chrome.mouse, true),
+        ),
+        (
+            tr!(
+                "Queue a message during a turn",
+                "Mettre en file pendant un tour"
+            )
+            .to_owned(),
+            switch(chrome.queue_during_turn, false),
+        ),
+        (
+            tr!("Remapped keys", "Touches reconfigurées").to_owned(),
+            said(chrome.keys.len().to_string(), TEXT),
+        ),
+    ];
+    let mut lines = fields(rows);
+    let path = crate::config::path().map_or_else(
+        |_| "~/.termorcli/config.json".to_owned(),
+        |path| path.display().to_string(),
+    );
+    lines.push(Line::default());
+    lines.push(Line::from(said(
+        trf!(
+            "Edit {path}, then restart termorcli.",
+            "Modifie {path}, puis relance termorcli."
+        ),
+        MUTED,
+    )));
+    lines
 }

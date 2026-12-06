@@ -118,8 +118,8 @@ while `engine.sandbox` is on;
 package; `--data <dir>` uses another data folder.
 
 The interface speaks English by default; `--lang fr` (or `TERMORCLI_LANG=fr`) switches it to French, and
-`/lang` opens a choice of the two at runtime. Slash commands answer to their names in both languages (`/new` and
-`/nouveau`, `/resume` and `/reprendre`…). What the harness says is shown as it wrote it.
+`/lang` opens a choice of the two at runtime. Menus name slash commands the same in both languages (`/new`, `/status`); only their
+descriptions are translated, and a French name typed whole (`/nouveau`, `/reprendre`…) still runs its command. What the harness says is shown as it wrote it.
 `/login` (`/connexion`) signs an engine in: in the browser for an account, with a key for an API
 provider, and in a terminal the harness opens for an agent that signs in there (OpenCode). On
 Linux, ChatGPT signs in by device code: the box shows the page to open on any device and the code

@@ -625,30 +625,93 @@ mod tests {
                   "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 2 }
             ]
         }))));
-        let report = screen(&mut app, 120, 55);
-        for row in [
-            "État de la session",
-            "Modèle  sol",
-            "Effort  high",
-            "Vitesse  Rapide",
-            "Jetons  12 000",
-            "Utilisé  12 %",
-            "Capacité  100 000",
-            "Compte  cli",
-            "65 % restants",
-            "réinitialisation dans",
-            "seven_day: allowed_warning",
-            "Usage · dernières 24 heures",
-            "sol  16 jetons entrants · 4 jetons sortants",
-            "Usage · 7 derniers jours",
-            "sol  47 jetons entrants · 10 jetons sortants",
-            "Usage · 30 derniers jours",
-            "opus  1 jetons entrants · 2 jetons sortants",
-        ] {
-            assert!(has(&report, row), "{row}: {report:#?}");
-        }
-        assert!(!has(&report, "1 % restants"));
-        assert!(!has(&report, "unknown"));
+        // Four tabs, the first one open; the arrows go from one to the next and around.
+        let tab = |app: &mut App, rows: &[&str]| {
+            let report = screen(app, 120, 55);
+            assert!(
+                has(&report, "État   Réglages   Usage   Stats"),
+                "{report:#?}"
+            );
+            assert!(has(&report, "←→ onglets"), "{report:#?}");
+            for row in rows {
+                assert!(has(&report, row), "{row}: {report:#?}");
+            }
+            report
+        };
+        let status = tab(
+            &mut app,
+            &[
+                "État de la session",
+                "Version        termorcli",
+                "Session        /rename pour lui donner un nom",
+                "Identifiant    desk-status",
+                "Modèle         sol · high · Rapide",
+                "Mode           ask · En sandbox · demande pour le code",
+                "██░░░░░░░░░░░░░░░░░░  12 % utilisé (12 k / 100 k)",
+                "cli (Pro)",
+                "seven_day: allowed_warning",
+            ],
+        );
+        assert!(!has(&status, "tab période"), "{status:#?}");
+        press(&mut app, KeyCode::Right);
+        tab(
+            &mut app,
+            &[
+                "Langue                          Français",
+                "Thème                           auto (par défaut)",
+                "Mettre en file pendant un tour  non (par défaut)",
+                "config.json, puis relance termorcli.",
+            ],
+        );
+        press(&mut app, KeyCode::Right);
+        let usage = tab(
+            &mut app,
+            &[
+                "Contexte  12 000 / 100 000 jetons",
+                "Limite sur 5 heures",
+                "██████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  35 % utilisé",
+                "Réinitialisation dans 1 h 00 min",
+                "Réinitialisé il y a 1 h",
+                "Dernières 24 heures",
+                "  sol   16 entrants · 4 sortants",
+                "7 derniers jours",
+                "  sol   47 entrants · 10 sortants",
+                "30 derniers jours",
+                "  opus     1 entrants · 2 sortants",
+            ],
+        );
+        // A window whose reset is past says no percentage, one without anything is left out.
+        assert!(
+            !has(&usage, "99 %") && !has(&usage, "unknown"),
+            "{usage:#?}"
+        );
+        press(&mut app, KeyCode::Right);
+        let stats = tab(
+            &mut app,
+            &[
+                "lun. ·",
+                "Moins ░░ ▒▒ ▓▓ ██ Plus",
+                "98 derniers jours · 7 derniers jours · 30 derniers jours",
+                "Modèle préféré      sol",
+                "Jetons au total     60",
+                "Jours actifs        3/98",
+                "Entrée 44 · Sortie 12 · Cache lu 2 · Cache écrit 2",
+                "tab période",
+            ],
+        );
+        assert!(stats
+            .iter()
+            .any(|row| row.contains("██") && !row.contains("Moins")));
+        // Tab narrows the numbers to the last week, where the oldest day is not counted.
+        press(&mut app, KeyCode::Tab);
+        tab(
+            &mut app,
+            &["Jetons au total     57", "Jours actifs        2/7"],
+        );
+        press(&mut app, KeyCode::Right);
+        tab(&mut app, &["Identifiant    desk-status"]);
+        press(&mut app, KeyCode::Left);
+        tab(&mut app, &["Jetons au total     57"]);
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -3472,9 +3535,9 @@ mod tests {
         let menu = screen(&mut app, 100, 30);
         let at = |text: &str| menu.iter().position(|row| row.contains(text)).unwrap();
         assert!(has(&menu, "│ /mo"), "{menu:#?}");
-        assert!(has(&menu, "/moteur       Changer de moteur"), "{menu:#?}");
+        assert!(has(&menu, "/engine   Changer de moteur"), "{menu:#?}");
         assert!(
-            at("/mode         Mode de permissions") < at("│ /mo "),
+            at("/mode     Mode de permissions") < at("│ /mo "),
             "{menu:#?}"
         );
         assert!(

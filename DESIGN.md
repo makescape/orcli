@@ -169,14 +169,33 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   their own labels. A truncated patch reports the omitted changed lines the harness counts.
   `↑` and `↓` choose a file, `[` and `]` move between hunks, the page keys scroll the patch,
   and `esc` closes the viewer.
-- **Session status** (`/status`, `/etat`): a scrollable report in the diagnosis box. It shows the
-  session's engine, model, effort, speed, mode, folder and placement, and the known context tokens,
-  share used and capacity. On opening it reads the session's account, with each known quota's
-  remaining percentage and time until reset, and shows the latest Claude rate-limit notice when
-  available. A past reset has no remaining percentage. Usage summarizes the daemon's last 24 hours,
-  7 days and 30 days by provider and model, including the current quarter-hour bucket. It shows
-  input tokens (including cache reads and writes) and output tokens. Unknown values and empty
-  sections are left out.
+- **Session status** (`/status`): the diagnosis box with a row of four tabs under its title,
+  `Status  Config  Usage  Stats` (`État  Réglages  Usage  Stats`), the open one as a selected
+  row is (`SELECTED` on `ACCENT`), the others in `MUTED`. `←` and `→` go from a tab to the next
+  and around; the tabs stay in place while the open one scrolls. The same for every engine: what
+  an engine does not report is left out, never guessed. Labels are bold `TEXT` in one column,
+  values `TEXT`, what explains a value `MUTED`.
+  - *Status*: termorcli's and the harness's versions, the session's name (`/rename to add a name`
+    in `MUTED` without one), its id, folder and placement; then the engine, the model with its
+    effort and speed, the mode with what it asks for, and the context as a gauge of twenty cells
+    with the share used and the tokens over the capacity; then the account with its plan, the
+    organization and the latest rate-limit notice in `YELLOW`.
+  - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
+    mouse, queuing during a turn, remapped keys), `(default)` in `FAINT` after one the file does
+    not set, then the path of `config.json`. Read only: the file is edited by hand.
+  - *Usage*: the session (estimated cost, context, tool calls); each quota window of the account
+    by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when termorcli
+    does not know it), a gauge up to fifty cells in `ACCENT`, `YELLOW` from 70% and `RED` from
+    90%, the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
+    the daemon's last 24 hours, 7 days and 30 days by provider and model, input tokens (cache
+    reads and writes included), output tokens and the API-equivalent cost when it has a price.
+  - *Stats*: the last 98 days as the daemon counted them. A map of one column a week and one row
+    a weekday from Monday, each day in four shades of `ACCENT` (`░░ ▒▒ ▓▓ ██`) of the busiest
+    one and `·` in `FAINT` for a day without a token, months above, a legend under. Then the
+    period of the numbers (98, 7 or 30 days, the chosen one bold `ACCENT`, `tab` goes to the
+    next): favorite model, total tokens, estimated cost, active days, most active day, longest
+    and current streak, sessions over the 98 days, and the split between input, output and
+    cache. Days are UTC days, said under the numbers.
 - **MCP servers** (`/mcp`): a scrollable report of the folder's MCP declarations and the
   session's journaled servers. Each server has its state and source, and the known tool
   names from the daemon. Opening the report does not start or probe servers.
@@ -351,8 +370,9 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   keeps its draft and the review ends without the choice to build a plan.
 - **Palette** (`ctrl+p`): the session (new, resume), what the next turn runs with (engine,
   model, effort, mode, plan / build), skills and agents, then the rest (apply, tools, find, copy,
-  language, diagnosis, help, quit). Each row's hint is its slash name in the language of the
-  interface, or its key (`shift+tab`,
+  language, diagnosis, help, quit). Each row's hint is its slash name, the same in every
+  language as in Claude Code and Codex (only the description is translated; a French name typed
+  whole, `/nouveau`, still runs its command), or its key (`shift+tab`,
   `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
 - **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
   (a dialog when the palette opens it) of the folder's
