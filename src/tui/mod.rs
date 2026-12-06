@@ -596,13 +596,14 @@ mod tests {
             let found = rows.iter().position(|row| row.contains(text));
             found.unwrap_or_else(|| panic!("{text}: {rows:#?}"))
         };
-        // On the opening screen: where the input was, as wide as it, the name left above.
-        let input = at(&screen(&mut app, 100, 36), "Demande quelque chose…") - 1;
+        // On the opening screen: the input is at the bottom, so it stands on the footer,
+        // as wide as the input, the card left above.
         app.editor.set("/mode".into());
         press(&mut app, KeyCode::Enter);
         let home = screen(&mut app, 100, 36);
-        assert_eq!(at(&home, "┌ Mode de permissions "), input, "{home:#?}");
-        assert!(at(&home, "▌termorcli") < input);
+        assert_eq!(at(&home, "échap fermer"), 33, "{home:#?}");
+        assert!(home[34].starts_with(" └"), "{home:#?}");
+        assert!(at(&home, "▌termorcli") < at(&home, "┌ Mode de permissions "));
         assert!(!has(&home, "Demande quelque chose…"), "{home:#?}");
         // In a session: it stands on the footer, where the input is, under the conversation.
         press(&mut app, KeyCode::Esc);
@@ -622,7 +623,7 @@ mod tests {
         let (tx, _) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
-        // On the opening screen the name stays above it and the hints under it.
+        // On the opening screen the card stays above it, and it ends on the footer.
         app.editor.set("/status".into());
         press(&mut app, KeyCode::Enter);
         let home = screen(&mut app, 100, 40);
@@ -631,7 +632,8 @@ mod tests {
             found.unwrap_or_else(|| panic!("{text}: {rows:#?}"))
         };
         assert!(at(&home, "▌termorcli") < at(&home, "État   Réglages   Usage   Stats"));
-        assert!(at(&home, "échap fermer") < at(&home, "/ commandes"));
+        assert!(at(&home, "Reprendre une session") < at(&home, "État   Réglages   Usage   Stats"));
+        assert_eq!(at(&home, "échap fermer"), 37, "{home:#?}");
         assert!(!has(&home, "Demande quelque chose…"), "{home:#?}");
         assert!(!has(&home, "État de la session"), "{home:#?}");
         // In a session it sits under the conversation, which stays whole above it.
@@ -839,10 +841,13 @@ mod tests {
             assert!(has(&screen, "Codex ▾  … ▾  mode ask"));
             assert!(has(&screen, "⏎ send"));
             assert!(has(&screen, "/projets/demo · isolated worktree"));
-            assert!(has(
-                &screen,
-                "enter send   shift+enter new line   / commands"
-            ));
+            for row in ["Send", "New line", "Commands", "Resume a session", "Quit"] {
+                assert!(has(&screen, row), "{row}");
+            }
+            assert!(has(&screen, "/resume") && has(&screen, "shift+enter"));
+            // Bloub and the card above, the input at the bottom, then the footer.
+            let input = screen.iter().rposition(|row| row.contains("Ask anything…"));
+            assert_eq!(input, Some(screen.len() - 5));
             assert!(has(&screen, "ctrl+p commands · ctrl+o tools · ctrl+c quit"));
             assert!(!has(&screen, "Demande") && !has(&screen, "commandes"));
         });

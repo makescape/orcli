@@ -52,10 +52,14 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
 
 ## Layout
 
-- **Opening screen**: one block centred vertically and horizontally: Bloub (24 × 12 cells), the name
-  `▌termorcli` and its tagline, the input (at most 78 columns), the key hints, then the folder and where
-  the task will work. A folder the harness refuses replaces that last line, in red. Bloub is left
-  out when the terminal is too low for the whole block.
+- **Opening screen**: three bands. On the first row, the folder and where the task will work, in
+  `FAINT`; a folder the harness refuses replaces it, in red. The input at the bottom, on the footer,
+  as wide as the screen less a column on each side. Between them, centred, a card (at most 88
+  columns, a square `FAINT` border, a row and two columns of margin): Bloub (24 × 12 cells) on its
+  left, then `▌termorcli` with its version in `MUTED`, its tagline in `MUTED`, and the keys that start
+  something, one a row, the action bold `TEXT` and its key `MUTED` against the right edge (send, new
+  line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low or too narrow for
+  it, the card when there is no room for its text.
 - **Session**: the conversation on the left, read as a chat, a status line, then the composer or a
   permission card in its place. From 110 columns, a 40-column sidebar: the session (folder, engine,
   model, effort, mode, place, state), its context, the files it changed, and the harness build at the
@@ -131,7 +135,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   An older harness reports that it cannot edit turns.
 - **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box in the input's place, as wide as it: from the input's first row down, moved up when
   the screen ends before it does. In a session it stands on the footer, under the conversation;
-  on the opening screen the name and Bloub stay above it. Every box of a dialog opens there
+  on the opening screen too, with the card above it. Every box of a dialog opens there
   (lists, reports, sign-in, confirmations, help); only a screen without an input, the list of
   sessions, centers it a fifth of the way down. It has a filter line, at most 12 rows, then its keys in `FAINT`:
   `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than
@@ -174,7 +178,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   and `esc` closes the viewer.
 - **Session status** (`/status`): a panel in the input's place, as a permission card is (the
   accent bar on its left, the raised surface), so that it covers neither the conversation nor
-  the opening screen, whose block stays centered around it; `esc` gives the input back. Its
+  the opening screen's card, which stays centered above it; `esc` gives the input back. Its
   first row is four tabs,
   `Status  Config  Usage  Stats` (`État  Réglages  Usage  Stats`), the open one as a selected
   row is (`SELECTED` on `ACCENT`), the others in `MUTED`. `tab` goes to the next tab and around, `shift+tab` back, as do `→` and `←`; the tabs stay in place while the open one scrolls. The same for every engine: what
@@ -216,8 +220,8 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   the list.
 - **Background jobs** (`/ps`, `/taches`): a scrollable report of the session's kernel jobs,
   with each command, state and last output line when the daemon includes it.
-- **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` under the
-  folder line, cut at the width of the terminal. Nothing else changes on screen.
+- **Trace** (`--debug`): the opening screen says `debug: trace in <path>` in `YELLOW` at the
+  end of its card, cut at the card's width. Nothing else changes on screen.
 
 ## Command line
 
