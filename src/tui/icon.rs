@@ -1,122 +1,73 @@
-//! termorcli's bot, drawn in the terminal from `assets/bot-pixel.svg`: a 16 × 16 pixel grid
-//! of `<rect>`s, two pixels a cell with `▀` (its top in the foreground, its bottom in the
-//! background). The SVG is the one source: change the drawing there. In winter (December
-//! to February) the bot of `assets/bot-pixel-winter.svg` takes its place: a bonnet, snow.
-use super::theme;
-use ratatui::style::Color;
+//! Bloub (github.com/jeremy-prt/bloub, MIT) in its `orbit` state, drawn in the terminal from
+//! `assets/bloub-orbit.bin`: frames of a 32 × 32 pixel grid, two pixels a cell with `▀` (its
+//! top in the foreground, its bottom in the background). `tools/bloub/render.ts` makes the
+//! file from Bloub's own engine: change the script, not the frames.
+use super::theme::{self, Palette};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use std::time::Duration;
 
-const SVG: &str = include_str!("../../assets/bot-pixel.svg");
-const WINTER: &str = include_str!("../../assets/bot-pixel-winter.svg");
-pub const SIZE: usize = 16;
+const FRAMES_DATA: &[u8] = include_bytes!("../../assets/bloub-orbit.bin");
+pub const SIZE: usize = 32;
 /// Terminal rows the icon takes: two pixels a row.
 pub const ROWS: u16 = (SIZE / 2) as u16;
+const FRAMES: usize = 60;
+/// The time a frame shows: 20 a second, as Bloub's GIF export.
+pub const FRAME: Duration = Duration::from_millis(50);
+/// The frame shown with reduced motion: the ball, its eyes and its rings.
+const STILL: usize = 54;
 
-type Grid = [[Option<Color>; SIZE]; SIZE];
-
-/// The value of `name="…"` in a tag.
-fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
-    let length = tag[start..].find('"')?;
-    Some(&tag[start..start + length])
-}
-
-/// `#RRGGBB`, or `#RGB`.
-fn color(text: &str) -> Option<Color> {
-    let hex = text.trim().strip_prefix('#')?;
-    let digits: Vec<u8> = match hex.len() {
-        6 => (0..3)
-            .map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16).ok())
-            .collect::<Option<_>>()?,
-        3 => hex
-            .chars()
-            .map(|digit| {
-                u8::from_str_radix(&digit.to_string(), 16)
-                    .ok()
-                    .map(|v| v * 17)
-            })
-            .collect::<Option<_>>()?,
-        _ => return None,
+/// The pixel at `x`, `y` of a frame: a big-endian RGB565 value, 0 where the terminal shows.
+/// The frames of the dark palette come first, then those of the light one.
+fn pixel(palette: Palette, frame: usize, x: usize, y: usize) -> Option<Color> {
+    let set = match palette {
+        Palette::Dark => 0,
+        Palette::Light => 1,
     };
-    Some(Color::Rgb(digits[0], digits[1], digits[2]))
-}
-
-/// The pixels of an SVG made of 1 × 1 `<rect>`s; a rect out of the grid is left out.
-pub fn grid(svg: &str) -> Grid {
-    let mut grid = [[None; SIZE]; SIZE];
-    for tag in svg.split("<rect").skip(1) {
-        let tag = format!(" {}", tag.split('>').next().unwrap_or_default());
-        let number =
-            |name| attribute(&tag, name).and_then(|value| value.trim().parse::<f32>().ok());
-        let (Some(x), Some(y)) = (number("x"), number("y")) else {
-            continue;
-        };
-        let (width, height) = (
-            number("width").unwrap_or(1.0),
-            number("height").unwrap_or(1.0),
-        );
-        let Some(fill) = attribute(&tag, "fill").and_then(color) else {
-            continue;
-        };
-        let (columns, rows) = (
-            x as usize..(x + width) as usize,
-            y as usize..(y + height) as usize,
-        );
-        for pixels in grid.iter_mut().take(rows.end).skip(rows.start) {
-            for pixel in pixels.iter_mut().take(columns.end).skip(columns.start) {
-                *pixel = Some(fill);
-            }
-        }
+    let at = (((set * FRAMES + frame) * SIZE + y) * SIZE + x) * 2;
+    let value = u16::from_be_bytes([FRAMES_DATA[at], FRAMES_DATA[at + 1]]);
+    if value == 0 {
+        return None;
     }
-    grid
+    // Each channel widened back to 8 bits, its high bits repeated in the low ones.
+    let (r, g, b) = (value >> 11, (value >> 5) & 0x3f, value & 0x1f);
+    Some(Color::Rgb(
+        (r << 3 | r >> 2) as u8,
+        (g << 2 | g >> 4) as u8,
+        (b << 3 | b >> 2) as u8,
+    ))
 }
 
-/// The month (1 to 12) of a time given in seconds since 1970, in UTC.
-fn month(unix: u64) -> u32 {
-    // Howard Hinnant's `civil_from_days`, for the month only.
-    let days = (unix / 86_400) as i64 + 719_468;
-    let of_era = days.rem_euclid(146_097);
-    let of_year_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * of_year_era + of_year_era / 4 - of_year_era / 100);
-    let shifted = (5 * of_year + 2) / 153;
-    (if shifted < 10 {
-        shifted + 3
-    } else {
-        shifted - 9
-    }) as u32
-}
-
-/// The bot of the month: in winter, with its bonnet and snow.
-fn svg_of(month: u32) -> &'static str {
-    match month {
-        12 | 1 | 2 => WINTER,
-        _ => SVG,
+/// The frame due now, `since` the epoch: the loop runs on the clock, so no state keeps it.
+fn frame_at(since: Duration, moving: bool) -> usize {
+    match moving {
+        true => (since.as_millis() / FRAME.as_millis()) as usize % FRAMES,
+        false => STILL,
     }
 }
 
-/// The icon of the season as [`ROWS`] lines of [`SIZE`] cells; an empty pixel shows the
-/// terminal.
-pub fn lines() -> Vec<Line<'static>> {
-    let now = std::time::SystemTime::now()
+/// Bloub as [`ROWS`] lines of [`SIZE`] cells, in the current palette: the frame due now, or
+/// the still one when `moving` is false.
+pub fn lines(moving: bool) -> Vec<Line<'static>> {
+    let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    lines_of(svg_of(month(now)))
+        .unwrap_or_default();
+    lines_of(theme::current(), frame_at(since, moving))
 }
 
-fn lines_of(svg: &str) -> Vec<Line<'static>> {
-    let grid = grid(svg);
+fn lines_of(palette: Palette, frame: usize) -> Vec<Line<'static>> {
+    // Bloub's own colours: not theme tokens, so they are set as they are.
     (0..SIZE)
         .step_by(2)
         .map(|row| {
             let spans = (0..SIZE).map(|column| {
-                let (top, bottom) = (grid[row][column], grid[row + 1][column]);
+                let top = pixel(palette, frame, column, row);
+                let bottom = pixel(palette, frame, column, row + 1);
                 match (top, bottom) {
                     (None, None) => Span::raw(" "),
-                    (Some(top), None) => Span::styled("▀", theme::fg(top)),
-                    (None, Some(bottom)) => Span::styled("▄", theme::fg(bottom)),
-                    (Some(top), Some(bottom)) => {
-                        Span::styled("▀", theme::fg(top).bg(theme::color(bottom)))
-                    }
+                    (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
+                    (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
+                    (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
                 }
             });
             Line::from(spans.collect::<Vec<_>>())
@@ -129,48 +80,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rects_become_pixels_two_a_row() {
-        let svg = r##"<svg viewBox="0 0 16 16"><rect x="1" y="0" width="1" height="1" fill="#E8A33D"/>
-            <rect y="1" x="1" width="2" height="1" fill="#fff"/><rect x="20" y="0" fill="#000"/></svg>"##;
-        let grid = grid(svg);
-        assert_eq!(grid[0][1], Some(theme::ACCENT));
-        assert_eq!(grid[1][1], Some(theme::SNOW));
-        assert_eq!(grid[1][2], Some(theme::SNOW));
-        assert_eq!(grid[0][0], None);
-    }
-
-    #[test]
-    fn the_bots_of_the_assets_are_drawn_whole() {
-        for svg in [SVG, WINTER] {
-            let grid = grid(svg);
-            let pixels = grid
-                .iter()
-                .flatten()
-                .filter(|pixel| pixel.is_some())
-                .count();
-            assert!(pixels > 40, "only {pixels} pixels in a bot of assets/");
-            let lines = lines_of(svg);
-            assert_eq!(lines.len(), usize::from(ROWS));
-            assert!(lines.iter().all(|line| line.width() == SIZE));
+    fn the_file_holds_every_frame_of_both_palettes() {
+        assert_eq!(FRAMES_DATA.len(), 2 * FRAMES * SIZE * SIZE * 2);
+        for palette in [Palette::Dark, Palette::Light] {
+            for frame in [0, STILL, FRAMES - 1] {
+                let lines = lines_of(palette, frame);
+                assert_eq!(lines.len(), usize::from(ROWS));
+                assert!(lines.iter().all(|line| line.width() == SIZE));
+            }
         }
     }
 
-    /// From December to February the bot wears its bonnet; the rest of the year, its
-    /// antenna.
+    /// The body is cream on a dark terminal and ink on a light one, and its eyes are holes.
     #[test]
-    fn the_bot_dresses_for_winter() {
-        // 2026-12-05, 2026-03-01 and 2027-02-28 at noon, 2024-02-29 (a leap day).
-        assert_eq!(month(1_796_472_000), 12);
-        assert_eq!(month(1_772_366_400), 3);
-        assert_eq!(month(1_803_816_000), 2);
-        assert_eq!(month(1_709_208_000), 2);
-        assert_eq!(month(0), 1);
-        for (month, svg) in [(12, WINTER), (1, WINTER), (2, WINTER), (3, SVG), (11, SVG)] {
-            assert_eq!(svg_of(month), svg, "month {month}");
-        }
-        // The winter bot: a red bonnet where the antenna was.
-        let antenna = Some(theme::ACCENT);
-        assert_eq!(grid(SVG)[1][7], antenna);
-        assert_eq!(grid(WINTER)[2][8], Some(theme::RED));
+    fn the_still_bloub_has_its_body_and_its_eyes() {
+        let pixels = |palette| {
+            (0..SIZE * SIZE)
+                .filter_map(|at| pixel(palette, STILL, at % SIZE, at / SIZE))
+                .collect::<Vec<_>>()
+        };
+        let cream = Color::Rgb(255, 251, 255);
+        let ink = Color::Rgb(8, 8, 8);
+        let count = |pixels: &[Color], colour| pixels.iter().filter(|p| **p == colour).count();
+        assert!(count(&pixels(Palette::Dark), cream) > 200);
+        assert!(count(&pixels(Palette::Light), ink) > 200);
+        // Down the middle of the body, at least one pixel is an eye: empty.
+        let center = SIZE / 2;
+        assert!((center - 6..center + 6)
+            .flat_map(|y| (center - 4..center + 8).map(move |x| (x, y)))
+            .any(|(x, y)| pixel(Palette::Dark, STILL, x, y).is_none()));
+    }
+
+    #[test]
+    fn the_loop_follows_the_clock_and_reduced_motion_stands_still() {
+        assert_eq!(frame_at(Duration::from_millis(0), true), 0);
+        assert_eq!(frame_at(Duration::from_millis(149), true), 2);
+        assert_eq!(frame_at(FRAME * 61, true), 1);
+        assert_eq!(frame_at(FRAME * 7, false), STILL);
     }
 }

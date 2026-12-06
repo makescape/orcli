@@ -1440,7 +1440,7 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
     if with_icon {
         let icon_left = area.x + area.width.saturating_sub(icon::SIZE as u16) / 2;
         let place = Rect::new(icon_left, top, icon::SIZE as u16, icon::ROWS).intersection(area);
-        frame.render_widget(Paragraph::new(icon::lines()), place);
+        frame.render_widget(Paragraph::new(icon::lines(app.bloub_moves())), place);
         top += icon::ROWS + 1;
     }
     let head = Rect::new(area.x, top, area.width, 2);

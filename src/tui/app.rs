@@ -1499,6 +1499,11 @@ impl App {
         }
     }
 
+    /// Bloub turns on the opening screen, frame after frame, unless motion is reduced.
+    pub fn bloub_moves(&self) -> bool {
+        self.home() && !self.reduced_motion
+    }
+
     /// No message yet and no task: the opening screen.
     pub fn home(&self) -> bool {
         self.task.is_none() && self.transcript.is_empty()
