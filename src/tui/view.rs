@@ -1437,53 +1437,45 @@ fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
     ));
 }
 
-fn centered(text: impl Into<Line<'static>>) -> Line<'static> {
-    text.into().centered()
-}
-
 fn home(frame: &mut Frame, area: Rect, app: &App) {
-    let box_width = area.width.saturating_sub(4).min(78);
-    // /status opens where the input is, and the block stays centered around it.
+    // The folder and where the task will work, on the first row; what the harness refuses
+    // of the folder is said there instead, before the first message.
+    let place = match app.settings.placement.as_deref() {
+        Some("worktree") => tr!("isolated worktree", "worktree isolé"),
+        Some(_) => tr!("in the folder itself", "dans le dossier lui-même"),
+        None => "…",
+    };
+    let room = usize::from(area.width.saturating_sub(2));
+    let where_line = match &app.folder_error {
+        Some(error) => Line::styled(format!(" {}", truncate(error, room)), theme::fg(RED)),
+        None => Line::styled(
+            format!(
+                " {}",
+                truncate(
+                    &format!("{} · {place}", app.settings.folder.display()),
+                    room
+                )
+            ),
+            theme::fg(FAINT),
+        ),
+    };
+    frame.render_widget(
+        Paragraph::new(where_line),
+        Rect::new(area.x, area.y, area.width, 1).intersection(area),
+    );
+    // The input at the bottom, as wide as the screen; /status opens in its place.
+    let field_width = area.width.saturating_sub(2);
     let status = status_panel(
         app,
-        usize::from(box_width.saturating_sub(4)).max(1),
-        usize::from(area.height).saturating_sub(9),
+        usize::from(field_width.saturating_sub(4)).max(1),
+        usize::from(area.height).saturating_sub(4),
     );
     let height = match &status {
         Some(lines) => lines.len() as u16 + 2,
-        None => input_height(app, box_width),
+        None => input_height(app, field_width),
     };
-    // The bot, the name, the input and the hints, centered as one block; the bot goes
-    // first when the terminal is too low for all of it.
-    let below = 3 + height + 4;
-    let with_icon = area.height >= below + icon::ROWS + 3 && area.width >= icon::SIZE as u16 + 4;
-    let total = below + if with_icon { icon::ROWS + 1 } else { 0 };
-    let mut top = area.y + area.height.saturating_sub(total) / 2;
-    let left = area.x + (area.width.saturating_sub(box_width)) / 2;
-    if with_icon {
-        let icon_left = area.x + area.width.saturating_sub(icon::SIZE as u16) / 2;
-        let place = Rect::new(icon_left, top, icon::SIZE as u16, icon::ROWS).intersection(area);
-        frame.render_widget(Paragraph::new(icon::lines(app.bloub_moves())), place);
-        top += icon::ROWS + 1;
-    }
-    let head = Rect::new(area.x, top, area.width, 2);
-    frame.render_widget(
-        Paragraph::new(vec![
-            centered(Line::from(vec![
-                Span::styled("▌", theme::fg(ACCENT)),
-                Span::styled("termorcli", theme::bold(TEXT)),
-            ])),
-            centered(Line::styled(
-                tr!(
-                    "a coding agent in your terminal",
-                    "un agent de code dans ton terminal"
-                ),
-                theme::fg(MUTED),
-            )),
-        ]),
-        head.intersection(area),
-    );
-    let field = Rect::new(left, top + 3, box_width, height).intersection(area);
+    let field_top = area.bottom().saturating_sub(height).max(area.y + 1);
+    let field = Rect::new(area.x + 1, field_top, field_width, height).intersection(area);
     INPUT_SLOT.set(Some(field));
     match status {
         Some(lines) => {
@@ -1492,69 +1484,106 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         }
         None => input(frame, field, app),
     }
-    let place = match app.settings.placement.as_deref() {
-        Some("worktree") => tr!("isolated worktree", "worktree isolé"),
-        Some(_) => tr!("in the folder itself", "dans le dossier lui-même"),
-        None => "…",
-    };
-    // What the harness refuses of the folder is said before the first message.
-    let where_line = match &app.folder_error {
-        Some(error) => Line::styled(
-            truncate(error, usize::from(area.width.saturating_sub(4))),
-            theme::fg(RED),
+    card(
+        frame,
+        Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            field_top.saturating_sub(area.y + 1),
         ),
-        None => Line::styled(
-            format!("{} · {place}", app.settings.folder.display()),
-            theme::fg(FAINT),
-        ),
-    };
-    let hints = Rect::new(area.x, top + 3 + height + 1, area.width, 5).intersection(area);
-    // Under `--debug`, where every RPC line of this session is kept.
-    let trace_line = match crate::trace::path() {
-        Some(path) => {
-            let path = path.display();
-            let text = trf!("debug: trace in {path}", "debug : trace dans {path}");
-            Line::styled(
-                truncate(&text, usize::from(area.width.saturating_sub(4))),
-                theme::fg(YELLOW),
-            )
-        }
-        None => Line::default(),
-    };
-    let send = app
-        .keys
-        .label(KeyAction::Submit)
-        .map(|key| trf!("{key} send", "{key} envoyer"));
-    let newline = app
-        .keys
-        .label(KeyAction::Newline)
-        .map(|key| trf!("{key} new line", "{key} nouvelle ligne"));
-    let shortcuts = send
-        .into_iter()
-        .chain(newline)
-        .chain([tr!("/ commands", "/ commandes").to_owned()])
-        .collect::<Vec<_>>()
-        .join("   ");
-    frame.render_widget(
-        Paragraph::new(vec![
-            centered(Line::styled(
-                if app.shell_mode {
-                    key_hints(
-                        &app.keys,
-                        &[(KeyAction::Cancel, tr!("leave shell", "quitter le shell"))],
-                    )
-                } else {
-                    shortcuts
-                },
-                theme::fg(MUTED),
-            )),
-            Line::default(),
-            centered(where_line),
-            Line::default(),
-            centered(trace_line),
-        ]),
-        hints,
+        app,
     );
+}
+
+/// The opening screen's card, centered between the folder row and the input: Bloub on its
+/// left, then the name, its version, its tagline and the keys that start something.
+/// Bloub goes first when the room is short, then the whole card.
+fn card(frame: &mut Frame, area: Rect, app: &App) {
+    let card_width = area.width.saturating_sub(4).min(88);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("▌", theme::fg(ACCENT)),
+            Span::styled("termorcli", theme::bold(TEXT)),
+            Span::styled(format!("  {}", env!("CARGO_PKG_VERSION")), theme::fg(MUTED)),
+        ]),
+        Line::styled(
+            tr!(
+                "a coding agent in your terminal",
+                "un agent de code dans ton terminal"
+            ),
+            theme::fg(MUTED),
+        ),
+        Line::default(),
+    ];
+    let actions: Vec<(String, String)> = if app.shell_mode {
+        app.keys
+            .label(KeyAction::Cancel)
+            .map(|key| (tr!("Leave shell", "Quitter le shell").to_owned(), key))
+            .into_iter()
+            .collect()
+    } else {
+        let key = |action, label: &str| app.keys.label(action).map(|key| (label.to_owned(), key));
+        [
+            key(KeyAction::Submit, tr!("Send", "Envoyer")),
+            key(KeyAction::Newline, tr!("New line", "Nouvelle ligne")),
+            Some((tr!("Commands", "Commandes").to_owned(), "/".to_owned())),
+            Some((
+                tr!("Resume a session", "Reprendre une session").to_owned(),
+                tr!("/resume", "/reprendre").to_owned(),
+            )),
+            key(KeyAction::Interrupt, tr!("Quit", "Quitter")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    // Under `--debug`, where every RPC line of this session is kept.
+    let trace = crate::trace::path().map(|path| {
+        let path = path.display();
+        trf!("debug: trace in {path}", "debug : trace dans {path}")
+    });
+    let text_rows = lines.len() + actions.len() + trace.as_ref().map_or(0, |_| 2);
+    // Inside the border, a column of margin on each side and a row above and below.
+    let inner_width = usize::from(card_width.saturating_sub(4));
+    let icon_width = icon::SIZE + 3;
+    let rows_with_icon = text_rows.max(usize::from(icon::ROWS)) as u16 + 4;
+    let with_icon = inner_width >= icon_width + 30 && area.height >= rows_with_icon;
+    let card_height = match with_icon {
+        true => rows_with_icon,
+        false => text_rows as u16 + 4,
+    };
+    if card_width < 24 || area.height < card_height {
+        return;
+    }
+    let rect = Rect::new(
+        area.x + (area.width - card_width) / 2,
+        area.y + (area.height - card_height) / 2,
+        card_width,
+        card_height,
+    );
+    frame.render_widget(Block::bordered().border_style(theme::fg(FAINT)), rect);
+    let mut inside = Rect::new(rect.x + 2, rect.y + 2, card_width - 4, card_height - 4);
+    if with_icon {
+        let place = Rect::new(inside.x, inside.y, icon::SIZE as u16, icon::ROWS);
+        frame.render_widget(Paragraph::new(icon::lines(app.bloub_moves())), place);
+        inside.x += icon_width as u16;
+        inside.width -= icon_width as u16;
+    }
+    let room = usize::from(inside.width);
+    for (label, key) in actions {
+        let key = truncate(&key, room / 2);
+        let label = truncate(&label, room.saturating_sub(width(&key) + 1));
+        lines.push(Line::from(vec![
+            Span::styled(pad(&label, room - width(&key)), theme::bold(TEXT)),
+            Span::styled(key, theme::fg(MUTED)),
+        ]));
+    }
+    if let Some(trace) = trace {
+        lines.push(Line::default());
+        lines.push(Line::styled(truncate(&trace, room), theme::fg(YELLOW)));
+    }
+    frame.render_widget(Paragraph::new(lines), inside);
 }
 
 /// A label in grey and its value in `color`.
