@@ -487,21 +487,72 @@ pub(crate) mod tests {
     #[test]
     fn shutdown_waits_for_a_write_in_progress_and_lets_the_daemon_exit_by_itself() {
         let dir = tempfile::tempdir().unwrap();
-        // Starts reading a second late, then exits on its own once its stdin closes.
-        let program = script(dir.path(), "sleep 1\ncat >/dev/null\n");
-        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
-        // A healthy write larger than the pipe holds: it holds the input until read.
+        let (daemon, writing) = shell_daemon(
+            dir.path(),
+            "while [ ! -f \"$1/drain\" ]; do sleep 0.02; done\nexec cat >/dev/null\n",
+        );
         let _writing = daemon.call_detached(
             "harness_status",
             json!({ "pad": "x".repeat(1 << 20) }),
             Duration::from_secs(30),
         );
-        std::thread::sleep(Duration::from_millis(200));
-        let started = Instant::now();
-        daemon.shutdown();
-        assert!(started.elapsed() < EXIT_WAIT, "{:?}", started.elapsed());
+        writing
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the write reached the pipe");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The rest of the write can drain once shutdown has locked the child.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while daemon.child.try_lock().is_ok() {
+                    assert!(Instant::now() < deadline, "shutdown did not start");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::fs::write(dir.path().join("drain"), b"").unwrap();
+            });
+            let started = Instant::now();
+            daemon.shutdown();
+            let waited = started.elapsed();
+            assert!(waited < EXIT_WAIT, "{waited:?}");
+        });
         let status = daemon.status().expect("the daemon ended");
         assert!(status.success(), "killed instead of exiting: {status:?}");
+    }
+
+    /// Reads one byte to signal that the caller has started writing, then runs `body`.
+    #[cfg(unix)]
+    pub(crate) fn shell_daemon(data: &Path, body: &str) -> (Daemon, mpsc::Receiver<()>) {
+        let log = data.join("termorcharnessd.log");
+        // Execute the installed shell so a concurrent fork cannot hold its program open
+        // for writing and cause ETXTBSY.
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "dd bs=1 count=1 of=/dev/null 2>/dev/null || exit 1\n\
+                 printf '%s\\n' '{{\"event\":true}}'\n{body}"
+            ))
+            .arg("fake-daemon")
+            .arg(data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let client = Arc::new(Client::new(child.stdin.take().unwrap()));
+        let output = child.stdout.take().unwrap();
+        let (started, writing) = mpsc::channel();
+        let reader = Arc::clone(&client);
+        std::thread::spawn(move || {
+            reader.read(output, |_| {
+                let _ = started.send(());
+            });
+        });
+        let daemon = Daemon {
+            child: Mutex::new(child),
+            client,
+            log,
+            data: data.to_owned(),
+        };
+        (daemon, writing)
     }
 
     /// A fake `termorcharnessd` of `script` (a shell script body), in `dir`.
