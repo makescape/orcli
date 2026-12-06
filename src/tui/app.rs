@@ -11190,8 +11190,7 @@ mod tests {
     #[test]
     fn quitting_waits_a_bounded_time_for_a_daemon_that_does_not_answer() {
         let dir = tempfile::tempdir().unwrap();
-        let program = crate::daemon::tests::script(dir.path(), "cat >/dev/null\n");
-        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        let (daemon, _) = crate::daemon::tests::shell_daemon(dir.path(), "exec cat >/dev/null\n");
         let mut app = app();
         app.daemon = Some(Arc::new(daemon));
         app.prepared = Some(Prepared {
@@ -11210,16 +11209,17 @@ mod tests {
     #[test]
     fn quitting_is_bounded_even_when_the_daemon_no_longer_reads_its_input() {
         let dir = tempfile::tempdir().unwrap();
-        // Reads nothing for half a minute: a write past its pipe's buffer blocks until then.
-        let program = crate::daemon::tests::script(dir.path(), "sleep 30\n");
-        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        // Stops reading after the first byte, so the rest of the write fills the pipe.
+        let (daemon, writing) = crate::daemon::tests::shell_daemon(dir.path(), "exec sleep 30\n");
         // A call larger than the pipe holds, stuck in its write with the input locked.
         let _stuck = daemon.call_detached(
             "harness_status",
             json!({ "pad": "x".repeat(1 << 20) }),
             std::time::Duration::from_secs(60),
         );
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        writing
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the write reached the pipe");
         let mut app = app();
         app.daemon = Some(Arc::new(daemon));
         app.prepared = Some(Prepared {
@@ -11239,16 +11239,17 @@ mod tests {
     #[test]
     fn quitting_ends_a_daemon_that_an_ordinary_call_stuck_writing_still_holds() {
         let dir = tempfile::tempdir().unwrap();
-        // Reads nothing and never exits by itself.
-        let program = crate::daemon::tests::script(dir.path(), "sleep 60\n");
-        let daemon = Arc::new(Daemon::spawn(&program, dir.path(), |_| {}).unwrap());
+        // Stops reading after the first byte and outlasts the shutdown deadline.
+        let (daemon, writing) = crate::daemon::tests::shell_daemon(dir.path(), "exec sleep 60\n");
         let pid = daemon.id().to_string();
         let mut app = app();
-        app.daemon = Some(daemon);
+        app.daemon = Some(Arc::new(daemon));
         // An ordinary call larger than the pipe holds: its thread keeps the daemon.
         let pad = "x".repeat(1 << 20);
         app.call(Call::Status, "harness_status", json!({ "pad": pad }));
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        writing
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the write reached the pipe");
         app.leave();
         let alive = std::process::Command::new("kill")
             .args(["-0", &pid])
