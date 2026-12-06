@@ -9,14 +9,14 @@ use super::keymap::{Action as KeyAction, Keys};
 use super::paste;
 use super::sessions;
 use super::theme::{
-    self, BLUE, BORDER, BORDER_DIM, CYAN, FAINT, GREEN, LINK, MUTED, ORANGE, RED, STRONG, SURFACE,
-    TEXT, YELLOW,
+    self, BLUE, BORDER, BORDER_DIM, CYAN, FAINT, GREEN, HINT, LINK, MUTED, ORANGE, RED, STRONG,
+    SURFACE, TEXT, YELLOW,
 };
-use super::transcript::{self, SPINNER};
+use super::transcript::{self, Item, SPINNER};
 use super::wrap::{pad, truncate, width, wrap};
 use crate::i18n;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
@@ -49,6 +49,60 @@ fn vertical_keys(keys: &Keys) -> String {
     } else {
         up.into_iter().chain(down).collect::<Vec<_>>().join(" ")
     }
+}
+
+/// A key as Grok writes it in a hint: each word of a chord with a capital, a single
+/// character as it is (`Ctrl+c`, `Shift+Tab`, `Esc`, `F3`, `↑↓`).
+fn hint_key(key: &str) -> String {
+    key.split('+')
+        .map(|part| {
+            let mut chars = part.chars();
+            match (chars.next(), part.chars().nth(1)) {
+                (Some(first), Some(_)) => first.to_uppercase().chain(chars).collect(),
+                _ => part.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// A hint of the hint bar: a key and what it does. Without a key, a plain word
+/// (`2 queued`).
+type Hint = (String, String);
+
+fn hint(keys: &Keys, action: KeyAction, what: &str) -> Option<Hint> {
+    keys.label(action)
+        .map(|key| (hint_key(&key), what.to_owned()))
+}
+
+/// `Key:action  │  Key:action`, as Grok's hints: the key bold `TEXT`, `:action` and the
+/// bars between two hints `HINT`. The hints that do not fit in `room` are left out from
+/// the last.
+fn hint_bar(hints: &[Hint], room: usize) -> Line<'static> {
+    const BAR: &str = "  │  ";
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (key, what) in hints {
+        let bar = if spans.is_empty() { 0 } else { width(BAR) };
+        let wide = match key.is_empty() {
+            true => width(what),
+            false => width(key) + 1 + width(what),
+        };
+        if used + bar + wide > room {
+            break;
+        }
+        used += bar + wide;
+        if bar > 0 {
+            spans.push(Span::styled(BAR, theme::fg(HINT)));
+        }
+        if key.is_empty() {
+            spans.push(Span::styled(what.clone(), theme::fg(HINT)));
+        } else {
+            spans.push(Span::styled(key.clone(), theme::bold(TEXT)));
+            spans.push(Span::styled(format!(":{what}"), theme::fg(HINT)));
+        }
+    }
+    Line::from(spans)
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -122,19 +176,11 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.render_widget(Clear, panel);
         frame.render_widget(Block::new().style(theme::on_surface(TEXT)), panel);
         sidebar(frame, panel, app);
-        frame.render_widget(
-            Paragraph::new(
-                Line::styled(
-                    format!(
-                        " {} ",
-                        key_hints(&app.keys, &[(KeyAction::Cancel, tr!("close", "fermer"))])
-                    ),
-                    theme::on_surface(MUTED),
-                )
-                .right_aligned(),
-            ),
-            bottom,
-        );
+        let close: Vec<Hint> = hint(&app.keys, KeyAction::Cancel, tr!("close", "fermer"))
+            .into_iter()
+            .collect();
+        let bar = hint_bar(&close, usize::from(bottom.width.saturating_sub(1)));
+        frame.render_widget(Paragraph::new(bar).right_aligned(), bottom);
         return;
     }
     footer(frame, bottom, app);
@@ -195,15 +241,16 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// The columns of text an input box `outer` columns wide holds: its borders and its
-/// margins off.
+/// The columns of text an input box `outer` columns wide holds: its borders, its margins
+/// and its prompt `❯ ` off.
 fn input_text_width(outer: u16) -> usize {
-    usize::from(outer.saturating_sub(4)).max(1)
+    usize::from(outer.saturating_sub(6)).max(1)
 }
 
+/// Its rows of text and its two borders, as Grok's: what it runs with is on its border.
 fn input_height(app: &App, outer: u16) -> u16 {
     let rows = app.editor.layout(input_text_width(outer)).0.len();
-    rows.min(INPUT_ROWS) as u16 + 4 + u16::from(app.history_query().is_some())
+    rows.min(INPUT_ROWS) as u16 + 2 + u16::from(app.history_query().is_some())
 }
 
 /// A raised panel with a thick bar on its left: a card.
@@ -223,8 +270,9 @@ fn panel(frame: &mut Frame, area: Rect) -> Rect {
     }
 }
 
-/// The composer: a rounded panel on the surface; its text, then a toolbar (engine, model, effort, mode, each a click away from
-/// its list) and the keys.
+/// The composer, as Grok's: a rounded border on the canvas, the prompt `❯ ` before its text,
+/// and what the next turn runs with on its bottom border (engine, model, effort, mode, each
+/// a click away from its list), the border tinted by the mode.
 fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     if let Some(query) = app.history_query().filter(|_| area.height > 0) {
         area.height -= 1;
@@ -241,33 +289,35 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
             ));
         }
     }
+    let idle = app.composer_idle;
+    let (word, tint) = mode_look(&app.settings.mode);
+    let border = if idle { theme::BORDER_IDLE } else { tint };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::on_surface(BORDER))
-        .style(theme::on_surface(TEXT));
+        .border_style(theme::on_canvas(border))
+        .style(theme::on_canvas(if idle { MUTED } else { TEXT }));
     let inside = block.inner(area);
     frame.render_widget(block, area);
-    let inner = Rect {
-        x: inside.x + 1,
-        width: inside.width.saturating_sub(2),
-        ..inside
-    };
+    // A column of margin and the prompt; rows that wrap stay under the text.
     let text = Rect {
-        height: inner.height.saturating_sub(2),
-        ..inner
+        x: inside.x + 3,
+        width: inside.width.saturating_sub(4),
+        ..inside
     };
     let columns = input_text_width(area.width);
     let (rows, (row, column)) = app.editor.layout(columns);
     let shown = usize::from(text.height).max(1);
     let first = (row + 1).saturating_sub(shown);
+    // Dimmer still while the focus is elsewhere, in the grey of a border, as Grok's.
+    let placeholder = theme::fg(if idle { BORDER } else { FAINT });
     let lines: Vec<Line> = match app.editor.is_empty() {
         true if app.shell_mode => vec![Line::styled(
             tr!("Type a shell command…", "Saisis une commande shell…"),
-            theme::on_surface(FAINT),
+            placeholder,
         )],
         true => vec![Line::styled(
             tr!("Ask anything…", "Demande quelque chose…"),
-            theme::on_surface(FAINT),
+            placeholder,
         )],
         false => {
             let starts = app.editor.row_starts(columns);
@@ -286,6 +336,17 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
         }
     };
     frame.render_widget(Paragraph::new(lines), text);
+    if inside.height > 0 && inside.width > 3 {
+        let prompt = match (app.shell_mode, idle) {
+            (true, _) => Span::styled("!", theme::bold(YELLOW)),
+            (false, true) => Span::styled("❯", theme::fg(theme::FOCUS)),
+            (false, false) => Span::styled("❯", theme::fg(TEXT)),
+        };
+        frame.render_widget(
+            Paragraph::new(prompt),
+            Rect::new(inside.x + 1, inside.y, 1, 1),
+        );
+    }
     // Where a click finds its character; not under a dialog, which draws over the input.
     if app.typing() {
         app.drawn.borrow_mut().input = Some(InputArea {
@@ -297,12 +358,7 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
             columns,
         });
     }
-    let bar = Rect {
-        y: inner.y + inner.height.saturating_sub(1),
-        height: 1,
-        ..inner
-    };
-    toolbar(frame, bar, app);
+    border_labels(frame, area, app, word, idle);
     if app.typing() {
         frame.set_cursor_position(Position::new(
             text.x + column as u16,
@@ -314,6 +370,136 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
             menu(frame, area, picker, &app.keys);
         }
     }
+}
+
+/// The mode's word on the composer's border, in its colour, and the border's tint, as
+/// Grok writes its mode: `ask`, its Normal, has no word and the plain `BORDER`.
+fn mode_look(mode: &str) -> (Option<(String, Style)>, Color) {
+    match mode {
+        // No card and no sandbox: said where the eye goes before each message.
+        BYPASS => (
+            Some(("⏵⏵ bypass permissions on".to_owned(), theme::bold(RED))),
+            theme::BYPASS_BORDER,
+        ),
+        // Shift+tab's other side: the next turn changes nothing.
+        PLAN => (
+            Some(("plan".to_owned(), theme::fg(theme::PLAN))),
+            theme::PLAN_BORDER,
+        ),
+        "auto" => (
+            Some(("auto".to_owned(), theme::fg(theme::AUTO_REVIEW))),
+            theme::AUTO_REVIEW_BORDER,
+        ),
+        "ask" => (None, BORDER),
+        other => (Some((other.to_owned(), theme::fg(MUTED))), BORDER),
+    }
+}
+
+/// The composer's bottom border: `! Shell` on its left in shell mode; on its right
+/// `─ Codex · GPT-6.2-Sol (high, fast) · plan ─╯`, each part a click away from its list.
+/// When the border is too short, the speed goes first, then the effort, then the engine,
+/// then the model is cut; the mode's word stays.
+fn border_labels(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    word: Option<(String, Style)>,
+    idle: bool,
+) {
+    if area.height < 2 || area.width < 8 {
+        return;
+    }
+    let y = area.bottom() - 1;
+    let dim = |style: Style| if idle { theme::fg(FAINT) } else { style };
+    let mut left = 0;
+    if app.shell_mode {
+        let label = format!(" {} ", tr!("! Shell", "! Shell"));
+        left = width(&label) + 1;
+        frame.render_widget(
+            Paragraph::new(Span::styled(label, theme::bold(YELLOW))),
+            Rect::new(area.x + 2, y, area.width - 4, 1),
+        );
+    }
+    // Inside `╰─` and `─╯`, a space each side, and the shell's label.
+    let room = usize::from(area.width).saturating_sub(6 + left);
+    let model = app.model_name();
+    let parts = |engine: bool, effort: bool, speed: bool, model: &str| {
+        let mut parts: Vec<(Span<'static>, Option<&'static str>)> = Vec::new();
+        let separator = || (Span::styled(" · ", theme::fg(FAINT)), None);
+        if engine {
+            let style = theme::bold(app.family().color());
+            parts.push((Span::styled(app.engine_name(), dim(style)), Some("engine")));
+            parts.push(separator());
+        }
+        parts.push((
+            Span::styled(model.to_owned(), dim(theme::fg(MUTED))),
+            Some("model"),
+        ));
+        let effort = app.effort_name().filter(|_| effort);
+        let speed = app.speed_name().filter(|_| speed);
+        if effort.is_some() || speed.is_some() {
+            parts.push((Span::styled(" (", dim(theme::fg(MUTED))), None));
+            let both = effort.is_some() && speed.is_some();
+            if let Some(effort) = effort {
+                parts.push((Span::styled(effort, dim(theme::fg(MUTED))), Some("effort")));
+            }
+            if let Some(speed) = speed {
+                if both {
+                    parts.push((Span::styled(", ", dim(theme::fg(MUTED))), None));
+                }
+                parts.push((Span::styled(speed, dim(theme::fg(MUTED))), Some("speed")));
+            }
+            parts.push((Span::styled(")", dim(theme::fg(MUTED))), None));
+        }
+        if let Some((word, style)) = &word {
+            parts.push(separator());
+            parts.push((Span::styled(word.clone(), dim(*style)), Some("mode")));
+        }
+        parts
+    };
+    let wide = |parts: &[(Span, Option<&str>)]| parts.iter().map(|(span, _)| span.width()).sum();
+    let mut chosen = [
+        (true, true, true),
+        (true, true, false),
+        (true, false, false),
+    ]
+    .into_iter()
+    .chain([(false, false, false)])
+    .map(|(engine, effort, speed)| parts(engine, effort, speed, &model))
+    .find(|parts| wide(parts) <= room);
+    if chosen.is_none() {
+        // The model cut to what is left beside the mode's word.
+        let word = word.as_ref().map_or(0, |(word, _)| width(word) + 3);
+        let model = truncate(&model, room.saturating_sub(word));
+        chosen = Some(parts(false, false, false, &model)).filter(|parts| wide(parts) <= room);
+    }
+    let Some(parts) = chosen.filter(|parts| !parts.is_empty()) else {
+        return;
+    };
+    let label: usize = wide(&parts);
+    let mut x = area.right() - 3 - label as u16;
+    let mut spans = vec![Span::styled(" ", theme::fg(FAINT))];
+    for (span, command) in parts {
+        let span_width = span.width() as u16;
+        if let (Some(command), true) = (command, app.dialog.is_none()) {
+            app.drawn.borrow_mut().toolbar.push((
+                Area {
+                    x,
+                    y,
+                    width: span_width,
+                    height: 1,
+                },
+                command,
+            ));
+        }
+        x += span_width;
+        spans.push(span);
+    }
+    spans.push(Span::styled(" ", theme::fg(FAINT)));
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect::new(area.right() - 4 - label as u16, y, label as u16 + 2, 1),
+    );
 }
 
 /// Rows a menu shows at most, as Codex's.
@@ -443,122 +629,6 @@ fn file_row(
     Line::from(spans)
 }
 
-/// `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask` on the left, each part opening its list on a
-/// click; `⏎ send` on the right when it fits.
-fn toolbar(frame: &mut Frame, bar: Rect, app: &App) {
-    if app.shell_mode {
-        let label = tr!("! Shell", "! Shell");
-        let hint = key_hints(
-            &app.keys,
-            &[
-                (KeyAction::Submit, tr!("run", "exécuter")),
-                (KeyAction::Cancel, tr!("leave shell", "quitter le shell")),
-            ],
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(label, theme::on_surface(YELLOW)),
-                Span::styled(format!("  {hint}"), theme::on_surface(FAINT)),
-            ])),
-            bar,
-        );
-        return;
-    }
-    let arrow = || Span::styled(" ▾", theme::on_surface(FAINT));
-    let mut parts: Vec<(Vec<Span<'static>>, &'static str)> = vec![
-        (
-            vec![
-                Span::styled(
-                    app.engine_name(),
-                    theme::bold(app.family().color()).bg(theme::color(SURFACE)),
-                ),
-                arrow(),
-            ],
-            "engine",
-        ),
-        (
-            vec![
-                Span::styled(app.model_name(), theme::on_surface(TEXT)),
-                arrow(),
-            ],
-            "model",
-        ),
-    ];
-    if let Some(effort) = app.effort_name() {
-        parts.push((
-            vec![Span::styled(effort, theme::on_surface(MUTED)), arrow()],
-            "effort",
-        ));
-    }
-    if let Some(speed) = app.speed_name() {
-        parts.push((
-            vec![Span::styled(speed, theme::on_surface(MUTED)), arrow()],
-            "speed",
-        ));
-    }
-    parts.push((
-        vec![match app.settings.mode.as_str() {
-            // No card and no sandbox: said where the eye goes before each message.
-            BYPASS => Span::styled(
-                "⏵⏵ bypass permissions on",
-                theme::bold(RED).bg(theme::color(SURFACE)),
-            ),
-            // Shift+tab's other side: the next turn changes nothing.
-            PLAN => Span::styled("❚❚ plan", theme::on_surface(theme::PLAN)),
-            mode => Span::styled(format!("mode {mode}"), theme::on_surface(MUTED)),
-        }],
-        "mode",
-    ));
-    let mut spans = Vec::new();
-    let mut x = bar.x;
-    let end = bar.x + bar.width;
-    for (at, (part, command)) in parts.into_iter().enumerate() {
-        if at > 0 {
-            spans.push(Span::styled("  ", theme::on_surface(TEXT)));
-            x = x.saturating_add(2);
-        }
-        let wide: u16 = part.iter().map(|span| span.width() as u16).sum();
-        if app.dialog.is_none() && x < end {
-            app.drawn.borrow_mut().toolbar.push((
-                Area {
-                    x,
-                    y: bar.y,
-                    width: wide.min(end - x),
-                    height: 1,
-                },
-                command,
-            ));
-        }
-        x = x.saturating_add(wide);
-        spans.extend(part);
-    }
-    let left = usize::from(x.saturating_sub(bar.x));
-    frame.render_widget(Paragraph::new(Line::from(spans)), bar);
-    if let Some(key) = app.keys.label(KeyAction::Submit) {
-        let key = if key == tr!("enter", "entrée") {
-            "⏎"
-        } else {
-            &key
-        };
-        let hint = if app.supports("steerProtocol") && (app.busy || app.halting) {
-            if app.composer_steers() {
-                trf!("{key} steer turn", "{key} orienter le tour")
-            } else {
-                trf!("{key} queue", "{key} mettre en file")
-            }
-        } else {
-            trf!("{key} send", "{key} envoyer")
-        };
-        if left + width(&hint) + 4 > usize::from(bar.width) {
-            return;
-        }
-        frame.render_widget(
-            Paragraph::new(Line::styled(hint, theme::on_surface(FAINT)).right_aligned()),
-            bar,
-        );
-    }
-}
-
 /// A row of the input: its placeholders in blue, the text selected with the mouse on the
 /// selection's background, a placeholder selected alone reversed. `start`: where the row
 /// starts in the text.
@@ -585,7 +655,7 @@ fn input_row(
                 .fg(theme::color(BLUE))
                 .bg(theme::color(theme::SELECTION)),
             (false, true) => Style::new().bg(theme::color(theme::SELECTION)),
-            (true, false) => theme::on_surface(BLUE),
+            (true, false) => theme::on_canvas(BLUE),
             (false, false) => Style::new(),
         }
     };
@@ -1205,9 +1275,105 @@ fn phase_bar(phase: Phase, tick: Option<usize>) -> Vec<Span<'static>> {
     spans
 }
 
-/// `sidebar`: the side panel is shown, and says the engine's rate limit; without it, the
-/// status line says it while nothing else is said there.
-fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
+/// What the running turn does now, as Grok's status line says it: the step running and
+/// what it acts on, the reasoning, the answer being written; before any, what the turn
+/// waits for (its phase); else the engine at work. With the time since it began, when
+/// the conversation dates it.
+fn doing_now(app: &App) -> (String, String, Option<std::time::Duration>) {
+    let engine = app.engine_name();
+    match app.phase {
+        Some(Phase::Preparing) => {
+            let words = tr!("preparing the session", "préparation de la session");
+            return (words.to_owned(), String::new(), None);
+        }
+        Some(Phase::Starting) => {
+            return (
+                trf!("starting {engine}", "démarrage de {engine}"),
+                String::new(),
+                None,
+            )
+        }
+        Some(Phase::Model) => {
+            return (
+                trf!(
+                    "{engine} is waiting for the model",
+                    "{engine} attend le modèle"
+                ),
+                String::new(),
+                None,
+            )
+        }
+        None => {}
+    }
+    for item in app.transcript.items.iter().rev() {
+        match item {
+            Item::User(_) => break,
+            Item::Tool(tool) if tool.status.is_none() => {
+                let name = &tool.name;
+                return (
+                    trf!("Running {name}", "{name} en cours"),
+                    tool.target.clone(),
+                    tool.started.map(|at| at.elapsed()),
+                );
+            }
+            Item::Reasoning(reasoning) if reasoning.thinking() => {
+                let words = match reasoning.family {
+                    theme::Family::Codex => tr!("Reasoning…", "Raisonnement…"),
+                    _ => tr!("Thinking…", "Réflexion…"),
+                };
+                return (
+                    words.to_owned(),
+                    String::new(),
+                    reasoning.since.map(|at| at.elapsed()),
+                );
+            }
+            Item::Assistant { live: true, .. } => {
+                return (
+                    trf!("{engine} is writing", "{engine} écrit"),
+                    String::new(),
+                    None,
+                )
+            }
+            _ => {}
+        }
+    }
+    (
+        trf!("{engine} is working", "{engine} travaille"),
+        String::new(),
+        None,
+    )
+}
+
+/// The right of a running turn's status line, as Grok's: the turn's time, the tokens
+/// the model sent (`⇣2.86k`) once its engine reported them, then `[stop]`, which stops
+/// the turn as esc does.
+fn status_right(app: &App) -> Vec<Span<'static>> {
+    if !app.busy || !app.cards.is_empty() || !app.questions.is_empty() {
+        return Vec::new();
+    }
+    let took = app.turn_started.map(|at| at.elapsed()).unwrap_or_default();
+    let mut spans = vec![Span::styled(
+        transcript::duration(took, true),
+        theme::fg(HINT),
+    )];
+    if let Some(tokens) = app.turn_received() {
+        spans.push(Span::styled(
+            format!(" ⇣{}", short_count(tokens)),
+            theme::fg(HINT),
+        ));
+    }
+    spans.push(Span::styled(format!(" {}", stop_label()), theme::fg(HINT)));
+    spans
+}
+
+fn stop_label() -> &'static str {
+    tr!("[stop]", "[arrêt]")
+}
+
+/// The status line's left side within `room` columns. `sidebar`: the side panel is shown,
+/// and says the engine's rate limit; without it, the status line says it while nothing
+/// else is said there.
+fn status_line(app: &App, sidebar: bool, below: usize, room: usize) -> Line<'static> {
     if !app.cards.is_empty() || !app.questions.is_empty() {
         return Line::styled(
             tr!("  waiting for your answer", "  en attente de ta réponse"),
@@ -1237,7 +1403,6 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
         ]);
     }
     if app.busy {
-        let seconds = app.turn_started.map_or(0, |at| at.elapsed().as_secs());
         let queued = match app.queued.len() {
             0 => String::new(),
             count => trf!(" · {count} queued", " · {count} en file"),
@@ -1249,36 +1414,20 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
         if let Some(phase) = app.phase {
             spans.extend(phase_bar(phase, (!app.reduced_motion).then_some(app.tick)));
         }
-        spans.extend([
-            Span::styled(
-                {
-                    let engine = app.engine_name();
-                    // Before the turn shows anything, what it waits for instead.
-                    let doing = match app.phase {
-                        Some(Phase::Preparing) => {
-                            tr!("preparing the session", "préparation de la session").to_owned()
-                        }
-                        Some(Phase::Starting) => {
-                            trf!("starting {engine}", "démarrage de {engine}")
-                        }
-                        Some(Phase::Model) => trf!(
-                            "{engine} is waiting for the model",
-                            "{engine} attend le modèle"
-                        ),
-                        None => trf!("{engine} is working", "{engine} travaille"),
-                    };
-                    format!("{doing} · {seconds} s")
-                },
-                theme::fg(MUTED),
-            ),
-            Span::styled(queued, theme::fg(MUTED)),
-        ]);
-        if let Some(key) = app.keys.label(KeyAction::Cancel) {
-            spans.push(Span::styled(
-                trf!(" · {key} to interrupt", " · {key} pour interrompre"),
-                theme::fg(MUTED),
-            ));
+        let (words, target, since) = doing_now(app);
+        let seconds = since.map_or_else(String::new, |since| {
+            format!(" {}", transcript::duration(since, true))
+        });
+        spans.push(Span::styled(words, theme::fg(TEXT)));
+        // What the step acts on gives way first on a narrow line.
+        let fixed: usize =
+            spans.iter().map(Span::width).sum::<usize>() + width(&seconds) + width(&queued);
+        if !target.is_empty() && fixed + 2 < room {
+            let target = truncate(&target, room - fixed - 1);
+            spans.push(Span::styled(format!(" {target}"), theme::fg(HINT)));
         }
+        spans.push(Span::styled(seconds, theme::fg(HINT)));
+        spans.push(Span::styled(queued, theme::fg(HINT)));
         return Line::from(spans);
     }
     // The limit first: on a narrow line, the scroll hint is what gets cut.
@@ -1305,6 +1454,207 @@ fn status_line(app: &App, sidebar: bool, below: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The status line: what the turn does on the left, its time and `[stop]` on the right.
+fn status_row(frame: &mut Frame, area: Rect, app: &App, sidebar: bool, below: usize) {
+    let right = status_right(app);
+    let right_width: usize = right.iter().map(Span::width).sum();
+    let room = usize::from(area.width).saturating_sub(right_width + 2);
+    let left = status_line(app, sidebar, below, room);
+    frame.render_widget(Paragraph::new(left), area);
+    if right.is_empty() || right_width + 4 > usize::from(area.width) {
+        return;
+    }
+    frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
+    let stop = width(stop_label()) as u16;
+    if app.dialog.is_none() {
+        app.drawn.borrow_mut().toolbar.push((
+            Area {
+                x: area.right() - stop,
+                y: area.y,
+                width: stop,
+                height: 1,
+            },
+            "stop",
+        ));
+    }
+}
+
+/// `29k`, `2.86k` (`2,86 k` in French), `256k`, `1.2M`: a count of tokens in three
+/// figures at most, as Grok writes the context and what was received.
+fn short_count(value: u64) -> String {
+    let (number, decimals, unit) = match value {
+        0..=999 => return value.to_string(),
+        1_000..=9_999 => (value as f64 / 1e3, 2, "k"),
+        10_000..=999_999 => (value as f64 / 1e3, 0, "k"),
+        _ => (value as f64 / 1e6, 2, "M"),
+    };
+    let text = format!("{number:.decimals$}");
+    let text = match text.contains('.') {
+        true => text.trim_end_matches('0').trim_end_matches('.').to_owned(),
+        false => text,
+    };
+    match i18n::lang() {
+        i18n::Lang::En => format!("{text}{unit}"),
+        i18n::Lang::Fr => format!("{} {unit}", text.replace('.', ",")),
+    }
+}
+
+/// A folder as Grok shortens it: the home folder as `~`, every folder but the last two by
+/// its first letter (`~/D/l/sandbox/termorch`).
+fn short_folder(folder: &std::path::Path) -> String {
+    use std::path::Component;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from);
+    let (start, rest) = match home
+        .as_deref()
+        .and_then(|home| folder.strip_prefix(home).ok())
+    {
+        Some(rest) => ("~".to_owned(), rest),
+        None => (String::new(), folder),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut root = start;
+    for component in rest.components() {
+        match component {
+            Component::Prefix(prefix) => root.push_str(&prefix.as_os_str().to_string_lossy()),
+            Component::RootDir => root.push(std::path::MAIN_SEPARATOR),
+            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    let kept = parts.len().saturating_sub(2);
+    for part in parts.iter_mut().take(kept) {
+        // `.config` keeps its dot: `.c`.
+        let letters = if part.starts_with('.') { 2 } else { 1 };
+        *part = part.chars().take(letters).collect();
+    }
+    let separator = std::path::MAIN_SEPARATOR.to_string();
+    match (root.as_str(), parts.is_empty()) {
+        (_, true) => root,
+        ("~", false) => format!("~{separator}{}", parts.join(&separator)),
+        _ => format!("{root}{}", parts.join(&separator)),
+    }
+}
+
+thread_local! {
+    /// The branch last read and when, by folder: read again two seconds later at most.
+    static BRANCH: std::cell::RefCell<Option<(std::path::PathBuf, std::time::Instant, Option<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The Git branch of `folder`, or its short commit when detached; `None` outside a
+/// repository. Read from `HEAD` (a worktree's `.git` file names its own), at most every two
+/// seconds.
+fn branch(folder: &std::path::Path) -> Option<String> {
+    BRANCH.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((known, at, branch)) = cache.as_ref() {
+            if known == folder && at.elapsed() < std::time::Duration::from_secs(2) {
+                return branch.clone();
+            }
+        }
+        let branch = read_branch(folder);
+        *cache = Some((
+            folder.to_path_buf(),
+            std::time::Instant::now(),
+            branch.clone(),
+        ));
+        branch
+    })
+}
+
+fn read_branch(folder: &std::path::Path) -> Option<String> {
+    for at in folder.ancestors() {
+        let git = at.join(".git");
+        let dir = if git.is_dir() {
+            git
+        } else if git.is_file() {
+            let link = std::fs::read_to_string(&git).ok()?;
+            at.join(link.trim().strip_prefix("gitdir:")?.trim())
+        } else {
+            continue;
+        };
+        let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+        let head = head.trim();
+        return Some(match head.strip_prefix("ref: refs/heads/") {
+            Some(branch) => branch.to_owned(),
+            None => head.chars().take(7).collect(),
+        });
+    }
+    None
+}
+
+/// The first row, as Grok's: the Git branch in `FAINT`, the folder shortened in `TEXT`
+/// and `extra` after it; on the right, the context `29k / 256k` in `STRONG` once known
+/// (`YELLOW` from 70 %, `RED` from 90 %), then `│` and `[Sidebar]`, a click away, when
+/// `toggle`. The right side goes first when the row is short, then the left is cut.
+fn top_row(frame: &mut Frame, area: Rect, app: &App, extra: Vec<Span<'static>>, toggle: bool) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let mut right: Vec<Span> = Vec::new();
+    if let Some(tokens) = app.activity.tokens {
+        let color = match app.activity.percent() {
+            Some(90..) => RED,
+            Some(70..) => YELLOW,
+            _ => STRONG,
+        };
+        let context = match app.activity.window {
+            Some(window) => format!("{} / {}", short_count(tokens), short_count(window)),
+            None => short_count(tokens),
+        };
+        right.push(Span::styled(context, theme::fg(color)));
+    }
+    let label = tr!("[Sidebar]", "[Panneau]");
+    if toggle {
+        if !right.is_empty() {
+            right.push(Span::styled(" │ ", theme::fg(FAINT)));
+        }
+        right.push(Span::styled(label, theme::fg(HINT)));
+    }
+    let mut left = Vec::new();
+    if let Some(branch) = branch(&app.settings.folder) {
+        left.push(Span::styled(format!("{branch} "), theme::fg(FAINT)));
+    }
+    left.push(Span::styled(
+        short_folder(&app.settings.folder),
+        theme::fg(TEXT),
+    ));
+    left.extend(extra);
+    let left_width: usize = left.iter().map(Span::width).sum();
+    let mut right_width: usize = right.iter().map(Span::width).sum();
+    let columns = usize::from(area.width);
+    // The right side keeps its place while the folder keeps 24 columns.
+    if right_width > 0 && right_width + 2 + left_width.min(24) > columns {
+        right.clear();
+        right_width = 0;
+    }
+    let room = columns.saturating_sub(if right_width > 0 { right_width + 2 } else { 0 });
+    let text: String = left.iter().map(|span| span.content.as_ref()).collect();
+    let line = match left_width > room {
+        // Too long: one span, cut, in the folder's colour.
+        true => Line::styled(truncate(&text, room), theme::fg(TEXT)),
+        false => Line::from(left),
+    };
+    frame.render_widget(Paragraph::new(line), area);
+    if right_width == 0 {
+        return;
+    }
+    frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
+    if toggle && app.dialog.is_none() {
+        let wide = width(label) as u16;
+        app.drawn.borrow_mut().toolbar.push((
+            Area {
+                x: area.right() - wide,
+                y: area.y,
+                width: wide,
+                height: 1,
+            },
+            "sidebar",
+        ));
+    }
+}
+
 fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     let area = Rect {
         x: area.x + 1,
@@ -1312,6 +1662,10 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         width: area.width.saturating_sub(3),
         height: area.height.saturating_sub(1),
     };
+    if area.y > 0 {
+        let row = Rect::new(area.x, area.y - 1, area.width, 1);
+        top_row(frame, row, app, Vec::new(), true);
+    }
     // What waits for an answer takes the place of the input, under the conversation: a
     // permission first, then a question of the model, then what to do with a plan.
     let room = usize::from(area.width.saturating_sub(4)).max(1);
@@ -1366,7 +1720,8 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     INPUT_SLOT.set(Some(bottom));
     let below = conversation(frame, talk, app);
     frame.render_widget(Paragraph::new(queue), waiting);
-    frame.render_widget(Paragraph::new(status_line(app, sidebar, below)), status);
+    status_row(frame, status, app, sidebar, below);
+    toast(frame, activity, app);
     if below > 0 && app.reading.new_activity && activity.height > 0 {
         let label = tr!(
             "new activity · ↓ back to bottom",
@@ -1395,11 +1750,24 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     }
 }
 
+/// A confirmation (`✓ copied`), as Grok's: right-aligned on `row`, the row above the
+/// composer, for as long as a footer message stays.
+fn toast(frame: &mut Frame, row: Rect, app: &App) {
+    let Some(text) = app.toast_text().filter(|_| row.height > 0) else {
+        return;
+    };
+    let text = truncate(&format!("✓ {text}"), usize::from(row.width));
+    frame.render_widget(
+        Paragraph::new(Line::styled(text, theme::bold(TEXT)).right_aligned()),
+        row,
+    );
+}
+
 fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
     let border = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(theme::on_surface(BORDER))
-        .style(theme::on_surface(TEXT));
+        .border_style(theme::on_canvas(BORDER))
+        .style(theme::on_canvas(TEXT));
     let inside = border.inner(area);
     frame.render_widget(border, area);
     if inside.height == 0 || inside.width < 5 {
@@ -1424,9 +1792,9 @@ fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
         Span::raw(" "),
         Span::styled(
             pad(&truncate(&field, room), room),
-            theme::on_surface(field_style),
+            theme::on_canvas(field_style),
         ),
-        Span::styled(format!(" {count} "), theme::on_surface(MUTED)),
+        Span::styled(format!(" {count} "), theme::on_canvas(MUTED)),
     ]);
     frame.render_widget(Paragraph::new(line), inside);
     frame.set_cursor_position(Position::new(
@@ -1436,31 +1804,27 @@ fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
 }
 
 fn home(frame: &mut Frame, area: Rect, app: &App) {
-    // The folder and where the task will work, on the first row; what the harness refuses
-    // of the folder is said there instead, before the first message.
+    // The branch, the folder and where the task will work, on the first row; what the
+    // harness refuses of the folder is said there instead, before the first message.
     let place = match app.settings.placement.as_deref() {
         Some("worktree") => tr!("isolated worktree", "worktree isolé"),
         Some(_) => tr!("in the folder itself", "dans le dossier lui-même"),
         None => "…",
     };
-    let room = usize::from(area.width.saturating_sub(2));
-    let where_line = match &app.folder_error {
-        Some(error) => Line::styled(format!(" {}", truncate(error, room)), theme::fg(RED)),
-        None => Line::styled(
-            format!(
-                " {}",
-                truncate(
-                    &format!("{} · {place}", app.settings.folder.display()),
-                    room
-                )
-            ),
-            theme::fg(FAINT),
+    let first = Rect::new(area.x + 1, area.y, area.width.saturating_sub(3), 1).intersection(area);
+    match &app.folder_error {
+        Some(error) => frame.render_widget(
+            Paragraph::new(Line::styled(
+                truncate(error, usize::from(first.width)),
+                theme::fg(RED),
+            )),
+            first,
         ),
-    };
-    frame.render_widget(
-        Paragraph::new(where_line),
-        Rect::new(area.x, area.y, area.width, 1).intersection(area),
-    );
+        None => {
+            let place = Span::styled(format!(" · {place}"), theme::fg(FAINT));
+            top_row(frame, first, app, vec![place], false);
+        }
+    }
     // The input at the bottom, as wide as the screen; /status opens in its place.
     let field_width = area.width.saturating_sub(2);
     let status = status_panel(
@@ -1482,16 +1846,13 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         }
         None => input(frame, field, app),
     }
-    card(
-        frame,
-        Rect::new(
-            area.x,
-            area.y + 1,
-            area.width,
-            field_top.saturating_sub(area.y + 1),
-        ),
-        app,
-    );
+    // The row above the input keeps room for a toast.
+    let above = field_top.saturating_sub(area.y + 2);
+    card(frame, Rect::new(area.x, area.y + 1, area.width, above), app);
+    if field_top > area.y + 1 {
+        let row = Rect::new(field.x, field_top - 1, field.width.saturating_sub(1), 1);
+        toast(frame, row, app);
+    }
 }
 
 /// The opening screen's card, centered between the folder row and the input: Bloub on its
@@ -1502,8 +1863,8 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("▌", theme::fg(STRONG)),
-            Span::styled("termorcli", theme::bold(TEXT)),
-            Span::styled(format!("  {}", env!("CARGO_PKG_VERSION")), theme::fg(MUTED)),
+            Span::styled("termorcli", theme::bold(STRONG)),
+            Span::styled(format!("  {}", env!("CARGO_PKG_VERSION")), theme::fg(HINT)),
         ]),
         Line::styled(
             tr!(
@@ -1560,7 +1921,12 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
         card_width,
         card_height,
     );
-    frame.render_widget(Block::bordered().border_style(theme::fg(BORDER_DIM)), rect);
+    frame.render_widget(
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(theme::fg(BORDER_DIM)),
+        rect,
+    );
     let mut inside = Rect::new(rect.x + 2, rect.y + 2, card_width - 4, card_height - 4);
     if with_icon {
         let place = Rect::new(inside.x, inside.y, icon::SIZE as u16, icon::ROWS);
@@ -1573,8 +1939,8 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
         let key = truncate(&key, room / 2);
         let label = truncate(&label, room.saturating_sub(width(&key) + 1));
         lines.push(Line::from(vec![
-            Span::styled(pad(&label, room - width(&key)), theme::bold(TEXT)),
-            Span::styled(key, theme::fg(MUTED)),
+            Span::styled(pad(&label, room - width(&key)), theme::bold(STRONG)),
+            Span::styled(key, theme::bold(TEXT)),
         ]));
     }
     if let Some(trace) = trace {
@@ -1584,10 +1950,10 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inside);
 }
 
-/// A label in grey and its value in `color`.
-fn pair(label: &str, value: &str, room: usize, color: ratatui::style::Color) -> Line<'static> {
+/// A label in `HINT` and its value in `color`.
+fn pair(label: &str, value: &str, room: usize, color: Color) -> Line<'static> {
     Line::from(vec![
-        Span::styled(pad(label, 9), theme::fg(MUTED)),
+        Span::styled(pad(label, 9), theme::fg(HINT)),
         Span::styled(truncate(value, room.saturating_sub(9)), theme::fg(color)),
     ])
 }
@@ -1599,8 +1965,8 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
     let known = &app.activity;
     let value = |text: String, unit: String| {
         Line::from(vec![
-            Span::styled(text, theme::fg(TEXT)),
-            Span::styled(unit, theme::fg(MUTED)),
+            Span::styled(text, theme::fg(STRONG)),
+            Span::styled(unit, theme::fg(HINT)),
         ])
     };
     let percent = known.percent().unwrap_or(0);
@@ -1608,21 +1974,21 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
     let percent_color = match percent {
         90.. => RED,
         70.. => YELLOW,
-        _ => TEXT,
+        _ => STRONG,
     };
     let percent = match i18n::lang() {
         i18n::Lang::En => format!("{percent}%"),
         i18n::Lang::Fr => format!("{percent} %"),
     };
     vec![
-        Line::styled(tr!("Context", "Contexte").to_owned(), theme::bold(MUTED)),
+        Line::styled(tr!("Context", "Contexte").to_owned(), theme::bold(TEXT)),
         value(
             activity::count(known.tokens.unwrap_or(0)),
             tr!(" tokens", " jetons").to_owned(),
         ),
         Line::from(vec![
             Span::styled(percent, theme::fg(percent_color)),
-            Span::styled(tr!(" used", " utilisés").to_owned(), theme::fg(MUTED)),
+            Span::styled(tr!(" used", " utilisés").to_owned(), theme::fg(HINT)),
         ]),
         value(
             activity::dollars(known.usd.unwrap_or(0.0)),
@@ -1632,9 +1998,9 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
             // Longer than the 9 columns of the other labels: two spaces, then the count.
             Span::styled(
                 format!("{}  ", tr!("Tools Used", "Outils utilisés")),
-                theme::fg(MUTED),
+                theme::fg(HINT),
             ),
-            Span::styled(known.tools.unwrap_or(0).to_string(), theme::fg(TEXT)),
+            Span::styled(known.tools.unwrap_or(0).to_string(), theme::fg(STRONG)),
         ]),
     ]
 }
@@ -1655,7 +2021,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         height: inner.height.saturating_sub(1),
     };
     let room = usize::from(inner.width);
-    let heading = |text: &str| Line::styled(text.to_owned(), theme::bold(MUTED));
+    let heading = |text: &str| Line::styled(text.to_owned(), theme::bold(TEXT));
     let title = wrap(
         app.title
             .as_deref()
@@ -1665,7 +2031,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = title
         .iter()
         .take(3)
-        .map(|line| Line::styled(line.clone(), theme::bold(TEXT)))
+        .map(|line| Line::styled(line.clone(), theme::bold(STRONG)))
         .collect();
     let folder = app.settings.folder.file_name().map_or_else(
         || app.settings.folder.display().to_string(),
@@ -1681,13 +2047,13 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let (place, place_color) = match app.settings.placement.as_deref() {
         Some("worktree") => (tr!("isolated worktree", "worktree isolé"), GREEN),
-        Some(_) => (tr!("folder", "dossier"), TEXT),
-        None => ("…", TEXT),
+        Some(_) => (tr!("folder", "dossier"), STRONG),
+        None => ("…", STRONG),
     };
     lines.extend([
         Line::default(),
         heading("Session"),
-        pair(tr!("Folder", "Dossier"), &folder, room, TEXT),
+        pair(tr!("Folder", "Dossier"), &folder, room, STRONG),
         pair(
             tr!("Engine", "Moteur"),
             &app.engine_name(),
@@ -1703,7 +2069,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         ),
         match app.settings.mode.as_str() {
             BYPASS => Line::from(vec![
-                Span::styled(pad("Mode", 9), theme::fg(MUTED)),
+                Span::styled(pad("Mode", 9), theme::fg(HINT)),
                 Span::styled(
                     truncate(
                         tr!("bypass (kernel unsandboxed)", "bypass (noyau hors sandbox)"),
@@ -1713,13 +2079,14 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
                 ),
             ]),
             PLAN => Line::from(vec![
-                Span::styled(pad("Mode", 9), theme::fg(MUTED)),
+                Span::styled(pad("Mode", 9), theme::fg(HINT)),
                 Span::styled(
                     truncate(tr!("plan", "plan"), room.saturating_sub(9)),
                     theme::fg(theme::PLAN),
                 ),
             ]),
-            mode => pair("Mode", mode, room, TEXT),
+            "auto" => pair("Mode", "auto", room, theme::AUTO_REVIEW),
+            mode => pair("Mode", mode, room, STRONG),
         },
         pair(tr!("Place", "Lieu"), place, room, place_color),
         pair(tr!("State", "État"), state, room, state_color),
@@ -1744,7 +2111,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         lines.extend([
             Line::default(),
             Line::from(vec![
-                Span::styled(tr!("Tasks", "Tâches").to_owned(), theme::bold(MUTED)),
+                Span::styled(tr!("Tasks", "Tâches").to_owned(), theme::bold(TEXT)),
                 Span::styled(format!("  {done}/{}", todos.len()), theme::fg(FAINT)),
             ]),
         ]);
@@ -1766,7 +2133,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         lines.remove(2);
         lines[1] = Line::styled(
             truncate(&format!("{} …", title[1]), room),
-            theme::bold(TEXT),
+            theme::bold(STRONG),
         );
     }
     let mut about = vec![truncate(
@@ -1831,7 +2198,8 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             },
             change.path.clone(),
         ));
-        let counts = format!(" +{} −{}", change.add, change.del);
+        let (added, removed) = (format!(" +{}", change.add), format!(" −{}", change.del));
+        let counts = width(&added) + width(&removed);
         let color = match change.status.as_str() {
             "A" => GREEN,
             "D" => RED,
@@ -1840,10 +2208,11 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from(vec![
             Span::styled(format!("{} ", change.status), theme::fg(color)),
             Span::styled(
-                truncate(&change.path, room.saturating_sub(2 + width(&counts))),
+                truncate(&change.path, room.saturating_sub(2 + counts)),
                 theme::fg(TEXT),
             ),
-            Span::styled(counts, theme::fg(MUTED)),
+            Span::styled(added, theme::fg(GREEN)),
+            Span::styled(removed, theme::fg(RED)),
         ]));
     }
     if app.changes.len() > shown && rows > 0 {
@@ -1866,87 +2235,129 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         height,
         ..inner
     };
+    // Each row as wide as the panel: what the sections above left under it is covered.
     let about: Vec<Line> = about
         .into_iter()
-        .map(|row| Line::styled(row, theme::fg(FAINT)))
+        .map(|row| Line::styled(pad(&row, room), theme::fg(FAINT)))
         .collect();
     frame.render_widget(Paragraph::new(about), foot);
 }
 
+/// The footer, as Grok's: the keys that matter in the state the screen is in, as
+/// `Key:action  │  Key:action`. A message wins: a link's address under the mouse, a
+/// second quit to confirm, then what the footer has to say (a confirmation is a toast).
 fn footer(frame: &mut Frame, area: Rect, app: &App) {
-    let columns = usize::from(area.width);
-    let narrow = area.width < WIDE && !app.home();
+    let area = Rect {
+        x: area.x + 1,
+        width: area.width.saturating_sub(2),
+        ..area
+    };
+    let room = usize::from(area.width);
     let hovered = app.drawn.borrow().hovered.clone();
-    let (left, color) = match (hovered, app.flash_text()) {
-        (Some(url), _) => (
-            trf!("ctrl+click opens {url}", "ctrl+clic ouvre {url}"),
-            LINK,
-        ),
-        (None, Some(text)) => (text.to_owned(), STRONG),
-        (None, None) => (app.settings.folder.display().to_string(), FAINT),
-    };
-    let minimum = width(&left).min(if color == FAINT {
-        columns.min(24) / 2
+    let line = if let Some(url) = hovered {
+        let text = trf!("ctrl+click opens {url}", "ctrl+clic ouvre {url}");
+        Line::styled(truncate(&text, room), theme::fg(LINK))
+    } else if app.quit_pending() {
+        let key = app
+            .keys
+            .label(KeyAction::Interrupt)
+            .map_or_else(String::new, |key| hint_key(&key));
+        let again = tr!("press again to quit", "appuie encore pour quitter");
+        hint_bar(&[(key, again.to_owned())], room)
+    } else if let Some(text) = app.flash_text().filter(|_| app.toast_text().is_none()) {
+        Line::styled(truncate(text, room), theme::fg(STRONG))
     } else {
-        columns
-    });
-    let budget = columns.saturating_sub(minimum + 3);
-    let mut hints = String::new();
-    let mut add = |hint: &str| {
-        let separator = if hints.is_empty() { "" } else { " · " };
-        if width(&hints) + width(separator) + width(hint) > budget {
-            return false;
-        }
-        hints.push_str(separator);
-        hints.push_str(hint);
-        true
+        hint_bar(&state_hints(app), room)
     };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+/// The keys the footer offers, by what the screen is in: a menu or a dialog, a card, a
+/// question, a plan to decide, a search, the shell, a running turn, a draft, or nothing
+/// typed yet. Messages in line are counted first.
+fn state_hints(app: &App) -> Vec<Hint> {
+    let keys = &app.keys;
+    let key = |action, what: &str| hint(keys, action, what);
+    let arrows = vertical_keys(keys);
+    let nav = |what: &str| (!arrows.is_empty()).then(|| (arrows.clone(), what.to_owned()));
+    // The card reads its keys as they are, whatever the key map says.
+    let literal = |key: &str, what: &str| Some((key.to_owned(), what.to_owned()));
+    let mut hints: Vec<Option<Hint>> = Vec::new();
     let queued = app.queued.len();
     if queued > 0 {
-        add(&trf!("{queued} queued", "{queued} en file"));
+        hints.push(Some((
+            String::new(),
+            trf!("{queued} queued", "{queued} en file"),
+        )));
     }
-    if narrow {
-        let mode = if app.settings.mode == BYPASS {
-            "yolo"
-        } else {
-            &app.settings.mode
-        };
-        add(&format!("mode {mode}"));
-    }
-    let mut shortcuts = Vec::new();
-    if !narrow && columns >= 110 {
-        shortcuts.push((KeyAction::Plan, "plan"));
-    }
-    shortcuts.extend([
-        (KeyAction::Commands, tr!("commands", "commandes")),
-        (KeyAction::Details, tr!("tools", "outils")),
-        (KeyAction::Interrupt, tr!("quit", "quitter")),
-    ]);
-    let mut all_keys = true;
-    for (action, label) in shortcuts {
-        if let Some(key) = app.keys.label(action) {
-            all_keys &= add(&format!("{key} {label}"));
+    let close = tr!("close", "fermer");
+    let choose = tr!("choose", "choisir");
+    let confirm = tr!("confirm", "valider");
+    match &app.dialog {
+        Some(Dialog::Picker(picker)) if picker.inline => hints.extend([
+            nav(tr!("move", "déplacer")),
+            key(KeyAction::Complete, tr!("complete", "compléter")),
+            key(KeyAction::Submit, choose),
+            key(KeyAction::Cancel, close),
+        ]),
+        Some(Dialog::Picker(_)) => hints.extend([
+            nav(tr!("move", "déplacer")),
+            key(KeyAction::Submit, choose),
+            key(KeyAction::Cancel, close),
+        ]),
+        Some(_) => hints.push(key(KeyAction::Cancel, close)),
+        None if !app.cards.is_empty() => hints.extend([
+            literal("Tab", tr!("next answer", "réponse suivante")),
+            literal(tr!("Enter", "Entrée"), confirm),
+            literal(tr!("Esc", "Échap"), tr!("deny", "refuser")),
+        ]),
+        None if !app.questions.is_empty() => hints.extend([
+            nav(choose),
+            key(KeyAction::Submit, confirm),
+            key(KeyAction::Cancel, tr!("skip", "passer")),
+        ]),
+        None if app.plan_offer.is_some() => hints.extend([
+            nav(choose),
+            key(KeyAction::Submit, confirm),
+            key(KeyAction::Cancel, tr!("keep planning", "continuer le plan")),
+        ]),
+        None if app.find.is_some() => hints.extend([
+            key(KeyAction::Submit, tr!("next match", "résultat suivant")),
+            key(KeyAction::Cancel, close),
+        ]),
+        None if app.shell_mode => hints.extend([
+            key(KeyAction::Submit, tr!("run", "exécuter")),
+            key(KeyAction::Cancel, tr!("leave shell", "quitter le shell")),
+        ]),
+        None if app.busy || app.halting => {
+            hints.push(key(KeyAction::Cancel, tr!("interrupt", "interrompre")));
+            if !app.editor.is_empty() {
+                let enter = match app.composer_steers() {
+                    true => tr!("steer turn", "orienter le tour"),
+                    false => tr!("queue", "mettre en file"),
+                };
+                hints.push(key(KeyAction::Submit, enter));
+                hints.push(key(
+                    KeyAction::Force,
+                    tr!("interrupt and send", "interrompre et envoyer"),
+                ));
+            }
+            hints.push(key(KeyAction::Details, tr!("tools", "outils")));
         }
+        None if !app.editor.is_empty() => hints.extend([
+            key(KeyAction::Submit, tr!("send", "envoyer")),
+            key(KeyAction::Newline, tr!("new line", "nouvelle ligne")),
+            key(KeyAction::Editor, tr!("editor", "éditeur")),
+            key(KeyAction::Commands, tr!("commands", "commandes")),
+        ]),
+        None => hints.extend([
+            key(KeyAction::Plan, "plan"),
+            key(KeyAction::Commands, tr!("commands", "commandes")),
+            key(KeyAction::Details, tr!("tools", "outils")),
+            key(KeyAction::Interrupt, tr!("quit", "quitter")),
+        ]),
     }
-    if narrow && all_keys {
-        if let Some((percent, tokens)) = app.activity.percent().zip(app.activity.tokens) {
-            let tokens = activity::count(tokens);
-            add(&trf!("{percent}% · {tokens}", "{percent} % · {tokens}"));
-        }
-    }
-    let room = columns.saturating_sub(if hints.is_empty() {
-        1
-    } else {
-        width(&hints) + 3
-    });
-    let left = Span::styled(format!(" {}", truncate(&left, room)), theme::fg(color));
-    frame.render_widget(Paragraph::new(Line::from(left)), area);
-    if !hints.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::styled(format!("{hints} "), theme::fg(MUTED)).right_aligned()),
-            area,
-        );
-    }
+    hints.into_iter().flatten().collect()
 }
 
 thread_local! {
@@ -2962,10 +3373,15 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             // Usable, or usable on its CLI's login (« utilisable : connecté via … »).
             true if trimmed.starts_with(&usable) => theme::on_surface(GREEN),
             true => theme::on_surface(RED),
-            // An engine's name, the head of its block.
-            false if !indented && trimmed.ends_with(')') => {
+            // An engine's name, or the terminal's, the head of its block.
+            false
+                if !indented
+                    && (trimmed.ends_with(')') || trimmed == crate::doctor::terminal_heading()) =>
+            {
                 theme::on_surface(TEXT).add_modifier(Modifier::BOLD)
             }
+            // What to do about what the terminal block found.
+            false if trimmed.starts_with(crate::doctor::fix_mark()) => theme::on_surface(YELLOW),
             false => theme::on_surface(TEXT),
         };
         let hang = if indented { 4 } else { 0 };
@@ -3217,4 +3633,78 @@ fn help_box(frame: &mut Frame, area: Rect, app: &mut App) {
         theme::on_surface(FAINT),
     ));
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{with, Lang};
+
+    #[test]
+    fn keys_are_written_as_grok_writes_them() {
+        assert_eq!(hint_key("ctrl+c"), "Ctrl+c");
+        assert_eq!(hint_key("shift+tab"), "Shift+Tab");
+        assert_eq!(hint_key("maj+entrée"), "Maj+Entrée");
+        assert_eq!(hint_key("esc"), "Esc");
+        assert_eq!(hint_key("↑↓"), "↑↓");
+        assert_eq!(hint_key("F3"), "F3");
+        let hints = [
+            ("Esc".to_owned(), "close".to_owned()),
+            (String::new(), "2 queued".to_owned()),
+        ];
+        let text = |line: Line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.clone())
+                .collect::<String>()
+        };
+        assert_eq!(text(hint_bar(&hints, 40)), "Esc:close  │  2 queued");
+        assert_eq!(text(hint_bar(&hints, 12)), "Esc:close");
+    }
+
+    #[test]
+    fn counts_and_folders_are_short_as_grok_s() {
+        let short = |value| with(Lang::En, || short_count(value));
+        assert_eq!(short(950), "950");
+        assert_eq!(short(1_300), "1.3k");
+        assert_eq!(short(2_860), "2.86k");
+        assert_eq!(short(29_400), "29k");
+        assert_eq!(short(256_000), "256k");
+        assert_eq!(short(1_250_000), "1.25M");
+        assert_eq!(with(Lang::Fr, || short_count(2_860)), "2,86 k");
+        let separator = std::path::MAIN_SEPARATOR;
+        let folder: std::path::PathBuf = ["/", "tmp", "grok-rea", "demo"].iter().collect();
+        let expected = format!("{separator}t{separator}grok-rea{separator}demo");
+        if !cfg!(windows) {
+            assert_eq!(short_folder(&folder), expected);
+            let config: std::path::PathBuf = ["/", "srv", ".config", "a", "b"].iter().collect();
+            assert_eq!(short_folder(&config), "/s/.c/a/b");
+            assert_eq!(short_folder(std::path::Path::new("/")), "/");
+        }
+    }
+
+    #[test]
+    fn the_branch_is_read_from_head_in_a_repository_or_a_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_branch(dir.path()), None);
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(read_branch(&repo.join("deep/er")).as_deref(), Some("main"));
+        // Detached: the short commit.
+        std::fs::write(repo.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(read_branch(&repo).as_deref(), Some("0123456"));
+        // A worktree's `.git` is a file naming its own folder.
+        let own = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", own.display()),
+        )
+        .unwrap();
+        assert_eq!(read_branch(&worktree).as_deref(), Some("feature"));
+    }
 }

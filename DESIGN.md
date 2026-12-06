@@ -92,35 +92,50 @@ constants `#FF9E64`, operators and punctuation `#89DDFF`, brackets `#9ABDF5`, ty
 `#0DB9D7`, imports `#7DCFFF`, parameters `#E0AF68`, comments `#565F89`, plain text `#B2B2B2`. The
 light palette uses the same roles in Tokyo Night Light's hues. No file is taken from Grok.
 
-**Glyph language**, as Grok's: `❯` the prompt and the marker of a selected row, `◆` a step or the
-thinking, `◈` grouped steps, `◇` the footer of a block, `┃` the left bar of a live or failed block
+**Glyph language**, as Grok's: `❯` the prompt and the marker of a selected row (`!` in its
+place in shell mode), `◆` a step or the thinking, `◈` grouped steps, `◇` the footer of a block, `┃` the left bar of a live or failed block
 and of a card, `│` then `┆` the first and next lines of a command in an approval, `(●)` `(○)`
 radios, `[✗]` close, `▾` `›` open and closed, `⇣` tokens received, `[stop]` `[↓]` buttons.
 
 **Key hints** read `Key:action  │  Key:action`: the key bold `TEXT`, `:action` and the `│` between
-two hints `HINT`.
+two hints `HINT`. A key is written as Grok writes it, each word of a chord with a capital and a
+single character as it is (`Ctrl+c`, `Shift+Tab`, `Esc`, French `Maj+Entrée`, `Échap`), from the
+effective key map; a hint whose action has no key is left out, and the hints that do not fit go
+from the last, never cut.
 
 Set `"theme": "dark"`, `"light"` or `"auto"` (default), or choose in `/theme`. Automatic mode uses
 the terminal's answer to an OSC 11 background query, falling back to dark.
 
 ## Layout
 
-- **Opening screen**: three bands. On the first row, the folder and where the task will work, in
-  `FAINT`; a folder the harness refuses replaces it, in red. The input at the bottom, on the footer,
-  as wide as the screen less a column on each side. Between them, centred, a card (at most 88
-  columns, a square `BORDER_DIM` border, a row and two columns of margin): Bloub (24 × 12 cells) on its
-  left, then `▌termorcli` with its version in `MUTED`, its tagline in `MUTED`, and the keys that start
-  something, one a row, the action bold `TEXT` and its key `MUTED` against the right edge (send, new
-  line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low or too narrow for
-  it, the card when there is no room for its text.
-- **Session**: the conversation on the left, read as a chat, a status line, then the composer or a
-  permission card in its place. From 110 columns, a 40-column sidebar: the session (folder, engine,
-  model, effort, mode, place, state), its context, the files it changed, and the harness build at the
-  bottom. Its labels are `MUTED`; its values carry their meaning in colour: the folder `TEXT`, the
-  engine in its colour, model and effort `BLUE`, mode `plan` `PLAN` and bypass `RED` (else `TEXT`),
-  place isolated worktree `GREEN` and the folder itself `TEXT`, state ready `GREEN`, running
-  `CYAN`, waiting for an answer `YELLOW`, stopped `RED`. A changed file is `GREEN` when added,
-  `RED` when deleted, `ORANGE` otherwise. The sidebar's left edge is `BORDER_DIM`. Under the state, the engine's last rate
+- **Opening screen**: three bands. On the first row, as in a session (*First row*), the branch and
+  the folder, then where the task will work (` · isolated worktree`) in `FAINT`; a folder the
+  harness refuses replaces the row, in red. The input at the bottom, on the footer, as wide as the
+  screen less a column on each side; the row above it is kept for a toast. Between them, centred,
+  a card as Grok's (at most 88 columns, a rounded `BORDER_DIM` border, a row and two columns of
+  margin): Bloub (24 × 12 cells) on its left, then `▌termorcli` bold `STRONG` with its version in
+  `HINT`, its tagline in `MUTED`, and the keys that start something, one a row, the action bold
+  `STRONG` and its key bold `TEXT` against the right edge (send, new line, `/` commands,
+  `/resume`, quit). Bloub is left out when the card is too low or too narrow for it, the card when
+  there is no room for its text.
+- **First row**, as Grok's: the Git branch in `FAINT` (the short commit when detached, nothing
+  outside a repository; read from `HEAD`, a worktree's `.git` file followed, at most every two
+  seconds), then the folder shortened in `TEXT`: the home folder as `~`, every folder but the
+  last two by its first letter (`~/D/l/sandbox/termorch`). In a session, on the right: the context
+  `29k / 256k` (French `29 k / 256 k`) in `STRONG` once the activity knows it (`YELLOW` from 70 %,
+  `RED` from 90 %; the tokens alone without the window), then `│` in `FAINT` and `[Sidebar]`
+  (`[Panneau]`) in `HINT`, a click away from toggling the sidebar as `ctrl+b` does. The right side
+  goes first when the row cannot keep 24 columns of the folder, then the folder is cut.
+- **Session**: the first row, the conversation on the left, read as a chat, a status line, a row
+  for what is new below or a toast, then the composer or a permission card in its place. From 110
+  columns, a 40-column sidebar on the canvas, behind a `BORDER_DIM` edge: the session's title in
+  bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context, the
+  files it changed, and the harness build at the bottom in `FAINT`. Its headings are bold `TEXT`,
+  its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
+  colour, model and effort `BLUE`, mode `plan` `PLAN`, `auto` `AUTO_REVIEW` and bypass `RED`,
+  place isolated worktree `GREEN`, state ready `GREEN`, running `CYAN`, waiting for an answer
+  `YELLOW`, stopped `RED`. A changed file's letter is `GREEN` when added, `RED` when deleted,
+  `ORANGE` otherwise, its path `TEXT`, its `+4` `GREEN` and `−1` `RED`. Under the state, the engine's last rate
   limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
   conversation. Without the sidebar (under 110 columns), the status line says `limit …` in the
   same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
@@ -133,21 +148,39 @@ the terminal's answer to an OSC 11 background query, falling back to dark.
   context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
   empties it), each task as in the conversation.
-- **Sidebar visibility**: `ctrl+b`, `/sidebar` or `/panneau` toggles the docked sidebar and keeps
-  that choice for the next launch. Below 110 columns the same actions open or close a right-hand
-  panel over the conversation. Esc dismisses it without changing the saved choice or the draft.
+- **Sidebar visibility**: `ctrl+b`, `/sidebar`, `/panneau` or a click on `[Sidebar]` in the first
+  row toggles the docked sidebar and keeps that choice for the next launch. Below 110 columns the
+  same actions open or close a right-hand panel over the conversation, on `SURFACE` since it lies
+  over it, with `Esc:close` in the footer. Esc dismisses it without changing the saved choice or
+  the draft.
 - **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
   `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
   (French: `Outils utilisés  4`). The
-  value in `TEXT` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
-  `MUTED`, `…` while it is not known. They are read from the
+  value in `STRONG` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
+  `HINT`, `…` while it is not known. They are read from the
   task's journal when a turn ends and when a past session opens: the tokens of the last request to the
   model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
   the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
-- **Footer**: one row. The folder (or a message that goes after 5 s) on the left. When space runs
-  out, queued messages and the current mode have priority over shortcuts. Below 110 columns,
-  known context usage appears as `6% · 12,345` if it fits beside the shortcuts.
+- **Footer**, as Grok's: one row of key hints (`Key:action  │  …`, *Colours*) for the state the
+  screen is in, the messages in line counted first (`2 queued`):
+  - nothing typed: `Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`;
+  - a draft: `Enter:send  │  Shift+Enter:new line  │  Ctrl+g:editor  │  Ctrl+p:commands`;
+  - a turn running: `Esc:interrupt`, with a draft `Enter:steer turn` (or `queue`) and
+    `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
+  - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; a list:
+    the same without `Tab`; any other dialog: `Esc:close`;
+  - a permission card: `Tab:next answer  │  Enter:confirm  │  Esc:deny` (the keys the card reads,
+    whatever the key map says); a question: `↑↓:choose  │  Enter:confirm  │  Esc:skip`; a plan to
+    decide: `… │  Esc:keep planning`; find: `Enter:next match  │  Esc:close`; the shell:
+    `Enter:run  │  Esc:leave shell`.
+  A message wins over the hints, in `STRONG`, for 5 s: what went wrong, what is under way
+  (`reading file lines…`); a confirmation is a toast instead. The address of a link under the
+  mouse wins over all. The folder moved to the first row, the mode to the composer's border and
+  the context to the first row: the footer no longer says them.
+- **Toasts**, as Grok's: a confirmation (`copied`, the effort `ctrl+t` chose, plan or build mode,
+  the language, a session renamed, exported, archived or restored) is `✓ text` in bold `TEXT`,
+  right-aligned on the row above the composer, for as long as a footer message stays.
 - **Alerts**: while the terminal is unfocused, a finished or failed turn or a new answer request
   rings the bell and sends a desktop notification with the session title. Focus reporting is
   requested from the terminal. Until it reports focus, only a turn of at least five seconds can
@@ -157,8 +190,9 @@ the terminal's answer to an OSC 11 background query, falling back to dark.
   prefixed with `!` when a card, question or plan choice waits. The terminal's previous title is
   restored on exit where its title stack is supported. Set `"terminal_title": false` to leave it alone.
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
-  input; with nothing left it says `ctrl+c again to quit` in the footer, and a second one while the
-  message stays quits. Any other key forgets the first. `ctrl+d` on an empty input and `/quit` quit
+  input; with nothing left the footer says only `Ctrl+c:press again to quit` (`Ctrl+c:appuie
+  encore pour quitter`), as Grok's, and a second one while it stays quits. Any other key forgets
+  the first, and the footer its hint. `ctrl+d` on an empty input and `/quit` quit
   at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌termorcli`
   (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
@@ -220,8 +254,18 @@ the terminal's answer to an OSC 11 background query, falling back to dark.
   fifths of the screen at most, titled `Diagnosis`. `asking the harness…` until its answers
   are in, then the report of `termorcli doctor` in `TEXT`: the installation, then one block per engine,
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
-  usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
-  the page keys and the wheel scroll it; its keys in `FAINT`: `↑↓ scroll · esc close`.
+  usable and `RED` otherwise. Last, as `grok doctor` does, a block `Terminal` in bold: only what
+  the process observes, `unknown` otherwise. `program` (`TERM_PROGRAM`, `TERM`); `new line`:
+  whether Ctrl+Enter and Shift+Enter are told apart from Enter (the keyboard enhancement the
+  interface asked for and got; the Windows console reports modifiers; `termorcli doctor` asks
+  the terminal only when both standard input and output are one); `clipboard`: OSC 52, which no
+  terminal confirms, and unverified over SSH (`SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`);
+  `colours`: 24-bit when `COLORTERM` says `truecolor` or `24bit`; `multiplexer`: tmux, zellij or
+  screen from their variables. Each finding that can get in the way has a row `fix: …` in
+  `YELLOW` with the exact thing to do (`export COLORTERM=truecolor`, `set -g set-clipboard on` in
+  tmux…). `termorcli doctor --json` carries the same facts as `terminal`. A row too long goes on
+  under its value, in the same colour. The arrows, the page keys and the wheel scroll it; its
+  keys in `FAINT`: `↑↓ scroll · esc close`.
 - **Task changes** (`/diff` or a click on a changed file in the sidebar): a list of files
   and their added and removed line counts beside the selected patch, with old and new line
   numbers. Additions and removals use green and red markers and tinted backgrounds. Known languages use the
@@ -311,32 +355,41 @@ the terminal's answer to an OSC 11 background query, falling back to dark.
 
 ## Components
 
-- **Composer** (the input): a `SURFACE` panel in a rounded `BORDER` border. The text, its
-  `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its placeholder
-  `Ask anything…` in `FAINT`. Then a blank row and the
-  toolbar: `Codex ▾  GPT-6.2-Sol ▾  high ▾  mode ask`, the engine bold in its colour, the model in
-  `TEXT` (with none chosen, the engine's default by its own name, `Opus 5.5`, never "default
-  model"; `…` while the list is read), the effort and speed in `MUTED`, the arrows in `FAINT`, then the mode: `mode ask` in `MUTED`,
-  `❚❚ plan` in `PLAN`, or the red bypass line; `⏎ send` on the right in `FAINT` when it
-  fits. A click on the engine, the model, the effort, the speed or the mode opens its list, as its
-  command does. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
+- **Composer** (the input), as Grok's: a rounded border on the canvas, as tall as its text (up to
+  8 rows) and its two borders. `❯ ` in `TEXT` before the first row, the rows that wrap under the
+  text. The text, its `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its
+  placeholder `Ask anything…` in `FAINT`. What the next turn runs with is on the bottom border at
+  the right: `─ Codex · GPT-6.2-Sol (high, Fast) · plan ─╯`, the engine bold in its colour, the
+  model, effort and speed in `MUTED` (with no model chosen, the engine's default by its own name,
+  `Opus 5.5`, never "default model"; `…` while the list is read), `·` in `FAINT`, then the mode's
+  word in its colour (*Colours*): `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`;
+  `ask`, Grok's Normal, has no word. The whole border takes the mode's tint (`PLAN_BORDER`,
+  `AUTO_REVIEW_BORDER`, `BYPASS_BORDER`; `BORDER` in `ask`). A border too short gives up the
+  speed, then the effort, then the engine, then cuts the model; the mode's word stays. A click on
+  the engine, the model, the effort, the speed or the mode opens its list, as its command does;
+  in `ask` the mode's list is `/mode` or the palette. While the focus is elsewhere
+  (`composer_idle`, set by the conversation's focus), as Grok's: the border `BORDER_IDLE`, the
+  prompt `FOCUS`, the placeholder `BORDER`, the labels `FAINT` and the text `MUTED` (the nearest
+  greys of the palette to Grok's `#414141`, `#4E4E4E` and `#5C5C5C`). How to send is in the footer, no longer on the
+  input. Speed (`/speed`, `/vitesse`) is shown only when the model offers a fast tier.
   Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
   the chosen speed per engine, independently of effort, and applies Fast only to models that offer it.
-  `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in the footer.
+  `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in a toast.
   The model list puts favorites first, then recent models, then the remaining choices in catalog
   order. `ctrl+f` toggles `◆` on the highlighted model and keeps it selected. Favorites and
   recents are kept per engine, and a model becomes recent when a turn is sent with it.
-  `/plan` switches plan and build (the last other mode, `auto` at first) and the footer says which;
-  no key does.
+  `/plan` or `shift+tab` switches plan and build (the last other mode, `auto` at first) and a
+  toast says which.
   During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
-  into that turn and the conversation displays the harness's projected message. The toolbar
-  says `steer turn` or `queue` during the turn. Attachments and file ranges wait in the queue.
+  into that turn and the conversation displays the harness's projected message. The footer
+  says `Enter:steer turn` or `Enter:queue` during the turn. Attachments and file ranges wait in the queue.
   If the harness reports busy, unsupported, unavailable or rejected, the follow-up waits in
   the queue and the footer says so. Uncertain delivery is reported without retrying the message.
   Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
   turn to send a new one.
   When the harness supports user shell commands, typing `!` first on an empty draft enters
-  shell mode. The toolbar starts with `! Shell` in `YELLOW` and Enter runs the command in the
+  shell mode. The prompt becomes `!` and the border's left says `! Shell`, both bold `YELLOW`,
+  the footer `Enter:run  │  Esc:leave shell`, and Enter runs the command in the
   open session through the harness. Esc cancels the draft, and Backspace leaves shell mode
   when the line is empty. The harness asks for permission as for a cell and gives the reason
   if it refuses the command. The conversation shows its projected step and output.
@@ -388,13 +441,20 @@ the terminal's answer to an OSC 11 background query, falling back to dark.
   or `$EDITOR`, with collapsed text expanded. A successful edit replaces the draft and keeps
   images whose markers remain. If the editor is missing or fails, the draft stays and the
   footer says why.
-- **Status line** of a running turn, one blank row above the composer: the spinner in `TEXT`, then in `MUTED`
-  `<engine> is working · 4 s · esc to interrupt`. Until the turn shows anything (text, reasoning, a
-  step), its first words say what it waits for, read from the task's journal twice a second:
-  `preparing the session` (the task, its worktree, its sandbox), `starting <engine>` (the engine's
-  own program, seconds on a first turn), then `<engine> is waiting for the model`. Before these
-  words, a bar of those three steps, four cells each: `━` `TEXT` for the steps done, a light (bold `STRONG`)
-  running along the current one, `─` `FAINT` for the steps to come.
+- **Status line** of a running turn, as Grok's, one row above the composer (the toast's row
+  between): on the left the spinner, then what the turn does now in `TEXT` with the seconds of
+  that activity in `HINT` (`Thinking… 1.1s`; Codex `Reasoning…`; `Running run_code` and what the
+  step acts on in `HINT`, cut first; `<engine> is writing`; `<engine> is working` without
+  seconds when nothing dates it), then `· n queued`. On the right, in `HINT`: the turn's time
+  (`4.0s`), `⇣2.86k` the tokens the model sent in this turn once its engine reported them
+  (Codex's requests, Claude Code's turn; nothing while unknown), then `[stop]` (`[arrêt]`), which
+  stops the turn as esc does; the right side is left out when the row is too short. Until the
+  turn shows anything (text, reasoning, a step), its first words say what it waits for, read from
+  the task's journal twice a second: `preparing the session` (the task, its worktree, its
+  sandbox), `starting <engine>` (the engine's own program, seconds on a first turn), then
+  `<engine> is waiting for the model`. Before these words, a bar of those three steps, four cells
+  each: `━` `TEXT` for the steps done, a light (bold `STRONG`) running along the current one, `─`
+  `FAINT` for the steps to come. How to interrupt is in the footer.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
   running turn adds `· n queued`. On Linux and macOS termorcli asks the terminal to report
@@ -611,8 +671,7 @@ the terminal's answer to an OSC 11 background query, falling back to dark.
   Select it or press `p` to approve the request and save that rule.
 - **Selected row**: bold `STRONG` text on `SELECTED_BG`, a neutral grey, as Grok's.
 - **Spinner**: braille frames of the same density (`⣾⣽⣻⢿⡿⣟⣯⣷`; frames of 3 and 4 dots read as a
-  blink) in `TEXT`, one per 250 ms tick, with the engine's name and the seconds of the turn in
-  `MUTED`. Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
+  blink) in `TEXT`, one per 250 ms tick, before what the turn does (*Status line*). Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
   With `"reduced_motion": true`, `NO_MOTION`, `TERMORCLI_SCREEN_READER` or `SCREEN_READER` set,
   the indicators are static and streamed text appears as soon as it arrives.
 
