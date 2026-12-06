@@ -81,7 +81,53 @@ pub enum Scope {
     Agent,
 }
 
+/// The groups the help lists the keys in, as Grok's shortcuts do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Essentials,
+    Input,
+    Conversation,
+    Lists,
+    Commands,
+}
+
+impl Category {
+    pub const ALL: [Category; 5] = [
+        Category::Essentials,
+        Category::Input,
+        Category::Conversation,
+        Category::Lists,
+        Category::Commands,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Essentials => tr!("Essentials", "Essentiel"),
+            Category::Input => tr!("Input", "Saisie"),
+            Category::Conversation => tr!("Conversation", "Conversation"),
+            Category::Lists => tr!("Lists, cards and viewers", "Listes, cartes et visionneuses"),
+            Category::Commands => tr!("Commands", "Commandes"),
+        }
+    }
+}
+
 impl Action {
+    /// The help's group of the action.
+    pub fn category(self) -> Category {
+        match self {
+            Submit | Newline | Cancel | Commands | Plan | Interrupt | QuitEmpty | Details
+            | Sidebar => Category::Essentials,
+            MoreOutput | Find | Follow | ScrollUp | ScrollDown | PageUp | PageDown => {
+                Category::Conversation
+            }
+            Command(_) => Category::Commands,
+            _ => match self.scope() {
+                Scope::Shared | Scope::Composer | Scope::FileMention => Category::Input,
+                _ => Category::Lists,
+            },
+        }
+    }
+
     fn scope(self) -> Scope {
         match self {
             SessionSort | SessionPreview | SessionRename | SessionFolders
@@ -565,6 +611,15 @@ impl Keys {
         )
     }
 
+    /// The key event of `action`'s first key, as if it were pressed.
+    pub fn event(&self, action: Action) -> Option<KeyEvent> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.binding.1 == action)?;
+        entry.active.first().map(|key| key.event())
+    }
+
     pub fn label(&self, action: Action) -> Option<String> {
         let entry = self
             .entries
@@ -604,7 +659,7 @@ impl Keys {
     pub fn help<'a>(
         &'a self,
         available: impl Fn(Action) -> bool + 'a,
-    ) -> impl Iterator<Item = (String, String)> + 'a {
+    ) -> impl Iterator<Item = (Category, String, String)> + 'a {
         self.entries
             .iter()
             .filter(move |entry| {
@@ -624,7 +679,11 @@ impl Keys {
                     (_, true) => tr!("unavailable here", "indisponible ici").to_owned(),
                     _ => keys.join(", "),
                 };
-                (label, format!("{} ({id})", description()))
+                (
+                    entry.binding.1.category(),
+                    label,
+                    format!("{} ({id})", description()),
+                )
             })
     }
 }
@@ -663,7 +722,9 @@ mod tests {
         assert!(!keys.removed_in(Scope::Question, space));
         assert!(keys
             .help(|_| true)
-            .any(|(key, what)| key == "F7" && what.contains("(session_preview)")));
+            .any(|(category, key, what)| category == Category::Lists
+                && key == "F7"
+                && what.contains("(session_preview)")));
     }
 
     #[test]

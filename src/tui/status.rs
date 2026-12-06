@@ -1,6 +1,6 @@
 //! The four tabs of /status: the session, the settings, the quotas and usage, and the
 //! history of the last weeks. Everything is read from the daemon; nothing is edited here.
-use super::theme::{self, BLUE, FAINT, GREEN, MUTED, RED, STRONG, TEXT, YELLOW};
+use super::theme::{self, BLUE, FAINT, GREEN, HINT, MUTED, RED, STRONG, TEXT, YELLOW};
 use super::wrap::{pad, width};
 use super::{activity, app::App, chrome, dialog, sessions};
 use ratatui::style::{Color, Modifier};
@@ -18,6 +18,8 @@ pub enum StatusRead {
     Account,
     Usage,
     Journal,
+    /// The engine's last breakdown of its context (`engine.<id>.context`).
+    Context,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -76,6 +78,7 @@ pub struct StatusReport {
     pub account: Value,
     pub usage: Value,
     pub journal: Value,
+    pub context: Value,
     pub tab: Tab,
     pub period: Period,
 }
@@ -87,13 +90,13 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn said(text: impl Into<String>, color: Color) -> Spans {
-    vec![Span::styled(text.into(), theme::on_surface(color))]
+    vec![Span::styled(text.into(), theme::on_canvas(color))]
 }
 
 fn heading(title: &str) -> Line<'static> {
     Line::styled(
         title.to_owned(),
-        theme::on_surface(TEXT).add_modifier(Modifier::BOLD),
+        theme::on_canvas(TEXT).add_modifier(Modifier::BOLD),
     )
 }
 
@@ -108,7 +111,7 @@ fn fields(rows: Vec<(String, Spans)>) -> Vec<Line<'static>> {
             }
             let label = Span::styled(
                 pad(&label, column),
-                theme::on_surface(TEXT).add_modifier(Modifier::BOLD),
+                theme::on_canvas(TEXT).add_modifier(Modifier::BOLD),
             );
             Line::from([vec![label], value].concat())
         })
@@ -133,11 +136,11 @@ fn bar(used: f64, cells: usize) -> Spans {
     let color = match used {
         used if used >= 90.0 => RED,
         used if used >= 70.0 => YELLOW,
-        _ => BLUE,
+        _ => MUTED,
     };
     vec![
-        Span::styled("█".repeat(filled), theme::on_surface(color)),
-        Span::styled("░".repeat(cells - filled), theme::on_surface(FAINT)),
+        Span::styled("█".repeat(filled), theme::on_canvas(color)),
+        Span::styled("░".repeat(cells - filled), theme::on_canvas(FAINT)),
     ]
 }
 
@@ -155,6 +158,36 @@ fn short(value: u64) -> String {
         .unwrap_or(&figure)
         .replace('.', tr!(".", ","));
     trf!("{figure}{unit}", "{figure} {unit}")
+}
+
+/// What fills the context, one row a category the engine named, as its last report after
+/// a turn says it (Claude Code's `/context`): `◆ Messages  1.3k tokens (0.5%)`, the share
+/// of the window it gave. Nothing when the journal has no such report, or it names no
+/// category: an engine that reports a total only (Codex, ACP agents) is not split here.
+fn context_breakdown(journal: &Value) -> Vec<Line<'static>> {
+    let event = match journal {
+        Value::Array(rows) => rows.first().unwrap_or(&Value::Null),
+        other => other,
+    };
+    let report = &event["payload"];
+    let most = report["maxTokens"].as_f64().filter(|most| *most > 0.0);
+    let mut rows = Vec::new();
+    for category in report["categories"].as_array().into_iter().flatten() {
+        let (Some(name), Some(tokens)) = (
+            text(category, "name").or_else(|| text(category, "id")),
+            category["tokens"].as_u64(),
+        ) else {
+            continue;
+        };
+        let mut value = said(trf!("{} tokens", "{} jetons", short(tokens)), TEXT);
+        if let Some(most) = most {
+            let share = tokens as f64 * 100.0 / most;
+            let share = format!("{share:.1}").replace('.', tr!(".", ","));
+            value.extend(said(trf!("  ({share}%)", "  ({share} %)"), MUTED));
+        }
+        rows.push((format!("◆ {name}"), value));
+    }
+    fields(rows)
 }
 
 fn reset(at: i64, now: i64) -> String {
@@ -367,16 +400,17 @@ impl StatusReport {
         self.tab == Tab::Stats
     }
 
-    /// The row of tabs, the open one highlighted.
+    /// The row of tabs, as Grok's: the open one bold `STRONG`, the others `HINT`.
     pub fn tabs(&self) -> Line<'static> {
         let mut spans = Vec::new();
         for tab in TABS {
             let style = match tab == self.tab {
-                true => theme::selected(),
-                false => theme::on_surface(MUTED),
+                true => theme::bold(STRONG).bg(theme::color(theme::CANVAS)),
+                false => theme::on_canvas(HINT),
             };
-            spans.push(Span::styled(format!(" {} ", tab.name()), style));
-            spans.push(Span::styled(" ", theme::on_surface(TEXT)));
+            spans.push(Span::styled(" ", theme::on_canvas(HINT)));
+            spans.push(Span::styled(tab.name(), style));
+            spans.push(Span::styled(" ", theme::on_canvas(HINT)));
         }
         Line::from(spans)
     }
@@ -533,6 +567,11 @@ impl StatusReport {
         if let Some(note) = identity("note") {
             lines.push(Line::from(said(note, MUTED)));
         }
+        group(
+            &mut lines,
+            Some(tr!("What fills the context", "Ce qui remplit le contexte")),
+            context_breakdown(&self.context),
+        );
         lines
     }
 
@@ -544,7 +583,7 @@ impl StatusReport {
         if only.is_some() {
             let mut whose = vec![Span::styled(
                 app.engine_name(),
-                theme::on_surface(STRONG).add_modifier(Modifier::BOLD),
+                theme::on_canvas(STRONG).add_modifier(Modifier::BOLD),
             )];
             let identity = |field| text(&self.account, field);
             let account = identity("email").or_else(|| identity("account"));
@@ -700,8 +739,8 @@ impl StatusReport {
                 periods.extend(said(" · ", FAINT));
             }
             let style = match period == self.period {
-                true => theme::on_surface(STRONG).add_modifier(Modifier::BOLD),
-                false => theme::on_surface(MUTED),
+                true => theme::on_canvas(STRONG).add_modifier(Modifier::BOLD),
+                false => theme::on_canvas(MUTED),
             };
             periods.push(Span::styled(period.name(), style));
         }
@@ -845,7 +884,7 @@ fn heatmap(days: &BTreeMap<i64, u64>, first: i64, today: i64) -> Vec<Line<'stati
                 () if tokens == 0 => ("· ", FAINT),
                 () => (shade(tokens, most), BLUE),
             };
-            spans.push(Span::styled(cell, theme::on_surface(color)));
+            spans.push(Span::styled(cell, theme::on_canvas(color)));
         }
         lines.push(Line::from(spans));
     }
@@ -854,7 +893,7 @@ fn heatmap(days: &BTreeMap<i64, u64>, first: i64, today: i64) -> Vec<Line<'stati
         MUTED,
     );
     for cell in ["░░", "▒▒", "▓▓", "██"] {
-        legend.push(Span::styled(cell, theme::on_surface(BLUE)));
+        legend.push(Span::styled(cell, theme::on_canvas(BLUE)));
         legend.extend(said(" ", MUTED));
     }
     legend.extend(said(tr!("More", "Plus"), MUTED));
@@ -890,7 +929,7 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
         };
         let mut spans = value(set.map(name), name(otherwise));
         let on = set.unwrap_or(otherwise);
-        spans[0].style = theme::on_surface(if on { GREEN } else { MUTED });
+        spans[0].style = theme::on_canvas(if on { GREEN } else { MUTED });
         spans
     };
     let rows = vec![
@@ -963,4 +1002,44 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
         MUTED,
     )));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gauge_is_grey_as_grok_s_until_it_warns() {
+        let colour = |used| bar(used, 10)[0].style.fg;
+        assert_eq!(colour(33.0), Some(MUTED));
+        assert_eq!(colour(70.0), Some(YELLOW));
+        assert_eq!(colour(95.0), Some(RED));
+        let cells: String = bar(33.0, 30)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(cells, format!("{}{}", "█".repeat(10), "░".repeat(20)));
+        assert_eq!(bar(33.0, 30)[1].style.fg, Some(FAINT));
+    }
+
+    #[test]
+    fn the_context_breakdown_is_only_what_the_engine_reported() {
+        // Codex reports a total, not its parts: nothing is split.
+        assert!(context_breakdown(&serde_json::json!([])).is_empty());
+        assert!(
+            context_breakdown(&serde_json::json!([{ "payload": { "used": 5, "size": 10 } }]))
+                .is_empty()
+        );
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let rows = context_breakdown(&serde_json::json!([{ "payload": {
+                "categories": [{ "name": "Messages", "tokens": 2_000 }], "maxTokens": 200_000
+            } }]));
+            let text: String = rows[0]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert_eq!(text, "◆ Messages  2k tokens  (1.0%)");
+        });
+    }
 }

@@ -215,6 +215,21 @@ pub fn preview(entries: &Value) -> Vec<(bool, String)> {
     excerpts
 }
 
+/// The first sentence of the last answer of a preview's exchanges, as the picker says it
+/// under a session: up to its first `.`, `!` or `?` followed by a space, or the whole
+/// excerpt.
+pub fn outcome(exchanges: &[(bool, String)]) -> Option<String> {
+    let (_, answer) = exchanges.iter().rev().find(|(user, _)| !user)?;
+    let answer = answer.trim();
+    let end = answer
+        .char_indices()
+        .find(|(at, ch)| {
+            matches!(ch, '.' | '!' | '?') && answer[at + ch.len_utf8()..].starts_with(' ')
+        })
+        .map_or(answer.len(), |(at, ch)| at + ch.len_utf8());
+    Some(answer[..end].to_owned()).filter(|sentence| !sentence.is_empty())
+}
+
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str().filter(|text| !text.is_empty())
 }
@@ -471,6 +486,30 @@ mod tests {
         assert_eq!(page.before, Some(500));
         assert_eq!(page.sessions[0].title, "début");
         assert_eq!(page.sessions[0].at_ms, 600);
+    }
+
+    #[test]
+    fn a_session_s_outcome_is_the_first_sentence_of_its_last_answer() {
+        let exchanges = vec![
+            (true, "Corrige le test".to_owned()),
+            (false, "Ancienne réponse.".to_owned()),
+            (true, "Et la doc ?".to_owned()),
+            (
+                false,
+                "div(1, 0) lève ValueError. add n'a pas d'erreur.".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            outcome(&exchanges).as_deref(),
+            Some("div(1, 0) lève ValueError.")
+        );
+        // A version number is not the end of a sentence; no answer, no outcome.
+        let version = vec![(false, "Passé en 1.2.3 sans souci".to_owned())];
+        assert_eq!(
+            outcome(&version).as_deref(),
+            Some("Passé en 1.2.3 sans souci")
+        );
+        assert_eq!(outcome(&[(true, "Seule question".to_owned())]), None);
     }
 
     #[test]

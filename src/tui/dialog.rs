@@ -276,7 +276,7 @@ pub enum Dialog {
         picker: Picker,
         action: Confirmation,
     },
-    Help,
+    Help(super::help::Help),
 }
 
 pub enum Confirmation {
@@ -672,6 +672,39 @@ pub fn slash_parts(line: &str) -> (&str, Option<&str>) {
     match line.split_once(char::is_whitespace) {
         Some((name, args)) => (name, Some(args.trim_start())),
         None => (line, None),
+    }
+}
+
+/// What a slash command takes after its name, as the menu of `/` hints it.
+pub fn slash_argument(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "engine" => tr!("[engine]", "[moteur]"),
+        "model" => tr!("[model]", "[modèle]"),
+        "effort" => tr!("[effort]", "[effort]"),
+        "mode" => tr!("[mode]", "[mode]"),
+        "lang" => tr!("[language]", "[langue]"),
+        "rename" => tr!("[title]", "[titre]"),
+        "export" => tr!("[path] [--json] [--force]", "[chemin] [--json] [--force]"),
+        _ => return None,
+    })
+}
+
+/// The section of the palette a command belongs to, its header shown before the first of
+/// them while nothing is typed: the session, what the next turn runs with, what the message
+/// may name, the rest, then the custom commands.
+pub fn palette_section(id: &str) -> &'static str {
+    match id {
+        "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "diff" => {
+            tr!("Session", "Session")
+        }
+        "engine" | "model" | "effort" | "speed" | "mode" | "plan" => {
+            tr!("Model & mode", "Modèle et mode")
+        }
+        "skills" | "agents" | "init" | "review" => {
+            tr!("Skills & agents", "Compétences et agents")
+        }
+        _ if id.starts_with("custom:") => tr!("Custom commands", "Commandes personnalisées"),
+        _ => tr!("Tools", "Outils"),
     }
 }
 
