@@ -537,6 +537,18 @@ pub struct App {
     pub engines: Vec<Value>,
     /// What each engine that signs in read of its sign-in, by id (`destination`).
     pub logins: HashMap<String, Login>,
+    /// Where each engine went last time it was connected (`last.json`'s `signIn`), read at
+    /// launch: its destination until this launch's reads resolve it, then gone.
+    remembered: HashMap<String, Destination>,
+    /// The first message's start went on `remembered`, before a read confirmed it: its
+    /// engine and the instance it went to.
+    optimistic: Option<(String, Option<String>)>,
+    /// That start was refused: the message goes once more by itself, only to another
+    /// connected destination than the refused one.
+    retry: Option<(String, Option<String>)>,
+    /// The first message as it left the input: what a retry sends, never what was typed
+    /// since.
+    sent_input: Option<Outgoing>,
     /// The instance listing of `listing_generation`: `None` while it is read.
     listing: Option<Result<(), String>>,
     /// Listings asked so far: an answer to an older one, and a CLI read it numbered,
@@ -911,6 +923,10 @@ impl App {
             keys,
             engines: Vec::new(),
             logins: HashMap::new(),
+            remembered: HashMap::new(),
+            optimistic: None,
+            retry: None,
+            sent_input: None,
             listing: None,
             listing_generation: 0,
             keys_reading: false,
@@ -1741,6 +1757,9 @@ impl App {
                     .as_ref()
                     .map(|_| match self.settings.resume {
                         Some(_) => tr!("loading the session…", "session en chargement…"),
+                        None if self.waits_for_folder() => {
+                            tr!("checking the folder…", "dossier en vérification…")
+                        }
                         None => tr!("checking the sign-in…", "connexion en vérification…"),
                     })
             })
@@ -1979,11 +1998,25 @@ impl App {
             .collect()
     }
 
+    /// Where a first message of `engine` goes: what this launch's reads say
+    /// (`read_destination`), or while they are out, where it went last time it was
+    /// connected (`remembered`), so that Enter sends at once as Codex CLI and OpenCode do.
+    pub fn destination(&self, engine: &str) -> Destination {
+        match self.read_destination(engine) {
+            Destination::Reading if self.engines_listed => self
+                .remembered
+                .get(engine)
+                .cloned()
+                .unwrap_or(Destination::Reading),
+            read => read,
+        }
+    }
+
     /// Where a first message of `engine` goes, from the reads of this generation alone:
     /// the engine list; for an engine that signs in, its own account; signed out, the
     /// instance listing, then its ready CLI instances in the listing's order. A listing,
     /// empty or refused, never decides before the own account read.
-    pub fn destination(&self, engine: &str) -> Destination {
+    fn read_destination(&self, engine: &str) -> Destination {
         // The engines asked again: what the previous list said no longer counts.
         if !self.engines_listed {
             return match &self.engines_error {
@@ -2164,6 +2197,8 @@ impl App {
             // A read in flight is waited for, not started again; the listing is read again
             // too, since its CLI may have become ready meanwhile.
             let in_flight = self.logins.get(id).is_some_and(|login| login.own.is_none());
+            // Checked, never taken from what was kept last time.
+            self.remembered.remove(id);
             if !in_flight {
                 self.refresh_login(id);
             }
@@ -2184,6 +2219,7 @@ impl App {
     /// a message refused meanwhile is said ready to send, and the model list follows
     /// where the next message goes.
     fn login_checked(&mut self) {
+        self.keep_sign_ins();
         if let Some(id) = self.login_after_check.clone() {
             // Another dialog opened since (another provider's form): the older choice
             // never replaces it.
@@ -2206,6 +2242,11 @@ impl App {
         if self.pending_send.is_some() {
             match self.send_destination() {
                 Destination::Reading => {}
+                Destination::Failed(error) if self.retry.take().is_some() => {
+                    // The refusal stays on screen; the read's reason under it.
+                    self.pending_send = None;
+                    self.flash(error);
+                }
                 Destination::Failed(error) => {
                     self.pending_send = None;
                     // The reason first: a narrow footer cuts the end.
@@ -2220,6 +2261,15 @@ impl App {
                 // waits for that list (`Call::Models`) rather than go without its tier.
                 Destination::Own | Destination::Cli(_)
                     if self.speed_fast.is_some() && !self.models_settled() => {}
+                // A new task's placement read again (after a refused start): it waits for
+                // the folder's answer, which releases it.
+                Destination::Own | Destination::Cli(_) if self.waits_for_folder() => {}
+                // Refused where it went: it goes again only to another connected place,
+                // once; else it stays in the input under the refusal.
+                Destination::Own | Destination::Cli(_) if !self.retry_elsewhere() => {
+                    self.pending_send = None;
+                    self.flash = None;
+                }
                 Destination::Own | Destination::Cli(_) => {
                     let pending = self.pending_send.take();
                     if pending == Some(self.pending_input())
@@ -2234,6 +2284,35 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Where a new task's message goes is known, and only its placement is still read
+    /// (again after a refused start): the folder's answer releases it.
+    fn waits_for_folder(&self) -> bool {
+        self.task.is_none()
+            && self.settings.placement.is_none()
+            && self.folder_error.is_none()
+            && matches!(
+                self.send_destination(),
+                Destination::Own | Destination::Cli(_)
+            )
+    }
+
+    /// No refused start waits, or the reads found another connected destination than
+    /// the refused one for its engine. Asked once: a refused retry never retries.
+    fn retry_elsewhere(&mut self) -> bool {
+        let Some((engine, refused)) = self.retry.take() else {
+            return true;
+        };
+        if self.settings.engine.as_deref() != Some(engine.as_str()) {
+            return true;
+        }
+        let instance = self.instance_for(&engine);
+        let connected = match &instance {
+            Some(_) => true,
+            None => self.signed_in(&engine) == Some(true),
+        };
+        connected && instance != refused
     }
 
     /// Where the message typed now goes: a session already open, or a past one whose
@@ -2279,6 +2358,10 @@ impl App {
     /// start: at startup and after a sign-in. The model list is asked again once known.
     fn load_accounts(&mut self) {
         self.models_stale = true;
+        // Only the launch's first reads go on what was kept: after a sign-in, or once
+        // read, the sign-in may have changed here.
+        let launch = self.logins.is_empty();
+        self.remembered.clear();
         let ids: Vec<String> = self
             .engines
             .iter()
@@ -2288,6 +2371,183 @@ impl App {
             self.refresh_login(&id);
         }
         self.refresh_listing();
+        if launch {
+            self.recall_sign_ins();
+        }
+    }
+
+    /// The engines kept connected last time (`last.json`'s `signIn`) go there until read;
+    /// a CLI instance kept is read at once, beside the own account, rather than after it.
+    fn recall_sign_ins(&mut self) {
+        let kept = self.kept();
+        let ids: Vec<String> = self.logins.keys().cloned().collect();
+        for engine in ids {
+            let sign_in = &kept["signIn"][&engine];
+            if sign_in["connected"] != true {
+                continue;
+            }
+            let Some(id) = sign_in["instance"].as_str().map(str::to_owned) else {
+                self.remembered.insert(engine, Destination::Own);
+                continue;
+            };
+            let provider = self
+                .engines
+                .iter()
+                .find(|one| one["id"] == engine.as_str())
+                .and_then(|one| one["provider"].as_str())
+                .map(str::to_owned);
+            let (Some(provider), Some(login)) = (provider, self.logins.get_mut(&engine)) else {
+                continue;
+            };
+            // Asked under this listing: `read_cli_accounts` does not ask it again.
+            login
+                .cli
+                .insert(id.clone(), (self.listing_generation, None));
+            let call = Call::CliAccount(
+                engine.clone(),
+                id.clone(),
+                self.listing_generation,
+                login.generation,
+            );
+            let params = json!({ "provider": provider, "instance": id });
+            self.call(call, "harness_account", params);
+            self.remembered.insert(engine, Destination::Cli(id));
+        }
+    }
+
+    /// Keeps where each engine's sign-in, once read, sends a first message (`signIn` in
+    /// `last.json`), and drops what was kept for this launch once read.
+    fn keep_sign_ins(&mut self) {
+        // The read a kept destination stands on said otherwise: it no longer counts,
+        // even while the others are out.
+        let contradicted: Vec<String> = self
+            .remembered
+            .iter()
+            .filter(|(engine, kept)| {
+                let Some(login) = self.logins.get(*engine) else {
+                    return false;
+                };
+                match kept {
+                    Destination::Cli(id) => {
+                        matches!(login.cli.get(id), Some((_, Some(Ok(false) | Err(_)))))
+                    }
+                    _ => matches!(
+                        login.own,
+                        Some(
+                            Ok(Own {
+                                connected: false,
+                                ..
+                            }) | Err(_)
+                        )
+                    ),
+                }
+            })
+            .map(|(engine, _)| engine.clone())
+            .collect();
+        for engine in contradicted {
+            self.remembered.remove(&engine);
+        }
+        let mut known = Vec::new();
+        for engine in &self.engines {
+            let Some(id) = engine["id"].as_str() else {
+                continue;
+            };
+            if engine["accounts"] != true || engine["api"] == true {
+                continue;
+            }
+            let (instance, connected) = match self.read_destination(id) {
+                Destination::Reading => continue,
+                Destination::Cli(instance) => (Some(instance), true),
+                Destination::Own => (None, self.signed_in(id) == Some(true)),
+                Destination::Failed(_) => (None, false),
+            };
+            known.push((
+                id.to_owned(),
+                json!({ "instance": instance, "connected": connected }),
+            ));
+        }
+        if known.is_empty() {
+            return;
+        }
+        for (id, _) in &known {
+            self.remembered.remove(id);
+        }
+        let kept = self.kept();
+        if known.iter().all(|(id, read)| kept["signIn"][id] == *read) {
+            return;
+        }
+        self.keep(|kept| {
+            if !kept["signIn"].is_object() {
+                kept["signIn"] = json!({});
+            }
+            for (id, read) in known {
+                kept["signIn"][id] = read;
+            }
+        });
+    }
+
+    /// A first message whose start waited (for a folder of its own) goes where the reads
+    /// say now: they may have answered since it was sent on what was kept.
+    fn resolve_again(&mut self, params: &mut Value) {
+        let Some(engine) = params["engine"].as_str().map(str::to_owned) else {
+            return;
+        };
+        if !matches!(
+            self.destination(&engine),
+            Destination::Own | Destination::Cli(_)
+        ) {
+            return;
+        }
+        let instance = self.instance_for(&engine);
+        match &instance {
+            Some(id) => params["instance"] = json!(id),
+            None => {
+                if let Some(params) = params.as_object_mut() {
+                    params.remove("instance");
+                }
+            }
+        }
+        if self.read_destination(&engine) != Destination::Reading {
+            self.optimistic = None;
+        } else if let Some((_, used)) = &mut self.optimistic {
+            used.clone_from(&instance);
+        }
+        self.task_instance = Some(instance);
+    }
+
+    /// The first turn, started on what was kept, was refused: what was kept no longer
+    /// counts, here and at the next launch (kept signed out until a read says otherwise),
+    /// and the message waits in the input to go once by itself to another connected
+    /// destination, when the reads find one (`release_pending`).
+    fn refused_start(&mut self) {
+        let Some((engine, instance)) = self.optimistic.take() else {
+            return;
+        };
+        self.remembered.remove(&engine);
+        let read = json!({ "instance": instance, "connected": false });
+        self.keep(|kept| {
+            if !kept["signIn"].is_object() {
+                kept["signIn"] = json!({});
+            }
+            kept["signIn"][&engine] = read;
+        });
+        // A command's prompt was not in the input: nothing of it waits.
+        let Some(sent) = self.sent_input.take() else {
+            return;
+        };
+        self.retry = Some((engine, instance));
+        // Typed into since: it waits as it was sent, so the input no longer matches and
+        // nothing goes by itself (`ready: press enter`).
+        let typed = self.pending_input();
+        self.pending_send = Some(match typed.message == sent {
+            true => typed,
+            false => PendingSend {
+                typed: String::new(),
+                message: sent,
+                task: self.task.clone(),
+            },
+        });
+        self.release_pending();
     }
 
     /// Opens the diagnosis and asks the session's own daemon for it: another termorcli
@@ -3935,7 +4195,10 @@ impl App {
                         }
                     }
                     // A new task could not start: nothing of it is left to send to.
-                    Some("failed") if self.past.is_none() && self.turns == 0 => self.start_failed(),
+                    Some("failed") if self.past.is_none() && self.turns == 0 => {
+                        self.start_failed();
+                        self.refused_start();
+                    }
                     // A task of the journal stays: the next message resumes it.
                     Some(state @ ("failed" | "closed")) => {
                         self.turn_ended(match state {
@@ -4232,9 +4495,16 @@ impl App {
                 if !self.placement_given {
                     self.settings.placement = info["kind"].as_str().map(str::to_owned);
                 }
+                self.release_pending();
             }
-            (Call::Folder, Err(error)) if self.names_folder(&error) => self.work_alone(error),
-            (Call::Folder, Err(error)) => self.folder_error = Some(error),
+            (Call::Folder, Err(error)) if self.names_folder(&error) => {
+                self.work_alone(error);
+                self.release_pending();
+            }
+            (Call::Folder, Err(error)) => {
+                self.folder_error = Some(error);
+                self.release_pending();
+            }
             (Call::SessionFolder(task), result)
                 if self.own_folder.as_ref().is_some_and(|own| own.task == task) =>
             {
@@ -4244,7 +4514,8 @@ impl App {
                             own.path = path.as_str().map(str::to_owned);
                         }
                         self.settings.placement = Some("folder".into());
-                        if let Some(params) = self.own_start.take() {
+                        if let Some(mut params) = self.own_start.take() {
+                            self.resolve_again(&mut params);
                             self.launch(params);
                         }
                     }
@@ -4757,11 +5028,13 @@ impl App {
                 self.transcript.push(Item::Error(error));
                 self.start_failed();
                 self.restore_sent();
+                self.refused_start();
             }
             (Call::StartOwn(task), Err(error)) if self.task.as_ref() == Some(&task) => {
                 self.transcript.push(Item::Error(error));
                 self.start_failed();
                 self.restore_sent();
+                self.refused_start();
             }
             (Call::Steer(task), result) => {
                 if let Some(Steering {
@@ -6869,6 +7142,8 @@ impl App {
         let mut params = self.message(&message)?;
         // What waited goes now, by this Enter or by itself: never a second time.
         self.pending_send = None;
+        self.retry = None;
+        self.sent_input = held.map(|held| held.message);
         if !blocks.is_empty() {
             params["consigne"] = json!(format!("{}\n\n{}", message.text, blocks.join("\n\n")));
         }
@@ -6954,6 +7229,9 @@ impl App {
         if let Some(instance) = &instance {
             params["instance"] = json!(instance);
         }
+        self.optimistic = (self.read_destination(&engine) == Destination::Reading
+            && self.remembered.contains_key(&engine))
+        .then(|| (engine.clone(), instance.clone()));
         self.remember_engine(&engine);
         self.title = text.lines().next().map(str::to_owned);
         self.task_instance = Some(instance);
@@ -9496,6 +9774,270 @@ mod tests {
     fn send_text(app: &mut App, text: &str) {
         type_text(app, text);
         press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    /// `claude_app` launched with `kept` as `last.json`, nothing read yet.
+    fn launched_with(kept: Value) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let last = dir.path().join("last.json");
+        std::fs::write(&last, kept.to_string()).unwrap();
+        let mut app = app();
+        app.settings.last = Some(last);
+        for (at, provider) in [(1, "chatgpt"), (2, "claude")] {
+            app.engines[at]["accounts"] = json!(true);
+            app.engines[at]["provider"] = json!(provider);
+        }
+        app.settings.engine = Some("claude".into());
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "sandbox": "x", "prepareProtocol": 1 })),
+        ));
+        app.load_accounts();
+        (app, dir)
+    }
+
+    /// The read of Claude's CLI instance asked at launch answers.
+    fn kept_cli_answers(app: &mut App, answer: Value) {
+        let login = &app.logins["claude"];
+        let (asked, _) = login.cli["claude-cli"].clone();
+        let call = Call::CliAccount(
+            "claude".into(),
+            "claude-cli".into(),
+            asked,
+            login.generation,
+        );
+        app.update(Msg::Reply(call, Ok(answer)));
+    }
+
+    fn kept_cli() -> Value {
+        json!({ "signIn": { "claude": { "instance": "claude-cli", "connected": true } } })
+    }
+
+    #[test]
+    fn a_sign_in_kept_connected_sends_the_first_message_at_once_on_its_instance() {
+        let (mut app, _dir) = launched_with(kept_cli());
+        // Its CLI instance is read at once, beside the own account.
+        assert_eq!(cli_reads(&app), 1);
+        send_text(&mut app, "salut");
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["instance"], "claude-cli");
+        assert!(app.busy && app.editor.is_empty());
+        assert_eq!(app.flash_text(), None);
+        // The reads still run and confirm it.
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        kept_cli_answers(&mut app, json!({ "connected": true, "borrowed": true }));
+        listing(&mut app, Ok(cli_listing()));
+        assert_eq!(cli_reads(&app), 1);
+        assert_eq!(app.kept()["signIn"], kept_cli()["signIn"]);
+    }
+
+    #[test]
+    fn no_sign_in_kept_holds_the_message_then_keeps_what_the_read_found() {
+        let (mut app, _dir) = launched_with(json!({}));
+        assert_eq!(cli_reads(&app), 0);
+        send_text(&mut app, "salut");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.flash_text(), Some("connexion en vérification…"));
+        // Once its message's time went, the footer says it in the language in use.
+        for _ in 0..=FLASH_TICKS {
+            app.update(Msg::Tick);
+        }
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(app.flash_text(), Some("checking the sign-in…"));
+        });
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        cli_account(
+            &mut app,
+            1,
+            Ok(json!({ "connected": true, "borrowed": true })),
+        );
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["instance"], "claude-cli");
+        assert_eq!(app.kept()["signIn"], kept_cli()["signIn"]);
+    }
+
+    #[test]
+    fn a_read_that_disagrees_before_the_message_goes_decides_and_is_kept() {
+        let (mut app, _dir) = launched_with(kept_cli());
+        assert_eq!(cli_reads(&app), 1);
+        // Signed in here since: the own account goes, not the CLI kept.
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(app.destination("claude"), Destination::Own);
+        send_text(&mut app, "salut");
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["instance"], Value::Null);
+        assert_eq!(
+            app.kept()["signIn"]["claude"],
+            json!({ "instance": null, "connected": true })
+        );
+    }
+
+    #[test]
+    fn a_sign_in_refused_after_a_kept_start_is_shown_and_the_next_launch_waits() {
+        let kept = json!({ "signIn": { "claude": { "instance": null, "connected": true } } });
+        let (mut app, dir) = launched_with(kept);
+        send_text(&mut app, "salut");
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["instance"], Value::Null);
+        // Signed out since: the harness refuses, as it says it.
+        let refusal = "Not logged in · Please run /login";
+        app.update(Msg::Reply(Call::Start, Err(refusal.into())));
+        assert!(app.task.is_none() && !app.busy);
+        assert_eq!(app.transcript.items[1], Item::Error(refusal.into()));
+        assert_eq!(app.editor.text(), "salut");
+        // Kept signed out at once, before any read answered: quitting now is enough.
+        let last = dir.path().join("last.json");
+        let kept = crate::choices::read(Some(&last));
+        assert_eq!(
+            kept["signIn"]["claude"],
+            json!({ "instance": null, "connected": false })
+        );
+        assert_eq!(app.destination("claude"), Destination::Reading);
+        // Nowhere else connected: it stays in the input, never sent again by itself.
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(json!([])));
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+        assert_eq!(app.editor.text(), "salut");
+        // The next launch reads it before sending.
+        let (mut next, _next_dir) = launched_with(kept);
+        send_text(&mut next, "salut");
+        assert!(calls_of(&next, "harness_start").is_empty());
+        for _ in 0..=FLASH_TICKS {
+            next.update(Msg::Tick);
+        }
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(next.flash_text(), Some("checking the sign-in…"));
+        });
+    }
+
+    #[test]
+    fn a_kept_start_refused_goes_once_to_the_connected_cli_the_reads_find() {
+        let kept = json!({ "signIn": { "claude": { "instance": null, "connected": true } } });
+        let (mut app, dir) = launched_with(kept);
+        send_text(&mut app, "salut");
+        let refusal = "Not logged in · Please run /login";
+        app.update(Msg::Reply(Call::Start, Err(refusal.into())));
+        assert_eq!(app.editor.text(), "salut");
+        // Its own account signed out, Claude Code's signed in: it goes there by itself.
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        cli_account(
+            &mut app,
+            1,
+            Ok(json!({ "connected": true, "borrowed": true })),
+        );
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[1]["instance"], "claude-cli");
+        assert_eq!(started[1]["consigne"], "salut");
+        assert!(app.busy && app.editor.is_empty());
+        assert_eq!(
+            crate::choices::read(Some(&dir.path().join("last.json")))["signIn"],
+            kept_cli()["signIn"]
+        );
+        // Refused there too: it stays in the input, never a third time.
+        app.update(Msg::Reply(Call::Start, Err(refusal.into())));
+        assert_eq!(app.editor.text(), "salut");
+        listing(&mut app, Ok(cli_listing()));
+        assert_eq!(calls_of(&app, "harness_start").len(), 2);
+    }
+
+    #[test]
+    fn a_kept_destination_its_own_read_contradicts_no_longer_counts() {
+        // The kept CLI reads signed out, the own account still out: nothing goes.
+        let (mut app, _dir) = launched_with(kept_cli());
+        kept_cli_answers(&mut app, json!({ "connected": false }));
+        assert_eq!(app.destination("claude"), Destination::Reading);
+        send_text(&mut app, "salut");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        // The kept own account reads signed out, the listing still out: same.
+        let kept = json!({ "signIn": { "claude": { "instance": null, "connected": true } } });
+        let (mut app, _dir) = launched_with(kept);
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        assert_eq!(app.destination("claude"), Destination::Reading);
+        send_text(&mut app, "salut");
+        assert!(calls_of(&app, "harness_start").is_empty());
+    }
+
+    /// Claude kept signed in on its own account, the first message `salut` sent on it.
+    fn sent_on_kept_own() -> (App, tempfile::TempDir) {
+        let kept = json!({ "signIn": { "claude": { "instance": null, "connected": true } } });
+        let (mut app, dir) = launched_with(kept);
+        send_text(&mut app, "salut");
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+        (app, dir)
+    }
+
+    /// Its own account signed out, Claude Code's signed in.
+    fn reads_find_the_cli(app: &mut App) {
+        account(app, 2, Ok(json!({ "connected": false })));
+        listing(app, Ok(cli_listing()));
+        cli_account(app, 1, Ok(json!({ "connected": true, "borrowed": true })));
+    }
+
+    #[test]
+    fn a_refused_start_typed_into_meanwhile_is_not_sent_again_by_itself() {
+        let (mut app, _dir) = sent_on_kept_own();
+        type_text(&mut app, "encore");
+        let refusal = "Not logged in · Please run /login";
+        app.update(Msg::Reply(Call::Start, Err(refusal.into())));
+        reads_find_the_cli(&mut app);
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+        assert!(app.editor.text().contains("salut") && app.editor.text().contains("encore"));
+        assert_eq!(app.flash_text(), Some("prêt : appuie sur entrée"));
+    }
+
+    #[test]
+    fn a_refused_start_with_its_placement_inferred_goes_again_once_the_folder_answers() {
+        let (mut app, _dir) = sent_on_kept_own();
+        app.placement_given = false;
+        // The other destination is known before the refusal comes.
+        reads_find_the_cli(&mut app);
+        let refusal = "Not logged in · Please run /login";
+        app.update(Msg::Reply(Call::Start, Err(refusal.into())));
+        // Its placement is read again: it waits for it.
+        assert_eq!(app.settings.placement, None);
+        assert_eq!(calls_of(&app, "harness_start").len(), 1);
+        assert_eq!(app.editor.text(), "salut");
+        // The footer says what it waits for, once its message's time went.
+        for _ in 0..=FLASH_TICKS {
+            app.update(Msg::Tick);
+        }
+        assert_eq!(app.flash_text(), Some("dossier en vérification…"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(app.flash_text(), Some("checking the folder…"));
+        });
+        app.update(Msg::Reply(Call::Folder, Ok(json!({ "kind": "worktree" }))));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 2);
+        assert_eq!(started[1]["instance"], "claude-cli");
+        assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn a_start_waiting_for_its_own_folder_goes_where_the_reads_say_by_then() {
+        let (mut app, _dir) = launched_with(kept_cli());
+        (app.settings.placement, app.placement_given) = (None, false);
+        let refusal = "/projets/demo est trop gros pour une tâche sans git : initialise git ou choisis un sous-dossier";
+        app.update(Msg::Reply(Call::Folder, Err(refusal.into())));
+        send_text(&mut app, "salut");
+        let asked = calls_of(&app, "harness_session_folder");
+        let task = asked[0]["taskId"].as_str().unwrap().to_owned();
+        // Signed in here since the message was sent on the CLI kept.
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!(format!("/données/sessions/{task}"))),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["instance"], Value::Null);
+        assert_eq!(app.instance(), None);
     }
 
     #[test]
