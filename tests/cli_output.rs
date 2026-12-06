@@ -87,7 +87,7 @@ fn profile_defaults_are_layered_before_the_turn_and_choose_the_language() {
     std::fs::write(
         &config,
         r#"{
-        "engine": "file-engine", "model": "file-model", "mode": "auto", "lang": "en",
+        "engine": "file-engine", "model": "file-model", "mode": "ask", "lang": "en",
         "profiles": { "planning": { "mode": "plan", "model": "profile-model", "lang": "fr" } }
     }"#,
     )
@@ -122,13 +122,14 @@ fn profile_defaults_are_layered_before_the_turn_and_choose_the_language() {
     let params = turn(&[], None, "done in");
     assert_eq!(params["engine"], "file-engine");
     assert_eq!(params["model"], "file-model");
-    assert_eq!(params["permissionMode"], "auto");
+    assert_eq!(params["permissionMode"], "ask");
 
     std::fs::remove_file(config).unwrap();
     let params = turn(&[], None, "done in");
     assert_eq!(params["engine"], "test");
     assert_eq!(params["model"], "saved-model");
-    assert_eq!(params["permissionMode"], "ask");
+    // Without a file, a turn that names no mode runs in the default one.
+    assert_eq!(params["permissionMode"], "auto");
     std::fs::remove_file(saved).unwrap();
     let params = turn(&[], None, "done in");
     assert_eq!(params["engine"], "first");
