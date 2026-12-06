@@ -179,10 +179,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
   - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; a list:
     the same without `Tab`; any other dialog: `Esc:close`;
-  - a permission card: `Tab:next answer  │  Enter:confirm  │  Esc:deny` (the keys the card reads,
-    whatever the key map says); a question: `↑↓:choose  │  Enter:confirm  │  Esc:skip`; a plan to
-    decide: `… │  Esc:keep planning`; find: `Enter:next match  │  Esc:close`; the shell:
-    `Enter:run  │  Esc:leave shell`.
+  - a permission card, a question or a plan to decide: the keys of what takes the composer's
+    place, as Grok's footer says its approval's (`1–4:answer  │  Tab:next option  │  Esc:deny`;
+    see *Permission card*, *Question*, *Plan ready*); the card itself no longer has a row of
+    keys; find: `Enter:next match  │  Esc:close`; the shell: `Enter:run  │  Esc:leave shell`.
   A message wins over the hints, in `STRONG`, for 5 s: what went wrong, what is under way
   (`reading file lines…`); a confirmation is a toast instead. The address of a link under the
   mouse wins over all. The folder moved to the first row, the mode to the composer's border and
@@ -206,8 +206,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
-  or all, by last message or by creation), the search line, the sessions, a separator, the keys and
-  `n / N`. Each session is one row as Grok's: `❯ title  ·  how long ago` (the marker on the
+  or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint
+  bars (`Enter:resume  │  Ctrl+e:preview  │  …`, then the archive keys on a second row) and `n / N`. Each session is one row as Grok's: `❯ title  ·  how long ago` (the marker on the
   selected one, the title `TEXT`, the time `HINT`), its folder at the right edge when all are
   shown; the selected one in the selected style. Under it, once a preview read it, the first
   sentence of its last answer in `HINT` (a sentence ends at `.`, `!` or `?` and a space): the
@@ -237,11 +237,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   An older harness reports that it cannot edit turns.
 - **Dialogs**, as Grok's. Two kinds, replacing the box in the input's place of before:
   - *Quick lists* (engine, model then its effort, speed, mode, language, theme), opened by their
-    command or a click on the toolbar: drawn as the menus of the message are (see *Menus of the
+    command or a click on its label on the composer's border: drawn as the menus of the message are (see *Menus of the
     message*), above the composer, which stays in view. Their first rule names the list in bold
     `STRONG` and what is typed to filter it (`› type to filter` in `FAINT` until then), the cursor
-    after it; their last rule ends with their keys as a hint bar (`↑/↓:move  │  enter:choose  │
-    esc:close`, `ctrl+f:favorite` in the model list). On a screen without a composer (the list of
+    after it; their last rule ends with their keys as a hint bar (`↑/↓:move  │  Enter:choose  │
+    Esc:close`, `Ctrl+f:favorite` in the model list). On a screen without a composer (the list of
     sessions), they open as modals.
   - *Modals*: every other box (the palette, the lists it opens that are not quick lists, help,
     `/status`, diagnosis, the reports of `/mcp` `/ps` `/rules`, the task changes, sign-in, a
@@ -451,8 +451,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   question (bold italic `TEXT`), the question in `STRONG`, its options one per row with their
   description in `HINT`, each a radio `(●)` `(○)` (`[x]` / `[ ]` when several may be checked),
   then the row `Other:` for a free answer; the row under the cursor is drawn as the selected row
-  of a list, and its keys as a hint bar (`↑/↓:choose  │  text:your own answer  │  enter:confirm
-  │  esc:skip`, then `tab:next` and `shift+tab:previous` for several). No digits: what is typed
+  of a list; its keys are the footer's (`↑/↓:choose  │  text:your own answer  │  Enter:confirm
+  │  Esc:skip`, then `Tab:next` and `Shift+Tab:previous` for several). No digits: what is typed
   goes to `Other:`. `↑` `↓` choose, `space` checks, any text typed or pasted goes to
   `Other:`. For a single question, `enter` sends the answer. For several, `tab` moves forward,
   `shift+tab` returns to the previous question, and `enter` accepts the current answer and moves
@@ -471,7 +471,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
   stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep
-  the list and do their own work (scrolling the conversation).
+  the list and do their own work (scrolling the conversation). Its keys are the footer's.
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
@@ -503,7 +503,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   each: `━` `TEXT` for the steps done, a light (bold `STRONG`) running along the current one, `─`
   `FAINT` for the steps to come. How to interrupt is in the footer.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
-  (`… n more` after them), then a `FAINT` hint for `ctrl+enter` and `↑`. The status line of a
+  (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │
+  ↑:edit`). The status line of a
   running turn adds `· n queued`. On Linux and macOS termorcli asks the terminal to report
   Ctrl+Enter apart from Enter; a terminal that cannot sends it as Ctrl+J, a new line.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
@@ -766,9 +767,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   rule a harness proposes (`Always for this project: <tool> on <server> (p)`) is the last
   numbered row, as Grok's `Always allow`; no answer of the daemon goes without a digit (Grok's
   `always-approve` row has none: termorcli's daemon offers no such answer, and `--yolo` is a mode
-  asked before the session, never an answer here). Its keys last, as a hint bar: `1–4:answer  │
-  tab:next option  │  ctrl+n:deny with a note  │  p:this project  │  ctrl+f:details  │
-  esc:deny`, each only when it works here.
+  asked before the session, never an answer here). Its keys are the footer's, as Grok's: `1–4:answer  │
+  Tab:next option  │  Ctrl+n:deny with a note  │  p:this project  │  Ctrl+f:details  │
+  Esc:deny`, each only when it works here; those that do not fit the row go from the last.
   The input preview takes up to eight wrapped rows. When the harness offers the full payload,
   a cut preview says `┆ … ctrl+f full details`. The details box scrolls like Diagnosis, highlights
   code with the answer's palette and labels a payload the harness had to truncate. Esc returns

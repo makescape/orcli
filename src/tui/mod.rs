@@ -606,8 +606,8 @@ mod tests {
         assert!(home[top].starts_with(" ── Mode de permissions  › tape pour filtrer"));
         assert!(home[top].ends_with("4─"), "{home:#?}");
         assert_eq!(at(&home, "❯ ask"), top + 1, "{home:#?}");
-        assert_eq!(at(&home, "échap:fermer"), top + 5, "{home:#?}");
-        assert!(home[top + 5].ends_with("entrée:choisir  │  échap:fermer ─"));
+        assert_eq!(at(&home, "Échap:fermer"), top + 5, "{home:#?}");
+        assert!(home[top + 5].ends_with("Entrée:choisir  │  Échap:fermer ─"));
         assert_eq!(at(&home, "Demande quelque chose…"), top + 7, "{home:#?}");
         assert!(at(&home, "▌termorcli") < top);
         // Typed letters filter it, on its first rule.
@@ -643,7 +643,7 @@ mod tests {
                 has(&english, "Permission mode  › type to filter"),
                 "{english:#?}"
             );
-            assert!(has(&english, "enter:choose  │  esc:close"), "{english:#?}");
+            assert!(has(&english, "Enter:choose  │  Esc:close"), "{english:#?}");
         });
     }
 
@@ -926,7 +926,7 @@ mod tests {
         )));
         assert_eq!(
             footer(&mut app),
-            "Tab:réponse suivante  │  Entrée:valider  │  Échap:refuser"
+            "1–2:répondre  │  Tab:option suivante  │  Échap:refuser"
         );
         app.cards.clear();
         app.busy = false;
@@ -1065,10 +1065,15 @@ mod tests {
                 "┃ 1 (●) Allow (y)",
                 "┃ 2 (○) Whole turn (t)",
                 "┃ 4 (○) Deny (n)",
-                "┃ 1–4:answer  │  tab:next option  │  esc:deny",
             ] {
                 assert!(has(&with_card, row), "{row}: {with_card:#?}");
             }
+            // Its keys are the footer's, not a row of the card.
+            assert_eq!(
+                with_card.last().unwrap().trim(),
+                "1–4:answer  │  Tab:next option  │  Esc:deny",
+                "{with_card:#?}"
+            );
             // The question bold and italic, the chosen answer in the selected style.
             let buffer = frame(&mut app, 100, 30);
             let (x, y) = locate(&buffer, "Permission requested").unwrap();
@@ -1152,7 +1157,10 @@ mod tests {
             );
             assert!(has(&shown, "  › four") && !has(&shown, "› five"));
             assert!(has(&shown, "… 1 more") && has(&shown, "4 queued"));
-            assert!(has(&shown, "ctrl+enter to interrupt and send now"));
+            assert!(has(
+                &shown,
+                "    Ctrl+Enter:interrupt and send now  │  ↑:edit"
+            ));
         });
     }
 
@@ -1316,8 +1324,12 @@ mod tests {
         assert!(has(&review, "Et après ? → Sans réponse"), "{review:#?}");
         press(&mut app, KeyCode::Enter);
         let confirm = screen(&mut app, 100, 30);
+        // The question's keys are the footer's.
         assert!(
-            has(&confirm, "entrée:à nouveau pour envoyer"),
+            confirm
+                .last()
+                .unwrap()
+                .contains("Entrée:à nouveau pour envoyer  │  Maj+Tab:modifier"),
             "{confirm:#?}"
         );
         assert_eq!(app.questions.len(), 1);
@@ -1734,7 +1746,7 @@ mod tests {
                 && has(&rows, "Ancienne session")
                 && !has(&rows, "Titre du snapshot")
         );
-        assert!(has(&rows, "ctrl+a restaurer"));
+        assert!(has(&rows, "Ctrl+a:restaurer"));
         ctrl(&mut app, 'a');
         assert_eq!(
             app.sent.borrow().last().unwrap(),
@@ -3784,7 +3796,7 @@ mod tests {
         };
         assert!(has(
             &screen(&mut app, 100, 30),
-            "ctrl+n:refuser avec une note"
+            "Ctrl+n:refuser avec une note"
         ));
         app.update(note_key());
         assert!(has(&screen(&mut app, 100, 30), "Dis au modèle pourquoi"));
@@ -3850,7 +3862,7 @@ mod tests {
         ));
         assert!(has(
             &card,
-            "1–3:répondre  │  tab:option suivante  │  p:ce projet"
+            "1–3:répondre  │  Tab:option suivante  │  p:ce projet"
         ));
         // A digit past the answers chooses nothing; the rule's own digit saves it.
         press(&mut app, KeyCode::Char('4'));
@@ -4110,12 +4122,15 @@ mod tests {
             "┃ 2 (○) Tout le tour (t)",
             "┃ 3 (○) Toute la tâche (T)",
             "┃ 4 (○) Refuser (n)",
-            "┃ 1–4:répondre  │  tab:option suivante  │  échap:refuser",
             "┃ │ print(1)",
         ] {
             assert!(has(&screen_with_card, row), "{row}: {screen_with_card:#?}");
         }
         assert!(!has(&screen_with_card, "Demande quelque chose…"));
+        assert_eq!(
+            screen_with_card.last().unwrap().trim(),
+            "1–4:répondre  │  Tab:option suivante  │  Échap:refuser"
+        );
         press(&mut app, KeyCode::Char('n'));
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::Char('p'),
@@ -4277,6 +4292,18 @@ mod tests {
                 }
                 session.dialog = None;
             }
+            // What takes the composer's place, and a menu of the message against it.
+            session.update(Msg::Daemon(Incoming::Event(
+                json!({ "type": "card", "card": {
+                "id": "c1", "name": "run_code", "summary": "x", "input": { "code": "ls" },
+            } }),
+            )));
+            let buffer = frame(&mut session, 100, 30);
+            assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} card");
+            session.cards.clear();
+            type_text(&mut session, "/mo");
+            let buffer = frame(&mut session, 100, 30);
+            assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} menu");
         }
     }
 

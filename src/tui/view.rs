@@ -52,28 +52,13 @@ fn vertical_keys(keys: &Keys) -> String {
     }
 }
 
-/// A key as Grok writes it in a hint: each word of a chord with a capital, a single
-/// character as it is (`Ctrl+c`, `Shift+Tab`, `Esc`, `F3`, `↑↓`).
-fn hint_key(key: &str) -> String {
-    key.split('+')
-        .map(|part| {
-            let mut chars = part.chars();
-            match (chars.next(), part.chars().nth(1)) {
-                (Some(first), Some(_)) => first.to_uppercase().chain(chars).collect(),
-                _ => part.to_owned(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("+")
-}
-
 /// A hint of the hint bar: a key and what it does. Without a key, a plain word
 /// (`2 queued`).
 type Hint = (String, String);
 
 fn hint(keys: &Keys, action: KeyAction, what: &str) -> Option<Hint> {
     keys.label(action)
-        .map(|key| (hint_key(&key), what.to_owned()))
+        .map(|key| (modal::hint_key(&key), what.to_owned()))
 }
 
 /// `Key:action  │  Key:action`, as Grok's hints: the key bold `TEXT`, `:action` and the
@@ -134,6 +119,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     INPUT_SLOT.set(None);
+    ASKED_HINTS.take();
     if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
         viewer.set_palette(theme::current());
     }
@@ -1062,26 +1048,8 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
         &app.keys,
         &[(KeyAction::Cancel, tr!("deny", "refuser"))],
     ));
-    lines.extend(hint_rows(&hints, room, SURFACE));
+    ASKED_HINTS.set(hints);
     lines
-}
-
-/// A hint bar over as many rows as its keys take.
-fn hint_rows(hints: &[modal::Hint], room: usize, bg: ratatui::style::Color) -> Vec<Line<'static>> {
-    let mut rows = Vec::new();
-    let mut left = hints;
-    while !left.is_empty() {
-        let row = modal::hint_bar(left, room, bg);
-        let taken = row
-            .spans
-            .iter()
-            .filter(|span| span.content.starts_with(':'))
-            .count()
-            .max(1);
-        rows.push(row);
-        left = &left[taken.min(left.len())..];
-    }
-    rows
 }
 
 fn card_write_diff<'a>(app: &App, payload: Option<&'a Value>) -> Option<&'a Value> {
@@ -1189,7 +1157,7 @@ fn question_lines(
                 ),
             );
         }
-        lines.extend(hint_rows(&hints, room, SURFACE));
+        ASKED_HINTS.set(hints);
         return lines;
     };
     let empty = dialog::AnswerDraft::default();
@@ -1281,7 +1249,7 @@ fn question_lines(
             ],
         ));
     }
-    lines.extend(hint_rows(&hints, room, SURFACE));
+    ASKED_HINTS.set(hints);
     lines
 }
 
@@ -1324,7 +1292,7 @@ fn plan_lines(selected: usize, room: usize, keys: &Keys) -> Vec<Line<'static>> {
         tr!("text", "texte").to_owned(),
         tr!("refine the plan", "affiner le plan").to_owned(),
     ));
-    lines.extend(hint_rows(&hints, room, SURFACE));
+    ASKED_HINTS.set(hints);
     lines
 }
 
@@ -1529,21 +1497,21 @@ fn queue_lines(app: &App, room: usize) -> Vec<Line<'static>> {
             theme::fg(MUTED),
         ));
     }
-    let hint = key_hints(
-        &app.keys,
-        &[
-            (
-                KeyAction::Force,
-                tr!("to interrupt and send now", "pour interrompre et envoyer"),
-            ),
-            (KeyAction::Up, tr!("to edit", "pour modifier")),
-        ],
-    );
-    if !hint.is_empty() {
-        lines.push(Line::styled(
-            truncate(&format!("    {hint}"), room),
-            theme::fg(FAINT),
-        ));
+    let hints: Vec<Hint> = [
+        hint(
+            &app.keys,
+            KeyAction::Force,
+            tr!("interrupt and send now", "interrompre et envoyer"),
+        ),
+        hint(&app.keys, KeyAction::Up, tr!("edit", "modifier")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !hints.is_empty() {
+        let mut bar = hint_bar(&hints, room.saturating_sub(4));
+        bar.spans.insert(0, Span::raw("    "));
+        lines.push(bar);
     }
     lines
 }
@@ -2547,7 +2515,7 @@ fn footer(frame: &mut Frame, area: Rect, app: &App) {
         let key = app
             .keys
             .label(KeyAction::Interrupt)
-            .map_or_else(String::new, |key| hint_key(&key));
+            .map_or_else(String::new, |key| modal::hint_key(&key));
         let again = tr!("press again to quit", "appuie encore pour quitter");
         hint_bar(&[(key, again.to_owned())], room)
     } else if let Some(text) = app.flash_text().filter(|_| app.toast_text().is_none()) {
@@ -2566,8 +2534,6 @@ fn state_hints(app: &App) -> Vec<Hint> {
     let key = |action, what: &str| hint(keys, action, what);
     let arrows = vertical_keys(keys);
     let nav = |what: &str| (!arrows.is_empty()).then(|| (arrows.clone(), what.to_owned()));
-    // The card reads its keys as they are, whatever the key map says.
-    let literal = |key: &str, what: &str| Some((key.to_owned(), what.to_owned()));
     let mut hints: Vec<Option<Hint>> = Vec::new();
     let queued = app.queued.len();
     if queued > 0 {
@@ -2578,7 +2544,6 @@ fn state_hints(app: &App) -> Vec<Hint> {
     }
     let close = tr!("close", "fermer");
     let choose = tr!("choose", "choisir");
-    let confirm = tr!("confirm", "valider");
     match &app.dialog {
         Some(Dialog::Picker(picker)) if picker.inline => hints.extend([
             nav(tr!("move", "déplacer")),
@@ -2592,21 +2557,18 @@ fn state_hints(app: &App) -> Vec<Hint> {
             key(KeyAction::Cancel, close),
         ]),
         Some(_) => hints.push(key(KeyAction::Cancel, close)),
-        None if !app.cards.is_empty() => hints.extend([
-            literal("Tab", tr!("next answer", "réponse suivante")),
-            literal(tr!("Enter", "Entrée"), confirm),
-            literal(tr!("Esc", "Échap"), tr!("deny", "refuser")),
-        ]),
-        None if !app.questions.is_empty() => hints.extend([
-            nav(choose),
-            key(KeyAction::Submit, confirm),
-            key(KeyAction::Cancel, tr!("skip", "passer")),
-        ]),
-        None if app.plan_offer.is_some() => hints.extend([
-            nav(choose),
-            key(KeyAction::Submit, confirm),
-            key(KeyAction::Cancel, tr!("keep planning", "continuer le plan")),
-        ]),
+        // A card, a question or a plan says its own keys, drawn before the footer.
+        None if !app.cards.is_empty()
+            || !app.questions.is_empty()
+            || (app.plan_offer.is_some() && !app.finding()) =>
+        {
+            hints.extend(
+                ASKED_HINTS
+                    .take()
+                    .into_iter()
+                    .map(|(key, what)| Some((modal::hint_key(&key), what))),
+            );
+        }
         None if app.find.is_some() => hints.extend([
             key(KeyAction::Submit, tr!("next match", "résultat suivant")),
             key(KeyAction::Cancel, close),
@@ -2649,6 +2611,9 @@ fn state_hints(app: &App) -> Vec<Hint> {
 thread_local! {
     /// Where the input of this frame is (or the card in its place): a dialog opens there.
     static INPUT_SLOT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The keys of the card, question or plan drawn in the composer's place this frame: the
+    /// footer says them, as Grok's footer says its approval's.
+    static ASKED_HINTS: std::cell::Cell<Vec<Hint>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// A dialog's box: Grok's modal, centred on the canvas, up to `most` columns wide, its
@@ -3078,46 +3043,55 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         0 => "0 / 0".to_owned(),
         total => format!("{} / {total}", picker.selected + 1),
     };
-    let keys = key_hints(
-        &app.keys,
-        &[
-            (KeyAction::Submit, tr!("resume", "reprendre")),
-            (KeyAction::SessionPreview, tr!("preview", "aperçu")),
-            (KeyAction::SessionRename, tr!("rename", "renommer")),
-            (KeyAction::SessionFolders, tr!("folders", "dossiers")),
-            (KeyAction::SessionSort, tr!("sort", "tri")),
-            (KeyAction::Cancel, tr!("close", "fermer")),
-            (KeyAction::Interrupt, tr!("quit", "quitter")),
-        ],
-    );
+    let bound = |actions: &[(KeyAction, &str)]| -> Vec<Hint> {
+        actions
+            .iter()
+            .filter_map(|(action, what)| hint(&app.keys, *action, what))
+            .collect()
+    };
+    let keys = bound(&[
+        (KeyAction::Submit, tr!("resume", "reprendre")),
+        (KeyAction::SessionPreview, tr!("preview", "aperçu")),
+        (KeyAction::SessionRename, tr!("rename", "renommer")),
+        (KeyAction::SessionFolders, tr!("folders", "dossiers")),
+        (KeyAction::SessionSort, tr!("sort", "tri")),
+        (KeyAction::Cancel, tr!("close", "fermer")),
+        (KeyAction::Interrupt, tr!("quit", "quitter")),
+    ]);
     let keys_room = usize::from(foot.width).saturating_sub(width(&count) + 4);
+    // Grok's hint bars, after a column of margin.
+    let bar = |hints: &[Hint], room: usize| {
+        let mut bar = hint_bar(hints, room);
+        bar.spans.insert(0, Span::raw(" "));
+        bar
+    };
     let mut keys = vec![
         Line::styled("─".repeat(usize::from(foot.width)), theme::fg(FAINT)),
-        Line::styled(format!(" {}", truncate(&keys, keys_room)), theme::fg(MUTED)),
+        bar(&keys, keys_room),
     ];
     if can_archive {
-        let archive_keys = key_hints(
-            &app.keys,
-            &[
-                (
-                    KeyAction::SessionArchiveFilter,
-                    if app.sessions_archived {
-                        tr!("show active", "voir les actives")
-                    } else {
-                        tr!("show archived", "voir les archives")
-                    },
-                ),
-                (
-                    KeyAction::SessionArchiveToggle,
-                    if app.sessions_archived {
-                        tr!("restore", "restaurer")
-                    } else {
-                        tr!("archive", "archiver")
-                    },
-                ),
-            ],
-        );
-        keys.push(Line::styled(format!(" {archive_keys}"), theme::fg(MUTED)));
+        let archive_keys = bound(&[
+            (
+                KeyAction::SessionArchiveFilter,
+                if app.sessions_archived {
+                    tr!("show active", "voir les actives")
+                } else {
+                    tr!("show archived", "voir les archives")
+                },
+            ),
+            (
+                KeyAction::SessionArchiveToggle,
+                if app.sessions_archived {
+                    tr!("restore", "restaurer")
+                } else {
+                    tr!("archive", "archiver")
+                },
+            ),
+        ]);
+        keys.push(bar(
+            &archive_keys,
+            usize::from(foot.width).saturating_sub(1),
+        ));
     }
     frame.render_widget(Paragraph::new(keys), foot);
     frame.render_widget(
@@ -3917,12 +3891,12 @@ mod tests {
 
     #[test]
     fn keys_are_written_as_grok_writes_them() {
-        assert_eq!(hint_key("ctrl+c"), "Ctrl+c");
-        assert_eq!(hint_key("shift+tab"), "Shift+Tab");
-        assert_eq!(hint_key("maj+entrée"), "Maj+Entrée");
-        assert_eq!(hint_key("esc"), "Esc");
-        assert_eq!(hint_key("↑↓"), "↑↓");
-        assert_eq!(hint_key("F3"), "F3");
+        assert_eq!(modal::hint_key("ctrl+c"), "Ctrl+c");
+        assert_eq!(modal::hint_key("shift+tab"), "Shift+Tab");
+        assert_eq!(modal::hint_key("maj+entrée"), "Maj+Entrée");
+        assert_eq!(modal::hint_key("esc"), "Esc");
+        assert_eq!(modal::hint_key("↑↓"), "↑↓");
+        assert_eq!(modal::hint_key("F3"), "F3");
         let hints = [
             ("Esc".to_owned(), "close".to_owned()),
             (String::new(), "2 queued".to_owned()),

@@ -137,7 +137,8 @@ pub fn keys_row(hints: &[Hint], room: usize) -> Line<'static> {
 }
 
 /// The keys of what takes the composer's place, on `bg`: `Key:action  │  Key:action`, the
-/// key bold `TEXT`, `:action` and the bars `HINT`.
+/// key bold `TEXT` and written as the footer writes it (`Tab`, `Ctrl+n`), `:action` and
+/// the bars `HINT`.
 pub fn hint_bar(hints: &[Hint], room: usize, bg: ratatui::style::Color) -> Line<'static> {
     let hints = fit(hints, room, 5, 1);
     let style = |token| theme::fg(token).bg(theme::color(bg));
@@ -147,12 +148,27 @@ pub fn hint_bar(hints: &[Hint], room: usize, bg: ratatui::style::Color) -> Line<
             spans.push(Span::styled("  │  ", style(HINT)));
         }
         spans.push(Span::styled(
-            key.clone(),
+            hint_key(key),
             style(TEXT).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(format!(":{what}"), style(HINT)));
     }
     Line::from(spans)
+}
+
+/// A key as Grok writes it in a hint: each word of a chord with a capital, a single
+/// character as it is (`Ctrl+c`, `Shift+Tab`, `Esc`, `F3`, `↑↓`).
+pub fn hint_key(key: &str) -> String {
+    key.split('+')
+        .map(|part| {
+            let mut chars = part.chars();
+            match (chars.next(), part.chars().nth(1)) {
+                (Some(first), Some(_)) => first.to_uppercase().chain(chars).collect(),
+                _ => part.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// As many hints as `room` columns hold, the first ones first, with `between` columns
