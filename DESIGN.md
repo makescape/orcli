@@ -138,9 +138,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `harness_start` (a repository moved or removed since included), never stops termorcli: the
   session works without a project, in a folder of its own the harness gives it
   (`harness_session_folder`, `sessions/<task>` in its data), and the row
-  says so once in `MUTED`: the harness's reason as received, cut first, then `· working in a
-  folder of its own: cd into a project to work there` (`· travail dans un dossier à part : va
-  dans un projet pour y travailler`). A message sent then goes there with no other step; one the
+  says only ` · no project` (` · sans projet`) in `FAINT` after the folder, as a session's first
+  row, as Codex and OpenCode say nothing of it there. The harness's reason, as received and
+  whole, is in `/status` (Status tab, `Why`, `Pourquoi`, under the placement). A message sent
+  then goes there with no other step; one the
   harness refused at its start goes there by itself, unless Esc stops it first. A refusal is
   an answer that names the folder; any other error (a timeout, a lost connection) and a folder
   the harness cannot give either are said in red in the row's place, as before. The folder of
@@ -379,7 +380,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - *Status*: termorcli's and the harness's versions, the session's name (`/rename to add a name`
     in `MUTED` without one), its id, folder and placement (a session without a project names its
     own folder, and its placement says `no project, a folder of its own`, `sans projet, un dossier
-    à part`); then the engine, the model with its
+    à part`, then `Why` (`Pourquoi`) gives the harness's refusal of the folder in `MUTED`, wrapped
+    under itself in its column when the box is too narrow); then the engine, the model with its
     effort and speed, the model that answered the last turn as the engine reported it (`Last
     turn`, in `YELLOW` when it is not the family named above: Claude Code's `default` may run
     Sonnet while its list describes Opus), the mode with what it asks for, and the context as a gauge of twenty cells
@@ -489,6 +491,16 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   says `Enter:steer turn` or `Enter:queue` during the turn. Attachments and file ranges wait in the queue.
   If the harness reports busy, unsupported, unavailable or rejected, the follow-up waits in
   the queue and the footer says so. Uncertain delivery is reported without retrying the message.
+  Enter before the engine's sign-in is read (or while a resumed session loads) keeps the message
+  in the input and the footer says `checking the sign-in…` (`connexion en vérification…`) until
+  it is known; it then goes by itself, once, as Codex CLI and OpenCode send as soon as they can,
+  if the input (its text, pasted blocks and images) and the session are still those of that
+  Enter. Changed since, nothing goes and the footer says `ready: press enter` (`prêt : appuie sur
+  entrée`); a read that failed sends nothing and says its reason then `· enter reads it again`.
+  An engine chosen meanwhile takes the message: it goes to the engine shown when it is sent,
+  once that engine's sign-in is known (as it is chosen when it already is), and its model list
+  too when a speed is kept for it, so that Fast goes with it. A command's prompt (`/review`, the plan's next step) is
+  not held: it is not in the input, so the footer says why and the command is run again.
   Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
   turn to send a new one.
   When the harness supports user shell commands, typing `!` first on an empty draft enters

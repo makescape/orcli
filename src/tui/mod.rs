@@ -676,26 +676,41 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_folder_is_said_once_without_red_and_the_session_says_it_has_no_project() {
+    fn a_refused_folder_says_no_project_on_the_opening_screen_and_its_reason_in_status() {
         let (tx, _) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
         let refusal = "/projets/demo est trop gros pour une tâche sans git";
         app.update(Msg::Reply(Call::Folder, Err(refusal.into())));
+        // The opening screen's first row says only that there is no project.
         let home = screen(&mut app, 160, 24);
-        assert!(
-            has(&home, &format!("{refusal} · travail dans un dossier à part : va dans un projet pour y travailler")),
-            "{home:#?}"
-        );
+        assert!(has(&home, "· sans projet"), "{home:#?}");
+        assert!(!has(&home, "trop gros"), "{home:#?}");
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 160, 24);
-            assert!(
-                has(
-                    &english,
-                    "· working in a folder of its own: cd into a project to work there"
-                ),
-                "{english:#?}"
-            );
+            assert!(has(&english, "· no project"), "{english:#?}");
+            assert!(!has(&english, "trop gros"), "{english:#?}");
+        });
+        // /status gives the harness's reason, whole, under the placement.
+        app.editor.set("/status".into());
+        press(&mut app, KeyCode::Enter);
+        let status = screen(&mut app, 160, 40);
+        assert!(
+            has(&status, "sans projet, un dossier à part"),
+            "{status:#?}"
+        );
+        let said = |rows: &[String], label: &str| {
+            rows.iter()
+                .any(|row| row.contains(label) && row.contains(refusal))
+        };
+        assert!(said(&status, "Pourquoi"), "{status:#?}");
+        press(&mut app, KeyCode::Esc);
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.editor.set("/status".into());
+            press(&mut app, KeyCode::Enter);
+            let english = screen(&mut app, 160, 40);
+            assert!(said(&english, "Why "), "{english:#?}");
+            press(&mut app, KeyCode::Esc);
         });
         let task = app.own_folder.as_ref().unwrap().task.clone();
         app.update(Msg::Reply(
@@ -706,6 +721,34 @@ mod tests {
         app.transcript.push(Item::User("salut".into()));
         let session = screen(&mut app, 80, 24);
         assert!(has(&session, "· sans projet"), "{session:#?}");
+    }
+
+    #[test]
+    fn a_long_refusal_wraps_whole_in_status_at_80_columns() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let refusal = "/projets/demo est trop gros pour une tâche sans git : 120 000 fichiers \
+            dont node_modules et target dépassent les 50 000 que le harness accepte hors \
+            dépôt, déplace-toi dans un projet FINAL";
+        app.update(Msg::Reply(Call::Folder, Err(refusal.into())));
+        app.editor.set("/status".into());
+        press(&mut app, KeyCode::Enter);
+        let status = screen(&mut app, 80, 40);
+        let why = status.iter().position(|row| row.contains("Pourquoi"));
+        let end = status.iter().position(|row| row.contains("FINAL"));
+        assert!(
+            why.is_some_and(|why| status[why].contains("/projets/demo est")),
+            "{status:#?}"
+        );
+        assert!(why < end, "{status:#?}");
+        // Its rows stay in the value's column, under the reason's start.
+        let column = status[why.unwrap()].find("/projets").unwrap();
+        let last = &status[end.unwrap()];
+        assert!(
+            last[..column].trim_matches([' ', '│']).is_empty(),
+            "{status:#?}"
+        );
     }
 
     #[test]
@@ -2772,7 +2815,9 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let failed = screen(&mut app, 80, 24);
         assert!(footer_row(&failed).contains("délai dépassé"), "{failed:#?}");
-        // Read again: signed in, and the footer says Enter sends it, whole.
+        // Changed meanwhile, then read again: signed in, and the footer says Enter sends
+        // it, whole.
+        type_text(&mut app, " !");
         let generation = app.logins["claude"].generation;
         app.update(Msg::Reply(
             Call::Account(0, generation),
@@ -5578,13 +5623,10 @@ mod tests {
         let file = folder.path().join("rewind.txt");
         type_text(&mut app, prompt);
         press(&mut app, KeyCode::Enter);
-        // An engine named ahead takes the first message once its sign-in is known.
+        // An engine named ahead takes the first message by itself once its sign-in is known.
         let deadline = std::time::Instant::now() + Duration::from_secs(180);
         while !app.busy {
             next(&mut app, "submitting the file-writing turn", deadline);
-            if !app.editor.is_empty() {
-                press(&mut app, KeyCode::Enter);
-            }
         }
         wait(&mut app, "file-writing turn", &|app| {
             !app.busy && app.changes.iter().any(|change| change.path == "rewind.txt")
@@ -5742,12 +5784,10 @@ mod tests {
         fn submit(&mut self, prompt: &str) {
             type_text(&mut self.app, prompt);
             press(&mut self.app, KeyCode::Enter);
+            // Held until the sign-in is known, then sent by itself.
             let deadline = Instant::now() + Duration::from_secs(180);
             while !self.app.busy {
                 self.next("starting a turn", deadline);
-                if !self.app.editor.is_empty() {
-                    press(&mut self.app, KeyCode::Enter);
-                }
             }
         }
 
@@ -5939,12 +5979,9 @@ mod tests {
         });
         type_text(&mut app, &prompt);
         press(&mut app, KeyCode::Enter);
-        // An engine named ahead is checked first: Enter sends once its sign-in is read.
+        // An engine named ahead is checked first: the message goes by itself once read.
         while !app.busy {
             next(&mut app);
-            if !app.editor.is_empty() {
-                press(&mut app, KeyCode::Enter);
-            }
         }
         // Each question is answered by its first option, as it comes.
         let mut asked = 0;
@@ -6032,15 +6069,12 @@ mod tests {
         );
         assert!(app.editor.text().starts_with("[Image #1] "));
         press(&mut app, KeyCode::Enter);
-        // Enter sends once the engine's sign-in is read: pressed again until the turn runs.
+        // The message goes by itself once the engine's sign-in is read.
         while !app.busy {
             app.update(
                 rx.recv_timeout(Duration::from_secs(180))
                     .expect("the harness answers"),
             );
-            if !app.editor.is_empty() {
-                press(&mut app, KeyCode::Enter);
-            }
         }
         wait(&mut app, &|app| !app.busy);
         println!("{}", screen(&mut app, 130, 20).join("\n"));
@@ -6097,15 +6131,12 @@ mod tests {
             "Retiens le mot ananas. Réponds seulement ok, sans outil.",
         );
         press(&mut first, KeyCode::Enter);
-        // Enter sends once the engine's sign-in is read: pressed again until the turn runs.
+        // The message goes by itself once the engine's sign-in is read.
         while !first.busy {
             first.update(
                 rx.recv_timeout(Duration::from_secs(180))
                     .expect("the harness answers"),
             );
-            if !first.editor.is_empty() {
-                press(&mut first, KeyCode::Enter);
-            }
         }
         wait(&mut first, &|app| !app.busy);
         let task = first.task.clone().expect("a task");

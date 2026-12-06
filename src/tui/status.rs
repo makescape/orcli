@@ -1,7 +1,7 @@
 //! The four tabs of /status: the session, the settings, the quotas and usage, and the
 //! history of the last weeks. Everything is read from the daemon; nothing is edited here.
 use super::theme::{self, BLUE, FAINT, GREEN, HINT, MUTED, RED, STRONG, TEXT, YELLOW};
-use super::wrap::{pad, width};
+use super::wrap::{pad, width, wrap};
 use super::{activity, app::App, chrome, dialog, sessions};
 use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
@@ -103,19 +103,39 @@ fn heading(title: &str) -> Line<'static> {
 /// Rows `label  value`, the values in one column. A row without a label nor a value is a
 /// blank one, between two groups.
 fn fields(rows: Vec<(String, Spans)>) -> Vec<Line<'static>> {
+    fields_within(rows, usize::MAX)
+}
+
+/// As [`fields`], a value of one span wider than what `room` columns leave it wrapped at
+/// its spaces onto the rows under it, in its column: the box neither wraps nor scrolls
+/// sideways, and its vertical scroll counts those rows.
+fn fields_within(rows: Vec<(String, Spans)>, room: usize) -> Vec<Line<'static>> {
     let column = rows.iter().map(|row| width(&row.0)).max().unwrap_or(0) + 2;
-    rows.into_iter()
-        .map(|(label, value)| {
-            if label.is_empty() && value.is_empty() {
-                return Line::default();
+    let mut lines = Vec::new();
+    for (label, value) in rows {
+        if label.is_empty() && value.is_empty() {
+            lines.push(Line::default());
+            continue;
+        }
+        let label = Span::styled(
+            pad(&label, column),
+            theme::on_canvas(TEXT).add_modifier(Modifier::BOLD),
+        );
+        let left = room.saturating_sub(column).max(1);
+        match value.as_slice() {
+            [span] if span.width() > left => {
+                for (at, part) in wrap(&span.content, left).into_iter().enumerate() {
+                    let label = match at {
+                        0 => label.clone(),
+                        _ => Span::raw(" ".repeat(column)),
+                    };
+                    lines.push(Line::from(vec![label, Span::styled(part, span.style)]));
+                }
             }
-            let label = Span::styled(
-                pad(&label, column),
-                theme::on_canvas(TEXT).add_modifier(Modifier::BOLD),
-            );
-            Line::from([vec![label], value].concat())
-        })
-        .collect()
+            _ => lines.push(Line::from([vec![label], value].concat())),
+        }
+    }
+    lines
 }
 
 fn group(lines: &mut Vec<Line<'static>>, title: Option<&str>, rows: Vec<Line<'static>>) {
@@ -418,7 +438,7 @@ impl StatusReport {
     /// The open tab, for a box `room` columns wide.
     pub fn rows(&self, app: &App, now: i64, room: usize) -> Vec<Line<'static>> {
         let mut lines = match self.tab {
-            Tab::Status => self.status_tab(app),
+            Tab::Status => self.status_tab(app, room),
             Tab::Config => config_tab(app),
             Tab::Usage => self.usage_tab(app, now, room),
             Tab::Stats => self.stats_tab(),
@@ -433,7 +453,7 @@ impl StatusReport {
         lines
     }
 
-    fn status_tab(&self, app: &App) -> Vec<Line<'static>> {
+    fn status_tab(&self, app: &App, room: usize) -> Vec<Line<'static>> {
         let [model, effort, speed] = app.status_selection(&self.journal);
         let placement = match app.settings.placement.as_deref() {
             _ if app.own_folder.is_some() => Some(tr!(
@@ -494,6 +514,13 @@ impl StatusReport {
             session.push((
                 tr!("Placement", "Emplacement").to_owned(),
                 said(placement, TEXT),
+            ));
+        }
+        // Why the session has no project: the harness's refusal of the folder, whole.
+        if let Some(own) = &app.own_folder {
+            session.push((
+                tr!("Why", "Pourquoi").to_owned(),
+                said(own.reason.replace('\n', " "), MUTED),
             ));
         }
         let mut engine = Vec::new();
@@ -573,7 +600,7 @@ impl StatusReport {
             }
             rows.extend(group);
         }
-        let mut lines = fields(rows);
+        let mut lines = fields_within(rows, room);
         if let Some(note) = identity("note") {
             lines.push(Line::from(said(note, MUTED)));
         }
