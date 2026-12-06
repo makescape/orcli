@@ -248,7 +248,8 @@ struct Used {
     usd: Option<f64>,
 }
 
-fn used(usage: &Value, days: i64) -> Vec<Used> {
+/// `only`: the one provider to count, the engine's own; `None` counts every provider.
+fn used(usage: &Value, days: i64, only: Option<&str>) -> Vec<Used> {
     let Some(until) = usage["untilMs"].as_i64() else {
         return Vec::new();
     };
@@ -265,7 +266,7 @@ fn used(usage: &Value, days: i64) -> Vec<Used> {
         ) else {
             continue;
         };
-        if !(from..until).contains(&slot) {
+        if !(from..until).contains(&slot) || only.is_some_and(|only| only != provider) {
             continue;
         }
         // The daemon separates cached prompt tokens from the uncached input.
@@ -304,11 +305,24 @@ fn used(usage: &Value, days: i64) -> Vec<Used> {
         .collect()
 }
 
-fn used_rows(usage: &Value, days: i64) -> Vec<Line<'static>> {
-    let rows = used(usage, days)
+fn used_rows(usage: &Value, days: i64, only: Option<&str>) -> Vec<Line<'static>> {
+    let mut used = used(usage, days, only);
+    if only.is_some() {
+        // One provider: its models, then their total when there are several.
+        let models = used.iter().filter(|row| row.model).count();
+        used.retain(|row| row.model || models > 1);
+        used.sort_by_key(|row| !row.model);
+        for row in &mut used {
+            if !row.model {
+                row.label = tr!("Total", "Total").to_owned();
+            }
+            row.model = models > 1 && row.model;
+        }
+    }
+    let rows = used
         .into_iter()
         .map(|row| {
-            let label = match row.model {
+            let label = match row.model && only.is_none() {
                 true => format!("  {}", row.label),
                 false => row.label,
             };
@@ -511,7 +525,23 @@ impl StatusReport {
     }
 
     fn usage_tab(&self, app: &App, now: i64, room: usize) -> Vec<Line<'static>> {
+        // Everything here is the engine in use and its account: its quota, and what was
+        // used on its provider. Another engine has its own, seen from a session on it.
+        let only = app.engine_provider();
         let mut lines = Vec::new();
+        if only.is_some() {
+            let mut whose = vec![Span::styled(
+                app.engine_name(),
+                theme::on_surface(ACCENT).add_modifier(Modifier::BOLD),
+            )];
+            let identity = |field| text(&self.account, field);
+            let account = identity("email").or_else(|| identity("account"));
+            let known = [account, identity("plan")].into_iter().flatten();
+            for part in known {
+                whose.extend(said(format!(" · {part}"), MUTED));
+            }
+            lines.push(Line::from(whose));
+        }
         let mut session = Vec::new();
         if let Some(usd) = app.activity.usd {
             session.push((
@@ -586,12 +616,23 @@ impl StatusReport {
             (7, tr!("Last 7 days", "7 derniers jours")),
             (30, tr!("Last 30 days", "30 derniers jours")),
         ] {
-            group(&mut lines, Some(title), used_rows(&self.usage, days));
+            group(&mut lines, Some(title), used_rows(&self.usage, days, only));
         }
-        if lines.is_empty() && self.pending == 0 {
+        if lines.len() <= 1 && self.pending == 0 {
             lines.push(Line::from(said(
                 tr!("nothing used yet", "rien de consommé pour l’instant"),
                 MUTED,
+            )));
+        }
+        if only.is_some() {
+            let engine = app.engine_name();
+            lines.push(Line::default());
+            lines.push(Line::from(said(
+                trf!(
+                    "{engine} only. Stats counts every engine.",
+                    "{engine} seulement. Stats compte tous les moteurs."
+                ),
+                FAINT,
             )));
         }
         lines
@@ -736,8 +777,8 @@ impl StatusReport {
         )));
         lines.push(Line::from(said(
             tr!(
-                "Days are counted in UTC, from this machine's harness only.",
-                "Les jours sont comptés en UTC, d’après le harness de cette machine seulement."
+                "Every engine, from this machine's harness only. Days are counted in UTC.",
+                "Tous les moteurs, d’après le harness de cette machine seulement. Jours comptés en UTC."
             ),
             FAINT,
         )));

@@ -588,6 +588,36 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_opens_in_the_place_of_the_input() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let at = |rows: &[String], text: &str| {
+            let found = rows.iter().position(|row| row.contains(text));
+            found.unwrap_or_else(|| panic!("{text}: {rows:#?}"))
+        };
+        // On the opening screen: where the input was, as wide as it, the name left above.
+        let input = at(&screen(&mut app, 100, 36), "Demande quelque chose…") - 1;
+        app.editor.set("/mode".into());
+        press(&mut app, KeyCode::Enter);
+        let home = screen(&mut app, 100, 36);
+        assert_eq!(at(&home, "┌ Mode de permissions "), input, "{home:#?}");
+        assert!(at(&home, "▌termorcli") < input);
+        assert!(!has(&home, "Demande quelque chose…"), "{home:#?}");
+        // In a session: it stands on the footer, where the input is, under the conversation.
+        press(&mut app, KeyCode::Esc);
+        app.task = Some("desk-status".into());
+        app.transcript.push(Item::User("salut".into()));
+        app.editor.set("/mode".into());
+        press(&mut app, KeyCode::Enter);
+        let session = screen(&mut app, 100, 24);
+        assert_eq!(at(&session, "échap fermer"), 21, "{session:#?}");
+        assert!(session[22].starts_with(" └"), "{session:#?}");
+        assert!(at(&session, "▌ salut") < at(&session, "┌ Mode de permissions "));
+        assert!(!has(&session, "⏎ envoyer"), "{session:#?}");
+    }
+
+    #[test]
     fn status_takes_the_place_of_the_input_and_covers_nothing() {
         let (tx, _) = channel();
         let mut app = App::new(None, tx, settings());
@@ -658,9 +688,9 @@ mod tests {
         app.update(Msg::Reply(Call::StatusReport(1, StatusRead::Usage), Ok(json!({
             "untilMs": end,
             "buckets": [
-                { "slotStartMs": end - SLOT_MS, "provider": "openai", "model": "sol", "input": 12,
+                { "slotStartMs": end - SLOT_MS, "provider": "chatgpt", "model": "sol", "input": 12,
                   "cacheRead": 2, "cacheWrite": 1, "cacheWriteLong": 1, "output": 4 },
-                { "slotStartMs": end - 2 * DAY_MS, "provider": "openai", "model": "sol", "input": 31,
+                { "slotStartMs": end - 2 * DAY_MS, "provider": "chatgpt", "model": "sol", "input": 31,
                   "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 6 },
                 { "slotStartMs": end - 21 * DAY_MS, "provider": "anthropic", "model": "opus", "input": 1,
                   "cacheRead": 0, "cacheWrite": 0, "cacheWriteLong": 0, "output": 2 }
@@ -712,14 +742,17 @@ mod tests {
                 "██████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  35 % utilisé",
                 "Réinitialisation dans 1 h 00 min",
                 "Réinitialisé il y a 1 h",
+                "Codex · cli · Pro",
                 "Dernières 24 heures",
-                "  sol   16 entrants · 4 sortants",
+                "sol  16 entrants · 4 sortants",
                 "7 derniers jours",
-                "  sol   47 entrants · 10 sortants",
+                "sol  47 entrants · 10 sortants",
                 "30 derniers jours",
-                "  opus     1 entrants · 2 sortants",
+                "Codex seulement. Stats compte tous les moteurs.",
             ],
         );
+        // Another provider's tokens are not this engine's: only Stats counts them.
+        assert!(!has(&usage, "opus") && !has(&usage, "Total"), "{usage:#?}");
         // A window whose reset is past says no percentage, one without anything is left out.
         assert!(
             !has(&usage, "99 %") && !has(&usage, "unknown"),
