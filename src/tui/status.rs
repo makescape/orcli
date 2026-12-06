@@ -466,6 +466,18 @@ impl StatusReport {
                 said(chosen.join(" · "), TEXT),
             ));
         }
+        if let Some(ran) = app.activity.ran.as_deref() {
+            // Said in yellow when the name shown above is not the family that answered
+            // (`Opus 5.5` shown, `claude-sonnet-5-5` ran).
+            let shown = chosen
+                .first()
+                .and_then(|name| name.split_whitespace().next());
+            let same = shown.is_some_and(|family| ran.contains(&family.to_lowercase()));
+            engine.push((
+                tr!("Last turn", "Dernier tour").to_owned(),
+                said(ran, if same { TEXT } else { YELLOW }),
+            ));
+        }
         let mode = dialog::modes()
             .into_iter()
             .find(|mode| mode.0 == app.settings.mode);

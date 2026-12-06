@@ -177,13 +177,14 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   the opening screen, whose block stays centered around it; `esc` gives the input back. Its
   first row is four tabs,
   `Status  Config  Usage  Stats` (`État  Réglages  Usage  Stats`), the open one as a selected
-  row is (`SELECTED` on `ACCENT`), the others in `MUTED`. `←` and `→` go from a tab to the next
-  and around; the tabs stay in place while the open one scrolls. The same for every engine: what
+  row is (`SELECTED` on `ACCENT`), the others in `MUTED`. `tab` goes to the next tab and around, `shift+tab` back, as do `→` and `←`; the tabs stay in place while the open one scrolls. The same for every engine: what
   an engine does not report is left out, never guessed. Labels are bold `TEXT` in one column,
   values `TEXT`, what explains a value `MUTED`.
   - *Status*: termorcli's and the harness's versions, the session's name (`/rename to add a name`
     in `MUTED` without one), its id, folder and placement; then the engine, the model with its
-    effort and speed, the mode with what it asks for, and the context as a gauge of twenty cells
+    effort and speed, the model that answered the last turn as the engine reported it (`Last
+    turn`, in `YELLOW` when it is not the family named above: Claude Code's `default` may run
+    Sonnet while its list describes Opus), the mode with what it asks for, and the context as a gauge of twenty cells
     with the share used and the tokens over the capacity; then the account with its plan, the
     organization and the latest rate-limit notice in `YELLOW`.
   - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
@@ -202,7 +203,7 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   - *Stats*: the last 98 days as the daemon counted them. A map of one column a week and one row
     a weekday from Monday, each day in four shades of `ACCENT` (`░░ ▒▒ ▓▓ ██`) of the busiest
     one and `·` in `FAINT` for a day without a token, months above, a legend under. Then the
-    period of the numbers (98, 7 or 30 days, the chosen one bold `ACCENT`, `tab` goes to the
+    period of the numbers (98, 7 or 30 days, the chosen one bold `ACCENT`, `enter` goes to the
     next): favorite model, total tokens, estimated cost, active days, most active day, longest
     and current streak, sessions over the 98 days, and the split between input, output and
     cache. It counts every engine; days are UTC days. Both are said under the numbers.

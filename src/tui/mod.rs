@@ -661,6 +661,7 @@ mod tests {
         app.task = Some("desk-status".into());
         app.activity.tokens = Some(12_000);
         app.activity.window = Some(100_000);
+        app.activity.ran = Some("claude-sonnet-5-5".into());
         app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
         app.editor.set("/etat".into());
         press(&mut app, KeyCode::Enter);
@@ -703,7 +704,7 @@ mod tests {
                 has(&report, "État   Réglages   Usage   Stats"),
                 "{report:#?}"
             );
-            assert!(has(&report, "←→ onglets"), "{report:#?}");
+            assert!(has(&report, "tab ←→ onglets"), "{report:#?}");
             for row in rows {
                 assert!(has(&report, row), "{row}: {report:#?}");
             }
@@ -722,7 +723,13 @@ mod tests {
                 "seven_day: allowed_warning",
             ],
         );
-        assert!(!has(&status, "tab période"), "{status:#?}");
+        assert!(!has(&status, "entrée période"), "{status:#?}");
+        assert!(has(&status, "tab ←→ onglets"), "{status:#?}");
+        // The engine said another model answered than the one named: told, in its words.
+        assert!(
+            has(&status, "Dernier tour   claude-sonnet-5-5"),
+            "{status:#?}"
+        );
         press(&mut app, KeyCode::Right);
         tab(
             &mut app,
@@ -769,21 +776,25 @@ mod tests {
                 "Jetons au total     60",
                 "Jours actifs        3/98",
                 "Entrée 44 · Sortie 12 · Cache lu 2 · Cache écrit 2",
-                "tab période",
+                "entrée période",
             ],
         );
         assert!(stats
             .iter()
             .any(|row| row.contains("██") && !row.contains("Moins")));
-        // Tab narrows the numbers to the last week, where the oldest day is not counted.
-        press(&mut app, KeyCode::Tab);
+        // Enter narrows the numbers to the last week, where the oldest day is not counted.
+        press(&mut app, KeyCode::Enter);
         tab(
             &mut app,
             &["Jetons au total     57", "Jours actifs        2/7"],
         );
-        press(&mut app, KeyCode::Right);
+        // Tab goes to the next tab and around, shift+tab back.
+        press(&mut app, KeyCode::Tab);
         tab(&mut app, &["Identifiant    desk-status"]);
-        press(&mut app, KeyCode::Left);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        ))));
         tab(&mut app, &["Jetons au total     57"]);
     }
 
