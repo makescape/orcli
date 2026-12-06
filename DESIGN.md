@@ -129,8 +129,11 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   Redo restores the conversation and files and clears an untouched restored prompt.
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
-- **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box a fifth of the way down, as wide
-  as 66 columns, with a filter line, at most 12 rows, then its keys in `FAINT`:
+- **Dialogs** (commands, engine, model then its effort, mode, language, skills and agents, help): a box in the input's place, as wide as it: from the input's first row down, moved up when
+  the screen ends before it does. In a session it stands on the footer, under the conversation;
+  on the opening screen the name and Bloub stay above it. Every box of a dialog opens there
+  (lists, reports, sign-in, confirmations, help); only a screen without an input, the list of
+  sessions, centers it a fifth of the way down. It has a filter line, at most 12 rows, then its keys in `FAINT`:
   `↑↓ move · enter choose · esc close`. The help lists its keys and closes on any key; taller than
   the screen, it shows what fits, `↑` `↓` scroll it and its last row says `↑↓ more · any key to
   close`. A list opened from the palette says `esc back`: `esc`, `←`
@@ -155,8 +158,8 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in
   `FAINT` closes it. Engines that sign in through their own terminal (OpenCode) open nothing here:
   the footer says where to go.
-- **Diagnosis** (`/doctor`, `/diagnostic`): a box as wide as 100 columns, from a fifth of the way down
-  to two rows above the footer at most, titled `Diagnosis`. `asking the harness…` until its answers
+- **Diagnosis** (`/doctor`, `/diagnostic`): a box in the input's place as every dialog, as tall as four
+  fifths of the screen at most, titled `Diagnosis`. `asking the harness…` until its answers
   are in, then the report of `termorcli doctor` in `TEXT`: the installation, then one block per engine,
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
   usable and `RED` otherwise. A row too long goes on under its value, in the same colour. The arrows,
@@ -186,19 +189,23 @@ Automatic mode uses the terminal's answer to an OSC 11 background query, falling
   - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
     mouse, queuing during a turn, remapped keys), `(default)` in `FAINT` after one the file does
     not set, then the path of `config.json`. Read only: the file is edited by hand.
-  - *Usage*: the session (estimated cost, context, tool calls); each quota window of the account
+  - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
+    read together. Its first row names the engine in bold `ACCENT`, then its account and plan
+    in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
+    the session (estimated cost, context, tool calls); each quota window of the account
     by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when termorcli
     does not know it), a gauge up to fifty cells in `ACCENT`, `YELLOW` from 70% and `RED` from
     90%, the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
-    the daemon's last 24 hours, 7 days and 30 days by provider and model, input tokens (cache
-    reads and writes included), output tokens and the API-equivalent cost when it has a price.
+    the daemon's last 24 hours, 7 days and 30 days of that engine's provider, one row a model
+    and a `Total` row when there are several: input tokens (cache reads and writes included),
+    output tokens and the API-equivalent cost when it has a price.
   - *Stats*: the last 98 days as the daemon counted them. A map of one column a week and one row
     a weekday from Monday, each day in four shades of `ACCENT` (`░░ ▒▒ ▓▓ ██`) of the busiest
     one and `·` in `FAINT` for a day without a token, months above, a legend under. Then the
     period of the numbers (98, 7 or 30 days, the chosen one bold `ACCENT`, `tab` goes to the
     next): favorite model, total tokens, estimated cost, active days, most active day, longest
     and current streak, sessions over the 98 days, and the split between input, output and
-    cache. Days are UTC days, said under the numbers.
+    cache. It counts every engine; days are UTC days. Both are said under the numbers.
 - **MCP servers** (`/mcp`): a scrollable report of the folder's MCP declarations and the
   session's journaled servers. Each server has its state and source, and the known tool
   names from the daemon. Opening the report does not start or probe servers.

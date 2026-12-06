@@ -73,6 +73,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
+    INPUT_SLOT.set(None);
     if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
         viewer.set_palette(theme::current());
     }
@@ -1364,6 +1365,7 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         Constraint::Length(low),
     ])
     .areas(area);
+    INPUT_SLOT.set(Some(bottom));
     let below = conversation(frame, talk, app);
     frame.render_widget(Paragraph::new(queue), waiting);
     frame.render_widget(Paragraph::new(status_line(app, sidebar, below)), status);
@@ -1482,6 +1484,7 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         head.intersection(area),
     );
     let field = Rect::new(left, top + 3, box_width, height).intersection(area);
+    INPUT_SLOT.set(Some(field));
     match status {
         Some(lines) => {
             let inner = panel(frame, field);
@@ -1919,15 +1922,32 @@ fn footer(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// A box over the screen, a quarter down, as wide as it may be up to `most`.
+thread_local! {
+    /// Where the input of this frame is (or the card in its place): a dialog opens there.
+    static INPUT_SLOT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+}
+
+/// A dialog's box. It opens in the input's place, as wide as it: from the input's first row
+/// down, moved up when the screen ends before it does, so that in a session it stands on
+/// the footer and on the opening screen it leaves the name above it. A screen without an
+/// input (the list of sessions) gets it a fifth down, centered, up to `most` columns.
 fn overlay(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) -> Rect {
-    let box_width = area.width.saturating_sub(4).min(most);
-    let rect = Rect::new(
-        area.x + (area.width.saturating_sub(box_width)) / 2,
-        area.y + area.height / 5,
-        box_width,
-        height,
-    )
+    let rect = match INPUT_SLOT.get() {
+        Some(slot) => {
+            let last = area.bottom().saturating_sub(1);
+            let top = slot.y.min(last.saturating_sub(height)).max(area.y);
+            Rect::new(slot.x, top, slot.width, height)
+        }
+        None => {
+            let box_width = area.width.saturating_sub(4).min(most);
+            Rect::new(
+                area.x + (area.width.saturating_sub(box_width)) / 2,
+                area.y + area.height / 5,
+                box_width,
+                height,
+            )
+        }
+    }
     .intersection(area);
     frame.render_widget(Clear, rect);
     let block = Block::bordered()

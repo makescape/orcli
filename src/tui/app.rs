@@ -1511,6 +1511,15 @@ impl App {
         self.task.is_none() && self.transcript.is_empty()
     }
 
+    /// The provider behind the engine in use, as the harness names it (`claude`, `chatgpt`).
+    pub(super) fn engine_provider(&self) -> Option<&str> {
+        let id = self.settings.engine.as_deref()?;
+        self.engines
+            .iter()
+            .find(|engine| engine["id"] == id)
+            .and_then(|engine| engine["provider"].as_str())
+    }
+
     pub fn engine_name(&self) -> String {
         let id = self.settings.engine.as_deref().unwrap_or_default();
         self.engines
