@@ -110,13 +110,9 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
                     )
                     .to_owned()
                 })?;
-            let placement = match request.placement {
-                Some(placement) => placement,
-                None => {
-                    let info = call("harness_folder_kind", json!({ "folder": request.folder }))?;
-                    info["kind"].as_str().unwrap_or("folder").to_owned()
-                }
-            };
+            // In place, as the interface works: what the turn changes is in the folder when
+            // it ends. A worktree only when asked: nothing here brings its changes back.
+            let placement = request.placement.as_deref().unwrap_or("folder");
             params["repo"] = json!(request.folder);
             params["placement"] = json!(placement);
             if let Some(instance) = cli_instance(&call, &engine, engines)? {
