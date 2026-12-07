@@ -348,6 +348,22 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
     redraw
 }
 
+/// What the toast says once a selection of the conversation went to the clipboard: how
+/// many lines, as Codex and opencode say it.
+fn selection_toast(text: &str, sent: bool) -> String {
+    if !sent {
+        return tr!(
+            "Could not send copy to terminal",
+            "Impossible d’envoyer la copie au terminal"
+        )
+        .to_owned();
+    }
+    match text.lines().count() {
+        1 => tr!("1 line copied", "1 ligne copiée").to_owned(),
+        lines => trf!("{lines} lines copied", "{lines} lignes copiées"),
+    }
+}
+
 /// `text` to the system clipboard through the terminal (OSC 52): Windows Terminal, kitty,
 /// WezTerm, iTerm2 and most terminals take it; others ignore it.
 fn write_clipboard(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
@@ -392,17 +408,7 @@ fn pump(
             if let Some(text) = pending {
                 let sent = write_clipboard(&mut std::io::stdout(), &text);
                 if is_selection {
-                    app.toast(if sent.is_ok() {
-                        tr!(
-                            "Copy sent to terminal · paste to verify",
-                            "Copie envoyée au terminal · colle pour vérifier"
-                        )
-                    } else {
-                        tr!(
-                            "Could not send copy to terminal",
-                            "Impossible d’envoyer la copie au terminal"
-                        )
-                    });
+                    app.toast(selection_toast(&text, sent.is_ok()));
                 }
             }
             drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
@@ -2133,6 +2139,14 @@ mod tests {
         let mut out = Vec::new();
         write_clipboard(&mut out, "abc").unwrap();
         assert_eq!(out, b"\x1b]52;c;YWJj\x07");
+        assert_eq!(
+            selection_toast(copied.as_deref().unwrap(), true),
+            "2 lignes copiées"
+        );
+        assert_eq!(selection_toast("ligne", true), "1 ligne copiée");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(selection_toast("a\nb\nc", true), "3 lines copied");
+        });
         assert!(has(&screen(&mut app, 100, 30), "copier et suivre"));
         app.transcript.push(Item::Assistant {
             text: "new output\n".repeat(40),
