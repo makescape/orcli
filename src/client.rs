@@ -31,8 +31,9 @@ fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<Value>, 
 }
 
 pub struct Client {
-    /// `None` once closed: the daemon reads the end of its stdin and exits.
-    input: Mutex<Option<Box<dyn Write + Send>>>,
+    /// `None` once closed: the daemon reads the end of its stdin and exits. Shared with
+    /// the thread that writes a call's line.
+    input: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     next: AtomicU64,
     /// Each call waiting for its answer, and when it left.
     pending: Mutex<HashMap<u64, (Answer, Instant)>>,
@@ -72,7 +73,7 @@ impl Client {
     /// A client whose lines, sent and received, are also kept in `trace`.
     pub fn traced(input: impl Write + Send + 'static, trace: Option<Arc<Trace>>) -> Self {
         Self {
-            input: Mutex::new(Some(Box::new(input))),
+            input: Arc::new(Mutex::new(Some(Box::new(input)))),
             next: AtomicU64::new(1),
             pending: Mutex::default(),
             trace,
@@ -89,28 +90,38 @@ impl Client {
             trace.line("out", &line, None);
         }
         line.push('\n');
-        let written = match lock(&self.input).as_mut() {
-            Some(input) => input
-                .write_all(line.as_bytes())
-                .and_then(|()| input.flush()),
-            None => Err(std::io::ErrorKind::BrokenPipe.into()),
-        };
-        if let Err(error) = written {
-            lock(&self.pending).remove(&id);
-            return Err(trf!(
-                "connection lost: {error}",
-                "connexion perdue : {error}"
-            ));
-        }
-        let result = answer.recv_timeout(limit);
-        lock(&self.pending).remove(&id);
-        result.map_err(|_| {
+        // Written by a thread of its own: a daemon that no longer reads blocks the write,
+        // and the call behind it on the input, for as long as it lives. The limit covers
+        // that wait too; the thread ends with the write (see `close`).
+        let deadline = Instant::now() + limit;
+        let (input, (wrote, written)) = (Arc::clone(&self.input), mpsc::channel());
+        std::thread::spawn(move || {
+            let _ = wrote.send(match lock(&input).as_mut() {
+                Some(input) => input
+                    .write_all(line.as_bytes())
+                    .and_then(|()| input.flush()),
+                None => Err(std::io::ErrorKind::BrokenPipe.into()),
+            });
+        });
+        let silent = || {
             tr!(
                 "the termorcharnessd daemon did not answer",
                 "le daemon termorcharnessd n’a pas répondu"
             )
             .to_owned()
-        })?
+        };
+        let result = match written.recv_timeout(limit) {
+            Ok(Ok(())) => answer
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| Err(silent())),
+            Ok(Err(error)) => Err(trf!(
+                "connection lost: {error}",
+                "connexion perdue : {error}"
+            )),
+            Err(_) => Err(silent()),
+        };
+        lock(&self.pending).remove(&id);
+        result
     }
 
     /// Closes the daemon's stdin: it exits by itself, as when its client goes away. A
@@ -204,6 +215,32 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A call's limit covers its write too: on a daemon that stopped reading, the call
+    /// whose write is stuck gives up at its limit, and so does the next one, which waits
+    /// behind it for the input.
+    #[test]
+    fn a_call_gives_up_at_its_limit_while_a_write_is_stuck() {
+        let client = Arc::new(Client::new(Stuck));
+        let (tx, answers) = mpsc::channel();
+        for _ in 0..2 {
+            let (client, tx) = (Arc::clone(&client), tx.clone());
+            std::thread::spawn(move || {
+                let _ =
+                    tx.send(client.call("harness_status", Value::Null, Duration::from_millis(50)));
+            });
+        }
+        for _ in 0..2 {
+            let answer = answers
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the call outlived its limit");
+            assert_eq!(
+                answer.unwrap_err(),
+                "le daemon termorcharnessd n’a pas répondu"
+            );
+        }
+        assert!(lock(&client.pending).is_empty());
     }
 
     /// A write stuck on a daemon that stopped reading holds the input; closing at exit
