@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 fn executable(path: &Path, text: &str) {
@@ -78,12 +78,12 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-#[test]
-fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("termorcli");
-    let home = dir.path().join("home");
-    let checkout = dir.path().join("termorcharness");
+/// A termorcli checkout with its script, an empty home and a termorcharness checkout, as
+/// `(root, home, checkout)` under `dir`, and the `cargo` the script will find.
+fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let root = dir.join("termorcli");
+    let home = dir.join("home");
+    let checkout = dir.join("termorcharness");
     std::fs::create_dir_all(root.join("scripts")).unwrap();
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"),
@@ -117,6 +117,13 @@ exit 3"
 esac
 "#,
     );
+    (root, home, checkout)
+}
+
+#[test]
+fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, home, checkout) = fixture(dir.path());
 
     // A pair of the same protocol: installed.
     harness(&checkout, "0.2.5", 2);
@@ -196,4 +203,42 @@ esac
     assert_ne!(read(&home.join("bin/termorcli")), "previous termorcli");
     // The checks wrote nothing: the install's home holds its two folders, nothing else.
     assert_eq!(entries(&home), ["bin", "harness"]);
+}
+
+/// The new termorcli cannot be written (its folder refuses it) after the new harness was
+/// accepted: the pair installed before stays whole, its harness still the active one.
+#[test]
+fn a_termorcli_that_cannot_be_copied_leaves_the_installed_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, home, checkout) = fixture(dir.path());
+    harness(&checkout, "0.2.5", 2);
+    let first = install(&root, &home, &checkout, &[]);
+    assert!(first.status.success(), "{first:?}");
+    std::fs::write(home.join("bin/termorcli"), "previous termorcli").unwrap();
+
+    let bin = home.join("bin");
+    let mode = |mode| std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode));
+    harness(&checkout, "0.2.6", 2);
+    mode(0o555).unwrap();
+    let failed = install(&root, &home, &checkout, &[]);
+    mode(0o755).unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    assert_eq!(read(&home.join("harness/current")), "0.2.5+inconnu-local\n");
+    assert_eq!(read(&home.join("bin/termorcli")), "previous termorcli");
+    assert_eq!(
+        entries(&home.join("harness")),
+        ["0.2.5+inconnu-local", "current"]
+    );
+    assert_eq!(entries(&bin), ["termorcli"]);
+
+    // Once it can be written, the same install switches the pair and drops the older package.
+    let second = install(&root, &home, &checkout, &[]);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(read(&home.join("harness/current")), "0.2.6+inconnu-local\n");
+    assert_ne!(read(&home.join("bin/termorcli")), "previous termorcli");
+    assert_eq!(
+        entries(&home.join("harness")),
+        ["0.2.6+inconnu-local", "current"]
+    );
+    assert_eq!(entries(&bin), ["termorcli"]);
 }
