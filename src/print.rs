@@ -506,7 +506,7 @@ fn summary(took: Duration, spent: &Activity, task: &str) -> String {
     let mut parts = vec![trf!("done in {seconds} s", "fini en {seconds} s")];
     if let Some(tokens) = spent.tokens {
         let tokens = activity::count(tokens);
-        parts.push(format!("{tokens} tokens"));
+        parts.push(trf!("{tokens} tokens", "{tokens} jetons"));
     }
     if let Some(usd) = spent.usd {
         parts.push(activity::dollars(usd));
@@ -664,9 +664,18 @@ mod tests {
             usd: Some(0.0015756),
             ..Activity::default()
         };
-        let line = with(Lang::En, || {
-            summary(Duration::from_millis(3240), &spent, "desk-cli-1")
-        });
-        assert_eq!(line, "done in 3.2 s · 11,279 tokens · $0.0016 · desk-cli-1");
+        let line = |lang| {
+            with(lang, || {
+                summary(Duration::from_millis(3240), &spent, "desk-cli-1")
+            })
+        };
+        assert_eq!(
+            line(Lang::En),
+            "done in 3.2 s · 11,279 tokens · $0.0016 · desk-cli-1"
+        );
+        assert_eq!(
+            line(Lang::Fr),
+            "fini en 3.2 s · 11 279 jetons · 0,0016 $ · desk-cli-1"
+        );
     }
 }
