@@ -160,6 +160,10 @@ if (-not $SkipHarness) {
         if (Test-Path (Join-Path $staging $file)) { Copy-Program (Join-Path $staging $file) (Join-Path $package $file) }
     }
     Copy-Item -LiteralPath (Join-Path $staging 'harness.json') -Destination (Join-Path $package 'harness.json') -Force
+    # The new termorcli goes in before the pointer moves and before the older packages go: if
+    # it cannot be written (a locked file, a full disk), the pair installed before stays whole.
+    New-Item -ItemType Directory -Force $binDir | Out-Null
+    Copy-Program $cli (Join-Path $binDir 'termorcli.exe')
     [System.IO.File]::WriteAllText((Join-Path $TermorcliHome 'harness\current'), "$name`n", $utf8)
     Remove-Item -LiteralPath $staging -Recurse -Force
     # Only the package just installed stays: the others are no longer reachable from `current`.
@@ -176,10 +180,9 @@ if (-not $SkipHarness) {
         & $cli check-package $active
         if ($LASTEXITCODE -ne 0) { throw "harness installé refusé par ce termorcli : l'installation précédente reste en place" }
     }
+    New-Item -ItemType Directory -Force $binDir | Out-Null
+    Copy-Program $cli (Join-Path $binDir 'termorcli.exe')
 }
-
-New-Item -ItemType Directory -Force $binDir | Out-Null
-Copy-Program $cli (Join-Path $binDir 'termorcli.exe')
 
 if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

@@ -202,7 +202,7 @@ them under `%LOCALAPPDATA%\termorcli` as the layout above describes, and adds `b
 PATH: `termorcli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
 only replaces termorcli, `-NoPath` leaves PATH alone. The new harness is staged and checked by the new
 termorcli (`check-package`) before anything installed changes: a pair of different RPC protocols is refused and
-the previous pair stays. Once the new harness is in place, the older packages under `harness\` are deleted:
+the previous pair stays, as it does when the new termorcli cannot be written. Once the new pair is in place, the older packages under `harness\` are deleted:
 only the latest stays. `-SkipHarness` keeps the installed harness, so it is refused when that harness speaks
 another protocol: across a protocol change (to 2), install both.
 

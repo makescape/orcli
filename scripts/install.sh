@@ -57,13 +57,17 @@ build_args=(build --locked)
 [ "$flavor" = release ] && build_args+=(--release)
 
 # A file put in place by a rename: a running program keeps the file it started from.
-put() {
+stage() {
     local from="$1" to="$2" mode="$3"
     [ -f "$from" ] || fail "$from introuvable après la compilation"
     mkdir -p "$(dirname "$to")"
     cp "$from" "$to.new.$$"
     chmod "$mode" "$to.new.$$"
-    mv -f "$to.new.$$" "$to"
+}
+
+put() {
+    stage "$@"
+    mv -f "$2.new.$$" "$2"
 }
 
 # The value of a "key": "text" pair of a small JSON file, without a JSON tool.
@@ -74,7 +78,8 @@ json_text() {
 step "Compilation de termorcli ($flavor)"
 (cd "$root" && cargo "${build_args[@]}")
 # Put in place last: the new termorcli first checks the harness it will run, and a refusal
-# keeps the installed pair as it was.
+# keeps the installed pair as it was. So does a copy that fails: with a new harness, what can
+# fail is written first, each file beside its place, and two renames then switch the pair.
 cli="$root/target/$flavor/termorcli"
 [ -f "$cli" ] || fail "$cli introuvable après la compilation"
 
@@ -140,6 +145,8 @@ EOF
     "$cli" check-package "$staging" || fail "harness refusé par ce termorcli : l'installation précédente reste en place"
 
     step "Installation du harness $build"
+    trap 'rm -rf "$staging" "$home/bin/termorcli.new.$$" "$home/harness/current.new.$$"' EXIT
+    stage "$cli" "$home/bin/termorcli" 755
     for file in bin/termorcharnessd bin/termorcharness-claude-sdk; do
         if [ -f "$staging/$file" ]; then put "$staging/$file" "$package/$file" 755; fi
     done
@@ -147,20 +154,22 @@ EOF
     put "$staging/harness.json" "$package/harness.json" 644
     printf '%s\n' "$name" > "$home/harness/current.new.$$"
     mv -f "$home/harness/current.new.$$" "$home/harness/current"
+    mv -f "$home/bin/termorcli.new.$$" "$home/bin/termorcli"
     rm -rf "$staging"
     # Only the package just installed stays: the others are no longer reachable from `current`.
     for old in "$home/harness"/*/; do
         old="${old%/}"
         [ "$(basename "$old")" = "$name" ] || [ ! -f "$old/harness.json" ] || rm -rf "$old"
     done
-elif [ -f "$home/harness/current" ]; then
-    # The harness stays: the new termorcli must speak its protocol.
-    step "Vérification du protocole RPC du harness installé"
-    active="$home/harness/$(head -n 1 "$home/harness/current")"
-    "$cli" check-package "$active" || fail "harness installé refusé par ce termorcli : l'installation précédente reste en place"
+else
+    if [ -f "$home/harness/current" ]; then
+        # The harness stays: the new termorcli must speak its protocol.
+        step "Vérification du protocole RPC du harness installé"
+        active="$home/harness/$(head -n 1 "$home/harness/current")"
+        "$cli" check-package "$active" || fail "harness installé refusé par ce termorcli : l'installation précédente reste en place"
+    fi
+    put "$cli" "$home/bin/termorcli" 755
 fi
-
-put "$cli" "$home/bin/termorcli" 755
 
 if [ "$link" = 1 ]; then
     links="$HOME/.local/bin"
