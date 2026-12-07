@@ -321,18 +321,29 @@ fn compare(old: &str, new: &str) -> Vec<EditRow> {
 /// The rows of a unified diff, numbered by its hunks' ranges.
 fn unified(patch: &str) -> Vec<EditRow> {
     let (mut old, mut new) = (None::<u32>, None::<u32>);
+    // The lines the hunk still holds on each side, from its `@@ -start,count +start,count @@`:
+    // while one is left, a row that starts with `--- ` or `+++ ` is a change (a removed
+    // `-- comment`, an added `++ x`), and a file's header only between two hunks.
+    let (mut old_left, mut new_left) = (0_u32, 0_u32);
     let mut rows = Vec::new();
     for line in patch.lines() {
         if let Some(hunk) = line.strip_prefix("@@ ") {
             let mut ranges = hunk.split_whitespace();
-            let start = |range: Option<&str>, sign| -> Option<u32> {
-                range?.strip_prefix(sign)?.split(',').next()?.parse().ok()
+            let range = |range: Option<&str>, sign| -> (Option<u32>, u32) {
+                let mut parts = range
+                    .and_then(|range| range.strip_prefix(sign))
+                    .map(|range| range.split(','));
+                let mut number = || parts.as_mut()?.next()?.parse::<u32>().ok();
+                let start = number();
+                (start, number().unwrap_or(u32::from(start.is_some())))
             };
-            old = start(ranges.next(), '-');
-            new = start(ranges.next(), '+');
+            (old, old_left) = range(ranges.next(), '-');
+            (new, new_left) = range(ranges.next(), '+');
             continue;
         }
-        if line.starts_with("--- ") || line.starts_with("+++ ") || old.is_none() && new.is_none() {
+        let header =
+            line.starts_with("--- ") && old_left == 0 || line.starts_with("+++ ") && new_left == 0;
+        if header || old.is_none() && new.is_none() {
             continue;
         }
         let (kind, text) = match line.chars().next() {
@@ -353,6 +364,8 @@ fn unified(patch: &str) -> Vec<EditRow> {
         });
         old = a.map(|n| n + 1).or(old);
         new = b.map(|n| n + 1).or(new);
+        old_left = old_left.saturating_sub(u32::from(kind != '+'));
+        new_left = new_left.saturating_sub(u32::from(kind != '-'));
     }
     rows
 }
@@ -586,4 +599,40 @@ fn wrap_coloured(pieces: &[code::Piece], room: usize) -> Vec<Vec<code::Piece>> {
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A removed line that starts with `-- ` (an SQL or Lua comment) is written `--- ` in a
+    /// patch, an added `++ ` line `+++ `: inside a hunk they are changes, not a file's
+    /// header, and the lines after them keep their numbers.
+    #[test]
+    fn a_change_that_looks_like_a_file_header_is_kept_inside_a_hunk() {
+        let patch =
+            "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n SELECT 1;\n--- old\n+++ new\n SELECT 2;\n";
+        let rows: Vec<_> = unified(patch)
+            .into_iter()
+            .map(|row| (row.old, row.new, row.kind, row.text))
+            .collect();
+        let row = |old, new, kind, text: &str| (old, new, kind, text.to_owned());
+        assert_eq!(
+            rows,
+            [
+                row(Some(1), Some(1), ' ', "SELECT 1;"),
+                row(Some(2), None, '-', "-- old"),
+                row(None, Some(2), '+', "++ new"),
+                row(Some(3), Some(3), ' ', "SELECT 2;"),
+            ]
+        );
+        // Between two hunks' files, the same rows are headers again.
+        let two = format!("{patch}--- a/r.sql\n+++ b/r.sql\n@@ -5 +5 @@\n-x\n+y\n");
+        let rows = unified(&two);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            (rows[4].old, rows[4].kind, rows[4].text.as_str()),
+            (Some(5), '-', "x")
+        );
+    }
 }
