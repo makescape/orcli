@@ -1004,7 +1004,6 @@ mod tests {
         let stats = tab(
             &mut app,
             &[
-                "lun. ·",
                 "Moins ░░ ▒▒ ▓▓ ██ Plus",
                 "98 derniers jours · 7 derniers jours · 30 derniers jours",
                 "Modèle préféré      sol",
@@ -1014,6 +1013,10 @@ mod tests {
                 "Entrée période",
             ],
         );
+        assert!(stats
+            .iter()
+            .filter_map(|row| row.split_once("lun."))
+            .any(|(_, cells)| cells.contains('·')));
         assert!(stats
             .iter()
             .any(|row| row.contains("██") && !row.contains("Moins")));
