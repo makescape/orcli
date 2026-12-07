@@ -298,7 +298,7 @@ fn epilogue(app: &App) -> Option<String> {
     }
     lines.push(row(
         tr!("Continue", "Reprendre"),
-        &format!("termorcli resume {task}"),
+        &format!("termorcli -s {task}"),
     ));
     if let Some(tokens) = app.activity.tokens.filter(|tokens| *tokens > 0) {
         let tokens = activity::count(tokens);
@@ -387,8 +387,23 @@ fn pump(
             let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
             // What a selection just copied: to the clipboard, through the terminal.
             let screen = app.drawn.borrow_mut().copy.take();
-            if let Some(text) = app.copy.borrow_mut().take().or(screen) {
-                let _ = write_clipboard(&mut std::io::stdout(), &text);
+            let is_selection = screen.is_some();
+            let pending = app.copy.borrow_mut().take().or(screen);
+            if let Some(text) = pending {
+                let sent = write_clipboard(&mut std::io::stdout(), &text);
+                if is_selection {
+                    app.toast(if sent.is_ok() {
+                        tr!(
+                            "Copy sent to terminal · paste to verify",
+                            "Copie envoyée au terminal · colle pour vérifier"
+                        )
+                    } else {
+                        tr!(
+                            "Could not send copy to terminal",
+                            "Impossible d’envoyer la copie au terminal"
+                        )
+                    });
+                }
             }
             drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
@@ -989,7 +1004,6 @@ mod tests {
         let stats = tab(
             &mut app,
             &[
-                "lun. ·",
                 "Moins ░░ ▒▒ ▓▓ ██ Plus",
                 "98 derniers jours · 7 derniers jours · 30 derniers jours",
                 "Modèle préféré      sol",
@@ -999,6 +1013,10 @@ mod tests {
                 "Entrée période",
             ],
         );
+        assert!(stats
+            .iter()
+            .filter_map(|row| row.split_once("lun."))
+            .any(|(_, cells)| cells.contains('·')));
         assert!(stats
             .iter()
             .any(|row| row.contains("██") && !row.contains("Moins")));
@@ -2105,7 +2123,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
-        assert_eq!(buffer[(x + 9, y)].bg, theme::SELECTION);
+        assert!(buffer[(x + 9, y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED));
         assert_ne!(buffer[(x + 8, y)].bg, theme::SELECTION);
         let copied = app.drawn.borrow_mut().copy.take();
         // From the cell pressed to the cell released, both included.
@@ -2113,7 +2133,35 @@ mod tests {
         let mut out = Vec::new();
         write_clipboard(&mut out, "abc").unwrap();
         assert_eq!(out, b"\x1b]52;c;YWJj\x07");
-        // A key forgets the selection.
+        assert!(has(&screen(&mut app, 100, 30), "copier et suivre"));
+        app.transcript.push(Item::Assistant {
+            text: "new output\n".repeat(40),
+            live: true,
+        });
+        app.editor.set("draft".into());
+        app.busy = true;
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ))));
+        screen(&mut app, 100, 30);
+        assert_eq!(app.drawn.borrow_mut().copy.take(), copied);
+        assert!(app.screen_selection.is_some());
+        press(&mut app, KeyCode::Enter);
+        screen(&mut app, 100, 30);
+        assert_eq!(app.drawn.borrow_mut().copy.take(), copied);
+        assert!(app.reading.anchor.is_none());
+        assert!(app.screen_selection.is_none());
+        assert_eq!(app.editor.text(), "draft");
+        assert!(app.busy && !app.halting);
+        let (x, y) = find(&mut app, "new output");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x + 2, y);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x + 2, y);
+        screen(&mut app, 100, 30);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.screen_selection.is_none() && !app.halting);
+        // Ordinary typing still reaches the composer.
         press(&mut app, KeyCode::Char('a'));
         assert!(app.screen_selection.is_none());
     }
@@ -5360,7 +5408,9 @@ mod tests {
             to: (159, 49),
         });
         let buffer = frame(&mut app, 60, 20);
-        assert_eq!(buffer[(59, 19)].bg, theme::SELECTION);
+        assert!(!buffer[(59, 19)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED));
     }
 
     /// Leaving a session leaves its title, the command that takes it up and its cost in
@@ -5389,10 +5439,7 @@ mod tests {
         };
         let said = plain(epilogue(&app).unwrap());
         assert!(said.contains("  Session   la météo à Paris"), "{said}");
-        assert!(
-            said.contains("  Reprendre termorcli resume desk-42"),
-            "{said}"
-        );
+        assert!(said.contains("  Reprendre termorcli -s desk-42"), "{said}");
         assert!(said.contains("  Contexte  24"), "{said}");
         // A title's control characters never reach the terminal.
         app.title = Some("météo\x1b]52;c;bad\x07".into());
@@ -5403,10 +5450,7 @@ mod tests {
         );
         crate::i18n::with(crate::i18n::Lang::En, || {
             let said = plain(epilogue(&app).unwrap());
-            assert!(
-                said.contains("  Continue  termorcli resume desk-42"),
-                "{said}"
-            );
+            assert!(said.contains("  Continue  termorcli -s desk-42"), "{said}");
             assert!(said.contains("  Spent     $0.08"), "{said}");
         });
     }

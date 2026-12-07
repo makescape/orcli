@@ -39,12 +39,11 @@ Windows), as Claude Code has `~/.claude`:
 
 ```
 termorcli                      Opens an interactive session in the current folder
-termorcli resume [id]          Resumes a past session: a list of this folder's, the last one
-                               (--last), all folders' (--all), or the one of this id
-termorcli -p <prompt>          Runs one turn, with the answer on stdout
-termorcli -p --last <prompt>   Continues the latest session of this folder
-termorcli -p --resume <id> <prompt>
-                               Continues the named session, wherever it ran
+termorcli resume               Picks a past session
+termorcli -c                   Opens the latest session of this folder
+termorcli -s <id>              Opens a specific session
+termorcli -c -p <prompt>        Continues the latest session for one turn
+termorcli -s <id> -p <prompt>   Continues a specific session for one turn
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
@@ -53,7 +52,7 @@ termorcli check-package <dir>  Whether this termorcli can run the harness packag
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
 ```
 
-Print mode's `--last` and `--resume` keep the past session's engine and account. A missing
+Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
 session reports an error on stderr and exits nonzero.
 
 In print mode, use `--json` for one final object, or `--json-stream` for live JSON lines on
@@ -125,6 +124,14 @@ provider, and in a terminal the harness opens for an agent that signs in there (
 Linux, ChatGPT signs in by device code: the box shows the page to open on any device and the code
 to type there (`ctrl+y` copies it); a harness without `harness_login_device_code` keeps the browser
 sign-in.
+
+### Session workflow
+
+Use Auto for day-to-day work. For a diagnostic in the existing folder, start with
+`termorcli --placement folder`; on Linux, approve the specific SSH command when the harness
+shows its card. Use `termorcli --placement worktree` for changes that should live in an isolated Git
+worktree. Continue with `termorcli -c`. If more than one session matches the project, pick it with
+`/resume` in the terminal. Use `--yolo` in a disposable container or VM without host credentials.
 
 ### Defaults and profiles
 

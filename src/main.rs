@@ -27,7 +27,7 @@ fn usage() -> String {
     let help = tr!(
         "\
 termorcli [options]            Open an interactive session in the current folder
-termorcli resume [id]          Resume a past session: this folder's list, or this one
+termorcli resume               Pick a past session
 termorcli -p <prompt>          One turn without the interface, its answer on standard output
 termorcli <command> [options]
 
@@ -44,8 +44,8 @@ Session
   --effort <level>       Reasoning effort: minimal, low, medium, high, xhigh, max
   --mode <mode>          Permissions: ask, auto (default), plan or full
   --yolo                 Full mode: kernel outside the sandbox, with your rights: at your own risk
-  --last                 resume or -p: the most recent one of this folder, without a list
-  --resume <id>          -p: continue the named session
+  -c, --continue         Continue the latest session in this folder
+  -s, --session <id>     Continue the session with this ID
   --all                  resume: the sessions of every folder
   --placement <place>    worktree or folder (default: what the harness says of the folder)
 
@@ -62,7 +62,7 @@ Options
   --version              Version of termorcli",
         "\
 termorcli [options]            Ouvre une session interactive dans le dossier courant
-termorcli resume [id]          Reprend une session passée : la liste de ce dossier, ou celle-ci
+termorcli resume               Choisit une session passée
 termorcli -p <consigne>        Un tour sans l’interface, sa réponse sur la sortie standard
 termorcli <commande> [options]
 
@@ -79,8 +79,8 @@ Session
   --effort <niveau>      Effort de raisonnement : minimal, low, medium, high, xhigh, max
   --mode <mode>          Permissions : ask, auto (défaut), plan ou full
   --yolo                 Mode full : noyau hors sandbox, avec tes droits : à tes risques
-  --last                 resume ou -p : la plus récente de ce dossier, sans liste
-  --resume <id>          -p : continue la session désignée
+  -c, --continue         Reprendre la dernière session de ce dossier
+  -s, --session <id>     Reprendre la session avec cet identifiant
   --all                  resume : les sessions de tous les dossiers
   --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)
 
@@ -207,8 +207,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--profile" => drop(value()?),
             // As Codex names it, too.
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => options.yolo = true,
-            "--last" => options.last = true,
-            "--resume" => options.resume_id = Some(value()?),
+            "-c" | "--continue" | "--last" => options.last = true,
+            "-s" | "--session" | "--resume" => options.resume_id = Some(value()?),
             "--all" => options.all = true,
             "--json" => options.json = true,
             "--json-stream" => options.json_stream = true,
@@ -228,10 +228,12 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         )
         .to_owned());
     }
-    if options.resume_id.is_some() && (!options.print || options.last) {
+    if options.resume_id.is_some()
+        && (options.last || (!options.print && !options.positional.is_empty()))
+    {
         return Err(tr!(
-            "--resume needs -p and cannot be combined with --last",
-            "--resume demande -p et ne se combine pas avec --last"
+            "--session opens one session: use it on its own or with -p",
+            "--session ouvre une session : utilise-le seul ou avec -p"
         )
         .to_owned());
     }
@@ -653,6 +655,10 @@ fn main() -> ExitCode {
     }
     let positional: Vec<&str> = options.positional.iter().map(String::as_str).collect();
     let result = match positional.as_slice() {
+        [] if options.resume_id.is_some() => {
+            interactive(&options, options.resume_id.clone().map(tui::Resume::Id))
+        }
+        [] if options.last => interactive(&options, Some(tui::Resume::Last { all: options.all })),
         [] => interactive(&options, None),
         ["resume"] => interactive(
             &options,
@@ -759,6 +765,23 @@ mod tests {
                 ..Options::default()
             })
         );
+    }
+
+    #[test]
+    fn continue_aliases_select_the_latest_session_interactively_and_in_print_mode() {
+        for flag in ["-c", "--continue"] {
+            let interactive = parse([flag].map(String::from)).unwrap();
+            assert!(interactive.last && interactive.positional.is_empty());
+            let headless = parse([flag, "-p", "continue"].map(String::from)).unwrap();
+            assert!(headless.last && headless.print);
+        }
+        for flag in ["-s", "--session"] {
+            let interactive = parse([flag, "desk-42"].map(String::from)).unwrap();
+            assert_eq!(interactive.resume_id.as_deref(), Some("desk-42"));
+            let headless = parse([flag, "desk-42", "-p", "continue"].map(String::from)).unwrap();
+            assert!(headless.print && headless.resume_id.as_deref() == Some("desk-42"));
+            assert!(parse(["-c", flag, "desk-42"].map(String::from)).is_err());
+        }
     }
 
     #[test]
