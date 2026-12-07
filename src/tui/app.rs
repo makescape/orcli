@@ -379,6 +379,23 @@ pub struct LinkArea {
     pub url: String,
 }
 
+/// Changes what `path` (`last.json`) keeps. Read, changed and replaced under the file's lock,
+/// by one rename: the sessions that share it keep each other's changes, and a write cut
+/// short leaves the file as it was.
+fn keep_in(path: &std::path::Path, change: impl FnOnce(&mut Value)) {
+    let _ = super::history::with_lock(&path.with_extension("lock"), || {
+        let mut kept = crate::choices::read(Some(path));
+        change(&mut kept);
+        let pending = path.with_extension(format!("pending-{}", super::new_task_id()));
+        let written = std::fs::write(&pending, format!("{kept}\n"))
+            .and_then(|()| std::fs::rename(&pending, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&pending);
+        }
+        written
+    });
+}
+
 /// The page of `url` in the user's browser. Only a web address goes to the system, as one
 /// argument and through no shell.
 fn open_page(url: &str) -> std::io::Result<()> {
@@ -3952,9 +3969,7 @@ impl App {
     /// that: the next session opens on the engine's defaults.
     fn keep(&self, change: impl FnOnce(&mut Value)) {
         if let Some(path) = &self.settings.last {
-            let mut kept = self.kept();
-            change(&mut kept);
-            let _ = std::fs::write(path, format!("{kept}\n"));
+            keep_in(path, change);
         }
     }
 
@@ -9920,6 +9935,34 @@ mod tests {
     }
 
     /// The read of Claude's CLI instance asked at launch answers.
+    /// Several sessions share `last.json`: what each keeps is read, changed and replaced as
+    /// one step, so a change made by another meanwhile is not lost, and no session ever
+    /// reads a file half written.
+    #[test]
+    fn what_several_sessions_keep_at_once_is_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = dir.path().join("last.json");
+        let sessions: Vec<_> = (0..4)
+            .map(|session| {
+                let last = last.clone();
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        keep_in(&last, |kept| kept[format!("s{session}")] = json!(round));
+                    }
+                })
+            })
+            .collect();
+        for session in sessions {
+            session.join().unwrap();
+        }
+        assert_eq!(
+            crate::choices::read(Some(&last)),
+            json!({ "s0": 49, "s1": 49, "s2": 49, "s3": 49 })
+        );
+        // Nothing is left beside it: no lock, no file on its way.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     fn kept_cli_answers(app: &mut App, answer: Value) {
         let login = &app.logins["claude"];
         let (asked, _) = login.cli["claude-cli"].clone();
