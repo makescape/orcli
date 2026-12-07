@@ -298,7 +298,7 @@ fn epilogue(app: &App) -> Option<String> {
     }
     lines.push(row(
         tr!("Continue", "Reprendre"),
-        &format!("termorcli resume {task}"),
+        &format!("termorcli -s {task}"),
     ));
     if let Some(tokens) = app.activity.tokens.filter(|tokens| *tokens > 0) {
         let tokens = activity::count(tokens);
@@ -5389,10 +5389,7 @@ mod tests {
         };
         let said = plain(epilogue(&app).unwrap());
         assert!(said.contains("  Session   la météo à Paris"), "{said}");
-        assert!(
-            said.contains("  Reprendre termorcli resume desk-42"),
-            "{said}"
-        );
+        assert!(said.contains("  Reprendre termorcli -s desk-42"), "{said}");
         assert!(said.contains("  Contexte  24"), "{said}");
         // A title's control characters never reach the terminal.
         app.title = Some("météo\x1b]52;c;bad\x07".into());
@@ -5403,10 +5400,7 @@ mod tests {
         );
         crate::i18n::with(crate::i18n::Lang::En, || {
             let said = plain(epilogue(&app).unwrap());
-            assert!(
-                said.contains("  Continue  termorcli resume desk-42"),
-                "{said}"
-            );
+            assert!(said.contains("  Continue  termorcli -s desk-42"), "{said}");
             assert!(said.contains("  Spent     $0.08"), "{said}");
         });
     }

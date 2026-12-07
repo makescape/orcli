@@ -260,7 +260,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   encore pour quitter`), as Grok's, and a second one while it stays quits. Any other key forgets
   the first, and the footer its hint. `ctrl+d` on an empty input and `/quit` quit
   at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌termorcli`
-  (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue termorcli resume
+  (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue termorcli -s
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
 - **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint
@@ -447,8 +447,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 
 ## Command line
 
-- **Print** (`-p`): one turn outside the screen. `--last` sends the prompt to the latest
-  session of the current folder. `--resume <id>` sends it to the named session of any folder.
+- **Print** (`-p`): one turn outside the screen. `--continue` sends the prompt to the latest
+  session of the current folder. `--session <id>` sends it to the named session of any folder.
   The session keeps its engine and account. A missing session is an error on standard error.
 - **Print output**: `--json` writes one object at the end. `--json-stream` writes one JSON
   object per line to standard output: `text` as it arrives, `tool` when a step starts and
