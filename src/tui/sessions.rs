@@ -234,12 +234,24 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str().filter(|text| !text.is_empty())
 }
 
+/// A message as its user wrote it, without the list of attached files the harness adds at
+/// its end: a line that starts with these words, then one `- path` per file. The same words
+/// quoted inside the message are the user's and stay.
+pub fn said(message: &str) -> &str {
+    const ADDED: &str = "\n\nFiles attached by the user";
+    let Some(at) = message.rfind(ADDED) else {
+        return message;
+    };
+    let mut files = message[at + ADDED.len()..].lines().skip(1).peekable();
+    match files.peek().is_some() && files.all(|file| file.starts_with("- ")) {
+        true => &message[..at],
+        false => message,
+    }
+}
+
 /// The first line of a message, without the list of files the harness adds to it.
 pub fn first_line(consigne: &str) -> String {
-    let message = consigne
-        .split("\n\nFiles attached by the user")
-        .next()
-        .unwrap_or_default();
+    let message = said(consigne);
     message.lines().next().unwrap_or_default().trim().to_owned()
 }
 
@@ -284,13 +296,9 @@ pub fn fork_points(events: &Value) -> Vec<ForkPoint> {
         points.push(ForkPoint {
             checkpoint: turn.map_or_else(|| checkpoint.to_owned(), |turn| turn.to_string()),
             turn,
-            prompt: turn.and_then(|turn| prompts.get(&turn)).map(|prompt| {
-                prompt
-                    .split("\n\nFiles attached by the user")
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            }),
+            prompt: turn
+                .and_then(|turn| prompts.get(&turn))
+                .map(|prompt| said(prompt).to_owned()),
         });
     }
     points
@@ -317,13 +325,7 @@ pub fn fill_fork_prompts(points: &mut [ForkPoint], entries: &Value) {
         point.prompt = point
             .turn
             .and_then(|turn| prompts.get(&turn))
-            .map(|prompt| {
-                prompt
-                    .split("\n\nFiles attached by the user")
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            });
+            .map(|prompt| said(prompt).to_owned());
     }
 }
 
@@ -432,6 +434,18 @@ mod tests {
         json!({ "kind": "turn.started", "taskId": id, "tsMs": ts, "payload": { "consigne": consigne } })
     }
 
+    /// Only the list the harness adds at the end of a message is left out: the same words
+    /// quoted by the user, in the middle of what they wrote, are theirs.
+    #[test]
+    fn only_the_list_the_harness_adds_is_left_out_of_a_message() {
+        let added = "\n\nFiles attached by the user, in the task folder:\n- a.png\n- b.png";
+        assert_eq!(said(&format!("regarde{added}")), "regarde");
+        let quoted = "voir\n\nFiles attached by the user: a.txt\n\net ensuite ?";
+        assert_eq!(said(quoted), quoted);
+        assert_eq!(said(&format!("{quoted}{added}")), quoted);
+        assert_eq!(first_line(&format!("{quoted}{added}")), "voir");
+        assert_eq!(said("rien de joint"), "rien de joint");
+    }
     #[test]
     fn sessions_come_newest_first_titled_by_their_first_message() {
         let created = json!([
