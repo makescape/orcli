@@ -185,7 +185,7 @@ The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([j
 
 - Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
 - Updating termorcli itself.
-- Attachments other than pasted images, Markdown beyond headings and code fences.
+- Attachments other than pasted images.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when termorcli is killed.
 
@@ -244,11 +244,17 @@ terminal's own selection.
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
+cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
 ```
 
+The last two check the code of the other systems from this one. No CI runs these commands: run them
+before a merge.
+
 `src/tui` holds the interface: `app` (state and what changes it), `view` (the screen), `transcript`,
-`editor`, `dialog`. The screen is tested on ratatui's `TestBackend`; one ignored test runs a real turn
-through a real daemon (see its comment in `src/tui/mod.rs`).
+`editor`, `dialog`. The screen is tested on ratatui's `TestBackend`; nine ignored tests go through a real
+daemon (eight in `src/tui/mod.rs` run real turns, one in `src/daemon.rs` shares a daemon between two
+commands; see their comments). Run them after a change to how termorcli talks to the harness.
 
 The dependency on `termorcharness-rpc` is fetched from a private repository with the machine's git
 (`.cargo/config.toml`).
