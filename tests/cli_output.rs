@@ -32,6 +32,7 @@ while IFS= read -r line; do
             printf '{"event":{"type":"question","question":{"id":"q","taskId":"%s","questions":[{"id":"a","question":"Continuer ?"}]}}}\n' "$task"
             case "$line" in
                 *'"consigne":"two messages"'*) two_messages=yes ;;
+                *'"consigne":"committed last"'*) two_messages=committed ;;
                 *) two_messages=no ;;
             esac
             result='{}'
@@ -40,6 +41,8 @@ while IFS= read -r line; do
             printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"tool","content":[{"type":"tool_result","toolUseId":"step","status":"ok"}]}]}}\n' "$task"
             if [ "$two_messages" = yes ]; then
                 printf '{"event":{"type":"delta","taskId":"%s","text":"réponse finale"}}\n' "$task"
+            fi
+            if [ "$two_messages" != no ]; then
                 printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"réponse "},{"type":"text","text":"finale"}]}]}}\n' "$task"
             fi
             printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
@@ -297,6 +300,37 @@ fn piped_input_is_context_for_a_prompt_and_a_prompt_on_its_own() {
         let start: serde_json::Value = serde_json::from_slice(&start).unwrap();
         assert_eq!(start["params"]["consigne"], expected);
     }
+}
+
+/// A text the engine commits without streaming it, after one it streamed, is written too,
+/// and the streamed one is not written twice.
+#[test]
+fn a_text_committed_without_a_stream_follows_a_streamed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = dir.path().join("answer.txt");
+    let run = |args: &[&str]| {
+        let output = print_cli(dir.path())
+            .args(args)
+            .arg("committed last")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        run(&["-o", answer.to_str().unwrap()]),
+        "bonjour\nréponse finale\n"
+    );
+    assert_eq!(std::fs::read_to_string(&answer).unwrap(), "réponse finale");
+    let object: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(object["result"], "bonjour\nréponse finale");
+    let texts: Vec<String> = run(&["--json-stream"])
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["type"] == "text")
+        .map(|event| event["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(texts, ["bonjour\n", "réponse finale"]);
 }
 
 #[test]

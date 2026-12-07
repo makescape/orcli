@@ -146,6 +146,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         error: None,
         denied: Vec::new(),
     };
+    // Whether text was streamed since the last committed message.
     let mut streamed = false;
     let mut last_answer = None;
     let mut ran = false;
@@ -218,14 +219,18 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
             }
             "entries" => {
                 let entries = &event["entries"];
-                if !streamed || request.output.is_some() {
-                    for text in assistant_text(entries) {
-                        // An engine that does not stream: its committed text, once.
-                        if !streamed {
-                            emit_text(&mut stdout, &mut outcome, request.format, &text);
-                        }
-                        last_answer = Some(text);
+                let mut committed = false;
+                for text in assistant_text(entries) {
+                    // A message that was not streamed: its committed text, once.
+                    if !streamed {
+                        emit_text(&mut stdout, &mut outcome, request.format, &text);
                     }
+                    last_answer = Some(text);
+                    committed = true;
+                }
+                // The stream was that message's: the next one may come committed only.
+                if committed {
+                    streamed = false;
                 }
                 if request.format == Format::JsonStream {
                     tools.emit(entries, crate::say);
