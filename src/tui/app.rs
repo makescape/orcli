@@ -291,10 +291,11 @@ pub enum Call {
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
     Activity(String),
-    /// The skills and agents of the folder (`harness_catalog`).
-    Catalog,
+    /// The skills and agents of the folder (`harness_catalog`), and the request it answers
+    /// (`catalog_asked`).
+    Catalog(u32),
     /// The same from the journal of the task, on a harness without `harness_catalog`.
-    CatalogJournal,
+    CatalogJournal(u32),
 }
 
 /// Where the last frame drew the text of the input, for a click to find its character.
@@ -803,6 +804,9 @@ pub struct App {
     pub catalog: Catalog,
     /// The harness has no `harness_catalog`: the list comes from the task's journal.
     catalog_from_journal: bool,
+    /// The latest request for the catalog. Each call answers on a thread of its own, so
+    /// an older one (another engine, another folder) may answer last: it is dropped.
+    pub catalog_asked: u32,
     /// The mode shift+tab comes back to from `plan`: the last other one used.
     build_mode: String,
     /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
@@ -1085,6 +1089,7 @@ impl App {
             activity: Activity::default(),
             catalog: Catalog::default(),
             catalog_from_journal: false,
+            catalog_asked: 0,
             build_mode,
             plan_turn: false,
             dollar_typed: false,
@@ -1172,6 +1177,8 @@ impl App {
     /// Asks for the skills and agents of the folder: from the harness, or from the task's
     /// journal on a harness without `harness_catalog`.
     fn load_catalog(&mut self) {
+        self.catalog_asked += 1;
+        let asked = self.catalog_asked;
         match (&self.task, self.catalog_from_journal) {
             (_, false) => {
                 self.catalog = Catalog::Loading;
@@ -1180,14 +1187,14 @@ impl App {
                 if let Some(engine) = &self.settings.engine {
                     params["engine"] = json!(engine);
                 }
-                self.call(Call::Catalog, "harness_catalog", params);
+                self.call(Call::Catalog(asked), "harness_catalog", params);
             }
             (Some(task), true) => {
                 if !matches!(self.catalog, Catalog::Loaded(_)) {
                     self.catalog = Catalog::Loading;
                 }
                 let params = catalog::journal_params(task);
-                self.call(Call::CatalogJournal, "harness_journal", params);
+                self.call(Call::CatalogJournal(asked), "harness_journal", params);
             }
             (None, true) => self.catalog = Catalog::Unsupported,
         }
@@ -5036,21 +5043,24 @@ impl App {
                 self.activity = Activity::read(&events);
                 self.activity_read();
             }
-            (Call::Catalog, Ok(answer)) => {
+            // The answer to an older request: the latest one stands.
+            (Call::Catalog(asked) | Call::CatalogJournal(asked), _)
+                if asked != self.catalog_asked => {}
+            (Call::Catalog(_), Ok(answer)) => {
                 self.catalog = Catalog::Loaded(catalog::read(&answer));
                 self.transcript.set_mentions(self.mention_names());
             }
             // An older harness: the journal of the task has the list.
-            (Call::Catalog, Err(error)) if catalog::unknown_method(&error) => {
+            (Call::Catalog(_), Err(error)) if catalog::unknown_method(&error) => {
                 self.catalog_from_journal = true;
                 self.load_catalog();
             }
-            (Call::Catalog, Err(_)) => self.catalog = Catalog::Loaded(Vec::new()),
-            (Call::CatalogJournal, Ok(events)) => {
+            (Call::Catalog(_), Err(_)) => self.catalog = Catalog::Loaded(Vec::new()),
+            (Call::CatalogJournal(_), Ok(events)) => {
                 self.catalog = Catalog::Loaded(catalog::from_journal(&events));
                 self.transcript.set_mentions(self.mention_names());
             }
-            (Call::CatalogJournal, Err(_)) => {
+            (Call::CatalogJournal(_), Err(_)) => {
                 if !matches!(self.catalog, Catalog::Loaded(_)) {
                     self.catalog = Catalog::Loaded(Vec::new());
                 }
@@ -12864,7 +12874,7 @@ mod tests {
     fn tab_takes_a_skill_and_its_mention_is_known() {
         let mut app = app();
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Ok(
                 json!({ "skills": [{ "name": "relire", "description": "Relit", "source": "user" }],
                        "agents": [{ "name": "codex-review", "description": "Revue",
@@ -14412,7 +14422,7 @@ mod tests {
 
     fn with_catalog(app: &mut App) {
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Ok(json!({
                 "skills": [{ "name": "pdf", "description": "Lire un PDF", "source": "user" }],
                 "agents": [{ "name": "codex-review", "description": "Relit les changements",
@@ -14471,11 +14481,34 @@ mod tests {
         assert_eq!(app.editor.text(), "$pdf ");
     }
 
+    /// Each catalog call answers on its own thread: the answer to an older request (the
+    /// engine left since) may come last, and must not replace the list of the current one.
+    #[test]
+    fn a_late_catalog_of_an_older_request_is_dropped() {
+        let mut app = app();
+        let skills = |name: &str| json!({ "skills": [{ "name": name, "description": "", "source": "user" }], "agents": [] });
+        app.load_catalog();
+        let older = app.catalog_asked;
+        app.load_catalog();
+        let latest = app.catalog_asked;
+        app.update(Msg::Reply(Call::Catalog(latest), Ok(skills("current"))));
+        app.update(Msg::Reply(Call::Catalog(older), Ok(skills("left"))));
+        let names = |app: &App| match &app.catalog {
+            Catalog::Loaded(entries) => entries.iter().map(|entry| entry.name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(names(&app), ["current"]);
+        // Nor does its failure empty the list, or the journal's answer of an older request.
+        app.update(Msg::Reply(Call::Catalog(older), Err("refusé".into())));
+        app.update(Msg::Reply(Call::CatalogJournal(older), Ok(json!([]))));
+        assert_eq!(names(&app), ["current"]);
+    }
+
     #[test]
     fn an_older_harness_gives_the_skills_through_the_journal() {
         let mut app = app();
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Err("méthode inconnue : harness_catalog".into()),
         ));
         assert_eq!(app.catalog, Catalog::Unsupported);
@@ -14497,7 +14530,7 @@ mod tests {
         }
         assert_eq!(app.catalog, Catalog::Loading);
         app.update(Msg::Reply(
-            Call::CatalogJournal,
+            Call::CatalogJournal(app.catalog_asked),
             Ok(
                 json!([{ "kind": "agents.loaded", "seq": 3, "payload": { "agents": [
                 { "name": "codex-review", "description": "Relit", "engine": "codex" }] } }]),
@@ -14508,7 +14541,7 @@ mod tests {
         assert_eq!(picker_of(&app).choices[0].id, "codex-review");
         // No skill nor agent at all: the list says so.
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Ok(json!({ "skills": [], "agents": [] })),
         ));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
