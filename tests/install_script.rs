@@ -242,3 +242,42 @@ fn a_termorcli_that_cannot_be_copied_leaves_the_installed_pair() {
     );
     assert_eq!(entries(&bin), ["termorcli"]);
 }
+
+/// The scripts speak English unless `TERMORCLI_LANG` is `fr`, as termorcli does: an error
+/// and the help of each, in both languages.
+#[test]
+fn the_scripts_speak_english_by_default_and_french_when_asked() {
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+    let run = |script: &str, arg: &str, lang: Option<&str>| {
+        let mut command = Command::new("bash");
+        command
+            .arg(scripts.join(script))
+            .arg(arg)
+            .env_remove("TERMORCLI_LANG");
+        if let Some(lang) = lang {
+            command.env("TERMORCLI_LANG", lang);
+        }
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        let said = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8(said).unwrap())
+    };
+    for script in ["install.sh", "uninstall.sh"] {
+        let (ok, english) = run(script, "--nope", None);
+        assert!(
+            !ok && english.starts_with("error: unknown option: --nope (see --help)"),
+            "{english}"
+        );
+        let (ok, french) = run(script, "--nope", Some("fr"));
+        assert!(
+            !ok && french.starts_with("erreur : option inconnue : --nope (voir --help)"),
+            "{french}"
+        );
+        let (ok, english) = run(script, "--help", Some("en"));
+        assert!(
+            ok && english.contains("--home <dir>") && !english.contains("dossier"),
+            "{english}"
+        );
+        let (ok, french) = run(script, "--help", Some("fr"));
+        assert!(ok && french.contains("--home <dossier>"), "{french}");
+    }
+}

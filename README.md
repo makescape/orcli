@@ -226,7 +226,8 @@ scripts/uninstall.sh [--home <dir>] [--purge]
 Removes the app, the harness packages and the `~/.local/bin/termorcli` link (only when it still points at this
 installation). The data (`data/`, `history.jsonl`, `last.json`) stays for a later install; `--purge` deletes the
 whole `<home>`. Linux and macOS only: on Windows, delete `%LOCALAPPDATA%\termorcli` and its `bin\` from the
-user's PATH by hand.
+user's PATH by hand. Both scripts speak
+English, and French with `TERMORCLI_LANG=fr`; `install.ps1` still speaks French only.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
 `[Image #N]` and the image is sent with the message, in its `images` (at most 10, 3.75 MB each; the harness
