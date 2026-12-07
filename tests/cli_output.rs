@@ -19,7 +19,7 @@ while IFS= read -r line; do
         *'"method":"server_version"'*) result='"test"' ;;
         *'"method":"subscribe"'*) result='{}' ;;
         *'"method":"harness_engines"'*) result='[{"id":"first","accounts":false},{"id":"test","accounts":false}]' ;;
-        *'"method":"harness_folder_kind"'*) result='{"kind":"folder"}' ;;
+        *'"method":"harness_folder_kind"'*) result='{"kind":"worktree"}' ;;
         *'"method":"harness_provider_instances"'*|*'"method":"harness_models"'*) result='[]' ;;
         *'"method":"harness_journal"'*) result='[]' ;;
         *'"method":"harness_start"'*)
@@ -159,6 +159,26 @@ fn profile_defaults_are_layered_before_the_turn_and_choose_the_language() {
     let params = turn(&[], None, "done in");
     assert_eq!(params["engine"], "first");
     assert!(params.get("model").is_none());
+}
+
+/// A turn works in the folder itself, as the interface does, whatever the harness says the
+/// folder could be (a git repository: `worktree`); a worktree only when asked.
+#[test]
+fn a_turn_works_in_the_folder_unless_a_worktree_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let placement = |args: &[&str]| {
+        let output = print_cli(dir.path())
+            .args(args)
+            .arg("Salut")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let start = std::fs::read(dir.path().join("start.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&start).unwrap()["params"]["placement"].clone()
+    };
+    assert_eq!(placement(&[]), "folder");
+    assert_eq!(placement(&["--placement", "folder"]), "folder");
+    assert_eq!(placement(&["--placement", "worktree"]), "worktree");
 }
 
 #[test]
