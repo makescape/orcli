@@ -69,8 +69,10 @@ impl FileRange {
             ));
         };
         let lines = content.lines();
-        // A truncated preview with no newline can be a partial first line.
-        if (file["truncated"] == true && !content.contains('\n')) || lines.clone().count() < end {
+        // A truncated preview may end inside a line: its last line is whole only when a
+        // newline ends it.
+        let cut = file["truncated"] == true && !content.ends_with('\n');
+        if lines.clone().count().saturating_sub(usize::from(cut)) < end {
             return Err(trf!(
                 "Lines {start}-{end} are unavailable in {path}",
                 "Les lignes {start}-{end} sont indisponibles dans {path}"
@@ -93,5 +95,43 @@ impl FileRange {
             "Fichier {name}, lignes {start}-{end}"
         );
         Ok(format!("{label}\n{fence}\n{content}\n{fence}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A truncated preview may end inside a line: its last line is sent only when a newline
+    /// ends it, and the lines before it are whole.
+    #[test]
+    fn the_cut_line_of_a_truncated_preview_is_never_sent_as_a_whole_one() {
+        let block = |mention: &str, content: &str, truncated: bool| {
+            let range = mentions(mention).unwrap().pop().unwrap();
+            range.block(json!({ "binary": false, "content": content, "truncated": truncated }))
+        };
+        let unavailable =
+            |lines: &str| Err(format!("Les lignes {lines} sont indisponibles dans a.rs"));
+        assert_eq!(block("@a.rs#2", "first\npartial", true), unavailable("2-2"));
+        assert_eq!(
+            block("@a.rs#1-2", "first\npartial", true),
+            unavailable("1-2")
+        );
+        assert_eq!(block("@a.rs#1", "partial", true), unavailable("1-1"));
+        let sent = |lines: &str, content: &str| {
+            Ok(format!(
+                "Fichier \"a.rs\", lignes {lines}\n```\n{content}\n```"
+            ))
+        };
+        assert_eq!(
+            block("@a.rs#1", "first\npartial", true),
+            sent("1-1", "first")
+        );
+        assert_eq!(
+            block("@a.rs#2", "first\nsecond\n", true),
+            sent("2-2", "second")
+        );
+        assert_eq!(block("@a.rs#2", "first\nlast", false), sent("2-2", "last"));
     }
 }
