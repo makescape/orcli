@@ -1504,8 +1504,8 @@ impl Transcript {
                 match (role, block["type"].as_str(), block["text"].as_str()) {
                     ("user", Some("text"), Some(text)) => {
                         // The list of attached files is the harness's, not the user's words.
-                        let said = text.split("\n\nFiles attached by the user").next();
-                        self.push(Item::User(said.unwrap_or_default().trim_end().to_owned()));
+                        let said = super::sessions::said(text);
+                        self.push(Item::User(said.trim_end().to_owned()));
                         self.stamp(self.items.len() - 1, entry["tsMs"].as_i64());
                         let turn = entry["turn"].as_u64();
                         if turn.is_none() || turn != last_turn {
@@ -4091,6 +4091,14 @@ mod tests {
         );
         assert_eq!(transcript.items[0], Item::User("[Image #1] vois".into()));
         assert!(matches!(&transcript.items[1], Item::Head(head) if head.engine == "Codex"));
+        // The same words quoted in the middle of a message are the user's: all of it stays.
+        let quoted = "voir\n\nFiles attached by the user: a.txt\n\net ensuite ?";
+        let mut whole = Transcript::default();
+        whole.history(
+            &json!([{ "role": "user", "content": [{ "type": "text", "text": quoted }] }]),
+            None,
+        );
+        assert_eq!(whole.items[0], Item::User(quoted.into()));
         assert_eq!(
             transcript.items[2],
             Item::Assistant {
