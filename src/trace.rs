@@ -79,19 +79,23 @@ fn secret_name(name: &str) -> bool {
 }
 
 /// Replaces every secret text of `value`, at any depth. Only texts are: a count of tokens
-/// stays a number. `all` masks every text but the plain names of a secret call.
-fn mask_in(value: &mut Value, all: bool) {
+/// stays a number. `all` masks every text but the plain names of a secret call. `named`:
+/// `value` sits under a secret's name, so every text in it is one, in a list or an object too.
+fn mask_in(value: &mut Value, all: bool, named: bool) {
     match value {
+        Value::String(text) if named => *text = MASKED.to_owned(),
         Value::Object(fields) => {
             for (name, field) in fields.iter_mut() {
-                let secret = secret_name(name) || (all && !PLAIN_PARAMS.contains(&name.as_str()));
+                let named = named || secret_name(name);
                 match field {
-                    Value::String(text) if secret => *text = MASKED.to_owned(),
-                    other => mask_in(other, all),
+                    Value::String(text) if all && !PLAIN_PARAMS.contains(&name.as_str()) => {
+                        *text = MASKED.to_owned()
+                    }
+                    other => mask_in(other, all, named),
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| mask_in(item, all)),
+        Value::Array(items) => items.iter_mut().for_each(|item| mask_in(item, all, named)),
         _ => {}
     }
 }
@@ -105,7 +109,7 @@ pub fn mask(line: &mut Value) {
         if let Some(params) = line.get_mut("params") {
             match params {
                 Value::String(text) => *text = MASKED.to_owned(),
-                other => mask_in(other, true),
+                other => mask_in(other, true, false),
             }
         }
     }
@@ -119,7 +123,7 @@ pub fn mask(line: &mut Value) {
     }) {
         result["content"] = json!(MASKED);
     }
-    mask_in(line, false);
+    mask_in(line, false, false);
 }
 
 impl Trace {
@@ -273,6 +277,28 @@ mod tests {
         for name in ["driver", "label", "endpoint", "model", "status"] {
             assert!(!secret_name(name), "{name}");
         }
+    }
+
+    /// A secret is masked wherever it sits under its name, in a list or in an object; a
+    /// number stays, and so does a text under a name that is no secret.
+    #[test]
+    fn a_secret_inside_a_list_or_an_object_is_masked() {
+        let mut line = json!({ "result": {
+            "token": ["dummy-secret", ["dummy-secret"]],
+            "secret": { "value": "dummy-secret", "tries": 2 },
+            "contextTokens": 1200,
+            "model": "plain",
+        } });
+        mask(&mut line);
+        assert_eq!(
+            line,
+            json!({ "result": {
+                "token": [MASKED, [MASKED]],
+                "secret": { "value": MASKED, "tries": 2 },
+                "contextTokens": 1200,
+                "model": "plain",
+            } })
+        );
     }
 
     /// The trace holds the sessions' messages: only its user reads it, a trace left by an
