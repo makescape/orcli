@@ -1672,7 +1672,7 @@ fn focus_frame(frame: &mut Frame, area: Rect, rows: &std::ops::Range<usize>, fir
 
 /// The conversation's cells selected with the mouse, on the selection's background; when the
 /// selection has just ended, their text for the clipboard, one line a row.
-fn selection(frame: &mut Frame, app: &App) {
+fn selection(frame: &mut Frame, app: &mut App) {
     let Some(selection) = app.screen_selection else {
         return;
     };
@@ -1684,28 +1684,59 @@ fn selection(frame: &mut Frame, app: &App) {
         selection.area.height,
     )
     .intersection(frame.area());
+    if app.dialog.is_some() {
+        app.clear_screen_selection();
+        return;
+    }
+    let current = app.drawn.borrow().conversation;
+    let visible_area = current.map_or(Rect::default(), |r| Rect::new(r.x, r.y, r.width, r.height));
+    let area = area.intersection(visible_area);
     let buffer = frame.buffer_mut();
+    let snapshot = app.selection_frame.get_or_insert_with(|| {
+        let mut snapshot = ratatui::buffer::Buffer::empty(area);
+        for pos in area.positions() {
+            snapshot[pos] = buffer[pos].clone();
+        }
+        snapshot
+    });
     let mut rows = Vec::new();
-    for y in area.y..area.y + area.height {
+    let visible = area.intersection(snapshot.area);
+    for y in visible.rows().map(|line| line.y) {
         let mut row = String::new();
         let mut any = false;
-        for x in area.x..area.x + area.width {
-            if !selection.contains(x, y) {
-                continue;
-            }
-            any = true;
+        let end_of_text = (visible.x..visible.right())
+            .rev()
+            .find(|&x| !snapshot[(x, y)].symbol().trim().is_empty());
+        let mut next = visible.x;
+        for x in visible.x..visible.right() {
             let cell = &mut buffer[(x, y)];
-            row.push_str(cell.symbol());
-            cell.set_bg(theme::color(theme::SELECTION));
+            *cell = snapshot[(x, y)].clone();
+            if selection.contains(x, y) {
+                any = true;
+                if x >= next {
+                    row.push_str(cell.symbol());
+                }
+                if end_of_text.is_some_and(|last| x <= last) {
+                    cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+                }
+            }
+            if x >= next {
+                next = x.saturating_add(width(cell.symbol()).max(1) as u16);
+            }
         }
         if any {
             rows.push(row.trim_end().to_owned());
         }
     }
-    if app.copy_screen.replace(false) {
+    if app.copy_screen {
+        app.copy_screen = false;
         let text = rows.join("\n");
         if !text.trim().is_empty() {
             app.drawn.borrow_mut().copy = Some(text);
+        }
+        if app.follow_after_copy {
+            app.clear_screen_selection();
+            app.follow_conversation();
         }
     }
 }
@@ -2813,7 +2844,19 @@ fn footer(frame: &mut Frame, area: Rect, app: &App) {
     };
     let room = usize::from(area.width);
     let hovered = app.drawn.borrow().hovered.clone();
-    let line = if let Some(url) = hovered {
+    let line = if app.screen_selection.is_some() && app.dialog.is_none() {
+        hint_bar(
+            &[
+                ("^C".into(), tr!("copy", "copier").into()),
+                (
+                    "Enter".into(),
+                    tr!("copy & follow", "copier et suivre").into(),
+                ),
+                ("Esc".into(), tr!("clear", "effacer").into()),
+            ],
+            room,
+        )
+    } else if let Some(url) = hovered {
         let text = trf!("ctrl+click opens {url}", "ctrl+clic ouvre {url}");
         Line::styled(truncate(&text, room), theme::fg(LINK))
     } else if app.quit_pending() {

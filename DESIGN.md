@@ -702,12 +702,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   in `BLUE` (`[Texte collé N caractères]` in French). The cursor crosses it in one move,
   Backspace or Delete removes it whole, and a click opens its text for editing. Sending,
   queuing or recalling the message keeps the full text, including its spaces and newlines.
-- **Mouse**, as in OpenCode: termorcli captures it and selects text itself. A drag highlights text on
-  `SELECTION` (`#3A4A66`), in the input or in the conversation, from the cell pressed to the cell
-  released, and the release copies it to the clipboard (OSC 52), with `copied` in the footer. In the
-  input, the selection then goes with Backspace or Delete, or is replaced by typed text; a placeholder
-  it touches is taken whole. A key, a click elsewhere or the wheel forgets it. The wheel scrolls the
-  conversation three rows a turn; in a list, it moves the selection. The terminal's own selection
+- **Mouse**: dragging across the conversation pauses following and highlights the selected text in
+  reverse video. Release sends the selection to the terminal clipboard (OSC 52). While it is selected,
+  the footer shows Ctrl+C to copy again, Enter to copy and follow new output, and Esc to clear.
+  The input keeps its editable selection on `SELECTION`: releasing copies it, Backspace or Delete
+  removes it, and typing replaces it. The wheel scrolls the conversation three rows a turn; in a
+  list, it moves the selection. The terminal's own selection
   stays at hand with shift held. A click without a drag on a block's `[Copy]` button copies it.
   Set `"mouse": false` to leave all mouse events to the terminal.
   In tmux with mouse off, termorcli also leaves them to the terminal.

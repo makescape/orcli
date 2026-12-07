@@ -654,7 +654,9 @@ pub struct App {
     /// answers.
     device_asked: bool,
     /// The next frame reads the selected text of the conversation, to copy it.
-    pub copy_screen: std::cell::Cell<bool>,
+    pub copy_screen: bool,
+    pub follow_after_copy: bool,
+    pub selection_frame: Option<ratatui::buffer::Buffer>,
     /// Text to copy to the clipboard after the next frame.
     pub copy: RefCell<Option<String>>,
     drag: Option<Drag>,
@@ -981,7 +983,9 @@ impl App {
             device_code_unknown: false,
             sign_ins: 0,
             device_asked: false,
-            copy_screen: std::cell::Cell::new(false),
+            copy_screen: false,
+            follow_after_copy: false,
+            selection_frame: None,
             copy: RefCell::new(None),
             drag: None,
             history,
@@ -4783,8 +4787,8 @@ impl App {
                         }
                     }
                     Ok(_) => self.flash(trf!(
-                        "fork created: termorcli resume {}",
-                        "bifurcation créée : termorcli resume {}",
+                        "fork created: termorcli -s {}",
+                        "bifurcation créée : termorcli -s {}",
                         past.id
                     )),
                     Err(error) => {
@@ -5250,7 +5254,7 @@ impl App {
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                self.screen_selection = None;
+                self.clear_screen_selection();
                 self.hover = None;
                 let up = mouse.kind == MouseEventKind::ScrollUp;
                 match &mut self.dialog {
@@ -5293,7 +5297,7 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
-                self.screen_selection = None;
+                self.clear_screen_selection();
                 self.drag = None;
                 // A click gives the keyboard back to the composer, as Grok's does.
                 self.leave_focus();
@@ -5382,6 +5386,12 @@ impl App {
                     }
                 }
                 Some(Drag::Screen { area, from }) => {
+                    if self.screen_selection.is_none() {
+                        let drawn = self.drawn.borrow();
+                        if let Some((rows, height)) = &drawn.viewport {
+                            self.reading.anchor = rows.anchor(self.first_row(rows, *height));
+                        }
+                    }
                     self.screen_selection = Some(ScreenSelection {
                         area,
                         from,
@@ -5400,7 +5410,7 @@ impl App {
                     }
                 }
                 Some(Drag::Screen { .. }) if self.screen_selection.is_some() => {
-                    self.copy_screen.set(true);
+                    self.copy_screen = true;
                 }
                 // A click without a drag on a block's button copies what it holds; on the
                 // row of a reasoning or a step, it opens or closes it.
@@ -5500,7 +5510,14 @@ impl App {
         )));
     }
 
-    fn follow_conversation(&mut self) {
+    pub(super) fn clear_screen_selection(&mut self) {
+        self.screen_selection = None;
+        self.selection_frame = None;
+        self.copy_screen = false;
+        self.follow_after_copy = false;
+    }
+
+    pub(super) fn follow_conversation(&mut self) {
         self.reading = ReadingPosition {
             revision: self.transcript.revision,
             ..ReadingPosition::default()
@@ -5796,7 +5813,25 @@ impl App {
 
     fn key(&mut self, key: KeyEvent) {
         use KeyAction::*;
-        self.screen_selection = None;
+        if self.screen_selection.is_some() && self.dialog.is_none() {
+            match (key.code, key.modifiers) {
+                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                    self.copy_screen = true;
+                    return;
+                }
+                (KeyCode::Enter, KeyModifiers::NONE) => {
+                    self.copy_screen = true;
+                    self.follow_after_copy = true;
+                    return;
+                }
+                (KeyCode::Esc, KeyModifiers::NONE) => {
+                    self.clear_screen_selection();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.clear_screen_selection();
         // AltGr is Ctrl+Alt on Windows: `\`, `@`, `#`, `{` are text, not shortcuts.
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         let scope = match &self.dialog {
@@ -8665,7 +8700,7 @@ impl App {
         if self.drawn.borrow().columns < super::view::WIDE {
             self.sidebar_overlay = !self.sidebar_overlay;
             self.hover = None;
-            self.screen_selection = None;
+            self.clear_screen_selection();
             self.drag = None;
         } else {
             self.sidebar_hidden = !self.sidebar_hidden;
