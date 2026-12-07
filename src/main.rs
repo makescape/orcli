@@ -47,7 +47,7 @@ Session
   -c, --continue         Continue the latest session in this folder
   -s, --session <id>     Continue the session with this ID
   --all                  resume: the sessions of every folder
-  --placement <place>    worktree or folder (default: what the harness says of the folder)
+  --placement <place>    worktree or folder (default: folder, in place)
 
 Options
   --harness <path>       termorcharnessd to run instead of the installed package (also TERMORCLI_HARNESS)
@@ -82,7 +82,7 @@ Session
   -c, --continue         Reprendre la dernière session de ce dossier
   -s, --session <id>     Reprendre la session avec cet identifiant
   --all                  resume : les sessions de tous les dossiers
-  --placement <lieu>     worktree ou folder (défaut : ce que le harness dit du dossier)
+  --placement <lieu>     worktree ou folder (défaut : folder, sur place)
 
 Options
   --harness <chemin>     termorcharnessd à lancer au lieu du paquet installé (aussi TERMORCLI_HARNESS)

@@ -4519,10 +4519,12 @@ impl App {
                     Err(error) => self.flash(error),
                 }
             }
-            (Call::Folder, Ok(info)) => {
+            (Call::Folder, Ok(_)) => {
                 self.folder_error = None;
+                // In place, as Claude Code, Codex and OpenCode work: what the session changes
+                // is what the project's dev server and editor see. A worktree only when asked.
                 if !self.placement_given {
-                    self.settings.placement = info["kind"].as_str().map(str::to_owned);
+                    self.settings.placement = Some("folder".into());
                 }
                 self.release_pending();
             }
@@ -10137,7 +10139,17 @@ mod tests {
         let started = calls_of(&app, "harness_start");
         assert_eq!(started.len(), 2);
         assert_eq!(started[1]["instance"], "claude-cli");
+        // A repository is worked in place unless a worktree was asked for.
+        assert_eq!(started[1]["placement"], "folder");
         assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn a_worktree_asked_for_stays_a_worktree_in_a_repository() {
+        let (mut app, _dir) = launched_with(kept_cli());
+        (app.settings.placement, app.placement_given) = (Some("worktree".into()), true);
+        app.update(Msg::Reply(Call::Folder, Ok(json!({ "kind": "worktree" }))));
+        assert_eq!(app.settings.placement.as_deref(), Some("worktree"));
     }
 
     #[test]

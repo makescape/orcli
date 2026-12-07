@@ -93,8 +93,9 @@ agents, apply changes, language), `esc` stops the running turn.
 `shift+tab` (or `/plan`) switches between plan mode and the mode used before it. `$` at the start of
 a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
 harness) and inserts the one chosen as `$name`; `@` lists its files and folders and inserts
-`@path`. In a git repository the task works in an isolated worktree and `/appliquer` brings its changes
-back; elsewhere it works in the folder itself. termorcli refuses to open outside a terminal.
+`@path`. The task works in the folder itself, as OpenCode and Codex do, so the project's dev server
+and editor see each change at once; with `--placement worktree` it works in an isolated worktree of a
+git repository and `/appliquer` brings its changes back. termorcli refuses to open outside a terminal.
 
 As soon as the engine and the folder are known, termorcli asks the harness to prepare the session
 (`harness_prepare`): the task, its worktree, its sandbox and the engine's own program are then ready
@@ -127,10 +128,9 @@ sign-in.
 
 ### Session workflow
 
-Use Auto for day-to-day work. For a diagnostic in the existing folder, start with
-`termorcli --placement folder`; on Linux, approve the specific SSH command when the harness
-shows its card. Use `termorcli --placement worktree` for changes that should live in an isolated Git
-worktree. Continue with `termorcli -c`. If more than one session matches the project, pick it with
+Use Auto for day-to-day work. A session works in the folder it opens on; on Linux, approve the
+specific SSH command when the harness shows its card. Use `termorcli --placement worktree` for
+changes that should live in an isolated Git worktree. Continue with `termorcli -c`. If more than one session matches the project, pick it with
 `/resume` in the terminal. Use `--yolo` in a disposable container or VM without host credentials.
 
 ### Defaults and profiles
