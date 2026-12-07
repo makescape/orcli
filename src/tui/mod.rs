@@ -1646,7 +1646,7 @@ mod tests {
         let mut app = App::new(None, tx, settings());
         app.update(engines());
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Err("méthode inconnue : harness_catalog".into()),
         ));
         press(&mut app, KeyCode::Char('$'));
@@ -1657,7 +1657,7 @@ mod tests {
         );
         assert_eq!(app.editor.text(), "$");
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Ok(json!({ "skills": [{ "name": "pdf", "description": "Lire un PDF" }], "agents": [] })),
         ));
         press(&mut app, KeyCode::Esc);
@@ -2778,7 +2778,7 @@ mod tests {
         let mut app = App::new(None, tx, settings());
         app.update(engines());
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Ok(
                 json!({ "skills": [], "agents": [{ "name": "codex-review", "description": "Revue",
                         "engine": "codex", "access": "read" }] }),
@@ -5330,7 +5330,7 @@ mod tests {
         let mut app = App::new(None, tx, settings());
         app.update(engines());
         app.update(Msg::Reply(
-            Call::Catalog,
+            Call::Catalog(app.catalog_asked),
             Ok(json!({ "skills": [{ "name": "pdf", "description": "PDF" }], "agents": [] })),
         ));
         app.update(Msg::Term(Event::Paste(image.display().to_string())));
