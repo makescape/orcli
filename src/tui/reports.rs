@@ -18,7 +18,7 @@ impl Kind {
 
     pub fn events(self) -> &'static [&'static str] {
         match self {
-            Self::Mcp => &["mcp.servers", "mcp.disabled", "host.result"],
+            Self::Mcp => &["mcp.servers", "mcp.status", "host.result"],
             Self::Jobs => &["kernel.job_started", "kernel.job_finished"],
         }
     }
@@ -100,7 +100,7 @@ impl CommandReport {
     }
 
     fn mcp_lines(&self) -> Vec<String> {
-        let mut servers = BTreeMap::<&str, (&str, &str, BTreeSet<&str>)>::new();
+        let mut servers = BTreeMap::<&str, (&str, String, BTreeSet<&str>)>::new();
         let project = rows(&self.catalog["projects"]).find(|project| {
             project["project"].is_string() && project["project"] == self.project["project"]
         });
@@ -120,7 +120,8 @@ impl CommandReport {
                 }
                 server if server["trusted"] == false => tr!("not trusted", "non approuvé"),
                 _ => tr!("configured", "configuré"),
-            };
+            }
+            .to_owned();
             let tools = tool_names(&server["tools"]);
             if server["trusted"] == false {
                 servers.entry(name).or_insert((source, state, tools));
@@ -135,14 +136,14 @@ impl CommandReport {
                 if let Some(name) = server["name"].as_str().filter(|name| !name.is_empty()) {
                     if let Some((_, state, _)) = servers.get_mut(name) {
                         if *state == tr!("configured", "configuré") {
-                            *state = tr!("unavailable", "indisponible");
+                            *state = tr!("unavailable", "indisponible").to_owned();
                         }
                     } else {
                         servers.insert(
                             name,
                             (
                                 server["source"].as_str().unwrap_or_default(),
-                                tr!("unavailable", "indisponible"),
+                                tr!("unavailable", "indisponible").to_owned(),
                                 BTreeSet::new(),
                             ),
                         );
@@ -153,21 +154,38 @@ impl CommandReport {
                 if let Some(name) = server["name"].as_str() {
                     let row = servers.entry(name).or_default();
                     row.0 = server["source"].as_str().unwrap_or_default();
-                    row.1 = tr!("available to this session", "disponible dans cette session");
+                    row.1 = tr!("available to this session", "disponible dans cette session")
+                        .to_owned();
                     row.2.extend(tool_names(&server["tools"]));
                 }
             }
         }
-        // The journal is newest first. Show the latest listing and runtime state of each server.
+        // The journal is newest first. Show the latest listing and runtime state of each server:
+        // its newest `mcp.status`, unless a newer `mcp.servers` listing carries its status.
         let mut listed = BTreeSet::new();
+        let mut stated = BTreeSet::new();
+        let mut listing_seen = false;
         for event in events {
             let payload = &event["payload"];
-            if event["kind"] == "mcp.disabled" {
+            if event["kind"] == "mcp.status" {
                 if let Some(row) = payload["server"]
                     .as_str()
+                    .filter(|name| stated.insert(*name))
                     .and_then(|name| servers.get_mut(name))
                 {
-                    row.1 = tr!("disabled for this session", "désactivé dans cette session");
+                    row.1 = status_text(payload);
+                }
+            }
+            if event["kind"] == "mcp.servers" && !std::mem::replace(&mut listing_seen, true) {
+                for server in rows(&payload["servers"]) {
+                    if let Some(row) = server["name"]
+                        .as_str()
+                        .filter(|name| stated.insert(*name))
+                        .and_then(|name| servers.get_mut(name))
+                        .filter(|_| server["status"].is_string())
+                    {
+                        row.1 = status_text(server);
+                    }
                 }
             }
             if event["kind"] == "host.result"
@@ -253,6 +271,30 @@ impl CommandReport {
     }
 }
 
+/// A server's runtime status (`mcp.status`, or a server of `mcp.servers`), in the user's words.
+fn status_text(status: &Value) -> String {
+    match status["status"].as_str().unwrap_or_default() {
+        "connected" => tr!("connected", "connecté").to_owned(),
+        "pending" => match status["retryInMs"].as_u64() {
+            Some(ms) => {
+                let seconds = ms.div_ceil(1000);
+                trf!(
+                    "connecting, next try in {seconds} s",
+                    "connexion en cours, nouvel essai dans {seconds} s"
+                )
+            }
+            None => tr!("connecting", "connexion en cours").to_owned(),
+        },
+        "disabled" => tr!("disabled for this session", "désactivé dans cette session").to_owned(),
+        "failed" => match status["error"].as_str().filter(|error| !error.is_empty()) {
+            Some(error) => trf!("failed: {error}", "échec : {error}"),
+            None => tr!("failed", "échec").to_owned(),
+        },
+        "needs_auth" => tr!("sign-in needed", "connexion requise").to_owned(),
+        status => status.to_owned(),
+    }
+}
+
 fn tool_names(tools: &Value) -> BTreeSet<&str> {
     rows(tools)
         .filter_map(|tool| tool.as_str().or_else(|| tool["name"].as_str()))
@@ -286,6 +328,53 @@ mod tests {
                 "disabled · désactivé · utilisateur",
                 "docs · disponible dans cette session · .mcp.json",
                 "  Outils : search",
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_shows_the_newest_status_of_each_server() {
+        let mut report = CommandReport::new(1, Kind::Mcp, 1);
+        let status = |server: &str, payload: Value| {
+            let mut payload = payload;
+            payload["server"] = json!(server);
+            json!({ "kind": "mcp.status", "payload": payload })
+        };
+        report.received(
+            Read::Journal,
+            Ok(json!([
+                status("a", json!({ "status": "connected" })),
+                status("b", json!({ "status": "pending", "retryInMs": 4000 })),
+                status("c", json!({ "status": "disabled" })),
+                status("d", json!({ "status": "failed", "error": "spawn npx ENOENT" })),
+                status("e", json!({ "status": "needs_auth", "error": "401" })),
+                { "kind": "mcp.servers", "payload": { "servers": [
+                    { "name": "a", "status": "pending" }, { "name": "b" }, { "name": "c" },
+                    { "name": "d" }, { "name": "e" }, { "name": "f", "status": "connected" }
+                ] } },
+                status("a", json!({ "status": "failed", "error": "older" })),
+                status("f", json!({ "status": "failed", "error": "older" }))
+            ])),
+        );
+        assert_eq!(
+            report.lines(),
+            [
+                "a · connecté",
+                "b · connexion en cours, nouvel essai dans 4 s",
+                "c · désactivé dans cette session",
+                "d · échec : spawn npx ENOENT",
+                "e · connexion requise",
+                "f · connecté",
+            ]
+        );
+        assert_eq!(
+            crate::i18n::with(crate::i18n::Lang::En, || report.lines())[..5],
+            [
+                "a · connected",
+                "b · connecting, next try in 4 s",
+                "c · disabled for this session",
+                "d · failed: spawn npx ENOENT",
+                "e · sign-in needed",
             ]
         );
     }
