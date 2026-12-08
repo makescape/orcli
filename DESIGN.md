@@ -477,7 +477,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   row's source before the task); Space in a session disconnects a server or connects a
   disabled one; before a session it turns a server of the harness's own file off or on in
   that file (`harness_mcp_enable`), and for another file's server (an agent's, OpenCode's, a
-  project's), which the harness does not edit, remembers the choice for this run of termorcli:
+  project's), which the harness does not edit, remembers the choice for this run of termorcli
+  and this folder (another folder neither shows nor sends it):
   the row says `[disabled for this session]`, and each start that creates a task names those
   of its engine and folder in `mcpDisabled` (resolved by name and source as it is sent, never
   another engine's declaration of the same name): the harness leaves them off from its first

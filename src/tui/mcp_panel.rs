@@ -206,10 +206,14 @@ pub struct Mcps {
     pub origins: HashMap<String, Server>,
     /// The opening whose session read the listing for the origins.
     pub origins_asked: Option<u32>,
-    /// Declarations of a file the harness does not edit (name and source), turned off
-    /// before the session for this run of termorcli: a task created leaves each one it
-    /// holds off from its start (`mcpDisabled`), never another declaration of the name.
-    pub deferred: BTreeSet<McpKey>,
+    /// Declarations of a file the harness does not edit (the folder they were turned off
+    /// in, name and source), turned off before the session for this run of termorcli: a
+    /// task created in that folder leaves each one it holds off from its start
+    /// (`mcpDisabled`), never another declaration of the name; elsewhere none is shown
+    /// or sent.
+    pub deferred: BTreeSet<(std::path::PathBuf, McpKey)>,
+    /// The session's folder the panel last read for: the one its choices belong to.
+    pub folder: std::path::PathBuf,
     /// The engine and the folder `origins` were read for.
     pub origins_for: Option<(Option<String>, std::path::PathBuf)>,
     pub panel: Panel,
@@ -221,11 +225,18 @@ impl Mcps {
     pub fn shown<'a>(&'a self, server: &'a Server, session: bool) -> &'a str {
         if self.busy.contains(&server.name) || self.probing.contains(&server.key()) {
             "connecting"
-        } else if !session && self.deferred.contains(&server.key()) {
+        } else if !session && self.is_deferred(&server.key()) {
             "deferred"
         } else {
             &server.status
         }
+    }
+
+    /// That declaration was turned off for this run in the panel's folder.
+    pub fn is_deferred(&self, key: &McpKey) -> bool {
+        self.deferred
+            .iter()
+            .any(|(folder, deferred)| *folder == self.folder && deferred == key)
     }
 
     /// A session's server with what the listing and the probes said of its name.
@@ -241,8 +252,8 @@ impl Mcps {
         server
     }
 
-    /// The names the task a start of `engine` in `folder` creates holds of the declarations
-    /// turned off for this run: by the rows read for that engine and folder, each name
+    /// The names the task a start of `engine` in the session's `folder` creates holds of
+    /// the declarations turned off for this run in that folder: by the rows read for that engine and folder, each name
     /// the declaration of its source; without them, an agent's declaration for its own
     /// engine only, any other for every engine (a name the task lacks is ignored).
     pub fn disabled_names(&self, engine: &str, folder: &std::path::Path) -> Vec<String> {
@@ -252,6 +263,8 @@ impl Mcps {
             .is_some_and(|(read, at)| read.as_deref() == Some(engine) && at.as_path() == folder);
         self.deferred
             .iter()
+            .filter(|(at, _)| at.as_path() == folder)
+            .map(|(_, key)| key)
             .filter(|(name, source)| match read {
                 true => self
                     .origins
@@ -1130,8 +1143,8 @@ mod tests {
     #[test]
     fn filter_and_search_narrow_the_rows() {
         let mut mcps = sample();
-        mcps.deferred
-            .insert(("encephalon".into(), Some("claude".into())));
+        let encephalon = ("encephalon".into(), Some("claude".into()));
+        mcps.deferred.insert((mcps.folder.clone(), encephalon));
         mcps.panel.filter = Filter::Ready;
         assert_eq!(
             shown(&mcps, false),

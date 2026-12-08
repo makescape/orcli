@@ -8487,6 +8487,7 @@ impl App {
     /// origins; before the task, those of the listing, once the engine is known (its
     /// agent's own servers depend on it): until then the panel loads.
     fn read_mcps(&mut self) {
+        self.mcps.folder.clone_from(&self.settings.folder);
         self.mcp_forget_other_project();
         if self.task.is_none() && self.settings.engine.is_none() {
             return;
@@ -8639,7 +8640,8 @@ impl App {
             Act::Refuse(said) => self.flash(said),
             Act::SignIn => self.mcp_sign_in(&name, server.user_source()),
             Act::Connect => {
-                self.mcps.deferred.remove(&server.key());
+                let deferred = (self.settings.folder.clone(), server.key());
+                self.mcps.deferred.remove(&deferred);
                 self.mcp_switch(&name, false);
             }
             Act::Disconnect => self.mcp_switch(&name, true),
@@ -8656,10 +8658,12 @@ impl App {
                 self.call(call, "harness_mcp_enable", params);
             }
             Act::Defer(true) => {
-                self.mcps.deferred.insert(server.key());
+                let deferred = (self.settings.folder.clone(), server.key());
+                self.mcps.deferred.insert(deferred);
             }
             Act::Defer(false) => {
-                self.mcps.deferred.remove(&server.key());
+                let deferred = (self.settings.folder.clone(), server.key());
+                self.mcps.deferred.remove(&deferred);
             }
             Act::Remove => self.mcps.panel.removing = Some(name),
         }
@@ -15821,7 +15825,8 @@ mod tests {
         app.update(Msg::Reply(answer, Ok(probe)));
         select_mcp(&mut app, "docs");
         mcp_press(&mut app, ' ');
-        assert!(app.mcps.deferred.contains(&claude));
+        let here = app.settings.folder.clone();
+        assert!(app.mcps.deferred.contains(&(here, claude)));
         // Read for Claude, the rows name Claude's declaration for a Claude start only.
         let folder = app.settings.folder.clone();
         assert_eq!(app.mcps.disabled_names("claude", &folder), ["docs"]);
@@ -15849,9 +15854,10 @@ mod tests {
     #[test]
     fn mcps_every_start_leaves_the_deferred_servers_off() {
         let mut app = app();
+        let notion = ("notion".into(), Some("codex".into()));
         app.mcps
             .deferred
-            .insert(("notion".into(), Some("codex".into())));
+            .insert((app.settings.folder.clone(), notion));
         type_text(&mut app, "bonjour");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let first = calls_of(&app, "harness_start");
@@ -15879,6 +15885,44 @@ mod tests {
         assert!(calls_of(&app, "harness_start")[0]
             .get("mcpDisabled")
             .is_none());
+    }
+
+    /// A declaration turned off in one folder belongs to it: in a session of another
+    /// folder it is neither shown nor sent, even for a namesake of another source.
+    #[test]
+    fn mcps_deferred_choice_stays_in_its_folder() {
+        let mut app = app();
+        app.settings.engine = Some("codex".into());
+        let docs = ("docs".to_owned(), Some(".mcp.json".to_owned()));
+        app.mcps
+            .deferred
+            .insert((app.settings.folder.clone(), docs));
+        app.settings.folder = PathBuf::from("/projets/b");
+        mcp_listed(
+            &mut app,
+            json!([{ "name": "docs", "source": "opencode", "status": { "status": "pending" } }]),
+        );
+        let opencode = ("docs".to_owned(), Some("opencode".to_owned()));
+        let probe = json!({ "name": "docs", "source": "opencode", "tools": [],
+            "status": { "status": "connected" } });
+        app.update(Msg::Reply(
+            Call::McpProbe(app.mcps.opening, opencode),
+            Ok(probe),
+        ));
+        assert_eq!(mcp_rows(&mut app), ["docs | prêt · 0 outils · opencode"]);
+        // Even with no listing read for this folder (a session resumed, `/new`, a message
+        // sent without the panel), the start names nothing.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.mcps.origins_for = None;
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let started = calls_of(&app, "harness_start");
+        assert!(started[0].get("mcpDisabled").is_none(), "{}", started[0]);
+        // Back in its folder, a start there names it.
+        let names = app
+            .mcps
+            .disabled_names("codex", std::path::Path::new("/projets/demo"));
+        assert_eq!(names, ["docs"]);
     }
 
     /// An answer of `harness_mcp_enable` that comes once a session was resumed meanwhile
