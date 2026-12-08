@@ -182,10 +182,20 @@ fn lang_option(args: &[String]) -> Result<Option<i18n::Lang>, String> {
         .transpose()
 }
 
+/// The arguments that may be termorcli's options: those before `--`, after which every
+/// word is the command of `mcp add`, its own options included.
+fn options_part(args: &[String]) -> &[String] {
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    &args[..end]
+}
+
 /// Read a value before parsing localized help, errors and the rest of the options.
 fn early_value<'a>(args: &'a [String], option: &str) -> Result<Option<&'a str>, String> {
     let mut chosen = None;
-    let mut args = args.iter();
+    let mut args = options_part(args).iter();
     while let Some(arg) = args.next() {
         if completions::takes_value(arg) {
             let value = args.next();
@@ -504,6 +514,14 @@ fn mcp_list(options: &Options) -> Result<(), String> {
         "harness_mcp_servers",
         serde_json::json!({ "folders": [folder] }),
     )?;
+    // The folder's project, as the `/mcp` report finds it; a folder outside any is none.
+    let project = daemon
+        .call(
+            "harness_project_trust",
+            serde_json::json!({ "folder": folder }),
+        )
+        .ok();
+    let project = project.as_ref().and_then(|trust| trust["project"].as_str());
     if options.json {
         say(listing);
         return Ok(());
@@ -511,7 +529,7 @@ fn mcp_list(options: &Options) -> Result<(), String> {
     if let Some(error) = listing["error"].as_str() {
         eprintln!("{error}");
     }
-    for line in mcp::list_lines(&listing) {
+    for line in mcp::list_lines(&mcp::folder_servers(&listing, project)) {
         say(line);
     }
     Ok(())
@@ -705,7 +723,10 @@ fn main() -> ExitCode {
         }
     };
     i18n::set(i18n::chosen(lang.or(defaults.lang), env.as_deref()));
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if options_part(&args)
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h")
+    {
         say(usage());
         return ExitCode::SUCCESS;
     }

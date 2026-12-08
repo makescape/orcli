@@ -22,6 +22,13 @@ while IFS= read -r line; do
         *'"method":"harness_folder_kind"'*) result='{"kind":"worktree"}' ;;
         *'"method":"harness_provider_instances"'*|*'"method":"harness_models"'*) result='[]' ;;
         *'"method":"harness_journal"'*) result='[]' ;;
+        *'"method":"harness_mcp_add"'*) printf '%s\n' "$line" > mcp_add.json; result=null ;;
+        *'"method":"harness_mcp_servers"'*) result='{"file":"/data/mcp.json","servers":[]}' ;;
+        *'"method":"harness_mcp_login"'*|*'"method":"harness_mcp_login_status"'*)
+            case "$line" in *login_status*) printf 'asked\n' >> status.log ;; esac
+            result='{"login":7,"server":"srv","url":"ftp://fake/authorize","redirectUri":"http://127.0.0.1:1/callback","registration":"registered","state":{"status":"waiting"}}'
+            ;;
+        *'"method":"harness_mcp_login_cancel"'*) printf '%s\n' "$line" >> cancel.log; result='{"login":7,"state":{"status":"failed","error":"cancelled"}}' ;;
         *'"method":"harness_start"'*)
             task=${line#*'"taskId":"'}
             task=${task%%'"'*}
@@ -411,4 +418,85 @@ fn an_argument_that_is_not_utf8_is_refused_without_a_panic() {
     assert!(!said.contains("panicked"), "{said}");
     assert!(said.contains("is not valid UTF-8"), "{said}");
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// `mcp add`: what follows `--` is the server's command, even words that are termorcli's
+/// options (`--lang`, `--profile`, `--help`): no pre-pass of the entry reads them.
+#[test]
+fn mcp_add_keeps_termorcli_options_after_the_double_dash_for_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = cli_with_daemon(dir.path())
+        .args([
+            "mcp",
+            "add",
+            "srv",
+            "--",
+            "tool",
+            "--lang",
+            "de",
+            "--profile",
+            "p",
+            "--help",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout, "MCP server \"srv\" added to /data/mcp.json\n");
+    let sent = std::fs::read_to_string(dir.path().join("mcp_add.json")).unwrap();
+    assert!(
+        sent.contains(r#""command":["tool","--lang","de","--profile","p","--help"]"#),
+        "{sent}"
+    );
+}
+
+/// `mcp auth` whose output closed (`| head -n 0`) cancels its login before it ends.
+#[test]
+fn mcp_auth_cancels_its_login_when_its_output_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = cli_with_daemon(dir.path())
+        .args(["mcp", "auth", "srv"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let cancelled = std::fs::read_to_string(dir.path().join("cancel.log")).unwrap_or_default();
+    assert!(cancelled.contains(r#""login":7"#), "{cancelled}");
+}
+
+/// `mcp auth` with a closed standard input asks where its login stands once a second, not
+/// in a tight loop; Ctrl+C then cancels the login.
+#[test]
+fn mcp_auth_polls_once_a_second_without_standard_input_and_ctrl_c_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = cli_with_daemon(dir.path())
+        .args(["mcp", "auth", "srv"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(interrupted.success());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("sign-in to srv cancelled"), "{stderr}");
+    let asked = std::fs::read_to_string(dir.path().join("status.log")).unwrap_or_default();
+    let polls = asked.lines().count();
+    assert!((1..=3).contains(&polls), "{polls} polls in 2.5 s");
+    let cancelled = std::fs::read_to_string(dir.path().join("cancel.log")).unwrap_or_default();
+    assert!(cancelled.contains(r#""login":7"#), "{cancelled}");
 }
