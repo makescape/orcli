@@ -309,8 +309,14 @@ pub enum Call {
     /// The listing read for the task just created: its servers of the declarations turned
     /// off for this run are disconnected.
     McpDeferred(String),
-    /// That server turned on (`true`) or off in the harness's own file (`harness_mcp_enable`).
-    McpEnable(String, bool),
+    /// That server turned on (`true`) or off in the harness's own file (`harness_mcp_enable`),
+    /// asked in that opening of the panel for that engine and task (none).
+    McpEnable {
+        opening: u32,
+        scope: (Option<String>, Option<String>),
+        name: String,
+        enabled: bool,
+    },
     /// That server added to the harness's own file (`harness_mcp_add`).
     McpAdd(String),
     /// That server removed from the harness's own file (`harness_mcp_remove`).
@@ -5205,7 +5211,7 @@ impl App {
                 | Call::McpDeferred(_)
                 | Call::McpSwitch(_)
                 | Call::McpProbe(..)
-                | Call::McpEnable(..)
+                | Call::McpEnable { .. }
                 | Call::McpAdd(_)
                 | Call::McpRemove(_)
                 | Call::McpLogin(_)
@@ -8626,7 +8632,14 @@ impl App {
             Act::Enable(enabled) => {
                 self.mcps.busy.insert(name.clone());
                 let params = json!({ "name": name, "enabled": enabled });
-                self.call(Call::McpEnable(name, enabled), "harness_mcp_enable", params);
+                let (opening, scope) = (self.mcps.opening, self.mcp_scope());
+                let call = Call::McpEnable {
+                    opening,
+                    scope,
+                    name,
+                    enabled,
+                };
+                self.call(call, "harness_mcp_enable", params);
             }
             Act::Defer(true) => {
                 self.mcps.deferred.insert(server.key());
@@ -8987,11 +9000,24 @@ impl App {
                 self.mcp_probe_next();
             }
             // The harness's own file switched: the row says it at once, the listing read
-            // again confirms it, and a server turned on is probed again.
-            (Call::McpEnable(name, enabled), result) => {
+            // again confirms it, and a server turned on is probed again. An answer of
+            // another opening, engine or task (a session resumed meanwhile) changes no row
+            // and connects nothing: the file is switched, the next read says so.
+            (
+                Call::McpEnable {
+                    opening,
+                    scope,
+                    name,
+                    enabled,
+                },
+                result,
+            ) => {
                 self.mcps.busy.remove(&name);
                 if let Err(error) = result {
                     return self.flash(error);
+                }
+                if opening != self.mcps.opening || scope != self.mcp_scope() {
+                    return;
                 }
                 let key = (name.clone(), Some("user".to_owned()));
                 self.mcps.probed.remove(&key);
@@ -15504,7 +15530,12 @@ mod tests {
             calls_of(&app, "harness_mcp_enable"),
             [json!({ "name": "own", "enabled": false })]
         );
-        let switched = Call::McpEnable("own".into(), false);
+        let switched = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: false,
+        };
         app.update(Msg::Reply(switched, Ok(Value::Null)));
         select_mcp(&mut app, "notion");
         mcp_press(&mut app, ' ');
@@ -15519,7 +15550,12 @@ mod tests {
         // Space again on the harness's own server turns it on in its file and probes it.
         select_mcp(&mut app, "own");
         mcp_press(&mut app, ' ');
-        let switched = Call::McpEnable("own".into(), true);
+        let switched = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: true,
+        };
         app.update(Msg::Reply(switched, Ok(Value::Null)));
         assert_eq!(calls_of(&app, "harness_mcp_enable")[1]["enabled"], true);
         assert_eq!(
@@ -15768,6 +15804,33 @@ mod tests {
             Ok(listing),
         ));
         assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
+    }
+
+    /// An answer of `harness_mcp_enable` that comes once a session was resumed meanwhile
+    /// connects nothing in that session and changes no row of it.
+    #[test]
+    fn mcps_late_enable_answer_connects_nothing_in_a_resumed_session() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        mcp_listed(
+            &mut app,
+            json!([{ "name": "own", "source": "user", "status": { "status": "disabled" } }]),
+        );
+        select_mcp(&mut app, "own");
+        mcp_press(&mut app, ' ');
+        let asked = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: true,
+        };
+        assert_eq!(calls_of(&app, "harness_mcp_enable").len(), 1);
+        app.dialog = None;
+        app.task = Some("desk-resumed".into());
+        app.update(Msg::Reply(asked, Ok(Value::Null)));
+        assert!(calls_of(&app, "harness_mcp_connect").is_empty());
+        assert!(calls_of(&app, "harness_mcp_probe").is_empty());
+        assert!(app.mcps.busy.is_empty());
     }
 
     fn review_prompt() -> Value {
