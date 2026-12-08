@@ -8539,8 +8539,12 @@ impl App {
     /// search line, then the rows and their actions.
     fn mcp_key(&mut self, key: KeyEvent, action: Option<KeyAction>) {
         let session = self.task.is_some();
+        // A screen too small for a row of the panel sends nothing: its confirmation and
+        // its line of `a` wait for a screen that shows them.
+        let hidden = self.mcps.panel.hidden.get();
         if let Some(name) = self.mcps.panel.removing.clone() {
             match action {
+                Some(KeyAction::Submit) if hidden => {}
                 Some(KeyAction::Submit) => {
                     self.mcps.panel.removing = None;
                     let params = json!({ "name": name });
@@ -8554,6 +8558,7 @@ impl App {
         if let Some((input, error)) = &mut self.mcps.panel.adding {
             match action {
                 Some(KeyAction::Cancel) => self.mcps.panel.adding = None,
+                Some(KeyAction::Submit) if hidden => {}
                 Some(KeyAction::Submit) => {
                     let parsed = super::custom::words(input.text())
                         .map_err(str::to_owned)
@@ -15941,6 +15946,32 @@ mod tests {
         draw(&mut app, 40, 10);
         mcp_press(&mut app, ' ');
         assert_eq!(calls_of(&app, "harness_mcp_enable").len(), 1);
+        let switched = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: true,
+        };
+        app.update(Msg::Reply(switched, Ok(Value::Null)));
+        let probe = json!({ "name": "own", "source": "user", "tools": [],
+            "status": { "status": "connected" } });
+        let key = ("own".to_owned(), Some("user".to_owned()));
+        app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(probe)));
+        // Nor its confirmation of `x`, nor its line of `a`, while no row shows.
+        mcp_press(&mut app, 'x');
+        assert_eq!(app.mcps.panel.removing.as_deref(), Some("own"));
+        draw(&mut app, 40, 4);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_mcp_remove").is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.mcp_open());
+        mcp_press(&mut app, 'a');
+        type_text(&mut app, "cat -- /bin/cat");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_mcp_add").is_empty());
+        draw(&mut app, 40, 10);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_mcp_add").len(), 1);
     }
 
     fn review_prompt() -> Value {
