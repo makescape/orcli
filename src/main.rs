@@ -546,7 +546,7 @@ fn mcp_list(options: &Options) -> Result<(), String> {
     if let Some(error) = listing["error"].as_str() {
         eprintln!("{error}");
     }
-    for line in mcp::list_lines(&mcp::folder_servers(&listing, project, None)) {
+    for line in mcp::list_lines(&mcp::folder_servers(&listing, project, mcp::Agents::All)) {
         say(line);
     }
     Ok(())

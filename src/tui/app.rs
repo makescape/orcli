@@ -212,6 +212,10 @@ struct McpServer {
 }
 
 impl McpServer {
+    fn key(&self) -> McpKey {
+        (self.name.clone(), self.source.clone())
+    }
+
     /// The source a probe or a sign-in outside a task names: one of the harness's four.
     fn user_source(&self) -> Option<&str> {
         self.source
@@ -222,6 +226,10 @@ impl McpServer {
 
 /// How many probes of `/mcps` run at once: each starts a server or opens a connection.
 const MCP_PROBES: usize = 3;
+
+/// A server of `/mcps` before the task: its name and its source. A name may be declared by
+/// a source the rows no longer show (another engine's), so a probe and its answer go by both.
+type McpKey = (String, Option<String>);
 
 /// Where the start of an MCP sign-in (`harness_mcp_login`) stands, shared with the thread
 /// that asked it: the harness answers it only once its discovery is over, and termorcli
@@ -260,15 +268,18 @@ struct Mcps {
     )>,
     /// A read of where that sign-in stands is out.
     login_asked: bool,
-    /// The opening of `/mcps` the probes belong to: an answer of an earlier one is dropped.
+    /// The opening of `/mcps` the reads and probes belong to: an answer of an earlier one
+    /// is dropped.
     opening: u32,
-    /// The servers of this opening waiting for their probe, queued once.
-    queue: Option<Vec<(String, Option<String>)>>,
+    /// The engine and the task `servers` were read for: rows read for others are neither
+    /// shown nor acted on.
+    scope: (Option<String>, Option<String>),
+    /// The servers of this opening waiting for their probe, queued once; the next is last.
+    queue: Option<Vec<McpKey>>,
     /// Servers with a probe out.
-    probing: HashSet<String>,
-    /// What the probes of this opening found, by name: laid over the listing read again
-    /// each second, for the row of the same source.
-    probed: HashMap<String, McpServer>,
+    probing: HashSet<McpKey>,
+    /// What the probes of this opening found: laid over the listing read again each second.
+    probed: HashMap<McpKey, McpServer>,
 }
 
 /// A call whose answer the interface reads.
@@ -369,15 +380,15 @@ pub enum Call {
     Activity(String),
     /// The servers of `/mcps` and their statuses: `harness_mcp_statuses` for the task, else
     /// the listing (`harness_mcp_servers`).
-    McpStatuses,
+    McpStatuses(u32),
     /// The project of the session's folder (`harness_project_trust`), whose declarations
     /// `/mcps` lists before the task.
-    McpProject,
+    McpProject(u32),
     /// A connect or disconnect of that server, from `/mcps`: its new status.
     McpSwitch(String),
     /// A probe of that server outside a task (`harness_mcp_probe`), for that opening of
     /// `/mcps`.
-    McpProbe(u32, String),
+    McpProbe(u32, McpKey),
     /// The OAuth sign-in of the MCP server of the box of that attempt (`harness_mcp_login`).
     McpLogin(u32),
     /// Where the OAuth sign-in waiting stands, after a poll or a pasted address.
@@ -5252,8 +5263,8 @@ impl App {
             }
             // The answer to an older request: the latest one stands.
             (
-                call @ (Call::McpStatuses
-                | Call::McpProject
+                call @ (Call::McpStatuses(_)
+                | Call::McpProject(_)
                 | Call::McpSwitch(_)
                 | Call::McpProbe(..)
                 | Call::McpLogin(_)
@@ -8473,9 +8484,14 @@ impl App {
     /// again ([`Self::mcp_probe`]).
     fn open_mcps(&mut self) {
         self.mcps.opening += 1;
+        // A read of an earlier opening is dropped: this one asks again.
+        self.mcps.asked = false;
         self.mcps.queue = None;
         self.mcps.probing.clear();
         self.mcps.probed.clear();
+        if self.mcps.scope != self.mcp_scope() {
+            self.mcps.servers = None;
+        }
         let picker = Picker::new(
             PickerKind::Mcp,
             tr!("MCP servers", "Serveurs MCP"),
@@ -8493,24 +8509,34 @@ impl App {
         }
     }
 
-    /// The statuses of the task's servers; before the task, those of the listing.
+    /// The engine and the task `/mcps` reads for now.
+    fn mcp_scope(&self) -> (Option<String>, Option<String>) {
+        (self.settings.engine.clone(), self.task.clone())
+    }
+
+    /// The statuses of the task's servers; before the task, those of the listing, once the
+    /// engine is known (its agent's own servers depend on it): until then the list loads.
     fn read_mcps(&mut self) {
+        if self.task.is_none() && self.settings.engine.is_none() {
+            return;
+        }
         if std::mem::replace(&mut self.mcps.asked, true) {
             return;
         }
+        let opening = self.mcps.opening;
         match &self.task {
             Some(task) => self.call(
-                Call::McpStatuses,
+                Call::McpStatuses(opening),
                 "harness_mcp_statuses",
                 json!({ "taskId": task }),
             ),
             None if self.mcps.project.is_none() => self.call(
-                Call::McpProject,
+                Call::McpProject(opening),
                 "harness_project_trust",
                 json!({ "folder": self.settings.folder }),
             ),
             None => self.call(
-                Call::McpStatuses,
+                Call::McpStatuses(opening),
                 "harness_mcp_servers",
                 json!({ "folders": [self.settings.folder] }),
             ),
@@ -8526,8 +8552,8 @@ impl App {
             .flatten()
             .map(|server| {
                 let name = &server.name;
-                let status = match self.mcps.busy.contains(name) || self.mcps.probing.contains(name)
-                {
+                let probing = self.mcps.probing.contains(&server.key());
+                let status = match self.mcps.busy.contains(name) || probing {
                     true => "connecting",
                     false => &server.status,
                 };
@@ -8562,6 +8588,10 @@ impl App {
 
     /// Enter on the server of row `id` of `/mcps`, by its status.
     fn mcp_enter(&mut self, id: &str) {
+        // Rows read for another engine or before the task: none is acted on.
+        if self.mcps.scope != self.mcp_scope() {
+            return;
+        }
         let Some(server) = self
             .mcps
             .servers
@@ -8573,7 +8603,7 @@ impl App {
             return;
         };
         let name = server.name.as_str();
-        if self.mcps.busy.contains(name) || self.mcps.probing.contains(name) {
+        if self.mcps.busy.contains(name) || self.mcps.probing.contains(&server.key()) {
             return;
         }
         use crate::mcp::Action;
@@ -8615,10 +8645,17 @@ impl App {
                 .iter()
                 .flatten()
                 .find(|server| server.name == name)
-                .and_then(|server| server.user_source().map(Some));
+                .and_then(|server| server.user_source().map(str::to_owned));
             // A project's declaration: the harness probes only the user's sources.
             return match source {
-                Some(source) => self.mcp_probe(name, source.map(str::to_owned)),
+                Some(source) => {
+                    // First in the queue, once: one queued already moves up.
+                    let key = (name.to_owned(), Some(source));
+                    let queue = self.mcps.queue.get_or_insert_with(Vec::new);
+                    queue.retain(|queued| *queued != key);
+                    queue.push(key);
+                    self.mcp_probe_next();
+                }
                 None => self.flash(tr!(
                     "the servers connect with the session: send a first message",
                     "les serveurs se connectent avec la session : envoie un premier message"
@@ -8635,24 +8672,28 @@ impl App {
         self.refresh_mcp_picker();
     }
 
-    /// Probes the server `name` of `source` outside a task (`harness_mcp_probe`): it starts
-    /// or connects as a session would, and its row shows what it found.
-    fn mcp_probe(&mut self, name: &str, source: Option<String>) {
-        self.mcps.probing.insert(name.to_owned());
-        let call = Call::McpProbe(self.mcps.opening, name.to_owned());
-        let params = crate::mcp::server_ref(name, source.as_deref());
-        self.call(call, "harness_mcp_probe", params);
-        self.refresh_mcp_picker();
-    }
-
-    /// The next probes of the queue, [`MCP_PROBES`] at most at once, while `/mcps` is open.
+    /// The next probes of the queue outside a task (`harness_mcp_probe`), [`MCP_PROBES`] at
+    /// most at once, while `/mcps` is open: each starts or connects its server as a session
+    /// would, and its row shows what it found.
     fn mcp_probe_next(&mut self) {
-        while self.mcps.probing.len() < MCP_PROBES && self.mcp_picker().is_some() {
-            let Some((name, source)) = self.mcps.queue.as_mut().and_then(Vec::pop) else {
-                return;
+        while self.mcps.probing.len() < MCP_PROBES
+            && self.task.is_none()
+            && self.mcp_picker().is_some()
+        {
+            let Some(key) = self.mcps.queue.as_mut().and_then(Vec::pop) else {
+                break;
             };
-            self.mcp_probe(&name, source);
+            if !self.mcps.probing.insert(key.clone()) {
+                continue;
+            }
+            let params = crate::mcp::server_ref(&key.0, key.1.as_deref());
+            self.call(
+                Call::McpProbe(self.mcps.opening, key),
+                "harness_mcp_probe",
+                params,
+            );
         }
+        self.refresh_mcp_picker();
     }
 
     /// The OAuth sign-in of server `name`: its box opens at once, its page once the harness
@@ -8740,7 +8781,9 @@ impl App {
     fn mcp_answer(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
             // A folder outside any project, or a harness that cannot say: none.
-            (Call::McpProject, result) => {
+            (Call::McpProject(opening) | Call::McpStatuses(opening), _)
+                if opening != self.mcps.opening => {}
+            (Call::McpProject(_), result) => {
                 let project = result
                     .ok()
                     .and_then(|trust| trust["project"].as_str().map(str::to_owned));
@@ -8748,17 +8791,26 @@ impl App {
                 self.mcps.asked = false;
                 self.read_mcps();
             }
-            (Call::McpStatuses, result) => {
+            (Call::McpStatuses(_), result) => {
                 self.mcps.asked = false;
+                // The engine resolved or the task started since: what was probed is not it.
+                if self.mcps.scope != self.mcp_scope() {
+                    self.mcps.scope = self.mcp_scope();
+                    self.mcps.opening += 1;
+                    self.mcps.queue = None;
+                    self.mcps.probing.clear();
+                    self.mcps.probed.clear();
+                }
                 match result {
                     // The task's statuses are a list; the listing has the user's servers
                     // and the folder's project declarations.
                     Ok(answer) => {
                         let project = self.mcps.project.clone().flatten();
-                        let engine = self.settings.engine.as_deref();
+                        let engine = self.settings.engine.as_deref().unwrap_or_default();
+                        let agents = crate::mcp::Agents::Of(engine);
                         let rows = match answer.as_array() {
                             Some(rows) => rows.iter().collect(),
-                            None => crate::mcp::folder_servers(&answer, project.as_deref(), engine),
+                            None => crate::mcp::folder_servers(&answer, project.as_deref(), agents),
                         };
                         let mut servers: Vec<McpServer> = rows
                             .into_iter()
@@ -8778,14 +8830,11 @@ impl App {
                             .collect();
                         servers.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
                         servers.dedup_by(|a, b| (&a.name, &a.source) == (&b.name, &b.source));
-                        let listing = answer.is_object();
+                        let listing = answer.is_object() && self.task.is_none();
                         if listing {
                             for server in &mut servers {
-                                match self.mcps.probed.get(&server.name) {
-                                    Some(probed) if probed.source == server.source => {
-                                        *server = probed.clone();
-                                    }
-                                    _ => {}
+                                if let Some(probed) = self.mcps.probed.get(&server.key()) {
+                                    *server = probed.clone();
                                 }
                             }
                         }
@@ -8841,8 +8890,8 @@ impl App {
                 self.refresh_mcp_picker();
             }
             (Call::McpProbe(opening, _), _) if opening != self.mcps.opening => {}
-            (Call::McpProbe(_, name), result) => {
-                self.mcps.probing.remove(&name);
+            (Call::McpProbe(_, key), result) => {
+                self.mcps.probing.remove(&key);
                 // A session started meanwhile: its own statuses stand.
                 let before_task = self.task.is_none();
                 let known = self
@@ -8850,7 +8899,7 @@ impl App {
                     .servers
                     .iter_mut()
                     .flatten()
-                    .find(|server| server.name == name)
+                    .find(|server| server.key() == key)
                     .filter(|_| before_task);
                 if let Some(server) = known {
                     match result {
@@ -8866,10 +8915,9 @@ impl App {
                             server.tools = None;
                         }
                     }
-                    self.mcps.probed.insert(name, server.clone());
+                    self.mcps.probed.insert(key, server.clone());
                 }
                 self.mcp_probe_next();
-                self.refresh_mcp_picker();
             }
             (Call::McpLogin(attempt), result) => {
                 if self
@@ -14888,8 +14936,14 @@ mod tests {
             { "name": "shared", "source": "opencode", "status": { "status": "pending" } },
         ] });
         app.open_mcps();
-        app.update(Msg::Reply(Call::McpProject, Ok(json!({}))));
-        app.update(Msg::Reply(Call::McpStatuses, Ok(listing.clone())));
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(listing.clone()),
+        ));
         assert_eq!(
             mcp_rows(&mut app),
             [
@@ -14908,7 +14962,7 @@ mod tests {
         let probe = json!({ "name": "both", "source": "claude", "tools": [],
             "status": { "status": "needs_auth" }, "error": "401" });
         app.update(Msg::Reply(
-            Call::McpProbe(opening, "both".into()),
+            Call::McpProbe(opening, ("both".into(), Some("claude".into()))),
             Ok(probe),
         ));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -14918,7 +14972,7 @@ mod tests {
         );
         app.settings.engine = Some("codex".into());
         app.open_mcps();
-        app.update(Msg::Reply(Call::McpStatuses, Ok(listing)));
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
         assert_eq!(
             mcp_rows(&mut app),
             [
@@ -14930,7 +14984,10 @@ mod tests {
         app.task = Some("desk-t".into());
         app.open_mcps();
         let statuses = json!([{ "name": "both", "status": { "status": "needs_auth" } }]);
-        app.update(Msg::Reply(Call::McpStatuses, Ok(statuses)));
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(statuses),
+        ));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             calls_of(&app, "harness_mcp_login")[1],
@@ -14946,11 +15003,11 @@ mod tests {
         let mut app = app();
         app.open_mcps();
         let trust = json!({ "project": "/projets/demo" });
-        app.update(Msg::Reply(Call::McpProject, Ok(trust)));
+        app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
         let listing = json!({ "servers": [], "projects": [{ "project": "/projets/demo",
             "servers": [{ "name": "docs", "source": ".mcp.json", "trusted": true,
                           "status": { "status": "needs_auth" } }] }] });
-        app.update(Msg::Reply(Call::McpStatuses, Ok(listing)));
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
         assert_eq!(mcp_rows(&mut app), ["docs | Connexion requise · .mcp.json"]);
         assert!(calls_of(&app, "harness_mcp_probe").is_empty());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -14973,8 +15030,14 @@ mod tests {
         app.open_mcps();
         let stale = app.mcps.opening;
         app.open_mcps();
-        app.update(Msg::Reply(Call::McpProject, Ok(json!({}))));
-        app.update(Msg::Reply(Call::McpStatuses, Ok(listing.clone())));
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(listing.clone()),
+        ));
         let probed = |app: &App| -> Vec<String> {
             calls_of(app, "harness_mcp_probe")
                 .iter()
@@ -14989,10 +15052,16 @@ mod tests {
                 .collect();
             let probe = json!({ "name": name, "source": "user", "tools": tools,
                 "status": status, "error": error });
-            Msg::Reply(Call::McpProbe(opening, name.into()), Ok(probe))
+            Msg::Reply(
+                Call::McpProbe(opening, (name.into(), Some("user".into()))),
+                Ok(probe),
+            )
         };
         let late = json!({ "name": "a", "status": { "status": "failed" }, "error": "late" });
-        app.update(Msg::Reply(Call::McpProbe(stale, "a".into()), Ok(late)));
+        app.update(Msg::Reply(
+            Call::McpProbe(stale, ("a".into(), Some("user".into()))),
+            Ok(late),
+        ));
         app.update(answer("a", json!({ "status": "connected" }), 2, None));
         assert_eq!(probed(&app), ["a", "b", "c", "d"]);
         let failed = json!({ "status": "failed", "error": "spawn npx ENOENT" });
@@ -15001,7 +15070,7 @@ mod tests {
         app.update(answer("c", auth, 0, Some("401")));
         app.update(answer("d", json!({ "status": "connected" }), 1, None));
         // The listing read again each second keeps what the probes found.
-        app.update(Msg::Reply(Call::McpStatuses, Ok(listing)));
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
         let rows = [
             "a | Connecté · 2 outils · utilisateur",
             "b | Échec · utilisateur",
@@ -15030,6 +15099,135 @@ mod tests {
             mcp_rows(&mut app)
         });
         assert_eq!(english[0], "a | Connected · 2 tools · user");
+    }
+
+    /// Reopening `/mcps` for another engine shows none of the rows read for the former,
+    /// and Enter acts on none of them until the new listing answers.
+    #[test]
+    fn mcps_reopened_for_another_engine_drops_the_former_rows() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.open_mcps();
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        let listing = json!({ "servers": [
+            { "name": "both", "source": "claude", "status": { "status": "needs_auth" } },
+            { "name": "both", "source": "codex", "status": { "status": "needs_auth" } },
+        ] });
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(listing.clone()),
+        ));
+        assert_eq!(mcp_rows(&mut app), ["both | Connexion… · claude"]);
+        app.settings.engine = Some("codex".into());
+        app.open_mcps();
+        assert!(mcp_rows(&mut app).is_empty());
+        // A row the former read left, were it still there, is not acted on.
+        app.mcp_enter("both");
+        assert!(calls_of(&app, "harness_mcp_login").is_empty());
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
+        assert_eq!(mcp_rows(&mut app), ["both | Connexion… · codex"]);
+        let opening = app.mcps.opening;
+        let probe = json!({ "name": "both", "source": "codex", "tools": [],
+            "status": { "status": "needs_auth" } });
+        let key = ("both".to_owned(), Some("codex".to_owned()));
+        app.update(Msg::Reply(Call::McpProbe(opening, key), Ok(probe)));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_mcp_login"),
+            [json!({ "name": "both", "source": "codex" })]
+        );
+    }
+
+    /// Enter on a server waiting for its probe moves it up the queue: the limit of three
+    /// probes at once holds and it is probed once.
+    #[test]
+    fn mcps_enter_on_a_queued_server_keeps_the_limit_and_probes_it_once() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let row = |name: &str| json!({ "name": name, "source": "user", "status": { "status": "pending" } });
+        let listing = json!({ "servers": [row("a"), row("b"), row("c"), row("d"), row("e")] });
+        app.open_mcps();
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
+        let probed = |app: &App| -> Vec<String> {
+            calls_of(app, "harness_mcp_probe")
+                .iter()
+                .map(|params| params["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(probed(&app), ["a", "b", "c"]);
+        app.mcp_enter("e");
+        app.mcp_enter("e");
+        assert_eq!(probed(&app), ["a", "b", "c"]);
+        let opening = app.mcps.opening;
+        let answer = |name: &str| {
+            let probe = json!({ "name": name, "source": "user", "tools": [],
+                "status": { "status": "connected" } });
+            let key = (name.to_owned(), Some("user".to_owned()));
+            Msg::Reply(Call::McpProbe(opening, key), Ok(probe))
+        };
+        app.update(answer("a"));
+        assert_eq!(probed(&app), ["a", "b", "c", "e"]);
+        for name in ["b", "c", "e"] {
+            app.update(answer(name));
+        }
+        assert_eq!(probed(&app), ["a", "b", "c", "e", "d"]);
+    }
+
+    /// A listing asked before the task answers after it started: dropped, and no probe
+    /// starts once a task exists.
+    #[test]
+    fn mcps_starts_no_probe_once_the_task_exists() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.open_mcps();
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        let before = app.mcps.opening;
+        app.dialog = None;
+        app.task = Some("desk-t".into());
+        app.open_mcps();
+        let listing = json!({ "servers": [
+            { "name": "docs", "source": "user", "status": { "status": "pending" } },
+        ] });
+        app.update(Msg::Reply(Call::McpStatuses(before), Ok(listing.clone())));
+        assert!(mcp_rows(&mut app).is_empty());
+        // Even a listing answer of this opening starts none with a task.
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
+        assert!(calls_of(&app, "harness_mcp_probe").is_empty());
+    }
+
+    /// While the engine is not resolved, `/mcps` waits for it rather than list every
+    /// agent's servers; a probe's answer reaches the row of its own source only.
+    #[test]
+    fn mcps_waits_for_the_engine_and_keys_probes_by_source() {
+        let mut app = app();
+        app.settings.engine = None;
+        app.open_mcps();
+        assert!(calls_of(&app, "harness_project_trust").is_empty());
+        app.settings.engine = Some("claude".into());
+        app.read_mcps();
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        let listing = json!({ "servers": [
+            { "name": "both", "source": "claude", "status": { "status": "pending" } },
+        ] });
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
+        let other = json!({ "name": "both", "source": "codex", "tools": [],
+            "status": { "status": "failed" }, "error": "codex's" });
+        let key = ("both".to_owned(), Some("codex".to_owned()));
+        app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(other)));
+        assert_eq!(mcp_rows(&mut app), ["both | Connexion… · claude"]);
     }
 
     fn review_prompt() -> Value {

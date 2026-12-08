@@ -37,7 +37,8 @@ pub struct CommandReport {
     pub kind: Kind,
     pub pending: usize,
     /// The session's engine: the listing rows another engine would get are left out
-    /// ([`crate::mcp::for_engine`]).
+    /// ([`crate::mcp::for_engine`]); while it is not resolved, none of
+    /// the agents' own rows.
     pub engine: Option<String>,
     catalog: Value,
     project: Value,
@@ -109,9 +110,9 @@ impl CommandReport {
             project["project"].is_string() && project["project"] == self.project["project"]
         });
         // One agent's rows at most: of a name both agents declare, only the engine's.
-        let engine = self.engine.as_deref();
+        let agents = crate::mcp::Agents::Of(self.engine.as_deref().unwrap_or_default());
         let user =
-            rows(&self.catalog["servers"]).filter(|server| crate::mcp::for_engine(server, engine));
+            rows(&self.catalog["servers"]).filter(|server| crate::mcp::for_engine(server, agents));
         for server in user.chain(
             project
                 .into_iter()
@@ -432,6 +433,8 @@ mod tests {
         );
         let english = crate::i18n::with(crate::i18n::Lang::En, || report("claude", pending));
         assert_eq!(english[0], "encephalon · not connected yet · claude");
+        // An engine not resolved yet: no agent's own rows, never both agents' at once.
+        assert_eq!(report("", json!([])), ["opentrack · configuré · opencode"]);
     }
 
     #[test]
