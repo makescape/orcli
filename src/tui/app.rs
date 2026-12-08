@@ -311,10 +311,6 @@ pub enum Call {
     /// The listing read for the task just created: its servers of the declarations turned
     /// off for this run are disconnected.
     McpDeferred(String),
-    /// The listing read for the prepared task a first message waits on ([`mcp_panel::Gate`]).
-    McpGate(String),
-    /// That server of that prepared task disconnected before its first message.
-    McpGateOff(String, String),
     /// That server turned on (`true`) or off in the harness's own file (`harness_mcp_enable`),
     /// asked in that opening of the panel for that engine and task (none).
     McpEnable {
@@ -3484,10 +3480,6 @@ impl App {
                         self.call(call, "harness_login_device_code", params);
                     }
                 }
-                // A first message held for its servers turned off: its next step.
-                if self.mcps.gate.is_some() {
-                    self.mcp_gate_step();
-                }
                 // The MCP panel and its sign-in, each second: the statuses while the panel
                 // is open, where the sign-in stands while it waits.
                 if self.tick.is_multiple_of(4) {
@@ -4020,10 +4012,7 @@ impl App {
             // The list of past sessions is open: one of them may be what runs next.
             let resuming = self.settings.resume.is_some()
                 || matches!(&self.dialog, Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. }) if picker.kind == PickerKind::Session);
-            // A first message held for its servers turned off is this session's start:
-            // nothing is prepared beside it.
             let fresh = self.task.is_none()
-                && self.mcps.gate.is_none()
                 && self.past.is_none()
                 && !resuming
                 && self.folder_error.is_none();
@@ -5223,8 +5212,6 @@ impl App {
                 | Call::McpOrigins(_)
                 | Call::McpJournal(_)
                 | Call::McpDeferred(_)
-                | Call::McpGate(_)
-                | Call::McpGateOff(..)
                 | Call::McpSwitch(_)
                 | Call::McpProbe(..)
                 | Call::McpEnable { .. }
@@ -5330,7 +5317,9 @@ impl App {
             (Call::Start, _) if self.own_folder.is_some() => {}
             // The task exists: the servers turned off before it for this run go off.
             (Call::Start, Ok(_)) => self.mcp_apply_deferred(),
-            (Call::StartOwn(_), Ok(_)) => self.mcp_apply_deferred(),
+            (Call::StartOwn(task), Ok(_)) if self.task.as_ref() == Some(&task) => {
+                self.mcp_apply_deferred()
+            }
             (Call::Start, Err(error)) if self.refused_here(&error) => self.start_alone(error),
             (Call::Start, Err(error)) => {
                 self.transcript.push(Item::Error(error));
@@ -7616,14 +7605,12 @@ impl App {
         // before the call answers: the first events of the task come first.
         // One prepared for something else is removed, and none is asked for now:
         // a preparation sent beside its own first message would race it.
-        let (task, prepared) = match self.prepared.take() {
-            Some(prepared) if prepared.is_for(&engine, &instance, &placement) => {
-                (prepared.task, true)
-            }
+        let task = match self.prepared.take() {
+            Some(prepared) if prepared.is_for(&engine, &instance, &placement) => prepared.task,
             other => {
                 self.prepared = other;
                 self.drop_prepared();
-                (new_task_id(), false)
+                new_task_id()
             }
         };
         params["taskId"] = json!(task);
@@ -7637,7 +7624,7 @@ impl App {
         self.remember_engine(&engine);
         self.title = text.lines().next().map(str::to_owned);
         self.task_instance = Some(instance);
-        self.launch_without_deferred(params, prepared);
+        self.launch(params);
     }
 
     /// The parameters of a turn carrying `text`, its pasted images in `images` (never as
@@ -8684,96 +8671,11 @@ impl App {
         }
     }
 
-    /// The first message's start, once the declarations turned off for this run are off
-    /// in its task. A prepared task exists before it: they are disconnected there first
-    /// and the start waits for that ([`mcp_panel::Gate`]). Without one, no task exists
-    /// before the start: they go once it answers, for that task only.
-    fn launch_without_deferred(&mut self, params: Value, prepared: bool) {
-        if self.mcps.deferred.is_empty() {
-            return self.launch(params);
-        }
-        let task = params["taskId"].as_str().map(str::to_owned);
-        match task.filter(|_| prepared && self.own_folder.is_none()) {
-            Some(task) => {
-                self.mcps.gate = Some(mcp_panel::Gate {
-                    task,
-                    params,
-                    until: self.tick + mcp_panel::GATE_TICKS,
-                    asked: false,
-                    left: 0,
-                });
-                self.mcp_gate_step();
-            }
-            None => {
-                self.launch(params);
-                self.mcps.after_start = self.task.clone();
-            }
-        }
-    }
-
-    /// The held first message: its task's listing asked once its preparation is over; it
-    /// goes when the time runs out, or at once when its preparation failed.
-    fn mcp_gate_step(&mut self) {
-        let Some(gate) = &mut self.mcps.gate else {
-            return;
-        };
-        if self.tick >= gate.until {
-            let task = gate.task.clone();
-            self.flash(tr!(
-                "the MCP servers turned off for this session did not answer in time: the message goes now",
-                "les serveurs MCP désactivés pour cette session n’ont pas répondu à temps : le message part maintenant"
-            ));
-            self.mcp_gate_release();
-            // Its start applies them once it answers, as without a prepared task.
-            self.mcps.after_start = Some(task).filter(|task| self.task.as_ref() == Some(task));
-            return;
-        }
-        if gate.asked {
-            return;
-        }
-        match self.states.get(&gate.task).map(String::as_str) {
-            Some("idle") => {
-                gate.asked = true;
-                let call = Call::McpGate(gate.task.clone());
-                let folders = json!({ "folders": [self.settings.folder] });
-                self.call(call, "harness_mcp_servers", folders);
-            }
-            Some("failed") => self.mcp_gate_release(),
-            _ => {}
-        }
-    }
-
-    /// The held first message goes: unless another session took the screen meanwhile.
-    fn mcp_gate_release(&mut self) {
-        if let Some(gate) = self.mcps.gate.take() {
-            if self.task.is_none() {
-                self.launch(gate.params);
-            }
-        }
-    }
-
-    /// The servers of `listing` a task of this engine and folder gets from the
-    /// declarations turned off for this run, by name.
-    fn mcp_deferred_names(&mut self, listing: &Value) -> Vec<String> {
-        self.mcp_forget_other_project();
-        let project = self.mcps.project.clone().flatten();
-        let engine = self.settings.engine.as_deref().unwrap_or_default();
-        let agents = crate::mcp::Agents::Of(engine);
-        crate::mcp::folder_servers(listing, project.as_deref(), agents)
-            .into_iter()
-            .filter_map(Server::read)
-            .filter(|server| self.mcps.deferred.contains(&server.key()))
-            .map(|server| server.name)
-            .collect()
-    }
-
-    /// The task started without a prepared one has its start answered: the declarations
-    /// turned off are disconnected from it, if it is still the session's.
+    /// The declarations turned off before the session for this run: the listing is read
+    /// again for the task just created, whose servers of those declarations are then
+    /// disconnected ([`Call::McpDeferred`]).
     fn mcp_apply_deferred(&mut self) {
-        let Some(task) = self.mcps.after_start.take() else {
-            return;
-        };
-        if self.task.as_ref() == Some(&task) && !self.mcps.deferred.is_empty() {
+        if let (Some(task), false) = (self.task.clone(), self.mcps.deferred.is_empty()) {
             let folders = json!({ "folders": [self.settings.folder] });
             self.call(Call::McpDeferred(task), "harness_mcp_servers", folders);
         }
@@ -8979,64 +8881,26 @@ impl App {
             // A task's server of a name is the declaration its engine and the folder's
             // project give it, as the listing reads: only one turned off is disconnected.
             (Call::McpDeferred(task), result) if self.task.as_ref() == Some(&task) => {
+                self.mcp_forget_other_project();
                 let listing = match result {
                     Ok(listing) => listing,
                     Err(error) => return self.flash(error),
                 };
-                for name in self.mcp_deferred_names(&listing) {
+                let project = self.mcps.project.clone().flatten();
+                let engine = self.settings.engine.as_deref().unwrap_or_default();
+                let agents = crate::mcp::Agents::Of(engine);
+                let rows = crate::mcp::folder_servers(&listing, project.as_deref(), agents);
+                let off: Vec<String> = rows
+                    .into_iter()
+                    .filter_map(Server::read)
+                    .filter(|server| self.mcps.deferred.contains(&server.key()))
+                    .map(|server| server.name)
+                    .collect();
+                for name in off {
                     self.mcp_switch(&name, true);
                 }
             }
             (Call::McpDeferred(_), _) => {}
-            (Call::McpGate(task), result)
-                if self
-                    .mcps
-                    .gate
-                    .as_ref()
-                    .is_some_and(|gate| gate.task == task) =>
-            {
-                let listing = match result {
-                    Ok(listing) => listing,
-                    Err(error) => {
-                        self.flash(error);
-                        return self.mcp_gate_release();
-                    }
-                };
-                let names = self.mcp_deferred_names(&listing);
-                if let Some(gate) = &mut self.mcps.gate {
-                    gate.left = names.len();
-                }
-                if names.is_empty() {
-                    return self.mcp_gate_release();
-                }
-                for name in names {
-                    let params = json!({ "taskId": task, "name": name });
-                    let call = Call::McpGateOff(task.clone(), name);
-                    self.call(call, "harness_mcp_disconnect", params);
-                }
-            }
-            (Call::McpGateOff(task, name), result)
-                if self
-                    .mcps
-                    .gate
-                    .as_ref()
-                    .is_some_and(|gate| gate.task == task) =>
-            {
-                if let Err(error) = result {
-                    self.flash(trf!(
-                        "{name} stays on in this session: {error}",
-                        "{name} reste actif dans cette session : {error}"
-                    ));
-                }
-                let left = self.mcps.gate.as_mut().map(|gate| {
-                    gate.left = gate.left.saturating_sub(1);
-                    gate.left
-                });
-                if left == Some(0) {
-                    self.mcp_gate_release();
-                }
-            }
-            (Call::McpGate(_) | Call::McpGateOff(..), _) => {}
             (Call::McpStatuses(_), result) => {
                 self.mcps.asked = false;
                 // Asked for another engine or before the task: not this panel's, asked again.
@@ -15743,11 +15607,9 @@ mod tests {
             calls_of(&app, "harness_mcp_probe").last().unwrap(),
             &json!({ "name": "own", "source": "user" })
         );
-        // A task started without one prepared: once its start answers, the server turned
-        // off for this run is disconnected from it.
+        // The task starts: the server turned off for this run is disconnected from it.
         app.dialog = None;
         app.task = Some("desk-t".into());
-        app.mcps.after_start = Some("desk-t".into());
         app.update(Msg::Reply(Call::Start, Ok(json!({}))));
         let listing = json!({ "servers": [
             { "name": "notion", "source": "claude", "status": { "status": "pending" } },
@@ -15973,7 +15835,6 @@ mod tests {
         app.dialog = None;
         app.settings.engine = Some("codex".into());
         app.task = Some("desk-t".into());
-        app.mcps.after_start = Some("desk-t".into());
         app.update(Msg::Reply(Call::Start, Ok(json!({}))));
         let listing = json!({ "servers": rows });
         app.update(Msg::Reply(Call::McpDeferred("desk-t".into()), Ok(listing)));
@@ -16149,117 +16010,6 @@ mod tests {
         app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
         app.open_mcps();
         assert_eq!(calls_of(&app, "harness_project_trust").len(), 2);
-    }
-
-    /// A first message on a prepared task waits until the declarations turned off for
-    /// this run are disconnected from that task: its turn never reaches them. A refusal
-    /// is said and the message goes; so does it when the time runs out.
-    #[test]
-    fn mcps_first_message_waits_for_the_deferred_disconnects() {
-        let mut app = app();
-        app.update(Msg::Reply(
-            Call::Status,
-            Ok(json!({ "sandbox": "x", "prepareProtocol": 1 })),
-        ));
-        let prepared = app.prepared.clone().expect("a task prepared");
-        app.mcps
-            .deferred
-            .insert(("notion".into(), Some("codex".into())));
-        let ready = json!({ "state": "idle" });
-        app.update(Msg::Reply(Call::Prepare(prepared.task.clone()), Ok(ready)));
-        type_text(&mut app, "bonjour");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(calls_of(&app, "harness_start").is_empty());
-        app.update(Msg::Tick);
-        assert!(app.task.is_none());
-        let listing = json!({ "servers": [
-            { "name": "notion", "source": "codex", "status": { "status": "pending" } },
-            { "name": "docs", "source": "user", "status": { "status": "pending" } },
-        ] });
-        let read = Call::McpGate(prepared.task.clone());
-        app.update(Msg::Reply(read, Ok(listing.clone())));
-        assert_eq!(
-            calls_of(&app, "harness_mcp_disconnect"),
-            [json!({ "taskId": prepared.task, "name": "notion" })]
-        );
-        assert!(calls_of(&app, "harness_start").is_empty());
-        let off = Call::McpGateOff(prepared.task.clone(), "notion".into());
-        app.update(Msg::Reply(off, Ok(json!("disabled"))));
-        let started = calls_of(&app, "harness_start");
-        assert_eq!(started.len(), 1);
-        assert_eq!(started[0]["taskId"], json!(prepared.task));
-        // Nothing was prepared beside the held message.
-        assert_eq!(calls_of(&app, "harness_prepare").len(), 1);
-        assert_eq!(app.task.as_deref(), Some(prepared.task.as_str()));
-        // Its start answering applies nothing more.
-        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
-        assert_eq!(calls_of(&app, "harness_mcp_disconnect").len(), 1);
-    }
-
-    /// A refused disconnect is said and the message goes; a preparation that never ends
-    /// holds the message only until the time runs out.
-    #[test]
-    fn mcps_first_message_goes_on_a_refusal_or_after_the_bound() {
-        for refused in [true, false] {
-            let mut app = app();
-            app.update(Msg::Reply(
-                Call::Status,
-                Ok(json!({ "sandbox": "x", "prepareProtocol": 1 })),
-            ));
-            let prepared = app.prepared.clone().expect("a task prepared");
-            app.mcps
-                .deferred
-                .insert(("notion".into(), Some("codex".into())));
-            if refused {
-                let ready = json!({ "state": "idle" });
-                app.update(Msg::Reply(Call::Prepare(prepared.task.clone()), Ok(ready)));
-            }
-            type_text(&mut app, "bonjour");
-            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            if refused {
-                let listing = json!({ "servers": [
-                    { "name": "notion", "source": "codex", "status": { "status": "pending" } },
-                ] });
-                app.update(Msg::Reply(
-                    Call::McpGate(prepared.task.clone()),
-                    Ok(listing),
-                ));
-                let off = Call::McpGateOff(prepared.task.clone(), "notion".into());
-                app.update(Msg::Reply(off, Err("pas de serveur notion".into())));
-                assert_eq!(
-                    app.flash_text(),
-                    Some("notion reste actif dans cette session : pas de serveur notion")
-                );
-            } else {
-                for _ in 0..mcp_panel::GATE_TICKS {
-                    assert!(calls_of(&app, "harness_start").is_empty());
-                    app.update(Msg::Tick);
-                }
-                assert_eq!(
-                    app.mcps.after_start.as_deref(),
-                    Some(prepared.task.as_str())
-                );
-            }
-            assert_eq!(calls_of(&app, "harness_start").len(), 1);
-        }
-    }
-
-    /// The start of a task without one prepared answers once another session was
-    /// resumed: nothing is disconnected in that session.
-    #[test]
-    fn mcps_a_late_start_answer_disconnects_nothing_in_a_resumed_session() {
-        let mut app = app();
-        app.mcps
-            .deferred
-            .insert(("notion".into(), Some("codex".into())));
-        type_text(&mut app, "bonjour");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        let started = app.task.clone().expect("a task started");
-        assert_eq!(app.mcps.after_start.as_deref(), Some(started.as_str()));
-        app.task = Some("desk-resumed".into());
-        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
-        assert!(calls_of(&app, "harness_mcp_servers").is_empty());
-        assert_eq!(app.mcps.after_start, None);
     }
 
     fn review_prompt() -> Value {
