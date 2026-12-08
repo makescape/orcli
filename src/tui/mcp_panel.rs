@@ -207,15 +207,11 @@ pub struct Mcps {
     /// The opening whose session read the listing for the origins.
     pub origins_asked: Option<u32>,
     /// Declarations of a file the harness does not edit (name and source), turned off
-    /// before the session for this run of termorcli: a task created gets each one it holds
-    /// disconnected as it starts, never another declaration of the same name.
+    /// before the session for this run of termorcli: a task created leaves each one it
+    /// holds off from its start (`mcpDisabled`), never another declaration of the name.
     pub deferred: BTreeSet<McpKey>,
     /// The engine and the folder `origins` were read for.
     pub origins_for: Option<(Option<String>, std::path::PathBuf)>,
-    /// The last start that created a task with servers left off (`mcpDisabled`): its task
-    /// and those names, disconnected again once it answers for a harness that does not
-    /// know the field.
-    pub after_start: Option<(String, Vec<String>)>,
     pub panel: Panel,
 }
 

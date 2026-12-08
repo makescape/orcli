@@ -481,8 +481,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the row says `[disabled for this session]`, and each start that creates a task names those
   of its engine and folder in `mcpDisabled` (resolved by name and source as it is sent, never
   another engine's declaration of the same name): the harness leaves them off from its first
-  turn (termorcharness#159), the message going at once. A harness that does not know the field
-  has them disconnected once that start answers, in that task only, as a fallback; `a` opens a line taking `termorcli mcp add`'s arguments
+  turn, the message going at once. The field needs harness 0.2.30 (termorcharness#159): an
+  older harness ignores it and connects them as any other; `a` opens a line taking `termorcli mcp add`'s arguments
   (`name [--url URL] [--header k=v] [--env k=v] [-- command…]`, its refusals) for
   `harness_mcp_add`; `x` removes a server of the harness's own file after a confirmation
   (`harness_mcp_remove`), and on another row says which file declares it.

@@ -5314,8 +5314,6 @@ impl App {
             // The launch folder's start, refused: the folder of its own took its place.
             (Call::Start, _) if self.own_folder.is_some() => {}
             // The task exists: the servers turned off before it for this run go off.
-            (Call::Start, Ok(_)) => self.mcp_apply_deferred(None),
-            (Call::StartOwn(task), Ok(_)) => self.mcp_apply_deferred(Some(&task)),
             (Call::Start, Err(error)) if self.refused_here(&error) => self.start_alone(error),
             (Call::Start, Err(error)) => {
                 self.transcript.push(Item::Error(error));
@@ -8668,34 +8666,14 @@ impl App {
     }
 
     /// A start that creates a task (`params` of `harness_start`) leaves off from its first
-    /// turn the servers turned off before the session for this run (`mcpDisabled`): the
-    /// names of those declarations its engine and folder give, resolved now. The start is
-    /// remembered with them for [`Self::mcp_apply_deferred`].
+    /// turn the servers turned off before the session for this run (`mcpDisabled`, harness
+    /// 0.2.30 on): the names of those declarations its engine and the session's folder
+    /// give, resolved now.
     fn mcp_disabled_at_start(&mut self, params: &mut Value) {
         let engine = params["engine"].as_str().unwrap_or_default();
-        let folder = PathBuf::from(params["repo"].as_str().unwrap_or_default());
-        let names = self.mcps.disabled_names(engine, &folder);
-        self.mcps.after_start = None;
-        let task = params["taskId"].as_str().map(str::to_owned);
-        if let (Some(task), false) = (task, names.is_empty()) {
+        let names = self.mcps.disabled_names(engine, &self.settings.folder);
+        if !names.is_empty() {
             params["mcpDisabled"] = json!(names);
-            self.mcps.after_start = Some((task, names));
-        }
-    }
-
-    /// The start that created `task` answered. A harness that does not know `mcpDisabled`
-    /// (before termorcharness#159) left those servers on: they are disconnected now, if
-    /// that task is still the session's; for one that knows it, they are off already and
-    /// the disconnect answers so, without a word.
-    fn mcp_apply_deferred(&mut self, task: Option<&str>) {
-        let Some((started, names)) = self.mcps.after_start.take() else {
-            return;
-        };
-        let current = self.task.as_deref() == Some(started.as_str());
-        if current && task.is_none_or(|task| task == started) {
-            for name in names {
-                self.mcp_switch(&name, true);
-            }
         }
     }
 
@@ -15630,19 +15608,10 @@ mod tests {
         assert_eq!(started.len(), 1);
         assert_eq!(started[0]["mcpDisabled"], json!(["notion"]));
         let task = app.task.clone().unwrap();
-        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
+        // The harness leaves it off: nothing more is sent at the start's answer.
         app.update(Msg::Reply(Call::Start, Ok(json!({}))));
-        assert_eq!(
-            calls_of(&app, "harness_mcp_disconnect"),
-            [json!({ "taskId": task, "name": "notion" })]
-        );
+        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
         app.busy = false;
-        // Already off by the field: its disconnect answers so, and nothing is said.
-        app.update(Msg::Reply(
-            Call::McpSwitch("notion".into()),
-            Ok(json!("disabled")),
-        ));
-        assert_eq!(app.flash_text(), None);
         app.open_mcps();
         let statuses = json!([{ "name": "notion", "status": { "status": "disabled" } }]);
         app.update(Msg::Reply(
@@ -15875,9 +15844,8 @@ mod tests {
     }
 
     /// The start refused in the launch folder goes again in a folder of its own: that
-    /// start names the servers to leave off too, and its own answer applies the fallback
-    /// to its own task; a start answering once another session was resumed disconnects
-    /// nothing there.
+    /// start names the servers to leave off too; with nothing turned off, no start has
+    /// the field.
     #[test]
     fn mcps_every_start_leaves_the_deferred_servers_off() {
         let mut app = app();
@@ -15903,14 +15871,6 @@ mod tests {
         assert_eq!(own_start.len(), 2);
         assert_eq!(own_start[1]["taskId"], "desk-own");
         assert_eq!(own_start[1]["mcpDisabled"], json!(["notion"]));
-        // The launch folder's late answer is not that task's.
-        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
-        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
-        app.update(Msg::Reply(Call::StartOwn("desk-own".into()), Ok(json!({}))));
-        assert_eq!(
-            calls_of(&app, "harness_mcp_disconnect"),
-            [json!({ "taskId": "desk-own", "name": "notion" })]
-        );
         assert_ne!(refused, "desk-own");
         // Nothing deferred: no field at all.
         let mut app = super::tests::app();
@@ -15919,16 +15879,6 @@ mod tests {
         assert!(calls_of(&app, "harness_start")[0]
             .get("mcpDisabled")
             .is_none());
-        // A start whose answer comes once another session was resumed: nothing sent.
-        let mut app = super::tests::app();
-        app.mcps
-            .deferred
-            .insert(("notion".into(), Some("codex".into())));
-        type_text(&mut app, "bonjour");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        app.task = Some("desk-resumed".into());
-        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
-        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
     }
 
     /// An answer of `harness_mcp_enable` that comes once a session was resumed meanwhile
