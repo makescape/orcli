@@ -203,6 +203,18 @@ struct McpServer {
     error: Option<String>,
 }
 
+/// Where the start of an MCP sign-in (`harness_mcp_login`) stands, shared with the thread
+/// that asked it: the harness answers it only once its discovery is over, and termorcli
+/// may be leaving by then.
+#[derive(Debug)]
+enum McpStart {
+    Asked,
+    /// Its answer went to the interface, with the login it gave.
+    Answered(Option<u64>),
+    /// termorcli is leaving: the thread cancels the login the answer gives.
+    Abandoned,
+}
+
 /// What `/mcps` knows and has under way.
 #[derive(Debug, Default)]
 struct Mcps {
@@ -212,8 +224,18 @@ struct Mcps {
     busy: HashSet<String>,
     /// A read of the statuses is out: no other goes before it answers.
     asked: bool,
+    /// The project of the session's folder once read (`Some(None)`: none), for the
+    /// declarations it adds before the task.
+    project: Option<Option<String>>,
     /// The OAuth sign-in waiting, `(login, server)`: cancelled by Esc or on leaving.
     login: Option<(u64, String)>,
+    /// The start of the latest sign-in: its attempt, where it stands, and a signal once its
+    /// thread is over.
+    start: Option<(
+        u32,
+        Arc<std::sync::Mutex<McpStart>>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     /// A read of where that sign-in stands is out.
     login_asked: bool,
 }
@@ -317,6 +339,9 @@ pub enum Call {
     /// The servers of `/mcps` and their statuses: `harness_mcp_statuses` for the task, else
     /// the listing (`harness_mcp_servers`).
     McpStatuses,
+    /// The project of the session's folder (`harness_project_trust`), whose declarations
+    /// `/mcps` lists before the task.
+    McpProject,
     /// A connect or disconnect of that server, from `/mcps`: its new status.
     McpSwitch(String),
     /// The OAuth sign-in of the MCP server of the box of that attempt (`harness_mcp_login`).
@@ -4109,8 +4134,30 @@ impl App {
         // prepared there is not, and stays in its data.
         let deadline = Instant::now() + LEAVE_WAIT;
         let mut answers = Vec::new();
-        // A sign-in left waiting would keep its port open on the harness's machine.
-        if let Some((login, _)) = self.mcps.login.take() {
+        // A sign-in left waiting would keep its port open on the harness's machine. One
+        // whose start is still out is cancelled by its thread once the harness answers it,
+        // waited for within the same bound; one whose answer is still on its way to the
+        // interface is cancelled here.
+        let mut waiting: Vec<u64> = self
+            .mcps
+            .login
+            .take()
+            .map(|(login, _)| login)
+            .into_iter()
+            .collect();
+        if let Some((_, start, done)) = self.mcps.start.take() {
+            let mut phase = start.lock().unwrap_or_else(|e| e.into_inner());
+            match *phase {
+                McpStart::Answered(Some(login)) if !waiting.contains(&login) => waiting.push(login),
+                McpStart::Answered(_) => {}
+                McpStart::Asked | McpStart::Abandoned => {
+                    *phase = McpStart::Abandoned;
+                    drop(phase);
+                    let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
+        }
+        for login in waiting {
             let params = json!({ "login": login });
             #[cfg(test)]
             self.sent
@@ -5126,6 +5173,7 @@ impl App {
             // The answer to an older request: the latest one stands.
             (
                 call @ (Call::McpStatuses
+                | Call::McpProject
                 | Call::McpSwitch(_)
                 | Call::McpLogin(_)
                 | Call::McpLoginState(_)
@@ -8210,6 +8258,11 @@ impl App {
                 "harness_mcp_statuses",
                 json!({ "taskId": task }),
             ),
+            None if self.mcps.project.is_none() => self.call(
+                Call::McpProject,
+                "harness_project_trust",
+                json!({ "folder": self.settings.folder }),
+            ),
             None => self.call(
                 Call::McpStatuses,
                 "harness_mcp_servers",
@@ -8273,6 +8326,10 @@ impl App {
         use crate::mcp::Action;
         match crate::mcp::action(&server.status) {
             Action::SignIn => self.mcp_sign_in(name),
+            Action::Untrusted => self.flash(trf!(
+                "{name}: this folder's declaration is not trusted, the harness does not start it",
+                "{name} : la déclaration de ce dossier n’est pas approuvée, le harness ne le lance pas"
+            )),
             Action::Detail => {
                 let error = server
                     .error
@@ -8325,7 +8382,43 @@ impl App {
         if let Some(task) = &self.task {
             params["taskId"] = json!(task);
         }
-        self.call(Call::McpLogin(self.sign_ins), "harness_mcp_login", params);
+        // An earlier start still out ends with its own thread, which cancels its login.
+        if let Some((_, earlier, _)) = self.mcps.start.take() {
+            let mut phase = earlier.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*phase, McpStart::Asked) {
+                *phase = McpStart::Abandoned;
+            }
+        }
+        let start = Arc::new(std::sync::Mutex::new(McpStart::Asked));
+        let (over, done) = std::sync::mpsc::channel();
+        self.mcps.start = Some((self.sign_ins, start.clone(), done));
+        #[cfg(test)]
+        self.sent
+            .borrow_mut()
+            .push(("harness_mcp_login", params.clone()));
+        let Some(daemon) = self.daemon.clone() else {
+            return;
+        };
+        let (tx, attempt) = (self.tx.clone(), self.sign_ins);
+        std::thread::spawn(move || {
+            let result = daemon.call("harness_mcp_login", params);
+            let login = result
+                .as_ref()
+                .ok()
+                .and_then(|login| login["login"].as_u64());
+            let mut phase = start.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*phase, McpStart::Abandoned) {
+                drop(phase);
+                if let Some(login) = login {
+                    let _ = daemon.call("harness_mcp_login_cancel", json!({ "login": login }));
+                }
+            } else {
+                *phase = McpStart::Answered(login);
+                drop(phase);
+                let _ = tx.send(Msg::Reply(Call::McpLogin(attempt), result));
+            }
+            let _ = over.send(());
+        });
     }
 
     fn cancel_mcp_login(&mut self) {
@@ -8352,15 +8445,28 @@ impl App {
     /// What the harness answered for `/mcps` and its sign-in.
     fn mcp_answer(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
+            // A folder outside any project, or a harness that cannot say: none.
+            (Call::McpProject, result) => {
+                let project = result
+                    .ok()
+                    .and_then(|trust| trust["project"].as_str().map(str::to_owned));
+                self.mcps.project = Some(project);
+                self.mcps.asked = false;
+                self.read_mcps();
+            }
             (Call::McpStatuses, result) => {
                 self.mcps.asked = false;
                 match result {
-                    // The task's statuses are a list; the listing has them in `servers`.
+                    // The task's statuses are a list; the listing has the user's servers
+                    // and the folder's project declarations.
                     Ok(answer) => {
-                        let rows = answer.as_array().or_else(|| answer["servers"].as_array());
+                        let project = self.mcps.project.clone().flatten();
+                        let rows = match answer.as_array() {
+                            Some(rows) => rows.iter().collect(),
+                            None => crate::mcp::folder_servers(&answer, project.as_deref()),
+                        };
                         let mut servers: Vec<McpServer> = rows
                             .into_iter()
-                            .flatten()
                             .filter_map(|server| {
                                 let (status, error) = crate::mcp::status_of(server);
                                 Some(McpServer {
@@ -8405,6 +8511,14 @@ impl App {
                 self.refresh_mcp_picker();
             }
             (Call::McpLogin(attempt), result) => {
+                if self
+                    .mcps
+                    .start
+                    .as_ref()
+                    .is_some_and(|(latest, _, _)| *latest == attempt)
+                {
+                    self.mcps.start = None;
+                }
                 let login = result
                     .as_ref()
                     .ok()
