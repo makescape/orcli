@@ -8493,9 +8493,20 @@ impl App {
             Some(task) => {
                 let params = json!({ "taskId": task });
                 self.call(Call::McpStatuses(opening), "harness_mcp_statuses", params);
+                // The origins once per opening, after the folder's project: its
+                // declarations take precedence as before the task.
                 if self.mcps.origins_asked != Some(opening) {
                     self.mcps.origins_asked = Some(opening);
-                    self.call(Call::McpOrigins(opening), "harness_mcp_servers", folders);
+                    match self.mcps.project {
+                        Some(_) => {
+                            self.call(Call::McpOrigins(opening), "harness_mcp_servers", folders)
+                        }
+                        None => self.call(
+                            Call::McpProject(opening),
+                            "harness_project_trust",
+                            json!({ "folder": self.settings.folder }),
+                        ),
+                    }
                 }
             }
             None if self.mcps.project.is_none() => self.call(
@@ -8781,23 +8792,28 @@ impl App {
                     .ok()
                     .and_then(|trust| trust["project"].as_str().map(str::to_owned));
                 self.mcps.project = Some(project);
+                // In a session the statuses are out already: only the origins follow.
+                if self.task.is_some() {
+                    let folders = json!({ "folders": [self.settings.folder] });
+                    let call = Call::McpOrigins(self.mcps.opening);
+                    return self.call(call, "harness_mcp_servers", folders);
+                }
                 self.mcps.asked = false;
                 self.read_mcps();
             }
             // A session's servers have no origin in their statuses: the listing's rows of
-            // the engine give it by name, a project's declaration of the name too.
+            // the engine and of the folder's project give it by name, with the precedence
+            // a task applies.
             (Call::McpOrigins(_), Ok(listing)) => {
                 let project = self.mcps.project.clone().flatten();
                 let engine = self.settings.engine.as_deref().unwrap_or_default();
                 let agents = crate::mcp::Agents::Of(engine);
-                let projects = listing["projects"].as_array().into_iter().flatten();
-                let declared = projects
-                    .flat_map(|entry| entry["servers"].as_array())
-                    .flatten();
                 let rows = crate::mcp::folder_servers(&listing, project.as_deref(), agents);
-                for server in declared.chain(rows).filter_map(Server::read) {
-                    self.mcps.origins.insert(server.name.clone(), server);
-                }
+                self.mcps.origins = rows
+                    .into_iter()
+                    .filter_map(Server::read)
+                    .map(|server| (server.name.clone(), server))
+                    .collect();
                 if let Some(servers) = self.mcps.servers.take() {
                     let servers = servers
                         .into_iter()
@@ -15635,6 +15651,50 @@ mod tests {
         };
         app.update(Msg::Term(Event::Mouse(click)));
         assert_eq!(app.mcps.panel.selected, Some(beta));
+    }
+
+    /// Opened first in a session, the panel resolves the folder's project before the
+    /// origins: a trusted `.mcp.json` server shows as the project's, not as the user's
+    /// server of the same name, and `x` refuses it instead of removing that namesake.
+    #[test]
+    fn mcps_in_a_session_takes_the_project_precedence_for_origins() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.task = Some("desk-t".into());
+        app.open_mcps();
+        let opening = app.mcps.opening;
+        assert_eq!(
+            calls_of(&app, "harness_project_trust"),
+            [json!({ "folder": "/projets/demo" })]
+        );
+        assert!(calls_of(&app, "harness_mcp_servers").is_empty());
+        let statuses = json!([{ "name": "docs", "status": { "status": "connected" } }]);
+        app.update(Msg::Reply(Call::McpStatuses(opening), Ok(statuses)));
+        // The first statuses of the session start its opening: the next read asks again.
+        app.read_mcps();
+        let opening = app.mcps.opening;
+        assert_eq!(calls_of(&app, "harness_project_trust").len(), 2);
+        let trust = json!({ "project": "/projets/demo" });
+        app.update(Msg::Reply(Call::McpProject(opening), Ok(trust)));
+        assert_eq!(calls_of(&app, "harness_mcp_statuses").len(), 2);
+        let listing = json!({
+            "servers": [{ "name": "docs", "source": "user", "status": { "status": "pending" } }],
+            "projects": [
+                { "project": "/projets/demo", "servers": [{ "name": "docs",
+                  "source": ".mcp.json", "trusted": true, "status": { "status": "pending" } }] },
+                { "project": "/projets/other", "servers": [{ "name": "docs",
+                  "source": "other.json", "trusted": true, "status": { "status": "pending" } }] },
+            ],
+        });
+        app.update(Msg::Reply(Call::McpOrigins(opening), Ok(listing)));
+        assert_eq!(mcp_rows(&mut app), ["docs | prêt · .mcp.json"]);
+        select_mcp(&mut app, "docs");
+        mcp_press(&mut app, 'x');
+        assert!(app.mcps.panel.removing.is_none());
+        assert_eq!(
+            app.flash_text(),
+            Some("docs est déclaré dans .mcp.json : retire-le là")
+        );
     }
 
     fn review_prompt() -> Value {
