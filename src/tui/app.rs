@@ -274,8 +274,12 @@ struct Mcps {
     /// The engine and the task `servers` were read for: rows read for others are neither
     /// shown nor acted on.
     scope: (Option<String>, Option<String>),
-    /// The servers of this opening waiting for their probe, queued once; the next is last.
-    queue: Option<Vec<McpKey>>,
+    /// The engine and the task the read out was sent for: an answer for others is dropped.
+    asked_for: (Option<String>, Option<String>),
+    /// The servers waiting for their probe; the next is last.
+    queue: Vec<McpKey>,
+    /// This opening's servers were all queued once (a manual probe queues only its own).
+    queued: bool,
     /// Servers with a probe out.
     probing: HashSet<McpKey>,
     /// What the probes of this opening found: laid over the listing read again each second.
@@ -8486,7 +8490,8 @@ impl App {
         self.mcps.opening += 1;
         // A read of an earlier opening is dropped: this one asks again.
         self.mcps.asked = false;
-        self.mcps.queue = None;
+        self.mcps.queue.clear();
+        self.mcps.queued = false;
         self.mcps.probing.clear();
         self.mcps.probed.clear();
         if self.mcps.scope != self.mcp_scope() {
@@ -8524,6 +8529,7 @@ impl App {
             return;
         }
         let opening = self.mcps.opening;
+        self.mcps.asked_for = self.mcp_scope();
         match &self.task {
             Some(task) => self.call(
                 Call::McpStatuses(opening),
@@ -8651,7 +8657,7 @@ impl App {
                 Some(source) => {
                     // First in the queue, once: one queued already moves up.
                     let key = (name.to_owned(), Some(source));
-                    let queue = self.mcps.queue.get_or_insert_with(Vec::new);
+                    let queue = &mut self.mcps.queue;
                     queue.retain(|queued| *queued != key);
                     queue.push(key);
                     self.mcp_probe_next();
@@ -8680,7 +8686,7 @@ impl App {
             && self.task.is_none()
             && self.mcp_picker().is_some()
         {
-            let Some(key) = self.mcps.queue.as_mut().and_then(Vec::pop) else {
+            let Some(key) = self.mcps.queue.pop() else {
                 break;
             };
             if !self.mcps.probing.insert(key.clone()) {
@@ -8793,11 +8799,19 @@ impl App {
             }
             (Call::McpStatuses(_), result) => {
                 self.mcps.asked = false;
+                // Asked for another engine or before the task: not this list's, asked again.
+                if self.mcps.asked_for != self.mcp_scope() {
+                    if self.mcp_picker().is_some() {
+                        self.read_mcps();
+                    }
+                    return;
+                }
                 // The engine resolved or the task started since: what was probed is not it.
-                if self.mcps.scope != self.mcp_scope() {
-                    self.mcps.scope = self.mcp_scope();
+                if self.mcps.scope != self.mcps.asked_for {
+                    self.mcps.scope = self.mcps.asked_for.clone();
                     self.mcps.opening += 1;
-                    self.mcps.queue = None;
+                    self.mcps.queue.clear();
+                    self.mcps.queued = false;
                     self.mcps.probing.clear();
                     self.mcps.probed.clear();
                 }
@@ -8840,8 +8854,10 @@ impl App {
                         }
                         // Once per opening, before the task: every server the harness may
                         // start, a few at a time; never one turned off or not trusted.
-                        if listing && self.mcps.queue.is_none() {
-                            let queue = servers
+                        // One asked by Enter meanwhile stays first, and none goes twice.
+                        if listing && !std::mem::replace(&mut self.mcps.queued, true) {
+                            let mcps = &self.mcps;
+                            let queue: Vec<McpKey> = servers
                                 .iter()
                                 .rev()
                                 .filter(|server| {
@@ -8851,8 +8867,11 @@ impl App {
                                     let source = server.user_source()?;
                                     Some((server.name.clone(), Some(source.to_owned())))
                                 })
+                                .filter(|key| {
+                                    !mcps.queue.contains(key) && !mcps.probing.contains(key)
+                                })
                                 .collect();
-                            self.mcps.queue = Some(queue);
+                            self.mcps.queue.splice(0..0, queue);
                         }
                         self.mcps.servers = Some(servers);
                         self.mcp_probe_next();
@@ -15228,6 +15247,77 @@ mod tests {
         let key = ("both".to_owned(), Some("codex".to_owned()));
         app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(other)));
         assert_eq!(mcp_rows(&mut app), ["both | Connexion… · claude"]);
+    }
+
+    /// Enter on a server of rows kept from the previous opening, before this opening's
+    /// listing answers: that server goes first, and the listing still queues every other
+    /// one, none twice.
+    #[test]
+    fn mcps_manual_probe_before_the_listing_leaves_the_others_queued() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let row = |name: &str| json!({ "name": name, "source": "user", "status": { "status": "pending" } });
+        let listing = json!({ "servers": [row("a"), row("b"), row("c"), row("d")] });
+        app.open_mcps();
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(listing.clone()),
+        ));
+        let answer = |app: &App, name: &str| {
+            let probe = json!({ "name": name, "source": "user", "tools": [],
+                "status": { "status": "connected" } });
+            let key = (name.to_owned(), Some("user".to_owned()));
+            Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(probe))
+        };
+        for name in ["a", "b", "c", "d"] {
+            app.update(answer(&app, name));
+        }
+        app.sent.borrow_mut().clear();
+        app.open_mcps();
+        app.mcp_enter("b");
+        app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
+        let probed: Vec<String> = calls_of(&app, "harness_mcp_probe")
+            .iter()
+            .map(|params| params["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(probed, ["b", "a", "c"]);
+        app.update(answer(&app, "b"));
+        let probed = calls_of(&app, "harness_mcp_probe");
+        assert_eq!(probed.len(), 4);
+        assert_eq!(probed[3]["name"], "d");
+    }
+
+    /// A listing asked before the task that answers once it started is not taken for the
+    /// task's statuses: no row of it shows or takes Enter, and the statuses are asked.
+    #[test]
+    fn mcps_drops_a_listing_asked_before_the_task() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.open_mcps();
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening),
+            Ok(json!({})),
+        ));
+        let asked = app.mcps.opening;
+        app.dialog = None;
+        app.task = Some("desk-t".into());
+        let listing = json!({ "servers": [
+            { "name": "docs", "source": "user", "status": { "status": "needs_auth" } },
+        ] });
+        app.update(Msg::Reply(Call::McpStatuses(asked), Ok(listing)));
+        assert_eq!(app.mcps.servers, None);
+        app.open_mcps();
+        assert!(mcp_rows(&mut app).is_empty());
+        app.mcp_enter("docs");
+        assert!(calls_of(&app, "harness_mcp_login").is_empty());
+        assert_eq!(
+            calls_of(&app, "harness_mcp_statuses"),
+            [json!({ "taskId": "desk-t" })]
+        );
     }
 
     fn review_prompt() -> Value {
