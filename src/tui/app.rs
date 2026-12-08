@@ -197,8 +197,9 @@ pub struct OwnFolder {
 }
 
 /// One server of `/mcps`: its name, as the harness names it, and its status. Before the
-/// task, the `source` of its listing row (`claude`, `codex`, `opencode`, `user`): a name
-/// both agents declare is two rows, and a sign-in names the row's declaration.
+/// task, the `source` of its listing row, shown on the row: a name both agents declare is
+/// two rows, and a sign-in names the row's declaration when it is one of the harness's
+/// four sources (`claude`, `codex`, `opencode`, `user`), never a project's file.
 #[derive(Debug, Clone, PartialEq)]
 struct McpServer {
     name: String,
@@ -8547,7 +8548,13 @@ impl App {
         }
         use crate::mcp::Action;
         match crate::mcp::action(&server.status) {
-            Action::SignIn => self.mcp_sign_in(name, server.source.as_deref()),
+            Action::SignIn => {
+                let source = server
+                    .source
+                    .as_deref()
+                    .filter(|source| crate::mcp::SOURCES.contains(source));
+                self.mcp_sign_in(name, source)
+            }
             Action::Untrusted => self.flash(trf!(
                 "{name}: this folder's declaration is not trusted, the harness does not start it",
                 "{name} : la déclaration de ce dossier n’est pas approuvée, le harness ne le lance pas"
@@ -8700,10 +8707,9 @@ impl App {
                             .into_iter()
                             .filter_map(|server| {
                                 let (status, error) = crate::mcp::status_of(server);
-                                // Only a source a sign-in can name: a project's file is none.
                                 let source = server["source"]
                                     .as_str()
-                                    .filter(|source| crate::mcp::SOURCES.contains(source));
+                                    .filter(|source| !source.is_empty());
                                 Some(McpServer {
                                     name: server["name"].as_str()?.to_owned(),
                                     source: source.map(str::to_owned),
@@ -14772,6 +14778,27 @@ mod tests {
         assert_eq!(
             calls_of(&app, "harness_mcp_login")[1],
             json!({ "name": "both", "taskId": "desk-t" })
+        );
+    }
+
+    /// `/mcps` before the task: a project's declaration shows its file as its source, and
+    /// its sign-in sends no `source`, which the harness would refuse.
+    #[test]
+    fn mcps_project_row_shows_its_source_and_signs_in_without_it() {
+        let mut app = app();
+        app.open_mcps();
+        let trust = json!({ "project": "/projets/demo" });
+        app.update(Msg::Reply(Call::McpProject, Ok(trust)));
+        let listing = json!({ "servers": [], "projects": [{ "project": "/projets/demo",
+            "servers": [{ "name": "docs", "source": ".mcp.json", "trusted": true,
+                          "status": { "status": "needs_auth" } }] }] });
+        app.update(Msg::Reply(Call::McpStatuses, Ok(listing)));
+        let picker = app.mcp_picker().unwrap();
+        assert_eq!(picker.choices[0].id, "docs · .mcp.json");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_mcp_login"),
+            [json!({ "name": "docs" })]
         );
     }
 
