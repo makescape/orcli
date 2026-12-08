@@ -15273,7 +15273,12 @@ mod tests {
         // Unfolded, a failed server shows its error; `r` probes it again, once.
         select_mcp(&mut app, "b");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        let error = mcp_panel::Row::Note("spawn npx ENOENT".into(), theme::RED);
+        let error = mcp_panel::Row::Note {
+            of: 1,
+            n: 0,
+            text: "spawn npx ENOENT".into(),
+            color: theme::RED,
+        };
         assert!(app.mcps.rows(false, 80).contains(&error));
         mcp_press(&mut app, 'r');
         assert_eq!(

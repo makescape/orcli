@@ -245,7 +245,7 @@ impl Mcps {
                     open,
                 });
                 if open {
-                    rows.extend(details(server, session, room));
+                    rows.extend(details(at, server, session, room));
                 }
             }
         }
@@ -263,21 +263,30 @@ impl Mcps {
             .or(first)
     }
 
-    /// The server of the selected row, with the status it shows.
-    pub fn selected(&self, session: bool) -> Option<(Server, String)> {
-        let rows = self.rows(session, usize::MAX);
-        let at = self.at(&rows)?;
-        match &rows[at] {
-            Row::Server { at, status, .. } => {
-                Some((self.servers.as_ref()?[*at].clone(), status.clone()))
-            }
-            _ => None,
-        }
+    /// The rows as the last frame cut them: a detail row is selected by its place among
+    /// its server's, which the width changes.
+    fn drawn_rows(&self, session: bool) -> Vec<Row> {
+        self.rows(session, self.panel.room.get().unwrap_or(usize::MAX))
     }
 
-    /// The selection moved by `by` headers and servers, stopping at the ends.
+    /// The server of the selected row (a server or one of its detail rows), with the
+    /// status it shows.
+    pub fn selected(&self, session: bool) -> Option<(Server, String)> {
+        let rows = self.drawn_rows(session);
+        let at = self.at(&rows)?;
+        let server = match &rows[at] {
+            Row::Server { at, .. } | Row::Tool { of: at, .. } | Row::Note { of: at, .. } => {
+                self.servers.as_ref()?.get(*at)?
+            }
+            Row::Group { .. } => return None,
+        };
+        Some((server.clone(), self.shown(server, session).to_owned()))
+    }
+
+    /// The selection moved by `by` rows (headers, servers and the lines of an unfolded
+    /// server, so that the end of a long one is reached), stopping at the ends.
     pub fn step(&mut self, session: bool, by: isize) {
-        let rows = self.rows(session, usize::MAX);
+        let rows = self.drawn_rows(session);
         let chosen: Vec<usize> = (0..rows.len())
             .filter(|at| rows[*at].sel(self).is_some())
             .collect();
@@ -293,9 +302,9 @@ impl Mcps {
     }
 
     /// Folds (`Some(false)`), unfolds (`Some(true)`) or turns over (`None`) the selected
-    /// header or server.
+    /// header or server; on a line of an unfolded server, folds that server and selects it.
     pub fn fold(&mut self, session: bool, open: Option<bool>) {
-        let rows = self.rows(session, usize::MAX);
+        let rows = self.drawn_rows(session);
         let Some(sel) = self.at(&rows).and_then(|at| rows[at].sel(self)) else {
             return;
         };
@@ -315,39 +324,52 @@ impl Mcps {
                     false => panel.open.remove(&key),
                 };
             }
+            Sel::Detail(_, _) if open == Some(true) => {}
+            Sel::Detail(key, _) => {
+                panel.open.remove(&key);
+                panel.selected = Some(Sel::Server(key));
+            }
         }
     }
 }
 
-/// What an unfolded server shows under it: its error, then its tools.
-fn details(server: &Server, session: bool, room: usize) -> Vec<Row> {
-    let mut rows = Vec::new();
+/// What an unfolded server (at `of` in `Mcps::servers`) shows under it: its error, then
+/// its tools, each line numbered among them.
+fn details(of: usize, server: &Server, session: bool, room: usize) -> Vec<Row> {
+    let mut lines: Vec<Result<Tool, (String, Color)>> = Vec::new();
     let room = room.saturating_sub(DETAIL).max(1);
     if let Some(error) = &server.error {
         for line in wrap(&plain(error), room) {
-            rows.push(Row::Note(line, RED));
+            lines.push(Err((line, RED)));
         }
     }
     let note = match &server.tools {
         Some(tools) if !tools.is_empty() => {
-            rows.extend(tools.iter().map(|tool| Row::Tool(tool.clone())));
-            return rows;
+            lines.extend(tools.iter().cloned().map(Ok));
+            None
         }
         // A failed probe lists nothing: its error says why.
-        Some(_) if server.error.is_some() => return rows,
-        Some(_) => tr!("no tools", "aucun outil"),
-        None if session => tr!(
+        Some(_) if server.error.is_some() => None,
+        Some(_) => Some(tr!("no tools", "aucun outil")),
+        None if session => Some(tr!(
             "no tool list: the harness lists a server's tools only before a session",
             "pas de liste d’outils : le harness ne liste les outils qu’avant une session"
-        ),
-        None if server.error.is_some() => return rows,
-        None => tr!(
+        )),
+        None if server.error.is_some() => None,
+        None => Some(tr!(
             "tools not known yet: r probes it again",
             "outils pas encore connus : r le sonde à nouveau"
-        ),
+        )),
     };
-    rows.push(Row::Note(note.to_owned(), HINT));
-    rows
+    lines.extend(note.map(|note| Err((note.to_owned(), HINT))));
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(n, line)| match line {
+            Ok(tool) => Row::Tool { of, n, tool },
+            Err((text, color)) => Row::Note { of, n, text, color },
+        })
+        .collect()
 }
 
 /// A server's text (a name, a description, an error) as it can be shown: its control
@@ -447,6 +469,8 @@ impl Filter {
 pub enum Sel {
     Group(Group),
     Server(McpKey),
+    /// A line under that unfolded server: its place among them.
+    Detail(McpKey, usize),
 }
 
 /// A row of the panel.
@@ -464,9 +488,15 @@ pub enum Row {
         status: String,
         open: bool,
     },
-    Tool(Tool),
-    /// A line under an unfolded server: its error, or what is known of its tools.
-    Note(String, Color),
+    /// A tool of the unfolded server at `of`, the `n`-th of its lines.
+    Tool { of: usize, n: usize, tool: Tool },
+    /// A line under the unfolded server at `of`: its error, or what is known of its tools.
+    Note {
+        of: usize,
+        n: usize,
+        text: String,
+        color: Color,
+    },
 }
 
 impl Row {
@@ -474,7 +504,9 @@ impl Row {
         match self {
             Row::Group { group, .. } => Some(Sel::Group(group.clone())),
             Row::Server { at, .. } => Some(Sel::Server(mcps.servers.as_ref()?.get(*at)?.key())),
-            Row::Tool(_) | Row::Note(..) => None,
+            Row::Tool { of, n, .. } | Row::Note { of, n, .. } => {
+                Some(Sel::Detail(mcps.servers.as_ref()?.get(*of)?.key(), *n))
+            }
         }
     }
 }
@@ -496,6 +528,8 @@ pub struct Panel {
     pub removing: Option<String>,
     /// The first row in view, kept from one frame to the next.
     first: Cell<usize>,
+    /// The columns the last frame cut the detail lines to.
+    room: Cell<Option<usize>>,
 }
 
 /// What a key does on a server, by its status and its origin.
@@ -812,6 +846,7 @@ pub fn draw(
     };
     let height = usize::from(list.height);
     let rows = mcps.rows(session, room.saturating_sub(2));
+    panel.room.set(Some(room.saturating_sub(2)));
     if rows.is_empty() {
         let empty = match &mcps.servers {
             None => tr!("the list is loading…", "la liste se charge…"),
@@ -895,7 +930,7 @@ pub fn draw(
                     chosen,
                 )
             }
-            Row::Tool(tool) => spread(
+            Row::Tool { tool, .. } => spread(
                 vec![
                     Span::styled(" ".repeat(DETAIL - 1), theme::on_canvas(TEXT)),
                     Span::styled(plain(&tool.name), theme::on_canvas(TEXT)),
@@ -906,16 +941,16 @@ pub fn draw(
                 ],
                 None,
                 room,
-                false,
+                chosen,
             ),
-            Row::Note(text, color) => spread(
+            Row::Note { text, color, .. } => spread(
                 vec![
                     Span::styled(" ".repeat(DETAIL - 1), theme::on_canvas(TEXT)),
                     Span::styled(text.clone(), theme::on_canvas(*color)),
                 ],
                 None,
                 room,
-                false,
+                chosen,
             ),
         };
         if let Some(sel) = row.sel(mcps) {
@@ -964,8 +999,8 @@ mod tests {
                 Row::Server { at, status, .. } => {
                     format!("  {} [{}]", servers[*at].name, badge(status).0)
                 }
-                Row::Tool(tool) => format!("    {}", tool.name),
-                Row::Note(text, _) => format!("    {text}"),
+                Row::Tool { tool, .. } => format!("    {}", tool.name),
+                Row::Note { text, .. } => format!("    {text}"),
             })
             .collect()
     }
@@ -1081,6 +1116,13 @@ mod tests {
                 "  notion [connexion requise]"
             ]
         );
+        // The arrows go through the lines of an unfolded server too.
+        mcps.step(false, 1);
+        assert_eq!(
+            mcps.panel.selected,
+            Some(Sel::Detail(("encephalon".into(), Some("claude".into())), 0))
+        );
+        assert_eq!(mcps.selected(false).unwrap().0.name, "encephalon");
         mcps.step(false, 5);
         assert_eq!(mcps.selected(false).unwrap().0.name, "logic");
         mcps.fold(false, None);
@@ -1100,6 +1142,22 @@ mod tests {
         assert!(shown(&mcps, true)
             .iter()
             .any(|row| row.contains("ne liste les outils qu’avant")));
+        // The last server unfolded, its lines taller than any panel: the arrows reach its
+        // last one, and Left from there folds it and selects it.
+        let docs = ("docs".to_owned(), Some(".mcp.json".to_owned()));
+        let tools = (0..40)
+            .map(|n| Tool {
+                name: format!("t{n}"),
+                description: String::new(),
+            })
+            .collect();
+        mcps.servers.as_mut().unwrap()[5].tools = Some(tools);
+        mcps.panel.open.insert(docs.clone());
+        mcps.step(false, 1000);
+        assert_eq!(mcps.panel.selected, Some(Sel::Detail(docs.clone(), 39)));
+        assert_eq!(mcps.selected(false).unwrap().0.name, "docs");
+        mcps.fold(false, Some(false));
+        assert_eq!(mcps.panel.selected, Some(Sel::Server(docs)));
     }
 
     /// Each key acts by the row's status and origin: Space connects and disconnects in a

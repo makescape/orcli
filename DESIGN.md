@@ -449,8 +449,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   (`[ready]` `GREEN`; `[connecting…]`, `[not connected yet]`, `[disabled]` and
   `[disabled for this session]` `HINT`; `[needs sign-in]` and `[not trusted]` `YELLOW`;
   `[failed]` `RED`), its tool count `HINT` once a probe gave it, its source against the right
-  edge in `FAINT`. The selected row (a header or a server) is the selected style across the
-  frame; ↑/↓, PageUp/PageDown, the wheel move it and a click selects a row. Enter, → and ←
+  edge in `FAINT`. The selected row (a header, a server, or a line of an unfolded server, so that
+  the end of a long one is reached; keys then act on that server) is the selected style across
+  the frame; ↑/↓, PageUp/PageDown, the wheel move it and a click selects a row. Enter, → and ←
   fold and unfold a header or a server, which then shows its error in `RED` and its tools
   (name `TEXT`, first line of its description `HINT`); in a session it shows the tools the
   probes of this run found, else says the harness lists them only before a session. `/`
