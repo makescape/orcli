@@ -166,6 +166,9 @@ pub struct Mcps {
     /// The project of the session's folder once read (`Some(None)`: none), for the
     /// declarations it adds before the task.
     pub project: Option<Option<String>>,
+    /// The folder `project` was read for: another folder (a session resumed elsewhere)
+    /// reads its own.
+    pub project_folder: Option<std::path::PathBuf>,
     /// The OAuth sign-in waiting, `(login, server)`: cancelled by Esc or on leaving.
     pub login: Option<(u64, String)>,
     /// Logins cancelled before their answer reached the interface: that answer is dropped.

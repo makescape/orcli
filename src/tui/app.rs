@@ -8493,6 +8493,7 @@ impl App {
     /// origins; before the task, those of the listing, once the engine is known (its
     /// agent's own servers depend on it): until then the panel loads.
     fn read_mcps(&mut self) {
+        self.mcp_forget_other_project();
         if self.task.is_none() && self.settings.engine.is_none() {
             return;
         }
@@ -8532,6 +8533,13 @@ impl App {
                 json!({ "folder": self.settings.folder }),
             ),
             None => self.call(Call::McpStatuses(opening), "harness_mcp_servers", folders),
+        }
+    }
+
+    /// The project read for another folder than the session's is not its project.
+    fn mcp_forget_other_project(&mut self) {
+        if self.mcps.project_folder.as_ref() != Some(&self.settings.folder) {
+            self.mcps.project = None;
         }
     }
 
@@ -8823,6 +8831,7 @@ impl App {
                     .ok()
                     .and_then(|trust| trust["project"].as_str().map(str::to_owned));
                 self.mcps.project = Some(project);
+                self.mcps.project_folder = Some(self.settings.folder.clone());
                 // In a session the statuses are out already: only the origins follow.
                 if self.task.is_some() {
                     let folders = json!({ "folders": [self.settings.folder] });
@@ -8836,6 +8845,7 @@ impl App {
             // the engine and of the folder's project give it by name, with the precedence
             // a task applies.
             (Call::McpOrigins(_), Ok(listing)) => {
+                self.mcp_forget_other_project();
                 let project = self.mcps.project.clone().flatten();
                 let engine = self.settings.engine.as_deref().unwrap_or_default();
                 let agents = crate::mcp::Agents::Of(engine);
@@ -8871,6 +8881,7 @@ impl App {
             // A task's server of a name is the declaration its engine and the folder's
             // project give it, as the listing reads: only one turned off is disconnected.
             (Call::McpDeferred(task), result) if self.task.as_ref() == Some(&task) => {
+                self.mcp_forget_other_project();
                 let listing = match result {
                     Ok(listing) => listing,
                     Err(error) => return self.flash(error),
@@ -15972,6 +15983,33 @@ mod tests {
         draw(&mut app, 40, 10);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(calls_of(&app, "harness_mcp_add").len(), 1);
+    }
+
+    /// The project read for one folder is not taken for another: a session resumed in
+    /// another folder reads its own before the origins of its servers.
+    #[test]
+    fn mcps_reads_the_project_again_for_another_folder() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.task = Some("desk-a".into());
+        app.open_mcps();
+        let trust = json!({ "project": "/projets/demo" });
+        app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
+        assert_eq!(calls_of(&app, "harness_mcp_servers").len(), 1);
+        app.dialog = None;
+        app.task = Some("desk-b".into());
+        app.settings.folder = PathBuf::from("/projets/autre");
+        app.open_mcps();
+        assert_eq!(
+            calls_of(&app, "harness_project_trust").last().unwrap(),
+            &json!({ "folder": "/projets/autre" })
+        );
+        assert_eq!(app.mcps.project, None);
+        // Read for this folder, it is kept for the next opening there.
+        let trust = json!({ "project": "/projets/autre" });
+        app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
+        app.open_mcps();
+        assert_eq!(calls_of(&app, "harness_project_trust").len(), 2);
     }
 
     fn review_prompt() -> Value {
