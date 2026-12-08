@@ -195,6 +195,29 @@ pub struct OwnFolder {
     used: bool,
 }
 
+/// One server of `/mcps`: its name, as the harness names it, and its status.
+#[derive(Debug, Clone, PartialEq)]
+struct McpServer {
+    name: String,
+    status: String,
+    error: Option<String>,
+}
+
+/// What `/mcps` knows and has under way.
+#[derive(Debug, Default)]
+struct Mcps {
+    /// The servers, as the harness last gave them; `None` until it has.
+    servers: Option<Vec<McpServer>>,
+    /// Servers with a connect or disconnect in flight.
+    busy: HashSet<String>,
+    /// A read of the statuses is out: no other goes before it answers.
+    asked: bool,
+    /// The OAuth sign-in waiting, `(login, server)`: cancelled by Esc or on leaving.
+    login: Option<(u64, String)>,
+    /// A read of where that sign-in stands is out.
+    login_asked: bool,
+}
+
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
@@ -291,6 +314,17 @@ pub enum Call {
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
     Activity(String),
+    /// The servers of `/mcps` and their statuses: `harness_mcp_statuses` for the task, else
+    /// the listing (`harness_mcp_servers`).
+    McpStatuses,
+    /// A connect or disconnect of that server, from `/mcps`: its new status.
+    McpSwitch(String),
+    /// The OAuth sign-in of the MCP server of the box of that attempt (`harness_mcp_login`).
+    McpLogin(u32),
+    /// Where the OAuth sign-in waiting stands, after a poll or a pasted address.
+    McpLoginState(u64),
+    /// The OAuth sign-in waiting stopped (Esc).
+    McpLoginCancel,
     /// The skills and agents of the folder (`harness_catalog`), and the request it answers
     /// (`catalog_asked`).
     Catalog(u32),
@@ -671,6 +705,8 @@ pub struct App {
     /// A device code request is out, whichever box sent it: no other goes before it
     /// answers.
     device_asked: bool,
+    /// The MCP servers of `/mcps`, and its OAuth sign-in.
+    mcps: Mcps,
     /// The next frame reads the selected text of the conversation, to copy it.
     pub copy_screen: bool,
     pub follow_after_copy: bool,
@@ -1004,6 +1040,7 @@ impl App {
             device_code_unknown: false,
             sign_ins: 0,
             device_asked: false,
+            mcps: Mcps::default(),
             copy_screen: false,
             follow_after_copy: false,
             selection_frame: None,
@@ -2902,9 +2939,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
         match key.code {
             KeyCode::Esc => {
+                let mcp = sign_in.kind == SignInKind::Mcp;
                 if let Some(provider) = sign_in.provider() {
                     let params = json!({ "provider": provider });
                     self.call(Call::LoginCancel, "harness_login_cancel", params);
+                }
+                // Back to the list it came from, its sign-in stopped.
+                if mcp {
+                    self.cancel_mcp_login();
+                    return self.open_mcps();
                 }
                 self.dialog = None;
             }
@@ -2942,6 +2985,15 @@ impl App {
                         "harness_login_code",
                         json!({ "provider": provider, "code": typed }),
                     ),
+                    // The address the browser landed on, for a browser that could not come
+                    // back to the harness's machine.
+                    SignInKind::Mcp => {
+                        if let Some((login, _)) = &self.mcps.login {
+                            let params = json!({ "login": login, "url": typed });
+                            let call = Call::McpLoginState(*login);
+                            self.call(call, "harness_mcp_login_paste", params);
+                        }
+                    }
                     SignInKind::ApiKey { endpoint, .. } => {
                         sign_in.saving = true;
                         let params = json!({
@@ -3396,6 +3448,19 @@ impl App {
                         self.device_asked = true;
                         let params = json!({ "provider": "chatgpt" });
                         self.call(call, "harness_login_device_code", params);
+                    }
+                }
+                // `/mcps` and its sign-in, each second: the statuses while the list is open,
+                // where the sign-in stands while it waits.
+                if self.tick.is_multiple_of(4) {
+                    if self.mcp_picker().is_some() {
+                        self.read_mcps();
+                    }
+                    if let (Some((login, _)), false) = (&self.mcps.login, self.mcps.login_asked) {
+                        let params = json!({ "login": login });
+                        let call = Call::McpLoginState(*login);
+                        self.mcps.login_asked = true;
+                        self.call(call, "harness_mcp_login_status", params);
                     }
                 }
                 if self
@@ -4044,6 +4109,17 @@ impl App {
         // prepared there is not, and stays in its data.
         let deadline = Instant::now() + LEAVE_WAIT;
         let mut answers = Vec::new();
+        // A sign-in left waiting would keep its port open on the harness's machine.
+        if let Some((login, _)) = self.mcps.login.take() {
+            let params = json!({ "login": login });
+            #[cfg(test)]
+            self.sent
+                .borrow_mut()
+                .push(("harness_mcp_login_cancel", params.clone()));
+            if let Some(daemon) = &self.daemon {
+                answers.push(daemon.call_detached("harness_mcp_login_cancel", params, LEAVE_WAIT));
+            }
+        }
         for task in gone {
             let params = json!({ "taskId": task });
             #[cfg(test)]
@@ -5048,6 +5124,14 @@ impl App {
                 self.activity_read();
             }
             // The answer to an older request: the latest one stands.
+            (
+                call @ (Call::McpStatuses
+                | Call::McpSwitch(_)
+                | Call::McpLogin(_)
+                | Call::McpLoginState(_)
+                | Call::McpLoginCancel),
+                result,
+            ) => self.mcp_answer(call, result),
             (Call::Catalog(asked) | Call::CatalogJournal(asked), _)
                 if asked != self.catalog_asked => {}
             (Call::Catalog(_), Ok(answer)) => {
@@ -6636,6 +6720,7 @@ impl App {
             PickerKind::Density => "density",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
+            PickerKind::Mcp => "mcps",
             PickerKind::Copy => "copy",
             PickerKind::Review
             | PickerKind::ReviewBase
@@ -8079,6 +8164,7 @@ impl App {
                     "harness_interrupt_agent",
                     json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
                 ),
+                Confirmation::McpRetry { name } => self.mcp_switch(&name, false),
                 Confirmation::DeleteSession { task } => {
                     self.call(
                         Call::SessionDeleted(task.clone()),
@@ -8090,6 +8176,321 @@ impl App {
                     self.refresh_session_list();
                 }
             }
+        }
+    }
+
+    /// `/mcps`: the session's MCP servers with their live status; Enter acts on one by its
+    /// status, as OpenCode's list does.
+    fn open_mcps(&mut self) {
+        let picker = Picker::new(
+            PickerKind::Mcp,
+            tr!("MCP servers", "Serveurs MCP"),
+            Vec::new(),
+        );
+        self.dialog = Some(Dialog::Picker(picker));
+        self.refresh_mcp_picker();
+        self.read_mcps();
+    }
+
+    fn mcp_picker(&mut self) -> Option<&mut Picker> {
+        match &mut self.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Mcp => Some(picker),
+            _ => None,
+        }
+    }
+
+    /// The statuses of the task's servers; before the task, those of the listing.
+    fn read_mcps(&mut self) {
+        if std::mem::replace(&mut self.mcps.asked, true) {
+            return;
+        }
+        match &self.task {
+            Some(task) => self.call(
+                Call::McpStatuses,
+                "harness_mcp_statuses",
+                json!({ "taskId": task }),
+            ),
+            None => self.call(
+                Call::McpStatuses,
+                "harness_mcp_servers",
+                json!({ "folders": [self.settings.folder] }),
+            ),
+        }
+    }
+
+    /// The rows of `/mcps` from what is known, on the server selected before.
+    fn refresh_mcp_picker(&mut self) {
+        let rows: Vec<Choice> = self
+            .mcps
+            .servers
+            .iter()
+            .flatten()
+            .map(|server| {
+                let status = match self.mcps.busy.contains(&server.name) {
+                    true => "connecting",
+                    false => &server.status,
+                };
+                Choice::new(&server.name, &server.name, crate::mcp::label(status))
+            })
+            .collect();
+        let loaded = self.mcps.servers.is_some();
+        let Some(picker) = self.mcp_picker() else {
+            return;
+        };
+        let previous = picker.chosen();
+        picker.choices = rows;
+        picker.empty = Some(match loaded {
+            true => tr!(
+                "no MCP server: termorcli mcp add adds one",
+                "aucun serveur MCP : termorcli mcp add en ajoute un"
+            ),
+            false => tr!("the list is loading…", "la liste se charge…"),
+        });
+        if let Some(previous) = previous {
+            picker.selected = picker
+                .visible()
+                .iter()
+                .position(|choice| choice.id == previous.id)
+                .unwrap_or(0);
+        }
+    }
+
+    /// Enter on a server of `/mcps`, by its status.
+    fn mcp_enter(&mut self, name: &str) {
+        let Some(server) = self
+            .mcps
+            .servers
+            .iter()
+            .flatten()
+            .find(|server| server.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        if self.mcps.busy.contains(name) {
+            return;
+        }
+        use crate::mcp::Action;
+        match crate::mcp::action(&server.status) {
+            Action::SignIn => self.mcp_sign_in(name),
+            Action::Detail => {
+                let error = server
+                    .error
+                    .unwrap_or_else(|| tr!("no detail", "aucun détail").to_owned());
+                if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+                    self.dialog = Some(Dialog::Confirm {
+                        title: tr!("MCP server failed", "Échec du serveur MCP"),
+                        message: trf!(
+                            "{name}: {error}\nConfirm to try connecting again.",
+                            "{name} : {error}\nConfirme pour réessayer la connexion."
+                        ),
+                        picker,
+                        action: Confirmation::McpRetry {
+                            name: name.to_owned(),
+                        },
+                    });
+                }
+            }
+            action => self.mcp_switch(name, action == Action::Disconnect),
+        }
+    }
+
+    /// Connects the task's server `name`, or turns it off (`off`).
+    fn mcp_switch(&mut self, name: &str, off: bool) {
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "the servers connect with the session: send a first message",
+                "les serveurs se connectent avec la session : envoie un premier message"
+            ));
+        };
+        let method = match off {
+            true => "harness_mcp_disconnect",
+            false => "harness_mcp_connect",
+        };
+        self.mcps.busy.insert(name.to_owned());
+        let params = json!({ "taskId": task, "name": name });
+        self.call(Call::McpSwitch(name.to_owned()), method, params);
+        self.refresh_mcp_picker();
+    }
+
+    /// The OAuth sign-in of server `name`: its box opens at once, its page once the harness
+    /// gives it. A sign-in still waiting stops first.
+    fn mcp_sign_in(&mut self, name: &str) {
+        self.cancel_mcp_login();
+        let mut sign_in = SignIn::new(name, name, SignInKind::Mcp);
+        self.sign_ins += 1;
+        sign_in.attempt = self.sign_ins;
+        self.dialog = Some(Dialog::SignIn(sign_in));
+        let mut params = json!({ "name": name });
+        if let Some(task) = &self.task {
+            params["taskId"] = json!(task);
+        }
+        self.call(Call::McpLogin(self.sign_ins), "harness_mcp_login", params);
+    }
+
+    fn cancel_mcp_login(&mut self) {
+        if let Some((login, _)) = self.mcps.login.take() {
+            let params = json!({ "login": login });
+            self.call(Call::McpLoginCancel, "harness_mcp_login_cancel", params);
+        }
+    }
+
+    /// The box of the MCP sign-in of that attempt, while it is open and has not ended.
+    fn mcp_sign_in_box(&mut self, attempt: Option<u32>) -> Option<&mut SignIn> {
+        match &mut self.dialog {
+            Some(Dialog::SignIn(sign_in))
+                if sign_in.kind == SignInKind::Mcp
+                    && attempt.is_none_or(|attempt| attempt == sign_in.attempt)
+                    && !sign_in.ended =>
+            {
+                Some(sign_in)
+            }
+            _ => None,
+        }
+    }
+
+    /// What the harness answered for `/mcps` and its sign-in.
+    fn mcp_answer(&mut self, call: Call, result: Result<Value, String>) {
+        match (call, result) {
+            (Call::McpStatuses, result) => {
+                self.mcps.asked = false;
+                match result {
+                    // The task's statuses are a list; the listing has them in `servers`.
+                    Ok(answer) => {
+                        let rows = answer.as_array().or_else(|| answer["servers"].as_array());
+                        let mut servers: Vec<McpServer> = rows
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|server| {
+                                let (status, error) = crate::mcp::status_of(server);
+                                Some(McpServer {
+                                    name: server["name"].as_str()?.to_owned(),
+                                    status: status.to_owned(),
+                                    error: error.map(str::to_owned),
+                                })
+                            })
+                            .collect();
+                        servers.sort_by(|a, b| a.name.cmp(&b.name));
+                        servers.dedup_by(|a, b| a.name == b.name);
+                        self.mcps.servers = Some(servers);
+                    }
+                    Err(error) => {
+                        self.mcps.servers.get_or_insert_with(Vec::new);
+                        if self.mcp_picker().is_some() {
+                            self.flash(error);
+                        }
+                    }
+                }
+                self.refresh_mcp_picker();
+            }
+            (Call::McpSwitch(name), result) => {
+                self.mcps.busy.remove(&name);
+                match result {
+                    Ok(status) => {
+                        let server = json!({ "status": status });
+                        let (status, error) = crate::mcp::status_of(&server);
+                        if let Some(server) = self
+                            .mcps
+                            .servers
+                            .iter_mut()
+                            .flatten()
+                            .find(|server| server.name == name)
+                        {
+                            server.status = status.to_owned();
+                            server.error = error.map(str::to_owned);
+                        }
+                    }
+                    Err(error) => self.flash(error),
+                }
+                self.refresh_mcp_picker();
+            }
+            (Call::McpLogin(attempt), result) => {
+                let login = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|login| login["login"].as_u64());
+                let Some(sign_in) = self.mcp_sign_in_box(Some(attempt)) else {
+                    // Its box closed before the harness answered: nothing waits for it.
+                    if let Some(login) = login {
+                        let params = json!({ "login": login });
+                        self.call(Call::McpLoginCancel, "harness_mcp_login_cancel", params);
+                    }
+                    return;
+                };
+                match (result, login) {
+                    (Ok(answer), Some(login)) => {
+                        let url = answer["url"].as_str().unwrap_or_default().to_owned();
+                        sign_in.url = Some(url.clone());
+                        let server = sign_in.engine.clone();
+                        self.mcps.login = Some((login, server));
+                        self.mcps.login_asked = false;
+                        self.open_link(&url);
+                    }
+                    (Ok(_), None) => {
+                        sign_in.ended = true;
+                        sign_in.error = Some(
+                            tr!(
+                                "the harness gave no sign-in",
+                                "le harness n’a donné aucune connexion"
+                            )
+                            .to_owned(),
+                        );
+                    }
+                    (Err(error), _) => {
+                        sign_in.ended = true;
+                        sign_in.error = Some(error);
+                    }
+                }
+            }
+            (Call::McpLoginState(login), result) => {
+                self.mcps.login_asked = false;
+                let Some((_, server)) = self
+                    .mcps
+                    .login
+                    .clone()
+                    .filter(|(waiting, _)| *waiting == login)
+                else {
+                    return;
+                };
+                let state = match result {
+                    Ok(answer) => answer["state"].clone(),
+                    // A pasted address the harness refused: said, and the sign-in waits on.
+                    Err(error) => {
+                        match self.mcp_sign_in_box(None) {
+                            Some(sign_in) => sign_in.error = Some(error),
+                            None => self.flash(error),
+                        }
+                        return;
+                    }
+                };
+                match state["status"].as_str() {
+                    Some("done") => {
+                        self.mcps.login = None;
+                        let shown = self.mcp_sign_in_box(None).is_some();
+                        self.toast(trf!("signed in to {server}", "connecté à {server}"));
+                        // Back to the list, where the server now connects.
+                        if shown {
+                            self.open_mcps();
+                        }
+                        if self.task.is_some() {
+                            self.mcp_switch(&server, false);
+                        }
+                    }
+                    Some("failed") => {
+                        self.mcps.login = None;
+                        let error = state["error"].as_str().unwrap_or_default().to_owned();
+                        match self.mcp_sign_in_box(None) {
+                            Some(sign_in) => {
+                                sign_in.ended = true;
+                                sign_in.error = Some(error);
+                            }
+                            None => self.flash(error),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -8702,6 +9103,7 @@ impl App {
             "doctor" => self.open_doctor(),
             "status" => self.open_status(),
             "mcp" => self.open_command_report(super::reports::Kind::Mcp),
+            "mcps" => self.open_mcps(),
             "ps" => self.open_command_report(super::reports::Kind::Jobs),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
@@ -8879,6 +9281,13 @@ impl App {
                 if picker.kind == PickerKind::Rules {
                     return self.confirm_revoke_rule();
                 }
+                // The list stays: its row says what Enter did.
+                if picker.kind == PickerKind::Mcp {
+                    if let Some(choice) = picker.chosen() {
+                        self.mcp_enter(&choice.id);
+                    }
+                    return;
+                }
                 if picker.kind == PickerKind::Agents {
                     if let Some(choice) = picker.chosen() {
                         if let Some(Dialog::Picker(picker)) = self.dialog.take() {
@@ -8929,7 +9338,7 @@ impl App {
             }
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
-            PickerKind::Agents | PickerKind::Rules => {}
+            PickerKind::Agents | PickerKind::Rules | PickerKind::Mcp => {}
             PickerKind::Review => match choice.id.as_str() {
                 "working" => {
                     self.run_review("Uncommitted changes: staged, unstaged and untracked files.")

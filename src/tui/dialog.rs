@@ -33,6 +33,8 @@ pub enum PickerKind {
     Copy,
     /// The provider to sign in to (`/login`).
     Login,
+    /// The MCP servers of the session, with their live status (`/mcps`).
+    Mcp,
     Review,
     ReviewBase,
     ReviewCommit,
@@ -297,6 +299,10 @@ pub enum Confirmation {
     DeleteSession {
         task: String,
     },
+    /// A failed MCP server connected again, from `/mcps`.
+    McpRetry {
+        name: String,
+    },
 }
 
 /// A report opened by `/doctor` or `/status`, with its current scroll position.
@@ -329,6 +335,10 @@ pub enum SignInKind {
         endpoint: String,
         endpoint_name: String,
     },
+    /// The OAuth sign-in of the MCP server named `SignIn::engine` (`harness_mcp_login`):
+    /// its page opened here, the address the browser landed on pasted when it cannot come
+    /// back to the harness's machine.
+    Mcp,
 }
 
 /// A sign-in in progress: what it waits for, what is typed, what went wrong.
@@ -390,7 +400,7 @@ impl SignIn {
     pub fn provider(&self) -> Option<&str> {
         match &self.kind {
             SignInKind::Browser { provider } => Some(provider),
-            SignInKind::ApiKey { .. } => None,
+            SignInKind::ApiKey { .. } | SignInKind::Mcp => None,
         }
     }
 }
@@ -538,6 +548,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("mcp", tr!("MCP servers", "Serveurs MCP"), "/mcp"),
         (
+            "mcps",
+            tr!("Manage MCP servers", "Gérer les serveurs MCP"),
+            "/mcps",
+        ),
+        (
             "rules",
             tr!("Project approval rules", "Règles d’autorisation du projet"),
             "/rules",
@@ -607,6 +622,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
     ("mcp", &["mcp"]),
+    ("mcps", &["mcps"]),
     ("rules", &["rules", "regles", "règles"]),
     ("ps", &["ps", "taches", "tâches"]),
     ("editor", &["editor", "editeur", "éditeur"]),
@@ -855,6 +871,7 @@ mod tests {
                     ("/export", "export"),
                     ("/exporter", "export"),
                     ("/mcp", "mcp"),
+                    ("/mcps", "mcps"),
                     ("/ps", "ps"),
                     ("/taches", "ps"),
                     ("/tâches", "ps"),
@@ -892,7 +909,8 @@ mod tests {
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
                 "model", "effort", "speed", "mode", "plan", "skills", "agents", "init", "review",
                 "apply", "details", "sidebar", "find", "copy", "export", "login", "lang", "theme",
-                "density", "doctor", "status", "mcp", "rules", "ps", "editor", "help", "quit"
+                "density", "doctor", "status", "mcp", "mcps", "rules", "ps", "editor", "help",
+                "quit"
             ]
         );
         let hint = |lang, id| {

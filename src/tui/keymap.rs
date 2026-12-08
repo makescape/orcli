@@ -293,6 +293,7 @@ bindings! {
     "doctor" => Command("doctor"), [], "Diagnosis", "Diagnostic";
     "status" => Command("status"), [], "Show session status", "Afficher l’état de la session";
     "mcp" => Command("mcp"), [], "Show MCP servers", "Afficher les serveurs MCP";
+    "mcps" => Command("mcps"), [], "Manage MCP servers", "Gérer les serveurs MCP";
     "rules" => Command("rules"), [], "Show project approval rules", "Afficher les règles d’autorisation du projet";
     "ps" => Command("ps"), [], "Show background jobs", "Afficher les tâches en arrière-plan";
     "report_close" => ReportClose, ["q"], "Close the status or diagnosis report", "Fermer le rapport d’état ou de diagnostic";

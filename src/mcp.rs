@@ -1,5 +1,6 @@
 //! `termorcli mcp`: the MCP servers the harness knows, listed, added, signed in and out, as
-//! OpenCode's `opencode mcp` does (`packages/cli-rs/crates/cli/src/commands/mcp.rs`).
+//! OpenCode's `opencode mcp` does (`packages/cli-rs/crates/cli/src/commands/mcp.rs`); and
+//! what the `/mcps` screen does with a server's status.
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -16,6 +17,41 @@ pub fn status_of(server: &Value) -> (&str, Option<&str>) {
         Some(status) => (status, error),
         None if error.is_some() => ("failed", error),
         None => ("pending", None),
+    }
+}
+
+/// What Enter does on a server of `/mcps`, by its status, as OpenCode's toggle does. The
+/// harness's `pending` is a server not connected yet (its next call connects it), not one
+/// connecting: Enter connects it. One connecting from `/mcps` takes no Enter until it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Connect,
+    Disconnect,
+    /// The OAuth sign-in (`harness_mcp_login`).
+    SignIn,
+    /// The error of a failed server, with a new try offered.
+    Detail,
+}
+
+pub fn action(status: &str) -> Action {
+    match status {
+        "connected" => Action::Disconnect,
+        "needs_auth" => Action::SignIn,
+        "failed" => Action::Detail,
+        _ => Action::Connect,
+    }
+}
+
+/// The status as `/mcps` shows it beside the server (OpenCode's labels); `connecting`: a
+/// connect or disconnect from `/mcps` is in flight.
+pub fn label(status: &str) -> &'static str {
+    match status {
+        "connecting" => tr!("Connecting…", "Connexion…"),
+        "connected" => tr!("Connected", "Connecté"),
+        "pending" => tr!("Not connected yet", "Pas encore connecté"),
+        "failed" => tr!("Failed", "Échec"),
+        "needs_auth" => tr!("Sign in required", "Connexion requise"),
+        _ => tr!("Disabled", "Désactivé"),
     }
 }
 
@@ -341,6 +377,19 @@ mod tests {
         assert_eq!(pair("--header", "X-Key=a=b").unwrap().1, "a=b");
         assert!(pair("--env", "novalue").is_err());
         assert!(pair("--env", "=v").is_err());
+    }
+
+    #[test]
+    fn enter_acts_by_status_as_opencode_toggles() {
+        assert_eq!(action("connected"), Action::Disconnect);
+        assert_eq!(action("needs_auth"), Action::SignIn);
+        assert_eq!(action("failed"), Action::Detail);
+        assert_eq!(action("pending"), Action::Connect);
+        assert_eq!(action("disabled"), Action::Connect);
+        let unread = json!({ "name": "x", "status": null, "error": "x : url attendue" });
+        assert_eq!(status_of(&unread), ("failed", Some("x : url attendue")));
+        let auth = json!({ "name": "n", "status": { "status": "needs_auth", "error": "401" } });
+        assert_eq!(action(status_of(&auth).0), Action::SignIn);
     }
 
     #[test]

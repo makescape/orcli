@@ -3609,7 +3609,7 @@ fn sign_in_box(
     let prompt = match &sign_in.kind {
         // A sign-in that ended: nothing to wait for, open or type any more; its error and
         // how to leave or try again.
-        SignInKind::Browser { .. } if sign_in.ended => None,
+        SignInKind::Browser { .. } | SignInKind::Mcp if sign_in.ended => None,
         // A sign-in by device code (ChatGPT on Linux): no browser opens, the page is opened
         // by hand on any device and the code typed there, the code alone on its row.
         SignInKind::Browser { .. } if sign_in.device.is_some() => {
@@ -3670,7 +3670,7 @@ fn sign_in_box(
             }
             None
         }
-        SignInKind::Browser { provider } => {
+        SignInKind::Browser { .. } | SignInKind::Mcp => {
             lines.extend(say(
                 tr!(
                     "A page opens in your browser to sign in.",
@@ -3709,13 +3709,23 @@ fn sign_in_box(
                     }
                 }
             }
-            // Claude may end on a page that gives a code to paste back.
-            (provider == "claude").then(|| {
-                tr!(
-                    "If the page gives a code, paste it here:",
-                    "Si la page donne un code, colle-le ici :"
-                )
-            })
+            match &sign_in.kind {
+                // Claude may end on a page that gives a code to paste back.
+                SignInKind::Browser { provider } => (provider == "claude").then(|| {
+                    tr!(
+                        "If the page gives a code, paste it here:",
+                        "Si la page donne un code, colle-le ici :"
+                    )
+                }),
+                // A browser that cannot come back to the harness's machine (SSH) lands on
+                // an address that ends the sign-in once pasted.
+                _ => sign_in.url.is_some().then(|| {
+                    tr!(
+                        "If the browser cannot come back here, paste the address it landed on:",
+                        "Si le navigateur ne peut pas revenir ici, colle l’adresse où il a abouti :"
+                    )
+                }),
+            }
         }
         SignInKind::ApiKey { endpoint_name, .. } => {
             lines.extend(say(
@@ -3734,7 +3744,7 @@ fn sign_in_box(
         lines.extend(say(prompt, MUTED));
         let shown = match sign_in.kind {
             SignInKind::ApiKey { .. } => "•".repeat(sign_in.input.chars().count()),
-            SignInKind::Browser { .. } => sign_in.input.clone(),
+            SignInKind::Browser { .. } | SignInKind::Mcp => sign_in.input.clone(),
         };
         let shown = truncate(&shown, room.saturating_sub(3));
         cursor = Some((lines.len(), 2 + width(&shown)));
@@ -3762,9 +3772,10 @@ fn sign_in_box(
     };
     hints.push((KeyAction::Cancel, cancel));
     let keys = key_hints(keys, &hints);
-    let retry = sign_in
-        .ended
-        .then(|| tr!("/login to try again", "/login pour réessayer").to_owned());
+    let retry = sign_in.ended.then(|| match sign_in.kind {
+        SignInKind::Mcp => tr!("/mcps to try again", "/mcps pour réessayer").to_owned(),
+        _ => tr!("/login to try again", "/login pour réessayer").to_owned(),
+    });
     let hint = (!keys.is_empty())
         .then_some(keys)
         .into_iter()
