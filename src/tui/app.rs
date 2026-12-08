@@ -361,9 +361,9 @@ pub enum Call {
     /// The MCP prompts of that task (`harness_mcp_prompts`), as `/server:prompt` commands,
     /// for the `prompts_asked`-th listing: an older one answers for nobody.
     McpPrompts(String, u32),
-    /// The text of a prompt of that task (`harness_mcp_prompt`), for the draft of that
-    /// revision: an answer to a draft edited since, even back to the same text, drops.
-    McpPrompt(String, u64),
+    /// The text of a prompt of that task (`harness_mcp_prompt`), for the `prompts_run`-th
+    /// request: an answer that is not `prompt_pending`'s drops (the draft changed since).
+    McpPrompt(String, u32),
 }
 
 /// Where the last frame drew the text of the input, for a click to find its character.
@@ -888,6 +888,10 @@ pub struct App {
     /// The count of `turns` the last listing was asked at: it holds until a turn ends or
     /// `/mcps` connects or disconnects a server (`None`: ask again).
     prompts_read_at: Option<u32>,
+    /// The prompt asked for and not answered yet: its request, and the draft's revision
+    /// then. Any edit drops it, even one an undo takes back (`update`).
+    prompt_pending: Option<(u32, u64)>,
+    prompts_run: u32,
     /// The mode shift+tab comes back to from `plan`: the last other one used.
     build_mode: String,
     /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
@@ -1177,6 +1181,8 @@ impl App {
             prompts_asked: 0,
             prompts_listing: false,
             prompts_read_at: None,
+            prompt_pending: None,
+            prompts_run: 0,
             build_mode,
             plan_turn: false,
             dollar_typed: false,
@@ -3464,6 +3470,7 @@ impl App {
         }
         let pending = self.clipboard_read.map(|id| (id, self.draft_position()));
         let revision = self.editor.revision;
+        let running = self.busy || self.halting;
         let editing = self.draft_edit(&msg);
         let before = editing
             .filter(|&typing| !typing || !self.typing_run)
@@ -3679,6 +3686,19 @@ impl App {
             if let Some(before) = before {
                 self.remember_edit(before);
             }
+        }
+        // Any edit since a prompt was asked for, even one an undo takes back, means its
+        // answer is no longer for this draft.
+        if self
+            .prompt_pending
+            .is_some_and(|(_, launched)| self.editor.revision != launched)
+        {
+            self.prompt_pending = None;
+        }
+        // The turn over: a slash menu left open gets the prompts it could not offer.
+        if running && !self.busy && !self.halting {
+            self.ask_prompts();
+            self.refresh_prompt_choices();
         }
         if let Some((id, position)) = pending {
             if self.clipboard_read == Some(id) && self.draft_position() != position {
@@ -5235,27 +5255,40 @@ impl App {
                 }
             }
             (Call::McpPrompt(task, _), _) if self.task.as_deref() != Some(task.as_str()) => {}
-            (Call::McpPrompt(_, revision), Ok(answer)) => {
-                let text = answer["text"].as_str().unwrap_or_default();
-                if text.trim().is_empty() {
-                    self.flash(tr!(
-                        "the prompt gave no text",
-                        "le prompt n’a donné aucun texte"
-                    ));
-                } else if self.editor.revision != revision {
-                    self.flash(tr!(
+            (Call::McpPrompt(_, run), result) => {
+                // Only the latest request answers, for its draft unedited since: the
+                // revision also catches a draft replaced between two messages.
+                let latest = self
+                    .prompt_pending
+                    .is_none_or(|(pending, _)| pending == run);
+                let current = self.prompt_pending == Some((run, self.editor.revision));
+                if latest {
+                    self.prompt_pending = None;
+                }
+                match result {
+                    _ if !latest => {}
+                    Ok(_) if !current => self.flash(tr!(
                         "the input changed: the prompt was not sent",
                         "la saisie a changé : le prompt n’est pas parti"
-                    ));
-                } else {
-                    // The command typed gives way to the prompt's text, which goes as a
-                    // message typed would.
-                    self.editor.set(text.to_owned());
-                    self.submit_message();
+                    )),
+                    Ok(answer) => {
+                        let text = answer["text"].as_str().unwrap_or_default();
+                        if text.trim().is_empty() {
+                            self.flash(tr!(
+                                "the prompt gave no text",
+                                "le prompt n’a donné aucun texte"
+                            ));
+                        } else {
+                            // The command typed gives way to the prompt's text, which goes
+                            // as a message typed would.
+                            self.editor.set(text.to_owned());
+                            self.submit_message();
+                        }
+                    }
+                    // The harness's usage or refusal; nothing is sent, the command stays.
+                    Err(error) => self.flash(error),
                 }
             }
-            // The harness's usage or refusal; nothing is sent and the command stays typed.
-            (Call::McpPrompt(..), Err(error)) => self.flash(error),
             (Call::CatalogJournal(_), Ok(events)) => {
                 self.catalog = Catalog::Loaded(catalog::from_journal(&events));
                 self.transcript.set_mentions(self.mention_names());
@@ -7705,12 +7738,10 @@ impl App {
             .unwrap_or_default();
         match prompt.params(&task, args) {
             Ok(params) => {
-                let revision = self.editor.revision;
-                self.call(
-                    Call::McpPrompt(task, revision),
-                    "harness_mcp_prompt",
-                    params,
-                );
+                self.prompts_run += 1;
+                self.prompt_pending = Some((self.prompts_run, self.editor.revision));
+                let call = Call::McpPrompt(task, self.prompts_run);
+                self.call(call, "harness_mcp_prompt", params);
             }
             Err(error) => self.flash(error),
         }
@@ -14754,13 +14785,16 @@ mod tests {
                      "arguments": { "topic": "error handling" } })
             ]
         );
-        let call = Call::McpPrompt("desk-t".into(), app.editor.revision);
+        let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
         let usage = "Usage : /docs:review_code <topic> [style]";
-        app.update(Msg::Reply(call.clone(), Err(usage.into())));
+        app.update(Msg::Reply(call, Err(usage.into())));
         assert_eq!(app.flash_text(), Some(usage));
         assert_eq!(app.editor.text(), typed);
+        // Asked again: the text the harness gives is the message that goes, even a
+        // command's name.
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
         let before = app.sent.borrow().len();
-        // The text the harness gives is the message that goes, even a command's name.
         app.update(Msg::Reply(call, Ok(json!({ "text": "/help" }))));
         let sent = app.sent.borrow()[before..].to_vec();
         assert_eq!(sent.len(), 1);
@@ -14787,7 +14821,7 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let asked = calls_of(&app, "harness_mcp_prompt");
         assert_eq!(asked[0]["arguments"]["topic"], pasted);
-        let call = Call::McpPrompt("desk-t".into(), app.editor.revision);
+        let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
         // The draft cleared and typed again, the same text: the late answer is not for it.
         app.editor.take();
         app.editor.set(folded.clone());
@@ -14799,6 +14833,61 @@ mod tests {
             app.flash_text(),
             Some("la saisie a changé : le prompt n’est pas parti")
         );
+    }
+
+    #[test]
+    fn an_edit_undone_before_the_answer_still_drops_the_prompt() {
+        let mut app = app();
+        app.task = Some("desk-t".into());
+        type_text(&mut app, "/");
+        prompts_listed(&mut app, json!([review_prompt()]));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.set("/docs:review_code parser".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
+        // Its arguments edited, then the edit undone: the draft and its revision are back.
+        type_text(&mut app, "s");
+        press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(app.editor.text(), "/docs:review_code parser");
+        let before = app.sent.borrow().len();
+        app.update(Msg::Reply(call, Ok(json!({ "text": "Review." }))));
+        assert_eq!(app.sent.borrow().len(), before);
+        assert_eq!(app.editor.text(), "/docs:review_code parser");
+    }
+
+    #[test]
+    fn a_slash_menu_open_through_a_turn_gets_the_prompts_when_it_ends() {
+        let mut app = app();
+        app.task = Some("desk-t".into());
+        type_text(&mut app, "/");
+        let other = json!({ "server": "docs", "name": "a", "command": "docs:a", "arguments": [] });
+        prompts_listed(&mut app, json!([other, review_prompt()]));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.take();
+        (app.busy, app.ran) = (true, true);
+        type_text(&mut app, "/docs");
+        assert!(offered_prompts(&app).is_empty());
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": "desk-t", "state": "idle" }),
+        );
+        assert!(!app.busy);
+        assert_eq!(calls_of(&app, "harness_mcp_prompts").len(), 2);
+        assert_eq!(offered_prompts(&app).len(), 2);
+        let Some(Dialog::Picker(picker)) = &mut app.dialog else {
+            panic!("missing slash menu");
+        };
+        let at = picker
+            .visible()
+            .iter()
+            .position(|choice| choice.id == "mcp:docs:review_code")
+            .unwrap();
+        picker.selected = at;
+        prompts_listed(&mut app, json!([review_prompt()]));
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing slash menu");
+        };
+        assert_eq!(picker.chosen().unwrap().id, "mcp:docs:review_code");
     }
 
     #[test]
