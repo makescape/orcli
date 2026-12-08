@@ -137,9 +137,11 @@ sign-in.
 `/mcps` lists the session's MCP servers with their live status. Enter acts on the selected one:
 it connects or disconnects it, signs it in when it needs OAuth (its page opens in the browser, the
 address the browser landed on can be pasted back, Esc cancels the sign-in), and shows the error of
-a failed one with a new try. Before the session's first message, each row shows its source, a name
-both Claude's and Codex's files declare is one row each, and a sign-in uses that row's declaration.
-`/mcp` stays the read-only report.
+a failed one with a new try. Both `/mcps` and the read-only report `/mcp` list only the servers the
+session's engine gets: Claude's own file for Claude, Codex's for Codex, OpenCode's, the user's and
+the project's for every engine. Before the session's first message, `/mcps` probes each enabled
+server in the background and shows what it found (connected with its tool count, failed, sign-in
+required); Enter probes it again or starts its sign-in. `termorcli mcp list` keeps every source.
 
 ### Session workflow
 

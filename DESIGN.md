@@ -436,19 +436,26 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     and current streak, sessions over the 98 days, and the split between input, output and
     cache. It counts every engine; days are UTC days. Both are said under the numbers.
 - **MCP servers** (`/mcp`): a scrollable report in a modal of the folder's MCP declarations and the
-  session's journaled servers. Each server has its state and source, and the known tool
-  names from the daemon. Opening the report does not start or probe servers.
-- **MCP servers to manage** (`/mcps`): a list of the session's servers, each with its status
-  in OpenCode's words (Connected, Connecting…, Failed, Sign in required, Disabled, and Not
-  connected yet for the harness's `pending`), read again each second while it is open; before
-  the task, the folder's project declarations too, Not trusted until the user trusts them, and
-  each row named with its source (`name · source`): a name Claude's and Codex's own files both
-  declare is one row each, its sign-in sent with that source. Enter
-  acts by status: disconnects a connected server, connects a disabled or not yet connected one,
-  opens the sign-in box for one that needs OAuth (the box of `/login`, its page
-  as a link, a pasted return address, Esc back to the list with the sign-in cancelled), and
-  for a failed one a confirmation that shows its error and tries again. Nothing while one
-  connects.
+  session's journaled servers, those the session's engine gets only (an agent's own file,
+  `claude` or `codex`, for that agent's engine; OpenCode's, the user's and the project's for
+  every engine; none of an agent's own while the engine is not resolved), one row per name. Each server has its state and source, and the known tool
+  names from the daemon; the harness's `pending` is "not connected yet". Opening the report
+  does not start or probe servers.
+- **MCP servers to manage** (`/mcps`): a list of the servers the session's engine gets (as
+  `/mcp`), each with its status in OpenCode's words (Connected, with its tool count when a
+  probe gave it, Connecting…, Failed, Sign in required, Disabled, and Not connected yet for
+  the harness's `pending`) and its source as a dim hint, read again each second while it is
+  open; before the task, the folder's project declarations too, Not trusted until the user
+  trusts them. Before the task, the list waits for the engine to be resolved, then each
+  opening probes the enabled rows of the user's sources (`harness_mcp_probe`, three at a
+  time, a row asked again by Enter first in the queue and never twice, never a disabled or
+  not trusted one, none once a task exists) and each shows what its probe found. Rows read
+  for another engine or before the task are neither shown nor acted on. Enter acts by status: disconnects a connected server, connects a
+  disabled or not yet connected one (before the task: probes it again), opens the sign-in
+  box for one that needs OAuth (the box of `/login`, its page as a link, a pasted return
+  address, Esc back to the list with the sign-in cancelled, its sign-in sent with the row's
+  source before the task), and for a failed one a confirmation that shows its error and
+  tries again. Nothing while one connects or is probed.
 - **Project approval rules** (`/rules`, `/regles`): a list of the current project's saved
   approvals, available when the harness supports them. Each row names the tool and server.
   Enter opens a confirmation naming that rule. Enter again revokes it, and Esc returns to
