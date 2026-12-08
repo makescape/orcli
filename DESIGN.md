@@ -438,6 +438,14 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **MCP servers** (`/mcp`): a scrollable report in a modal of the folder's MCP declarations and the
   session's journaled servers. Each server has its state and source, and the known tool
   names from the daemon. Opening the report does not start or probe servers.
+- **MCP servers to manage** (`/mcps`): a list of the session's servers, each with its status
+  in OpenCode's words (Connected, Connecting…, Failed, Sign in required, Disabled, and Not
+  connected yet for the harness's `pending`), read again each second while it is open. Enter
+  acts by status: disconnects a connected server, connects a disabled or not yet connected one,
+  opens the sign-in box for one that needs OAuth (the box of `/login`, its page
+  as a link, a pasted return address, Esc back to the list with the sign-in cancelled), and
+  for a failed one a confirmation that shows its error and tries again. Nothing while one
+  connects.
 - **Project approval rules** (`/rules`, `/regles`): a list of the current project's saved
   approvals, available when the harness supports them. Each row names the tool and server.
   Enter opens a confirmation naming that rule. Enter again revokes it, and Esc returns to
