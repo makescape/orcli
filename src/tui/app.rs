@@ -229,6 +229,8 @@ struct Mcps {
     project: Option<Option<String>>,
     /// The OAuth sign-in waiting, `(login, server)`: cancelled by Esc or on leaving.
     login: Option<(u64, String)>,
+    /// Logins cancelled before their answer reached the interface: that answer is dropped.
+    cancelled: HashSet<u64>,
     /// The start of the latest sign-in: its attempt, where it stands, and a signal once its
     /// thread is over.
     start: Option<(
@@ -8382,11 +8384,19 @@ impl App {
         if let Some(task) = &self.task {
             params["taskId"] = json!(task);
         }
-        // An earlier start still out ends with its own thread, which cancels its login.
+        // An earlier start still out ends with its own thread, which cancels its login; one
+        // whose answer is still on its way here is cancelled now, its late answer dropped.
         if let Some((_, earlier, _)) = self.mcps.start.take() {
             let mut phase = earlier.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*phase, McpStart::Asked) {
-                *phase = McpStart::Abandoned;
+            match *phase {
+                McpStart::Asked => *phase = McpStart::Abandoned,
+                McpStart::Answered(Some(login)) => {
+                    drop(phase);
+                    self.mcps.cancelled.insert(login);
+                    let params = json!({ "login": login });
+                    self.call(Call::McpLoginCancel, "harness_mcp_login_cancel", params);
+                }
+                McpStart::Answered(None) | McpStart::Abandoned => {}
             }
         }
         let start = Arc::new(std::sync::Mutex::new(McpStart::Asked));
@@ -8523,6 +8533,10 @@ impl App {
                     .as_ref()
                     .ok()
                     .and_then(|login| login["login"].as_u64());
+                // Cancelled already, as its start was replaced: nothing more to do with it.
+                if login.is_some_and(|login| self.mcps.cancelled.remove(&login)) {
+                    return;
+                }
                 let Some(sign_in) = self.mcp_sign_in_box(Some(attempt)) else {
                     // Its box closed before the harness answered: nothing waits for it.
                     if let Some(login) = login {
