@@ -8605,7 +8605,7 @@ impl App {
     /// `r`, `i`, Space or `x` on the selected row. Rows read for another engine or before
     /// the task: none is acted on.
     fn mcp_act(&mut self, key: char) {
-        if self.mcps.scope != self.mcp_scope() {
+        if self.mcps.scope != self.mcp_scope() || self.mcps.panel.hidden.get() {
             return;
         }
         let session = self.task.is_some();
@@ -15894,6 +15894,42 @@ mod tests {
             })
             .collect();
         assert_eq!(tools, ["search", "read"]);
+    }
+
+    /// A tiny screen keeps a row of the panel in view, its keys going first; one too
+    /// small for any row takes no action on the selection it cannot show.
+    #[test]
+    fn mcps_on_a_tiny_screen_keeps_a_row_or_acts_on_none() {
+        let draw = |app: &mut App, columns: u16, rows: u16| -> Vec<String> {
+            let backend = ratatui::backend::TestBackend::new(columns, rows);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| super::super::view::draw(frame, app))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..rows)
+                .map(|y| (0..columns).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect()
+        };
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let row = json!({ "name": "own", "source": "user", "status": { "status": "disabled" } });
+        mcp_listed(&mut app, json!([row]));
+        let shown = draw(&mut app, 40, 10);
+        assert!(
+            shown.iter().any(|row| row.contains("v termorcli")),
+            "{shown:#?}"
+        );
+        select_mcp(&mut app, "own");
+        let shown = draw(&mut app, 40, 10);
+        assert!(shown.iter().any(|row| row.contains("› own")), "{shown:#?}");
+        let shown = draw(&mut app, 40, 4);
+        assert!(!shown.iter().any(|row| row.contains("own")), "{shown:#?}");
+        mcp_press(&mut app, ' ');
+        assert!(calls_of(&app, "harness_mcp_enable").is_empty());
+        draw(&mut app, 40, 10);
+        mcp_press(&mut app, ' ');
+        assert_eq!(calls_of(&app, "harness_mcp_enable").len(), 1);
     }
 
     fn review_prompt() -> Value {

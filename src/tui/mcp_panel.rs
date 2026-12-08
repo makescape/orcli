@@ -568,6 +568,8 @@ pub struct Panel {
     first: Cell<usize>,
     /// The columns the last frame cut the detail lines to.
     room: Cell<Option<usize>>,
+    /// The last frame had no room for a row: nothing acts on a selection not shown.
+    pub hidden: Cell<bool>,
 }
 
 /// What a key does on a server, by its status and its origin.
@@ -821,7 +823,9 @@ pub fn draw(
     let modal = modal::open_over(frame, rect, tr!("MCP servers", "Serveurs MCP"));
     let inner = modal.inner;
     let room = usize::from(inner.width);
-    if inner.height < 4 || room < 12 {
+    // Too small for a row: the keys that act on the selection wait until one shows.
+    panel.hidden.set(inner.height < 3 || room < 12);
+    if panel.hidden.get() {
         return Vec::new();
     }
     // The search line and the filter, then a rule.
@@ -857,9 +861,15 @@ pub fn draw(
         frame.set_cursor_position(Position::new(inner.x + at, inner.y));
     }
     modal::rule(frame, &modal, inner.y + 1);
-    // The keys at the bottom, a blank row above them.
+    // The keys at the bottom, a blank row above them; on a low screen the blank row goes
+    // first, then the keys, so that a row of the list always shows.
     let close = app.keys.label(super::keymap::Action::Cancel);
-    let keys = hint_lines(&hints(close), room.saturating_sub(2));
+    let mut keys = hint_lines(&hints(close), room.saturating_sub(2));
+    let below = inner.height - 2;
+    let blank = u16::from(below >= keys.len() as u16 + 2);
+    if below < keys.len() as u16 + 1 {
+        keys.clear();
+    }
     let keys_height = keys.len() as u16;
     frame.render_widget(
         Paragraph::new(
@@ -879,7 +889,7 @@ pub fn draw(
     );
     let list = Rect {
         y: inner.y + 2,
-        height: inner.height.saturating_sub(3 + keys_height),
+        height: below - keys_height - blank,
         ..inner
     };
     let height = usize::from(list.height);
