@@ -4202,7 +4202,11 @@ impl App {
             }
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
-                    self.transcript.push(Item::Error(error.to_owned()));
+                    // The turn's `turn.failed` notice already said it: one line per failure.
+                    let error = Item::Error(error.to_owned());
+                    if !self.transcript.turn_shows(&error) {
+                        self.transcript.push(error);
+                    }
                     // Refused before the model answered (an engine that takes no image, a
                     // budget spent): the message comes back to be changed and sent again.
                     self.restore_sent();
@@ -11788,6 +11792,58 @@ mod tests {
             &app.transcript.items[2],
             Item::Footer(footer) if footer.outcome == Outcome::Failed
         ));
+    }
+
+    /// The harness says a failed turn twice: its journal's `turn.failed` notice, then the
+    /// status's error. One red line.
+    #[test]
+    fn a_failed_turn_shows_its_error_once() {
+        let mut app = app();
+        type_text(&mut app, "salut");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        let said = "moteur : aucun compte Claude connecté : (Failed to authenticate)";
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": task, "entries": [
+                { "role": "system", "content": [
+                    { "type": "notice", "kind": "turn.failed", "text": said },
+                ] },
+            ] }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle", "error": said }),
+        );
+        let said_items: Vec<_> = app
+            .transcript
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Error(_) | Item::Notice(_)))
+            .collect();
+        assert_eq!(said_items, [&Item::Error(said.into())]);
+        // A status error the turn has not said is still shown.
+        type_text(&mut app, "encore");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "running" }),
+        );
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "idle", "error": said }),
+        );
+        let errors = app
+            .transcript
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Error(_)))
+            .count();
+        assert_eq!(errors, 2);
     }
 
     /// The harness answers the start, then the task fails as it opens (a folder too big).

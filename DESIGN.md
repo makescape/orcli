@@ -198,7 +198,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the earlier turns`; the skills loaded (`skills.loaded`, its list and one `warning:` row per skill
   left out) are one row, `skills: 34 loaded · left out: audit (lien hors des dossiers de skills de
   l'utilisateur, non suivi)`, each skill left out by its folder's name with the harness's reason,
-  one left out for a homonym that is loaded not said. Any other notice of the harness is a `! `
+  one left out for a homonym that is loaded not said. A failed turn's notice (`turn.failed`) is
+  an error, `✗` in `RED` with the harness's text as received, and the `status` error that ends
+  the turn adds nothing when the turn already shows that text: one line per failure. Any other notice of the harness is a `! `
   row in `YELLOW`. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one
@@ -796,7 +798,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     in `STRONG` on `PANEL` across the row; then, once failed, a blank row and `exit code 1` in
     `RED` (French `code de sortie 1`) when its error or its output says one, else its error, else
     why in words (`refused`, `timed out`…). Closed, a failed command shows its first four lines of
-    command and its first lines of error; opened, all.
+    command and four rows of error; opened, all (up to 200 rows). An error longer than that
+    loses its middle, never its end: its first row, `… +6 lines` in `HINT`, then its last rows,
+    the last line whole (a traceback's exception says why the step failed), even when it alone
+    takes more rows; with no middle left to cut, the error is shown whole, with no gap row.
   - *Long output*: its first two and its last three lines around `… +225 lines` (French `… +225
     lignes`) in `HINT` on `PANEL`. A click on that row, or `ctrl+shift+o` for the last visible
     step with hidden lines, shows its whole retained output. A web page keeps six lines at each
