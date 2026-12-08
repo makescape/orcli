@@ -47,13 +47,15 @@ termorcli -s <id> -p <prompt>   Continues a specific session for one turn
 termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 termorcli call <method> [JSON] One raw RPC call, its answer on stdout
-termorcli mcp list [--json]    The MCP servers of your file and of this folder, with their status
+termorcli mcp list [--json]    The MCP servers of your file and of this folder, with their status and source
 termorcli mcp add <name> --url <url> [--header name=value]...
 termorcli mcp add <name> [--env name=value]... -- <command>...
                                Adds a remote or a local MCP server to the harness's own mcp.json
 termorcli mcp auth <name>      Signs in to an MCP server with OAuth: its page in the browser, or the
                                address the browser landed on pasted back; Ctrl+C cancels the sign-in
 termorcli mcp logout <name>    Removes the OAuth credentials of an MCP server
+                               auth, logout: --source claude|codex|opencode|user names the declaration
+                               of a name Claude's and Codex's own files declare differently
 termorcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
 termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
@@ -135,7 +137,9 @@ sign-in.
 `/mcps` lists the session's MCP servers with their live status. Enter acts on the selected one:
 it connects or disconnects it, signs it in when it needs OAuth (its page opens in the browser, the
 address the browser landed on can be pasted back, Esc cancels the sign-in), and shows the error of
-a failed one with a new try. `/mcp` stays the read-only report.
+a failed one with a new try. Before the session's first message, each row shows its source, a name
+both Claude's and Codex's files declare is one row each, and a sign-in uses that row's declaration.
+`/mcp` stays the read-only report.
 
 ### Session workflow
 

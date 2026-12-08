@@ -7,28 +7,54 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
+/// The sources `harness_mcp_login` and `harness_mcp_logout` take without a task: the
+/// declaration to use when Claude's and Codex's own files declare one name differently.
+pub const SOURCES: [&str; 4] = ["claude", "codex", "opencode", "user"];
+
 /// The servers of a listing (`harness_mcp_servers`) for the folder whose project is
-/// `project` (`harness_project_trust`), one per name, sorted by name, merged as the `/mcp`
-/// report merges them: a trusted declaration of the project replaces the user's server of
-/// the same name, one not trusted only fills a name the user's files leave free.
+/// `project` (`harness_project_trust`), sorted by name then source, merged as the `/mcp`
+/// report merges them: a trusted declaration of the project replaces the user's servers of
+/// the same name, one not trusted only fills a name the user's files leave free. The user's
+/// rows are kept as listed: a name Claude's and Codex's files both declare is one row each.
 pub fn folder_servers<'a>(listing: &'a Value, project: Option<&str>) -> Vec<&'a Value> {
     let rows = |value: &'a Value| value.as_array().into_iter().flatten();
     let declared = rows(&listing["projects"])
         .filter(|entry| project.is_some() && entry["project"].as_str() == project)
         .flat_map(|entry| rows(&entry["servers"]));
-    let mut servers: Vec<&Value> = Vec::new();
-    for server in rows(&listing["servers"]).chain(declared) {
+    let mut servers: Vec<&Value> = rows(&listing["servers"])
+        .filter(|server| server["name"].is_string())
+        .collect();
+    for server in declared {
         let Some(name) = server["name"].as_str() else {
             continue;
         };
-        match servers.iter().position(|known| known["name"] == name) {
-            Some(at) if server["trusted"] != false => servers[at] = server,
-            Some(_) => {}
-            None => servers.push(server),
+        if server["trusted"] != false {
+            servers.retain(|known| known["name"] != name);
+            servers.push(server);
+        } else if !servers.iter().any(|known| known["name"] == name) {
+            servers.push(server);
         }
     }
-    servers.sort_by_key(|server| server["name"].as_str().unwrap_or_default());
+    servers.sort_by_key(|server| (server["name"].as_str(), server["source"].as_str()));
     servers
+}
+
+/// A row's `source` as the `/mcp` report shows it: the user's file in the reader's words.
+pub fn source_label(source: &str) -> &str {
+    match source {
+        "user" => tr!("user", "utilisateur"),
+        source => source,
+    }
+}
+
+/// The server `name` of `harness_mcp_login` and `harness_mcp_logout`, with its `source`
+/// only when one is given: a harness before 0.2.28 refuses a parameter it does not know.
+pub fn server_ref(name: &str, source: Option<&str>) -> Value {
+    let mut params = json!({ "name": name });
+    if let Some(source) = source {
+        params["source"] = json!(source);
+    }
+    params
 }
 
 /// A server's status as the harness tags it (`connected`, `pending`, `disabled`, `failed`,
@@ -89,7 +115,8 @@ pub fn label(status: &str) -> &'static str {
     }
 }
 
-/// `mcp list`: one line per server of [`folder_servers`], as OpenCode prints them.
+/// `mcp list`: one line per server of [`folder_servers`], as OpenCode prints them, its
+/// source after it as the `/mcp` report shows it.
 pub fn list_lines(servers: &[&Value]) -> Vec<String> {
     if servers.is_empty() {
         return vec![tr!("No MCP servers configured", "Aucun serveur MCP configuré").to_owned()];
@@ -118,7 +145,16 @@ pub fn list_lines(servers: &[&Value]) -> Vec<String> {
                 ("untrusted", _) => ("○", tr!("not trusted", "non approuvé").to_owned()),
                 (status, _) => ("○", status.to_owned()),
             };
-            format!("{icon} {name:<width$}  {description}")
+            match server["source"]
+                .as_str()
+                .filter(|source| !source.is_empty())
+            {
+                Some(source) => {
+                    let source = source_label(source);
+                    format!("{icon} {name:<width$}  {description} · {source}")
+                }
+                None => format!("{icon} {name:<width$}  {description}"),
+            }
         })
         .collect()
 }
@@ -247,12 +283,16 @@ fn catch_interrupt() {
 /// How often `mcp auth` asks where its login stands.
 const LOGIN_POLL: Duration = Duration::from_secs(1);
 
-/// `mcp auth <name>`: the login's address printed and opened, then followed until it ends.
+/// `mcp auth <name> [--source …]`: the login's address printed and opened, then followed until it ends.
 /// A line typed or pasted on standard input is the address the browser landed on, for a
 /// browser that cannot come back to this machine. Ctrl+C cancels the login.
-pub fn auth(daemon: &crate::daemon::Daemon, name: &str) -> Result<(), String> {
+pub fn auth(
+    daemon: &crate::daemon::Daemon,
+    name: &str,
+    source: Option<&str>,
+) -> Result<(), String> {
     catch_interrupt();
-    let login = daemon.call("harness_mcp_login", json!({ "name": name }))?;
+    let login = daemon.call("harness_mcp_login", server_ref(name, source))?;
     let Some(id) = login["login"].as_u64() else {
         return Err(trf!(
             "the harness gave no login for {name}",
@@ -456,6 +496,45 @@ mod tests {
         assert_eq!(none, ["No MCP servers configured"]);
     }
 
+    /// A name Claude's and Codex's files both declare is one row each, its source shown; a
+    /// trusted project declaration of that name replaces both. A sign-in sends the source
+    /// only when one is given.
+    #[test]
+    fn list_keeps_one_row_per_agent_source() {
+        let listing = json!({
+            "servers": [
+                { "name": "both", "source": "codex", "status": { "status": "needs_auth" } },
+                { "name": "both", "source": "claude", "status": { "status": "pending" } },
+                { "name": "docs", "source": "user", "status": { "status": "connected" } },
+                { "name": "shared", "source": "claude", "status": { "status": "pending" } },
+                { "name": "shared", "source": "codex", "status": { "status": "pending" } },
+            ],
+            "projects": [{ "project": "/work/app", "servers": [
+                { "name": "shared", "source": ".mcp.json", "trusted": true,
+                  "status": { "status": "connected" } },
+            ] }],
+        });
+        let lines = crate::i18n::with(crate::i18n::Lang::En, || {
+            list_lines(&folder_servers(&listing, Some("/work/app")))
+        });
+        assert_eq!(
+            lines,
+            [
+                "○ both    pending · claude",
+                "⚠ both    needs authentication · codex",
+                "✓ docs    connected · user",
+                "✓ shared  connected · .mcp.json"
+            ]
+        );
+        let french = list_lines(&folder_servers(&listing, None));
+        assert_eq!(french[2], "✓ docs    connecté · utilisateur");
+        assert_eq!(server_ref("both", None), json!({ "name": "both" }));
+        assert_eq!(
+            server_ref("both", Some("codex")),
+            json!({ "name": "both", "source": "codex" })
+        );
+    }
+
     /// The folder's project declarations join the user's servers; another trusted project's
     /// do not. A trusted one replaces the user's server of its name, one not trusted shows
     /// as such where the name is free.
@@ -485,9 +564,9 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "○ db    not trusted",
-                "✓ docs  connected",
-                "○ web   pending"
+                "○ db    not trusted · .mcp.json",
+                "✓ docs  connected · .mcp.json",
+                "○ web   pending · user"
             ]
         );
         assert_eq!(action(status_of(servers[0]).0), Action::Untrusted);

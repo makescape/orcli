@@ -40,6 +40,8 @@ termorcli <command> [options]
                          [--header name=value]... (remote), or [--env name=value]... -- command... (local)
   mcp auth <name>        Sign in to an MCP server with OAuth: its page in the browser
   mcp logout <name>      Remove the OAuth credentials of an MCP server
+                         auth, logout: [--source claude|codex|opencode|user], the declaration of a
+                         name two agents declare differently (the source mcp list shows)
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <folder> Whether this termorcli can run the harness package in that folder (installers)
   help, --help, -h       This help
@@ -80,6 +82,8 @@ termorcli <commande> [options]
                          [--header nom=valeur]... (distant), ou [--env nom=valeur]... -- commande... (local)
   mcp auth <nom>         Se connecter à un serveur MCP par OAuth : sa page dans le navigateur
   mcp logout <nom>       Supprime les identifiants OAuth d’un serveur MCP
+                         auth, logout : [--source claude|codex|opencode|user], la déclaration d’un
+                         nom que deux agents déclarent différemment (la source qu’affiche mcp list)
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Si ce termorcli peut lancer le paquet harness de ce dossier (installeurs)
   help, --help, -h       Cette aide
@@ -151,6 +155,8 @@ struct Options {
     url: Option<String>,
     headers: Vec<(String, String)>,
     env: Vec<(String, String)>,
+    /// `mcp auth`, `mcp logout`: the source of the declaration (`harness_mcp_login`).
+    source: Option<String>,
     positional: Vec<String>,
 }
 
@@ -243,6 +249,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--url" => options.url = Some(value()?),
             "--header" => options.headers.push(mcp::pair(&arg, &value()?)?),
             "--env" => options.env.push(mcp::pair(&arg, &value()?)?),
+            "--source" => options.source = one_of(&arg, value()?, &mcp::SOURCES)?,
             // What follows is words, never options: the command of `mcp add`.
             "--" => options.positional.extend(args.by_ref()),
             flag if flag.starts_with("--") => {
@@ -284,6 +291,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         return Err(tr!(
             "--url, --header and --env go with mcp add",
             "--url, --header et --env vont avec mcp add"
+        )
+        .to_owned());
+    }
+    let signs = options.positional.len() >= 2
+        && options.positional[0] == "mcp"
+        && ["auth", "logout"].contains(&options.positional[1].as_str());
+    if options.source.is_some() && (!signs || options.print) {
+        return Err(tr!(
+            "--source goes with mcp auth and mcp logout",
+            "--source va avec mcp auth et mcp logout"
         )
         .to_owned());
     }
@@ -559,9 +576,10 @@ fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), Stri
 fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
     let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
     if !logout {
-        return mcp::auth(&daemon, name);
+        return mcp::auth(&daemon, name, options.source.as_deref());
     }
-    let answer = daemon.call("harness_mcp_logout", serde_json::json!({ "name": name }))?;
+    let params = mcp::server_ref(name, options.source.as_deref());
+    let answer = daemon.call("harness_mcp_logout", params)?;
     say(mcp::logout_line(name, &answer));
     Ok(())
 }
@@ -892,6 +910,44 @@ mod tests {
                 parse(refused.iter().map(|word| (*word).to_owned())).is_err(),
                 "{refused:?}"
             );
+        }
+    }
+
+    /// `--source` names the declaration of `mcp auth` and `mcp logout`, among the harness's
+    /// four sources; anywhere else it is refused.
+    #[test]
+    fn source_goes_with_mcp_auth_and_logout_only() {
+        let words = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>()
+        };
+        for source in mcp::SOURCES {
+            for command in ["auth", "logout"] {
+                let options = parse(words(&["mcp", command, "both", "--source", source])).unwrap();
+                assert_eq!(options.source.as_deref(), Some(source));
+                assert_eq!(options.positional, ["mcp", command, "both"]);
+            }
+        }
+        assert_eq!(parse(words(&["mcp", "auth", "x"])).unwrap().source, None);
+        for refused in [
+            &["mcp", "auth", "x", "--source", ".mcp.json"][..],
+            &["mcp", "auth", "x", "--source"],
+            &["mcp", "list", "--source", "codex"],
+            &[
+                "mcp",
+                "add",
+                "x",
+                "--source",
+                "codex",
+                "--url",
+                "https://h/mcp",
+            ],
+            &["status", "--source", "user"],
+            &["-p", "mcp", "auth", "x", "--source", "claude"],
+        ] {
+            assert!(parse(words(refused)).is_err(), "{refused:?}");
         }
     }
 
