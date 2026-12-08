@@ -25,10 +25,10 @@ const SECRET_METHODS: [&str; 4] = [
     "harness_mcp_login_paste",
 ];
 
-/// What the calls above say that is no secret, and tells them apart in a trace.
-const PLAIN_PARAMS: [&str; 7] = [
-    "provider", "driver", "endpoint", "auth", "label", "name", "type",
-];
+/// What the calls above say that is no secret, and tells them apart in a trace: their own
+/// parameters of these names only, never a key of the same name deeper (a header named
+/// `auth`, a variable named `name`). A number (`login`) is never masked.
+const PLAIN_PARAMS: [&str; 6] = ["provider", "driver", "endpoint", "auth", "label", "name"];
 
 pub struct Trace {
     path: PathBuf,
@@ -88,27 +88,17 @@ fn secret_name(name: &str) -> bool {
 }
 
 /// Replaces every secret text of `value`, at any depth. Only texts are: a count of tokens
-/// stays a number. `all` masks every text but the plain names of a secret call. `named`:
-/// `value` sits under a secret's name, so every text in it is one, in a list or an object too.
-fn mask_in(value: &mut Value, all: bool, named: bool) {
+/// stays a number. `named`: `value` sits under a secret's name, so every text in it is one,
+/// in a list or an object too.
+fn mask_in(value: &mut Value, named: bool) {
     match value {
         Value::String(text) if named => *text = MASKED.to_owned(),
         Value::Object(fields) => {
             for (name, field) in fields.iter_mut() {
-                let named = named || secret_name(name);
-                match field {
-                    Value::String(text) if all && !PLAIN_PARAMS.contains(&name.as_str()) => {
-                        *text = MASKED.to_owned()
-                    }
-                    other => mask_in(other, all, named),
-                }
+                mask_in(field, named || secret_name(name));
             }
         }
-        // In a secret call's list (the command of an MCP server) a text has no name to
-        // spare it.
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|item| mask_in(item, all, named || all)),
+        Value::Array(items) => items.iter_mut().for_each(|item| mask_in(item, named)),
         _ => {}
     }
 }
@@ -121,8 +111,14 @@ pub fn mask(line: &mut Value) {
     if secret_call {
         if let Some(params) = line.get_mut("params") {
             match params {
-                Value::String(text) => *text = MASKED.to_owned(),
-                other => mask_in(other, true, false),
+                // Every text at any depth (the `config` of an MCP server whole), but the
+                // plain parameters of the call itself.
+                Value::Object(fields) => {
+                    for (name, field) in fields.iter_mut() {
+                        mask_in(field, !PLAIN_PARAMS.contains(&name.as_str()));
+                    }
+                }
+                other => mask_in(other, true),
             }
         }
     }
@@ -149,7 +145,7 @@ pub fn mask(line: &mut Value) {
             }
         }
     }
-    mask_in(line, false, false);
+    mask_in(line, false);
 }
 
 impl Trace {
@@ -389,8 +385,8 @@ mod tests {
         let path = folder.path().join("debug.log");
         let trace = Trace::open(&path, json!({})).unwrap();
         let wire = [
-            r#"{"id":1,"method":"harness_mcp_add","params":{"name":"web","config":{"type":"remote","url":"https://h/mcp?k=urlsecret","headers":{"X-Session":"hdrsecret"}}}}"#,
-            r#"{"id":2,"method":"harness_mcp_add","params":{"name":"local","config":{"type":"local","command":["tool","--api","argsecret"],"environment":{"PLAIN":"envsecret"}}}}"#,
+            r#"{"id":1,"method":"harness_mcp_add","params":{"name":"web","config":{"type":"remote","url":"https://h/mcp?k=urlsecret","headers":{"X-Session":"hdrsecret","auth":"authhdrsecret","name":"namehdrsecret","type":"typehdrsecret","login":"loginhdrsecret"}}}}"#,
+            r#"{"id":2,"method":"harness_mcp_add","params":{"name":"local","config":{"type":"local","command":["tool","--api","argsecret"],"environment":{"PLAIN":"envsecret","auth":"authenvsecret","name":"nameenvsecret","type":"typeenvsecret","login":"loginenvsecret"}}}}"#,
             r#"{"id":3,"result":{"login":7,"server":"web","url":"https://as/authorize?state=statesecret&code_challenge=pkcesecret","redirectUri":"http://127.0.0.1:1/callback","registration":"registered","state":{"status":"waiting"}}}"#,
             r#"{"id":4,"method":"harness_mcp_login_paste","params":{"login":7,"url":"http://127.0.0.1:1/callback?code=codesecret&state=statesecret"}}"#,
         ];
@@ -406,11 +402,19 @@ mod tests {
             "statesecret",
             "pkcesecret",
             "codesecret",
+            "authhdrsecret",
+            "namehdrsecret",
+            "typehdrsecret",
+            "loginhdrsecret",
+            "authenvsecret",
+            "nameenvsecret",
+            "typeenvsecret",
+            "loginenvsecret",
         ] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
         // What tells the lines apart stays.
-        assert!(text.contains(r#""name":"web""#) && text.contains(r#""type":"local""#));
+        assert!(text.contains(r#""name":"web""#) && text.contains(r#""name":"local""#));
         assert!(text.contains(r#""login":7"#) && text.contains(r#""server":"web""#));
     }
 
