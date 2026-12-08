@@ -5313,7 +5313,6 @@ impl App {
             }
             // The launch folder's start, refused: the folder of its own took its place.
             (Call::Start, _) if self.own_folder.is_some() => {}
-            // The task exists: the servers turned off before it for this run go off.
             (Call::Start, Err(error)) if self.refused_here(&error) => self.start_alone(error),
             (Call::Start, Err(error)) => {
                 self.transcript.push(Item::Error(error));
@@ -8672,7 +8671,9 @@ impl App {
     /// A start that creates a task (`params` of `harness_start`) leaves off from its first
     /// turn the servers turned off before the session for this run (`mcpDisabled`, harness
     /// 0.2.30 on): the names of those declarations its engine and the session's folder
-    /// give, resolved now.
+    /// give, resolved now. A start in a folder of its own is the same session starting
+    /// elsewhere, so it sends the choices of the session's folder; a name its task lacks
+    /// is ignored by the harness.
     fn mcp_disabled_at_start(&mut self, params: &mut Value) {
         let engine = params["engine"].as_str().unwrap_or_default();
         let names = self.mcps.disabled_names(engine, &self.settings.folder);
@@ -15544,8 +15545,9 @@ mod tests {
     }
 
     /// Space before the session: a server of the harness's own file is switched in that
-    /// file; another file's is turned off for this run, said on its row, and disconnected
-    /// from the task as soon as it starts. In the session Space connects it again.
+    /// file; another file's is turned off for this run, said on its row, and named in the
+    /// task's start (`mcpDisabled`) for the harness to leave off. In the session Space
+    /// connects it again.
     #[test]
     fn mcps_space_turns_a_server_off_now_or_for_the_session() {
         let mut app = app();
@@ -15603,8 +15605,7 @@ mod tests {
             calls_of(&app, "harness_mcp_probe").last().unwrap(),
             &json!({ "name": "own", "source": "user" })
         );
-        // The first message goes at once, its start naming the server to leave off; a
-        // harness that does not know the field has it disconnected once the start answers.
+        // The first message goes at once, its start naming the server to leave off.
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         type_text(&mut app, "bonjour");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
