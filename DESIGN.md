@@ -800,7 +800,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     why in words (`refused`, `timed out`…). Closed, a failed command shows its first four lines of
     command and four rows of error; opened, all (up to 200 rows). An error longer than that
     loses its middle, never its end: its first row, `… +6 lines` in `HINT`, then its last rows,
-    the last line whole (a traceback's exception says why the step failed).
+    the last line whole (a traceback's exception says why the step failed), even when it alone
+    takes more rows; with no middle left to cut, the error is shown whole, with no gap row.
   - *Long output*: its first two and its last three lines around `… +225 lines` (French `… +225
     lignes`) in `HINT` on `PANEL`. A click on that row, or `ctrl+shift+o` for the last visible
     step with hidden lines, shows its whole retained output. A web page keeps six lines at each

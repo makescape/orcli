@@ -2899,15 +2899,16 @@ fn command_rows(
                     true => vec![red(failure(tool.status.as_deref().unwrap_or_default()))],
                     false => {
                         // An error says why at its end (a traceback's exception): a long one
-                        // loses its middle, never its last line.
+                        // loses its middle, never a row of its last line, even past the limit.
                         let limit = if look.open { EXPANDED } else { COMMAND_ROWS };
                         let rows = wrap(error, width);
                         let last = wrap(error.lines().last().unwrap_or_default(), width).len();
-                        match rows.len() > limit {
+                        let tail = last.max(limit / 2).min(rows.len());
+                        let head = limit.saturating_sub(tail + 1).max(1);
+                        // A gap row standing for one row or none hides nothing worth it.
+                        match rows.len() > (head + tail + 1).max(limit) {
                             false => rows.into_iter().map(red).collect(),
                             true => {
-                                let tail = last.max(limit / 2).min(rows.len() - 2);
-                                let head = limit.saturating_sub(tail + 1).max(1);
                                 let hidden = rows.len() - head - tail;
                                 let mut why: Vec<_> =
                                     rows[..head].iter().cloned().map(red).collect();
@@ -3689,6 +3690,27 @@ mod tests {
         let shown = rows(&transcript, 80, false);
         assert!(shown.contains(&"┃    File \"<cellule>\", line 1, in <lambda>".to_owned()));
         assert!(!shown.iter().any(|row| row.contains('+')));
+        // An exception longer than the rows a closed step shows, after one context line,
+        // and a single long line: each keeps its last line whole, with no gap row.
+        let long = (1..=60).map(|n| format!("mot{n}")).collect::<Vec<_>>();
+        let long = long.join(" ");
+        for error in [format!("Traceback\nHostError: {long}"), long.clone()] {
+            let mut transcript = Transcript::default();
+            transcript.entries(&json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "a", "name": "run_code", "input": { "code": "go()" } },
+            ] }, { "role": "tool", "content": [
+                { "type": "tool_result", "toolUseId": "a", "status": "error", "output": "",
+                  "error": error },
+            ] }]));
+            let shown = rows(&transcript, 80, false);
+            let text = shown
+                .iter()
+                .map(|row| row.trim_start_matches('┃').trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(text.contains(&long), "{shown:#?}");
+            assert!(!shown.iter().any(|row| row.contains('+')), "{shown:#?}");
+        }
     }
 
     #[test]
