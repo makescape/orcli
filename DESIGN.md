@@ -198,7 +198,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the earlier turns`; the skills loaded (`skills.loaded`, its list and one `warning:` row per skill
   left out) are one row, `skills: 34 loaded · left out: audit (lien hors des dossiers de skills de
   l'utilisateur, non suivi)`, each skill left out by its folder's name with the harness's reason,
-  one left out for a homonym that is loaded not said. Any other notice of the harness is a `! `
+  one left out for a homonym that is loaded not said. A failed turn's notice (`turn.failed`) is
+  an error, `✗` in `RED` with the harness's text as received, and the `status` error that ends
+  the turn adds nothing when the turn already shows that text: one line per failure. Any other notice of the harness is a `! `
   row in `YELLOW`. Under the
   context, once the engine keeps a task list (Claude Code's `TodoWrite` or the harness's Codex checklist),
   `Tasks  1/3` then the last list the engine took (a refused one changes nothing, an empty one

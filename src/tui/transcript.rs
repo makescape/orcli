@@ -1126,6 +1126,11 @@ impl Transcript {
         self.live_user_turn = None;
     }
 
+    /// The current turn already shows `item` (its failure, said by the journal).
+    pub fn turn_shows(&self, item: &Item) -> bool {
+        self.items[self.turn_from.min(self.items.len())..].contains(item)
+    }
+
     pub fn turn_has_plan(&self) -> bool {
         self.items[self.turn_from..]
             .iter()
@@ -1754,6 +1759,10 @@ impl Transcript {
                 );
             }
             ("notice", _) if block["kind"] == "runtime.compaction_started" => {}
+            // A failed turn is a failure: red, the harness's text as received.
+            ("notice", _) if block["kind"] == "turn.failed" => {
+                self.add(Item::Error(text("text")), now)
+            }
             ("notice", _) => self.add(Item::Notice(text("text")), now),
             ("agent", _) => {
                 let what = [text("title"), text("text")]
