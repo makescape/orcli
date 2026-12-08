@@ -1977,9 +1977,15 @@ impl App {
         self.home() && !self.reduced_motion
     }
 
-    /// No message yet and no task: the opening screen.
+    /// No message yet, no task and nothing waiting for an answer: the opening screen. A card
+    /// or a question takes every key, and only the session screen draws them, so one asked
+    /// before the first message (a trust card while the session is prepared) makes the
+    /// opening screen give way: no key goes to an answer the screen does not show.
     pub fn home(&self) -> bool {
-        self.task.is_none() && self.transcript.is_empty()
+        self.task.is_none()
+            && self.transcript.is_empty()
+            && self.cards.is_empty()
+            && self.questions.is_empty()
     }
 
     /// The provider behind the engine in use, as the harness names it (`claude`, `chatgpt`).
