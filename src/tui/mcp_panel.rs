@@ -154,6 +154,23 @@ pub enum McpStart {
     Abandoned,
 }
 
+/// The first message of a prepared task, held while the declarations turned off for this
+/// run are disconnected from it: none of its turn may reach them.
+pub struct Gate {
+    pub task: String,
+    /// The `harness_start` it waits to send.
+    pub params: Value,
+    /// The tick after which it goes whatever answered.
+    pub until: usize,
+    /// The listing was asked for the task's declarations.
+    pub asked: bool,
+    /// Disconnects still out.
+    pub left: usize,
+}
+
+/// Ticks a first message waits at most for its servers to go off (about 5 s).
+pub const GATE_TICKS: usize = 20;
+
 /// What the panel knows and has under way.
 #[derive(Default)]
 pub struct Mcps {
@@ -210,6 +227,12 @@ pub struct Mcps {
     /// before the session for this run of termorcli: a task created gets each one it holds
     /// disconnected as it starts, never another declaration of the same name.
     pub deferred: BTreeSet<McpKey>,
+    /// A first message held until the declarations turned off are disconnected from its
+    /// prepared task ([`Gate`]).
+    pub gate: Option<Gate>,
+    /// A task started without a task prepared before it: the declarations turned off go
+    /// once its start answers, for that task only.
+    pub after_start: Option<String>,
     pub panel: Panel,
 }
 
