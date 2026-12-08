@@ -310,7 +310,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     composer shows fewer of their rows, the selected one in view; one without even a row for them
     (a few rows high), or without a composer (the list of sessions), opens them as modals.
   - *Modals*: every other box (the palette, the lists it opens that are not quick lists, help,
-    `/status`, diagnosis, the reports of `/mcp` `/ps` `/rules`, the task changes, sign-in, a
+    `/status`, diagnosis, the MCP servers, the reports of `/ps` `/rules`, the task changes, sign-in, a
     sub-agent, confirmations, rename, a denial note, full details, the reader, which says its keys
     in the footer and has a frame of its own as Grok's does: see *Reader*). A square frame centred on the
     screen, up to its own width (84 columns for a list, 100 for a report, 140 for the task
@@ -435,27 +435,51 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     next): favorite model, total tokens, estimated cost, active days, most active day, longest
     and current streak, sessions over the 98 days, and the split between input, output and
     cache. It counts every engine; days are UTC days. Both are said under the numbers.
-- **MCP servers** (`/mcp`): a scrollable report in a modal of the folder's MCP declarations and the
-  session's journaled servers, those the session's engine gets only (an agent's own file,
-  `claude` or `codex`, for that agent's engine; OpenCode's, the user's and the project's for
-  every engine; none of an agent's own while the engine is not resolved), one row per name. Each server has its state and source, and the known tool
-  names from the daemon; the harness's `pending` is "not connected yet". Opening the report
-  does not start or probe servers.
-- **MCP servers to manage** (`/mcps`): a list of the servers the session's engine gets (as
-  `/mcp`), each with its status in OpenCode's words (Connected, with its tool count when a
-  probe gave it, Connecting…, Failed, Sign in required, Disabled, and Not connected yet for
-  the harness's `pending`) and its source as a dim hint, read again each second while it is
-  open; before the task, the folder's project declarations too, Not trusted until the user
-  trusts them. Before the task, the list waits for the engine to be resolved, then each
-  opening probes the enabled rows of the user's sources (`harness_mcp_probe`, three at a
-  time, a row asked again by Enter first in the queue and never twice, never a disabled or
-  not trusted one, none once a task exists) and each shows what its probe found. Rows read
-  for another engine or before the task are neither shown nor acted on. Enter acts by status: disconnects a connected server, connects a
-  disabled or not yet connected one (before the task: probes it again), opens the sign-in
-  box for one that needs OAuth (the box of `/login`, its page as a link, a pasted return
-  address, Esc back to the list with the sign-in cancelled, its sign-in sent with the row's
-  source before the task), and for a failed one a confirmation that shows its error and
-  tries again. Nothing while one connects or is probed.
+- **MCP servers** (`/mcp` and `/mcps`, one panel, as Grok Build's "MCP Servers"): a large
+  modal over whatever is behind, from the row under the first row down to the row above the
+  composer, two thirds of the screen's width (96 columns at least, the whole width less the
+  margins on a narrower screen), centred; `┌─ MCP servers ── [✗] ─┐` as every modal. Its first
+  row `/ to search` in `HINT` (what is typed in `TEXT` once `/` focuses it) and `f filter: All`
+  against its right edge, a rule, then the servers the session's engine gets (an agent's own
+  file, `claude` or `codex`, for that agent's engine; OpenCode's, the user's and the project's
+  for every engine; none of an agent's own while the engine is not resolved), grouped by
+  origin under a header `v Claude (5 ready, 6 total)` in bold `STRONG` (`>` folded): the
+  engine's agent, OpenCode, termorcli (the harness's own file), Project. Each server
+  `  › name [status] · 12 tools        (source)`: its name `STRONG`, its status in brackets
+  (`[ready]` `GREEN`; `[connecting…]`, `[not connected yet]`, `[disabled]` and
+  `[disabled for this session]` `HINT`; `[needs sign-in]` and `[not trusted]` `YELLOW`;
+  `[failed]` `RED`), its tool count `HINT` once a probe gave it, its source against the right
+  edge in `FAINT`. The selected row (a header or a server) is the selected style across the
+  frame; ↑/↓, PageUp/PageDown, the wheel move it and a click selects a row. Enter, → and ←
+  fold and unfold a header or a server, which then shows its error in `RED` and its tools
+  (name `TEXT`, first line of its description `HINT`); in a session it shows the tools the
+  probes of this run found, else says the harness lists them only before a session. `/`
+  searches by name (Enter or Esc leave the search line, the search stays), `f` cycles All,
+  Ready, Needs sign-in, Failed, Disabled. The keys on the last rows, left-aligned as Grok's,
+  `key what | key what`, wrapped: `/ search | f filter | r refresh | a add | i auth | Space
+  enable/disable | x remove | Esc close`. What a key cannot do on the selected row is said in
+  the footer.
+  The statuses are read again each second while it is open: `harness_mcp_statuses` in a
+  session (each opening also reads the listing once for the rows' origins), else the listing
+  (`harness_mcp_servers`) with the folder's project declarations, Not trusted until the user
+  trusts them. Before the task the panel waits for the engine to be resolved, then each
+  opening probes the enabled rows of the user's sources (`harness_mcp_probe`, three at a time,
+  a row asked again first in the queue and never twice, never a disabled or not trusted one,
+  none once a task exists) and each shows what its probe found. Rows read for another engine
+  or before the task are neither shown nor acted on; nothing acts on a row while it connects
+  or is probed. Keys: `r` on a server probes it again before a session, on a header (or in a
+  session) reads everything again as a new opening; `i` opens the sign-in box of a server
+  that needs OAuth or of any remote one (the box of `/login`, its page as a link, a pasted
+  return address, Esc back to the panel with the sign-in cancelled, its sign-in sent with the
+  row's source before the task); Space in a session disconnects a server or connects a
+  disabled one; before a session it turns a server of the harness's own file off or on in
+  that file (`harness_mcp_enable`), and for another file's server (an agent's, OpenCode's, a
+  project's), which the harness does not edit, remembers the choice for this run of termorcli:
+  the row says `[disabled for this session]` and each task created then has it disconnected
+  as soon as it starts; `a` opens a line taking `termorcli mcp add`'s arguments
+  (`name [--url URL] [--header k=v] [--env k=v] [-- command…]`, its refusals) for
+  `harness_mcp_add`; `x` removes a server of the harness's own file after a confirmation
+  (`harness_mcp_remove`), and on another row says which file declares it.
 - **Project approval rules** (`/rules`, `/regles`): a list of the current project's saved
   approvals, available when the harness supports them. Each row names the tool and server.
   Enter opens a confirmation naming that rule. Enter again revokes it, and Esc returns to
