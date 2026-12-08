@@ -3696,7 +3696,9 @@ impl App {
             self.prompt_pending = None;
         }
         // The turn over: a slash menu left open gets the prompts it could not offer.
-        if running && !self.busy && !self.halting {
+        let slash_open = matches!(&self.dialog, Some(Dialog::Picker(picker))
+            if picker.kind == PickerKind::Command && picker.inline);
+        if running && !self.busy && !self.halting && slash_open {
             self.ask_prompts();
             self.refresh_prompt_choices();
         }
@@ -14853,6 +14855,23 @@ mod tests {
         app.update(Msg::Reply(call, Ok(json!({ "text": "Review." }))));
         assert_eq!(app.sent.borrow().len(), before);
         assert_eq!(app.editor.text(), "/docs:review_code parser");
+    }
+
+    #[test]
+    fn a_turn_ending_with_no_slash_menu_open_asks_for_no_prompts() {
+        let mut app = app();
+        app.task = Some("desk-t".into());
+        type_text(&mut app, "/");
+        prompts_listed(&mut app, json!([review_prompt()]));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.take();
+        (app.busy, app.ran) = (true, true);
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": "desk-t", "state": "idle" }),
+        );
+        assert!(!app.busy);
+        assert_eq!(calls_of(&app, "harness_mcp_prompts").len(), 1);
     }
 
     #[test]
