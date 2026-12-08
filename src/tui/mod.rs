@@ -1145,6 +1145,41 @@ mod tests {
         ))));
     }
 
+    /// A trust card the harness asks while the session is prepared, before any message, takes
+    /// every key: the welcome gives way so that it is on screen with its answers, and once it
+    /// is answered the welcome comes back and the keys reach the composer again.
+    #[test]
+    fn a_card_asked_before_the_first_message_is_drawn_in_place_of_the_welcome() {
+        let mut app = App::new(None, channel().0, settings());
+        let tagline = "un agent de code dans ton terminal";
+        // Nothing waits for an answer: the welcome, and every key reaches the composer.
+        assert!(has(&screen(&mut app, 100, 30), tagline));
+        type_text(&mut app, "bonjour");
+        assert_eq!(app.editor.text(), "bonjour");
+        app.editor.take();
+        let summary = "Charger ce que déclare ce projet : 1 skill";
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({ "type": "card", "card": {
+            "id": "card-1", "kind": "trust", "name": "project", "summary": summary,
+            "taskId": "desk-cli-1", "turn": 1,
+        } }),
+        )));
+        assert!(!app.home());
+        let shown = screen(&mut app, 100, 30);
+        assert!(has(&shown, summary), "{shown:#?}");
+        assert!(
+            has(&shown, "Autoriser") && has(&shown, "Refuser"),
+            "{shown:#?}"
+        );
+        assert!(!has(&shown, tagline), "{shown:#?}");
+        // Drawn, it is answered by its shortcut; the next letters are the message's.
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.cards.is_empty());
+        type_text(&mut app, "bonjour test");
+        assert_eq!(app.editor.text(), "bonjour test");
+        assert!(has(&screen(&mut app, 100, 30), tagline));
+    }
+
     #[test]
     fn the_first_row_names_the_branch_and_the_sidebar_toggle_is_a_click_away() {
         let dir = tempfile::tempdir().unwrap();

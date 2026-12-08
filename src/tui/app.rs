@@ -1977,9 +1977,15 @@ impl App {
         self.home() && !self.reduced_motion
     }
 
-    /// No message yet and no task: the opening screen.
+    /// No message yet, no task and nothing waiting for an answer: the opening screen. A card
+    /// or a question takes every key, and only the session screen draws them, so one asked
+    /// before the first message (a trust card while the session is prepared) makes the
+    /// opening screen give way: no key goes to an answer the screen does not show.
     pub fn home(&self) -> bool {
-        self.task.is_none() && self.transcript.is_empty()
+        self.task.is_none()
+            && self.transcript.is_empty()
+            && self.cards.is_empty()
+            && self.questions.is_empty()
     }
 
     /// The provider behind the engine in use, as the harness names it (`claude`, `chatgpt`).
@@ -4497,6 +4503,7 @@ impl App {
                 let card = &event["card"];
                 if !self.cards.iter().any(|known| known["id"] == card["id"]) {
                     self.cards.push_back(card.clone());
+                    self.close_inline_menu();
                     self.alert(Alert::Permission);
                 }
             }
@@ -4520,6 +4527,7 @@ impl App {
                         .any(|known| known["id"] == asked["id"])
                 {
                     self.questions.push_back(asked.clone());
+                    self.close_inline_menu();
                     self.alert(Alert::Question);
                 }
             }
@@ -10068,6 +10076,15 @@ impl App {
         }
     }
 
+    /// A card or a question takes the input's place, and with it the menu the message opened
+    /// (`/`, `$`, `@`), drawn only with the input: it closes, the draft kept, so that no key
+    /// drives a list the screen no longer shows.
+    fn close_inline_menu(&mut self) {
+        if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.inline) {
+            self.dialog = None;
+        }
+    }
+
     /// Whether the input takes what is typed: no dialog, or a menu the message opened.
     pub fn typing(&self) -> bool {
         !self.sidebar_overlay
@@ -14597,6 +14614,30 @@ mod tests {
             json!({ "type": "cardClosed", "taskId": "t", "cardId": "c2" }),
         );
         assert!(app.cards.is_empty());
+    }
+
+    /// A card takes the input's place and the menu drawn with it: the menu closes, the draft
+    /// stays, and Enter answers the card instead of running the command selected unseen.
+    #[test]
+    fn a_card_closes_the_menu_of_the_message_and_keeps_its_draft() {
+        let mut app = app();
+        let card = |id: &str| json!({ "type": "card", "card": { "id": id, "summary": "x" } });
+        let menu_open =
+            |app: &App| matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.inline);
+        // On the welcome screen, as the trust card of the preparation does, then in a session.
+        for session in [false, true] {
+            if session {
+                send_text(&mut app, "bonjour");
+            }
+            type_text(&mut app, "/mo");
+            assert!(menu_open(&app));
+            pushed(&mut app, card(if session { "c2" } else { "c1" }));
+            assert!(!menu_open(&app));
+            assert_eq!(app.editor.text(), "/mo");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.cards.is_empty() && app.dialog.is_none());
+            assert_eq!(app.editor.take(), "/mo");
+        }
     }
 
     #[test]
