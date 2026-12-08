@@ -131,6 +131,18 @@ pub fn label(status: &str) -> &'static str {
     }
 }
 
+/// The status of a `/mcps` row as shown beside its name: [`label`], with the tool count a
+/// probe gave a connected server.
+pub fn hint(status: &str, tools: Option<usize>) -> String {
+    match (status, tools) {
+        ("connected", Some(1)) => tr!("Connected · 1 tool", "Connecté · 1 outil").to_owned(),
+        ("connected", Some(count)) => {
+            trf!("Connected · {count} tools", "Connecté · {count} outils")
+        }
+        (status, _) => label(status).to_owned(),
+    }
+}
+
 /// `mcp list`: one line per server of [`folder_servers`], as OpenCode prints them, its
 /// source after it as the `/mcp` report shows it.
 pub fn list_lines(servers: &[&Value]) -> Vec<String> {
