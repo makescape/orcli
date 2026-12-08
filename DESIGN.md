@@ -666,13 +666,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   words, with single or double quotes grouping words. Enter again sends the draft.
 - **MCP prompts** (`/server:prompt`, as OpenCode): with a task open, the slash menu lists
   its servers' prompts after the custom commands, each with its server and description.
-  Each opening of the menu between two turns asks the harness again
-  (`harness_mcp_prompts`) and shows the last list meanwhile. Without a task there are
+  The menu asks the harness (`harness_mcp_prompts`) as it opens between two turns, once
+  per task until a turn ends or `/mcps` connects or disconnects a server, never while a
+  listing is still on its way, and shows the last list meanwhile. During a turn it
+  offers none (the harness refuses them then). Without a task there are
   none: the harness needs one, and termorcli does not open a task for them. A built-in
-  or custom command of the same name wins and hides the prompt. The words after the
+  or custom command of the same name wins and hides the prompt (a custom one only on
+  Linux and macOS: a Windows file name cannot hold the `:` of every prompt command). The words after the
   command go to the prompt's arguments in their declared order, quotes grouping words;
   an optional one left out is not sent. Enter asks the harness for the text
-  (`harness_mcp_prompt`) and sends it as the message, as if typed; a usage error or a
+  (`harness_mcp_prompt`), a long paste folded in the composer counting whole, and sends
+  it as the message, as if typed, unless the draft was edited meanwhile; a usage error or a
   refusal shows in the footer, the command stays in the composer and nothing is sent.
   Chosen in the menu, a prompt with a required argument is completed for its words
   instead. A harness without these methods (before 0.2.28) shows the menu without them.
