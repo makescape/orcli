@@ -33,8 +33,6 @@ pub enum PickerKind {
     Copy,
     /// The provider to sign in to (`/login`).
     Login,
-    /// The MCP servers of the session, with their live status (`/mcps`).
-    Mcp,
     Review,
     ReviewBase,
     ReviewCommit,
@@ -253,6 +251,8 @@ impl Picker {
 
 pub enum Dialog {
     Picker(Picker),
+    /// The MCP servers panel (`/mcp`, `/mcps`): its state is `App::mcps`.
+    Mcp,
     SignIn(SignIn),
     Report(Report),
     Diff(super::diff::Viewer),
@@ -298,10 +298,6 @@ pub enum Confirmation {
     /// A past session deleted from the resume screen (`harness_delete`).
     DeleteSession {
         task: String,
-    },
-    /// A failed MCP server connected again, from `/mcps`.
-    McpRetry {
-        name: String,
     },
 }
 

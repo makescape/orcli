@@ -33,6 +33,7 @@ mod history;
 mod icon;
 pub(crate) mod keymap;
 mod markdown;
+mod mcp_panel;
 mod modal;
 mod orb;
 mod paste;
@@ -1057,6 +1058,68 @@ mod tests {
 
     fn has(screen: &[String], text: &str) -> bool {
         screen.iter().any(|row| row.contains(text))
+    }
+
+    /// `/mcp` opens the MCP servers panel over the opening screen, as Grok's: from the row
+    /// under the first row to the row above the composer, two thirds of a wide screen and
+    /// the whole width less the margins of a narrow one, a row per server with its status
+    /// and its source against the right edge, the keys on its last row.
+    #[test]
+    fn the_mcp_panel_fills_the_screen_between_the_first_row_and_the_composer() {
+        for (columns, rows, x, width, last) in [(196, 82, 33, 130, 75), (100, 30, 2, 96, 23)] {
+            let mut app = App::new(None, channel().0, settings());
+            app.settings.engine = Some("claude".into());
+            app.editor.set("/mcp".into());
+            press(&mut app, KeyCode::Enter);
+            let opening = app.mcps.opening;
+            app.update(Msg::Reply(Call::McpProject(opening), Ok(json!({}))));
+            let listing = json!({ "servers": [
+                { "name": "docs", "source": "user", "status": { "status": "pending" } },
+                { "name": "notion", "source": "claude", "status": { "status": "needs_auth" } },
+            ] });
+            app.update(Msg::Reply(Call::McpStatuses(opening), Ok(listing)));
+            let probe = json!({ "name": "docs", "source": "user", "status": { "status": "connected" },
+                "tools": [{ "name": "search", "description": "Finds pages" }] });
+            let key = ("docs".to_owned(), Some("user".to_owned()));
+            app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(probe)));
+            let probe = json!({ "name": "notion", "source": "claude", "tools": [],
+                "status": { "status": "needs_auth" } });
+            let key = ("notion".to_owned(), Some("claude".to_owned()));
+            app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(probe)));
+            let shown = screen(&mut app, columns, rows);
+            let from = |y: usize| -> String { shown[y].chars().skip(x).collect() };
+            assert!(from(2).starts_with("┌─ Serveurs MCP "), "{shown:#?}");
+            assert!(from(2).ends_with("[✗] ─┐"), "{shown:#?}");
+            assert_eq!(from(2).chars().count(), width);
+            assert!(from(last).starts_with('└'), "{shown:#?}");
+            assert!(shown[last + 1].contains("╭"), "{shown:#?}");
+            assert!(from(3).starts_with("│ / pour chercher"), "{shown:#?}");
+            assert!(from(3).ends_with("f filtre : Tous  │"), "{shown:#?}");
+            assert!(
+                from(5).starts_with("│ v Claude (0 prêt, 1 au total)"),
+                "{shown:#?}"
+            );
+            assert!(
+                from(7).starts_with("│ v termorcli (1 prêt, 1 au total)"),
+                "{shown:#?}"
+            );
+            assert!(
+                from(6).starts_with("│   › notion [connexion requise]"),
+                "{shown:#?}"
+            );
+            assert!(from(6).ends_with("(claude)  │"), "{shown:#?}");
+            assert!(
+                from(8).starts_with("│   › docs [prêt] · 1 outil"),
+                "{shown:#?}"
+            );
+            assert!(from(8).ends_with("(utilisateur)  │"), "{shown:#?}");
+            let keys = (last - 2..last).find(|y| from(*y).starts_with("│ / chercher | f filtrer"));
+            assert!(keys.is_some(), "{shown:#?}");
+            assert!(from(last - 1).contains("Échap fermer"), "{shown:#?}");
+            // The opening screen's card does not show beside it.
+            assert!(!has(&shown, "▀▀▀▀"), "{shown:#?}");
+            assert!(!has(&shown, "maj+entrée"), "{shown:#?}");
+        }
     }
 
     #[test]

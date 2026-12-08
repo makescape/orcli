@@ -1,6 +1,6 @@
 //! `termorcli mcp`: the MCP servers the harness knows, listed, added, signed in and out, as
 //! OpenCode's `opencode mcp` does (`packages/cli-rs/crates/cli/src/commands/mcp.rs`); and
-//! what the `/mcps` screen does with a server's status.
+//! what the MCP servers panel reads of the harness's answers.
 use serde_json::{json, Map, Value};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,57 +96,6 @@ pub fn status_of(server: &Value) -> (&str, Option<&str>) {
         Some(status) => (status, error),
         None if error.is_some() => ("failed", error),
         None => ("pending", None),
-    }
-}
-
-/// What Enter does on a server of `/mcps`, by its status, as OpenCode's toggle does. The
-/// harness's `pending` is a server not connected yet (its next call connects it), not one
-/// connecting: Enter connects it. One connecting from `/mcps` takes no Enter until it ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    Connect,
-    Disconnect,
-    /// The OAuth sign-in (`harness_mcp_login`).
-    SignIn,
-    /// The error of a failed server, with a new try offered.
-    Detail,
-    /// A project's declaration not trusted: said, nothing tried.
-    Untrusted,
-}
-
-pub fn action(status: &str) -> Action {
-    match status {
-        "connected" => Action::Disconnect,
-        "needs_auth" => Action::SignIn,
-        "failed" => Action::Detail,
-        "untrusted" => Action::Untrusted,
-        _ => Action::Connect,
-    }
-}
-
-/// The status as `/mcps` shows it beside the server (OpenCode's labels); `connecting`: a
-/// connect or disconnect from `/mcps` is in flight.
-pub fn label(status: &str) -> &'static str {
-    match status {
-        "connecting" => tr!("Connecting…", "Connexion…"),
-        "connected" => tr!("Connected", "Connecté"),
-        "pending" => tr!("Not connected yet", "Pas encore connecté"),
-        "failed" => tr!("Failed", "Échec"),
-        "needs_auth" => tr!("Sign in required", "Connexion requise"),
-        "untrusted" => tr!("Not trusted", "Non approuvé"),
-        _ => tr!("Disabled", "Désactivé"),
-    }
-}
-
-/// The status of a `/mcps` row as shown beside its name: [`label`], with the tool count a
-/// probe gave a connected server.
-pub fn hint(status: &str, tools: Option<usize>) -> String {
-    match (status, tools) {
-        ("connected", Some(1)) => tr!("Connected · 1 tool", "Connecté · 1 outil").to_owned(),
-        ("connected", Some(count)) => {
-            trf!("Connected · {count} tools", "Connecté · {count} outils")
-        }
-        (status, _) => label(status).to_owned(),
     }
 }
 
@@ -270,6 +219,43 @@ pub fn pair(option: &str, value: &str) -> Result<(String, String), String> {
             "{option} attend nom=valeur"
         )),
     }
+}
+
+/// The arguments of `mcp add` after `add`, as the MCP servers panel takes them on one line:
+/// `name [--url URL] [--header k=v] [--env k=v] [-- command…]`, the command's words also
+/// without `--`, as on the command line. The server's name and its configuration
+/// ([`server_config`], with its refusals).
+pub fn add_args(words: &[String]) -> Result<(String, Value), String> {
+    let mut words = words.iter();
+    let (mut name, mut url, mut command) = (None, None, Vec::new());
+    let (mut headers, mut env) = (Vec::new(), Vec::new());
+    while let Some(word) = words.next() {
+        let mut value = || {
+            words
+                .next()
+                .ok_or_else(|| trf!("{word} expects a value", "{word} attend une valeur"))
+        };
+        match word.as_str() {
+            "--url" => url = Some(value()?.clone()),
+            "--header" => headers.push(pair(word, value()?)?),
+            "--env" => env.push(pair(word, value()?)?),
+            "--" => command.extend(words.by_ref().cloned()),
+            flag if flag.starts_with("--") => {
+                return Err(trf!("unknown option: {flag}", "option inconnue : {flag}"))
+            }
+            _ if name.is_none() => name = Some(word.clone()),
+            _ => command.push(word.clone()),
+        }
+    }
+    let Some(name) = name else {
+        return Err(tr!(
+            "name the server first: name [--url URL] [-- command…]",
+            "nomme d’abord le serveur : nom [--url URL] [-- commande…]"
+        )
+        .to_owned());
+    };
+    let config = server_config(url.as_deref(), &command, &headers, &env)?;
+    Ok((name, config))
 }
 
 /// Set by Ctrl+C while `mcp auth` waits: the login is cancelled before termorcli ends.
@@ -497,16 +483,51 @@ mod tests {
     }
 
     #[test]
-    fn enter_acts_by_status_as_opencode_toggles() {
-        assert_eq!(action("connected"), Action::Disconnect);
-        assert_eq!(action("needs_auth"), Action::SignIn);
-        assert_eq!(action("failed"), Action::Detail);
-        assert_eq!(action("pending"), Action::Connect);
-        assert_eq!(action("disabled"), Action::Connect);
+    fn a_status_is_read_as_the_harness_tags_it() {
         let unread = json!({ "name": "x", "status": null, "error": "x : url attendue" });
         assert_eq!(status_of(&unread), ("failed", Some("x : url attendue")));
         let auth = json!({ "name": "n", "status": { "status": "needs_auth", "error": "401" } });
-        assert_eq!(action(status_of(&auth).0), Action::SignIn);
+        assert_eq!(status_of(&auth), ("needs_auth", Some("401")));
+        let fresh = json!({ "name": "n" });
+        assert_eq!(status_of(&fresh), ("pending", None));
+    }
+
+    /// The panel's line takes the arguments of `mcp add` and gives what the command
+    /// would send, with the same refusals.
+    #[test]
+    fn add_line_takes_the_arguments_of_mcp_add() {
+        let words = |line: &str| -> Vec<String> { line.split(' ').map(str::to_owned).collect() };
+        assert_eq!(
+            add_args(&words("web --url https://h/mcp --header X-Key=a=b")).unwrap(),
+            (
+                "web".to_owned(),
+                json!({ "type": "remote", "url": "https://h/mcp", "headers": { "X-Key": "a=b" } })
+            )
+        );
+        assert_eq!(
+            add_args(&words("cat --env A=1 -- /bin/cat --flag")).unwrap(),
+            (
+                "cat".to_owned(),
+                json!({ "type": "local", "command": ["/bin/cat", "--flag"], "environment": { "A": "1" } })
+            )
+        );
+        assert_eq!(
+            add_args(&words("cat /bin/cat")).unwrap().1["command"],
+            json!(["/bin/cat"])
+        );
+        let refused = |line: &str| {
+            crate::i18n::with(crate::i18n::Lang::En, || {
+                add_args(&words(line)).unwrap_err()
+            })
+        };
+        assert_eq!(
+            refused("web"),
+            "Provide either --url <url> or a command after --"
+        );
+        assert_eq!(refused("web --url"), "--url expects a value");
+        assert_eq!(refused("web --port 1"), "unknown option: --port");
+        assert_eq!(refused("web --url h"), "Invalid URL: h");
+        assert!(add_args(&[]).is_err());
     }
 
     #[test]
@@ -628,7 +649,7 @@ mod tests {
                 "○ web   pending · user"
             ]
         );
-        assert_eq!(action(status_of(servers[0]).0), Action::Untrusted);
+        assert_eq!(status_of(servers[0]).0, "untrusted");
         assert_eq!(folder_servers(&listing, None, Agents::All).len(), 2);
     }
 }
