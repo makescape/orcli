@@ -36,6 +36,7 @@ mod markdown;
 mod modal;
 mod orb;
 mod paste;
+mod prompts;
 mod ranges;
 mod reader;
 mod reports;
