@@ -8440,8 +8440,11 @@ impl App {
     /// status, a key per action. Before the task, each opening probes the servers again
     /// ([`Self::mcp_probe_next`]).
     fn open_mcps(&mut self) {
+        // Each opening shows every server: a search or a filter left from the last one goes.
         let panel = &mut self.mcps.panel;
         panel.searching = false;
+        panel.search.clear();
+        panel.filter = mcp_panel::Filter::All;
         panel.adding = None;
         panel.removing = None;
         self.dialog = Some(Dialog::Mcp);
@@ -15608,6 +15611,13 @@ mod tests {
         mcp_press(&mut app, 'f');
         assert_eq!(app.mcps.panel.filter, mcp_panel::Filter::Ready);
         assert!(mcp_rows(&mut app).is_empty());
+        // Closed then opened again, the panel shows every server: no search, no filter.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        app.command("mcps");
+        assert_eq!(app.mcps.panel.search, "");
+        assert_eq!(app.mcps.panel.filter, mcp_panel::Filter::All);
+        assert_eq!(mcp_rows(&mut app).len(), 2);
         // A click selects the row drawn there.
         let beta = mcp_panel::Sel::Server(("beta".into(), Some("user".into())));
         let area = Area {
