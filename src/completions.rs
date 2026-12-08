@@ -46,6 +46,7 @@ const WORDS: &[(&str, Kind)] = &[
     ("--url", Value),
     ("--header", Value),
     ("--env", Value),
+    ("--source", Value),
     ("--version", Flag),
     ("--help", Flag),
     ("-h", Flag),

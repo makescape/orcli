@@ -196,12 +196,25 @@ pub struct OwnFolder {
     used: bool,
 }
 
-/// One server of `/mcps`: its name, as the harness names it, and its status.
+/// One server of `/mcps`: its name, as the harness names it, and its status. Before the
+/// task, the `source` of its listing row (`claude`, `codex`, `opencode`, `user`): a name
+/// both agents declare is two rows, and a sign-in names the row's declaration.
 #[derive(Debug, Clone, PartialEq)]
 struct McpServer {
     name: String,
+    source: Option<String>,
     status: String,
     error: Option<String>,
+}
+
+impl McpServer {
+    /// Its row in `/mcps`: the name, with the source when it has one.
+    fn id(&self) -> String {
+        match &self.source {
+            Some(source) => format!("{} · {}", self.name, crate::mcp::source_label(source)),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// Where the start of an MCP sign-in (`harness_mcp_login`) stands, shared with the thread
@@ -8490,7 +8503,8 @@ impl App {
                     true => "connecting",
                     false => &server.status,
                 };
-                Choice::new(&server.name, &server.name, crate::mcp::label(status))
+                let id = server.id();
+                Choice::new(&id, &id, crate::mcp::label(status))
             })
             .collect();
         let loaded = self.mcps.servers.is_some();
@@ -8515,24 +8529,25 @@ impl App {
         }
     }
 
-    /// Enter on a server of `/mcps`, by its status.
-    fn mcp_enter(&mut self, name: &str) {
+    /// Enter on the server of row `id` of `/mcps`, by its status.
+    fn mcp_enter(&mut self, id: &str) {
         let Some(server) = self
             .mcps
             .servers
             .iter()
             .flatten()
-            .find(|server| server.name == name)
+            .find(|server| server.id() == id)
             .cloned()
         else {
             return;
         };
+        let name = server.name.as_str();
         if self.mcps.busy.contains(name) {
             return;
         }
         use crate::mcp::Action;
         match crate::mcp::action(&server.status) {
-            Action::SignIn => self.mcp_sign_in(name),
+            Action::SignIn => self.mcp_sign_in(name, server.source.as_deref()),
             Action::Untrusted => self.flash(trf!(
                 "{name}: this folder's declaration is not trusted, the harness does not start it",
                 "{name} : la déclaration de ce dossier n’est pas approuvée, le harness ne le lance pas"
@@ -8578,17 +8593,18 @@ impl App {
     }
 
     /// The OAuth sign-in of server `name`: its box opens at once, its page once the harness
-    /// gives it. A sign-in still waiting stops first.
-    fn mcp_sign_in(&mut self, name: &str) {
+    /// gives it. A sign-in still waiting stops first. Before the task, the declaration of
+    /// `source`; with one, none: the harness refuses a source with `taskId`.
+    fn mcp_sign_in(&mut self, name: &str, source: Option<&str>) {
         self.cancel_mcp_login();
         let mut sign_in = SignIn::new(name, name, SignInKind::Mcp);
         self.sign_ins += 1;
         sign_in.attempt = self.sign_ins;
         self.dialog = Some(Dialog::SignIn(sign_in));
-        let mut params = json!({ "name": name });
-        if let Some(task) = &self.task {
-            params["taskId"] = json!(task);
-        }
+        let params = match &self.task {
+            Some(task) => json!({ "name": name, "taskId": task }),
+            None => crate::mcp::server_ref(name, source),
+        };
         // An earlier start still out ends with its own thread, which cancels its login; one
         // whose answer is still on its way here is cancelled now, its late answer dropped.
         if let Some((_, earlier, _)) = self.mcps.start.take() {
@@ -8684,15 +8700,20 @@ impl App {
                             .into_iter()
                             .filter_map(|server| {
                                 let (status, error) = crate::mcp::status_of(server);
+                                // Only a source a sign-in can name: a project's file is none.
+                                let source = server["source"]
+                                    .as_str()
+                                    .filter(|source| crate::mcp::SOURCES.contains(source));
                                 Some(McpServer {
                                     name: server["name"].as_str()?.to_owned(),
+                                    source: source.map(str::to_owned),
                                     status: status.to_owned(),
                                     error: error.map(str::to_owned),
                                 })
                             })
                             .collect();
-                        servers.sort_by(|a, b| a.name.cmp(&b.name));
-                        servers.dedup_by(|a, b| a.name == b.name);
+                        servers.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
+                        servers.dedup_by(|a, b| (&a.name, &a.source) == (&b.name, &b.source));
                         self.mcps.servers = Some(servers);
                     }
                     Err(error) => {
@@ -14720,6 +14741,38 @@ mod tests {
             .filter(|choice| choice.id.starts_with("mcp:"))
             .map(|choice| format!("{} | {}", choice.label, choice.hint))
             .collect()
+    }
+
+    /// `/mcps` before the task: a name both agents declare is a row per source, and its
+    /// sign-in sends the row's source; with a task, none is sent.
+    #[test]
+    fn mcps_sign_in_sends_the_row_source_before_the_task_only() {
+        let mut app = app();
+        app.open_mcps();
+        app.update(Msg::Reply(Call::McpProject, Ok(json!({}))));
+        let listing = json!({ "servers": [
+            { "name": "both", "source": "codex", "status": { "status": "needs_auth" } },
+            { "name": "both", "source": "claude", "status": { "status": "needs_auth" } },
+        ] });
+        app.update(Msg::Reply(Call::McpStatuses, Ok(listing)));
+        let picker = app.mcp_picker().unwrap();
+        let rows: Vec<_> = picker.choices.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(rows, ["both · claude", "both · codex"]);
+        picker.selected = 1;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_mcp_login"),
+            [json!({ "name": "both", "source": "codex" })]
+        );
+        app.task = Some("desk-t".into());
+        app.open_mcps();
+        let statuses = json!([{ "name": "both", "status": { "status": "needs_auth" } }]);
+        app.update(Msg::Reply(Call::McpStatuses, Ok(statuses)));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_mcp_login")[1],
+            json!({ "name": "both", "taskId": "desk-t" })
+        );
     }
 
     fn review_prompt() -> Value {

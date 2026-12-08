@@ -441,7 +441,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **MCP servers to manage** (`/mcps`): a list of the session's servers, each with its status
   in OpenCode's words (Connected, Connecting…, Failed, Sign in required, Disabled, and Not
   connected yet for the harness's `pending`), read again each second while it is open; before
-  the task, the folder's project declarations too, Not trusted until the user trusts them. Enter
+  the task, the folder's project declarations too, Not trusted until the user trusts them, and
+  each row named with its source (`name · source`): a name Claude's and Codex's own files both
+  declare is one row each, its sign-in sent with that source. Enter
   acts by status: disconnects a connected server, connects a disabled or not yet connected one,
   opens the sign-in box for one that needs OAuth (the box of `/login`, its page
   as a link, a pasted return address, Esc back to the list with the sign-in cancelled), and

@@ -25,7 +25,10 @@ while IFS= read -r line; do
         *'"method":"harness_mcp_add"'*) printf '%s\n' "$line" > mcp_add.json; result=null ;;
         *'"method":"harness_mcp_servers"'*) result='{"file":"/data/mcp.json","servers":[]}' ;;
         *'"method":"harness_mcp_login"'*|*'"method":"harness_mcp_login_status"'*)
-            case "$line" in *login_status*) printf 'asked\n' >> status.log ;; esac
+            case "$line" in
+                *login_status*) printf 'asked\n' >> status.log ;;
+                *) printf '%s\n' "$line" > login.json ;;
+            esac
             result='{"login":7,"server":"srv","url":"ftp://fake/authorize","redirectUri":"http://127.0.0.1:1/callback","registration":"registered","state":{"status":"waiting"}}'
             ;;
         *'"method":"harness_mcp_login_cancel"'*) printf '%s\n' "$line" >> cancel.log; result='{"login":7,"state":{"status":"failed","error":"cancelled"}}' ;;
@@ -471,6 +474,29 @@ fn mcp_auth_cancels_its_login_when_its_output_closes() {
     assert!(!output.status.success());
     let cancelled = std::fs::read_to_string(dir.path().join("cancel.log")).unwrap_or_default();
     assert!(cancelled.contains(r#""login":7"#), "{cancelled}");
+    // No `--source`, no `source`: a harness before 0.2.28 refuses a parameter it does not know.
+    let login = std::fs::read_to_string(dir.path().join("login.json")).unwrap();
+    assert!(!login.contains("source"), "{login}");
+}
+
+/// `mcp auth --source` sends the declaration to use as `source` of `harness_mcp_login`.
+#[test]
+fn mcp_auth_sends_its_source_to_the_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = cli_with_daemon(dir.path())
+        .args(["mcp", "auth", "both", "--source", "codex"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    child.wait_with_output().unwrap();
+    let login = std::fs::read_to_string(dir.path().join("login.json")).unwrap();
+    assert!(
+        login.contains(r#""params":{"name":"both","source":"codex"}"#),
+        "{login}"
+    );
 }
 
 /// `mcp auth` with a closed standard input asks where its login stands once a second, not
