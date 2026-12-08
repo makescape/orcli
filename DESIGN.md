@@ -796,7 +796,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     in `STRONG` on `PANEL` across the row; then, once failed, a blank row and `exit code 1` in
     `RED` (French `code de sortie 1`) when its error or its output says one, else its error, else
     why in words (`refused`, `timed out`…). Closed, a failed command shows its first four lines of
-    command and its first lines of error; opened, all.
+    command and four rows of error; opened, all (up to 200 rows). An error longer than that
+    loses its middle, never its end: its first row, `… +6 lines` in `HINT`, then its last rows,
+    the last line whole (a traceback's exception says why the step failed).
   - *Long output*: its first two and its last three lines around `… +225 lines` (French `… +225
     lignes`) in `HINT` on `PANEL`. A click on that row, or `ctrl+shift+o` for the last visible
     step with hidden lines, shows its whole retained output. A web page keeps six lines at each
