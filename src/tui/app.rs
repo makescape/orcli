@@ -8849,8 +8849,12 @@ impl App {
             }
             (Call::McpOrigins(_), Err(_)) => {}
             (Call::McpJournal(opening), _) if opening != self.mcps.opening => {}
+            // The read holds the newest 2000 events of those kinds only (the harness
+            // filters by kind, not by method): a list read before stays for the task
+            // when the events that held it have left that window.
             (Call::McpJournal(_), Ok(events)) => {
-                self.mcps.journaled = mcp_panel::journal_tools(&events);
+                let journaled = mcp_panel::journal_tools(&events);
+                self.mcps.journaled.extend(journaled);
                 if let Some(servers) = self.mcps.servers.take() {
                     let servers = servers
                         .into_iter()
@@ -15894,6 +15898,13 @@ mod tests {
             })
             .collect();
         assert_eq!(tools, ["search", "read"]);
+        // A later read whose window no longer holds those events keeps the list.
+        app.open_mcps();
+        app.update(Msg::Reply(
+            Call::McpJournal(app.mcps.opening),
+            Ok(json!([])),
+        ));
+        assert_eq!(app.mcps.journaled["docs"].len(), 2);
     }
 
     /// A tiny screen keeps a row of the panel in view, its keys going first; one too
