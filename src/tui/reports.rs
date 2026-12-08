@@ -180,11 +180,12 @@ impl CommandReport {
                 for server in rows(&payload["servers"]) {
                     if let Some(row) = server["name"]
                         .as_str()
-                        .filter(|name| stated.insert(*name))
+                        .filter(|name| {
+                            server["status"]["status"].is_string() && stated.insert(*name)
+                        })
                         .and_then(|name| servers.get_mut(name))
-                        .filter(|_| server["status"].is_string())
                     {
-                        row.1 = status_text(server);
+                        row.1 = status_text(&server["status"]);
                     }
                 }
             }
@@ -271,7 +272,8 @@ impl CommandReport {
     }
 }
 
-/// A server's runtime status (`mcp.status`, or a server of `mcp.servers`), in the user's words.
+/// A server's runtime status (an `mcp.status` payload, or a server's `status` in `mcp.servers`),
+/// in the user's words.
 fn status_text(status: &Value) -> String {
     match status["status"].as_str().unwrap_or_default() {
         "connected" => tr!("connected", "connecté").to_owned(),
@@ -349,11 +351,11 @@ mod tests {
                 status("d", json!({ "status": "failed", "error": "spawn npx ENOENT" })),
                 status("e", json!({ "status": "needs_auth", "error": "401" })),
                 { "kind": "mcp.servers", "payload": { "servers": [
-                    { "name": "a", "status": "pending" }, { "name": "b" }, { "name": "c" },
-                    { "name": "d" }, { "name": "e" }, { "name": "f", "status": "connected" }
+                    { "name": "a", "status": { "status": "pending" } }, { "name": "b" }, { "name": "c" },
+                    { "name": "d" }, { "name": "e" }, { "name": "f", "status": { "status": "failed", "error": "unreachable" } }
                 ] } },
                 status("a", json!({ "status": "failed", "error": "older" })),
-                status("f", json!({ "status": "failed", "error": "older" }))
+                status("f", json!({ "status": "connected" }))
             ])),
         );
         assert_eq!(
@@ -364,7 +366,7 @@ mod tests {
                 "c · désactivé dans cette session",
                 "d · échec : spawn npx ENOENT",
                 "e · connexion requise",
-                "f · connecté",
+                "f · échec : unreachable",
             ]
         );
         assert_eq!(
