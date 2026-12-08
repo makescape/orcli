@@ -15,11 +15,20 @@ const ROTATE_AT: u64 = 5 * 1024 * 1024;
 const MASKED: &str = "***";
 
 /// The calls whose parameters carry a secret under a name a later harness may change:
-/// every text of theirs is masked, the names below aside.
-const SECRET_METHODS: [&str; 2] = ["harness_provider_instance_add", "harness_login_code"];
+/// every text of theirs is masked, the names below aside. An MCP server added holds its
+/// headers, environment and command arguments, any of which may be a key; a return address
+/// pasted after an OAuth sign-in holds its `code` and `state`.
+const SECRET_METHODS: [&str; 4] = [
+    "harness_provider_instance_add",
+    "harness_login_code",
+    "harness_mcp_add",
+    "harness_mcp_login_paste",
+];
 
 /// What the calls above say that is no secret, and tells them apart in a trace.
-const PLAIN_PARAMS: [&str; 5] = ["provider", "driver", "endpoint", "auth", "label"];
+const PLAIN_PARAMS: [&str; 7] = [
+    "provider", "driver", "endpoint", "auth", "label", "name", "type",
+];
 
 pub struct Trace {
     path: PathBuf,
@@ -95,7 +104,11 @@ fn mask_in(value: &mut Value, all: bool, named: bool) {
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| mask_in(item, all, named)),
+        // In a secret call's list (the command of an MCP server) a text has no name to
+        // spare it.
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| mask_in(item, all, named || all)),
         _ => {}
     }
 }
@@ -122,6 +135,19 @@ pub fn mask(line: &mut Value) {
             && result["content"].is_string()
     }) {
         result["content"] = json!(MASKED);
+    }
+    // An MCP OAuth sign-in (`harness_mcp_login` and the calls that follow it), told by its
+    // shape since an answer does not name its call: its authorization address carries the
+    // `state` and the PKCE challenge.
+    if let Some(result) = line
+        .get_mut("result")
+        .filter(|result| result["login"].is_u64() && result["redirectUri"].is_string())
+    {
+        for key in ["url", "state"] {
+            if result[key].is_string() {
+                result[key] = json!(MASKED);
+            }
+        }
     }
     mask_in(line, false, false);
 }
@@ -352,6 +378,40 @@ mod tests {
         );
         let text = format!("{key}{code}{answer}");
         assert!(!text.contains("sk-or") && !text.contains("abc#def") && !text.contains("eyJ"));
+    }
+
+    /// The lines of an MCP server added and of its OAuth sign-in, as the trace writes them:
+    /// no header, environment value or command argument, no pasted return address, no
+    /// authorization address.
+    #[test]
+    fn an_mcp_server_and_its_sign_in_never_reach_the_trace() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("debug.log");
+        let trace = Trace::open(&path, json!({})).unwrap();
+        let wire = [
+            r#"{"id":1,"method":"harness_mcp_add","params":{"name":"web","config":{"type":"remote","url":"https://h/mcp?k=urlsecret","headers":{"X-Session":"hdrsecret"}}}}"#,
+            r#"{"id":2,"method":"harness_mcp_add","params":{"name":"local","config":{"type":"local","command":["tool","--api","argsecret"],"environment":{"PLAIN":"envsecret"}}}}"#,
+            r#"{"id":3,"result":{"login":7,"server":"web","url":"https://as/authorize?state=statesecret&code_challenge=pkcesecret","redirectUri":"http://127.0.0.1:1/callback","registration":"registered","state":{"status":"waiting"}}}"#,
+            r#"{"id":4,"method":"harness_mcp_login_paste","params":{"login":7,"url":"http://127.0.0.1:1/callback?code=codesecret&state=statesecret"}}"#,
+        ];
+        for line in wire {
+            trace.line("out", line, None);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for secret in [
+            "urlsecret",
+            "hdrsecret",
+            "argsecret",
+            "envsecret",
+            "statesecret",
+            "pkcesecret",
+            "codesecret",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        // What tells the lines apart stays.
+        assert!(text.contains(r#""name":"web""#) && text.contains(r#""type":"local""#));
+        assert!(text.contains(r#""login":7"#) && text.contains(r#""server":"web""#));
     }
 
     #[test]
