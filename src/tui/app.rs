@@ -399,7 +399,7 @@ fn keep_in(path: &std::path::Path, change: impl FnOnce(&mut Value)) {
 
 /// The page of `url` in the user's browser. Only a web address goes to the system, as one
 /// argument and through no shell.
-fn open_page(url: &str) -> std::io::Result<()> {
+pub(crate) fn open_page(url: &str) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut command = if cfg!(windows) {
         let mut command = Command::new("rundll32");

@@ -17,6 +17,7 @@
 pub(crate) mod activity;
 mod app;
 pub(crate) use app::new_task_id;
+pub(crate) use app::open_page;
 mod catalog;
 pub(crate) mod chrome;
 mod code;

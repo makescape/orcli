@@ -14,6 +14,7 @@ mod config;
 mod daemon;
 mod doctor;
 mod install;
+mod mcp;
 mod print;
 mod trace;
 mod tui;
@@ -34,6 +35,11 @@ termorcli <command> [options]
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
+  mcp list               The MCP servers of your file and of this folder, with their status (--json: raw)
+  mcp add <name> [opts]  Add an MCP server to the harness's mcp.json. [opts]: --url URL
+                         [--header name=value]... (remote), or [--env name=value]... -- command... (local)
+  mcp auth <name>        Sign in to an MCP server with OAuth: its page in the browser
+  mcp logout <name>      Remove the OAuth credentials of an MCP server
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <folder> Whether this termorcli can run the harness package in that folder (installers)
   help, --help, -h       This help
@@ -69,6 +75,11 @@ termorcli <commande> [options]
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
+  mcp list               Les serveurs MCP de ton fichier et de ce dossier, avec leur état (--json : brut)
+  mcp add <nom> [opts]   Ajoute un serveur MCP au mcp.json du harness. [opts] : --url URL
+                         [--header nom=valeur]... (distant), ou [--env nom=valeur]... -- commande... (local)
+  mcp auth <nom>         Se connecter à un serveur MCP par OAuth : sa page dans le navigateur
+  mcp logout <nom>       Supprime les identifiants OAuth d’un serveur MCP
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Si ce termorcli peut lancer le paquet harness de ce dossier (installeurs)
   help, --help, -h       Cette aide
@@ -136,6 +147,10 @@ struct Options {
     output: Option<PathBuf>,
     print: bool,
     debug: bool,
+    /// `mcp add`: a remote server's address, and its `--header` and `--env` pairs in order.
+    url: Option<String>,
+    headers: Vec<(String, String)>,
+    env: Vec<(String, String)>,
     positional: Vec<String>,
 }
 
@@ -215,6 +230,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "-o" | "--output" => options.output = Some(value()?.into()),
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
+            "--url" => options.url = Some(value()?),
+            "--header" => options.headers.push(mcp::pair(&arg, &value()?)?),
+            "--env" => options.env.push(mcp::pair(&arg, &value()?)?),
+            // What follows is words, never options: the command of `mcp add`.
+            "--" => options.positional.extend(args.by_ref()),
             flag if flag.starts_with("--") => {
                 return Err(trf!("unknown option: {flag}", "option inconnue : {flag}"))
             }
@@ -246,6 +266,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     }
     if options.output.is_some() && !options.print {
         return Err(tr!("--output needs -p", "--output demande -p").to_owned());
+    }
+    let mcp_add = options.positional.len() >= 2 && options.positional[..2] == ["mcp", "add"];
+    if (options.url.is_some() || !options.headers.is_empty() || !options.env.is_empty())
+        && (!mcp_add || options.print)
+    {
+        return Err(tr!(
+            "--url, --header and --env go with mcp add",
+            "--url, --header et --env vont avec mcp add"
+        )
+        .to_owned());
     }
     Ok(options)
 }
@@ -349,6 +379,8 @@ fn traced_command(options: &Options) -> Vec<String> {
     ) {
         (true, _) => Vec::new(),
         (false, Some("call")) => options.positional.iter().take(2).cloned().collect(),
+        // The command of `mcp add` may hold a key: its name is enough.
+        (false, Some("mcp")) => options.positional.iter().take(3).cloned().collect(),
         (false, _) => options.positional.clone(),
     }
 }
@@ -460,6 +492,59 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
     };
     let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
     say(daemon.call(method, params)?);
+    Ok(())
+}
+
+/// `termorcli mcp list`: the servers of the user's files and of the current folder.
+fn mcp_list(options: &Options) -> Result<(), String> {
+    let folder = std::env::current_dir()
+        .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
+    let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
+    let listing = daemon.call(
+        "harness_mcp_servers",
+        serde_json::json!({ "folders": [folder] }),
+    )?;
+    if options.json {
+        say(listing);
+        return Ok(());
+    }
+    if let Some(error) = listing["error"].as_str() {
+        eprintln!("{error}");
+    }
+    for line in mcp::list_lines(&listing) {
+        say(line);
+    }
+    Ok(())
+}
+
+/// `termorcli mcp add <name> …`: into the harness's own `mcp.json`.
+fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), String> {
+    let config = mcp::server_config(
+        options.url.as_deref(),
+        command,
+        &options.headers,
+        &options.env,
+    )?;
+    let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
+    let params = serde_json::json!({ "name": name, "config": config });
+    daemon.call("harness_mcp_add", params)?;
+    let listing = daemon.call("harness_mcp_servers", serde_json::json!({}))?;
+    let file = listing["file"].as_str().unwrap_or("mcp.json");
+    say(trf!(
+        "MCP server \"{name}\" added to {file}",
+        "Serveur MCP « {name} » ajouté à {file}"
+    ));
+    Ok(())
+}
+
+/// `termorcli mcp auth <name>`, `termorcli mcp logout <name>`.
+fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
+    let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
+    if !logout {
+        return mcp::auth(&daemon, name);
+    }
+    let answer = daemon.call("harness_mcp_logout", serde_json::json!({ "name": name }))?;
+    say(mcp::logout_line(name, &answer));
     Ok(())
 }
 
@@ -674,6 +759,13 @@ fn main() -> ExitCode {
         }
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
+        ["mcp", "list"] => mcp_list(&options),
+        ["mcp", "add", name, command @ ..] => {
+            let command: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();
+            mcp_add(&options, name, &command)
+        }
+        ["mcp", "auth", name] => mcp_auth(&options, name, false),
+        ["mcp", "logout", name] => mcp_auth(&options, name, true),
         ["completions", shell] => completions::script(shell).map(say),
         ["check-package", folder] => check_package(Path::new(folder)),
         ["help"] => {
@@ -739,6 +831,47 @@ mod tests {
             "{error}"
         );
         assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["harness_status"]);
+    }
+
+    /// `mcp add`: the words after `--` are the command, its own options included; the
+    /// options of a server go with `mcp add` alone.
+    #[test]
+    fn mcp_add_takes_its_command_after_the_double_dash() {
+        let args = [
+            "mcp", "add", "docs", "--env", "KEY=a=b", "--data", "d", "--", "npx", "-y", "srv",
+            "--stdio",
+        ];
+        let options = parse(args.map(String::from)).unwrap();
+        assert_eq!(
+            options.positional,
+            ["mcp", "add", "docs", "npx", "-y", "srv", "--stdio"]
+        );
+        assert_eq!(options.env, [("KEY".to_owned(), "a=b".to_owned())]);
+        assert_eq!(options.data, Some("d".into()));
+        assert_eq!(traced_command(&options), ["mcp", "add", "docs"]);
+        let remote = [
+            "mcp",
+            "add",
+            "web",
+            "--url",
+            "https://h/mcp",
+            "--header",
+            "X=1",
+        ];
+        let options = parse(remote.map(String::from)).unwrap();
+        assert_eq!(options.url.as_deref(), Some("https://h/mcp"));
+        assert_eq!(options.headers, [("X".to_owned(), "1".to_owned())]);
+        for refused in [
+            &["mcp", "list", "--url", "https://h/mcp"][..],
+            &["status", "--env", "A=1"],
+            &["mcp", "add", "x", "--header", "novalue"],
+            &["-p", "mcp", "add", "--url", "https://h"],
+        ] {
+            assert!(
+                parse(refused.iter().map(|word| (*word).to_owned())).is_err(),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]
