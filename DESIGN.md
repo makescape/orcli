@@ -478,8 +478,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   disabled one; before a session it turns a server of the harness's own file off or on in
   that file (`harness_mcp_enable`), and for another file's server (an agent's, OpenCode's, a
   project's), which the harness does not edit, remembers the choice for this run of termorcli:
-  the row says `[disabled for this session]` and each task created then has that declaration
-  (never another engine's of the same name) disconnected as soon as it starts; `a` opens a line taking `termorcli mcp add`'s arguments
+  the row says `[disabled for this session]`, and each start that creates a task names those
+  of its engine and folder in `mcpDisabled` (resolved by name and source as it is sent, never
+  another engine's declaration of the same name): the harness leaves them off from its first
+  turn (termorcharness#159), the message going at once. A harness that does not know the field
+  has them disconnected once that start answers, in that task only, as a fallback; `a` opens a line taking `termorcli mcp add`'s arguments
   (`name [--url URL] [--header k=v] [--env k=v] [-- command…]`, its refusals) for
   `harness_mcp_add`; `x` removes a server of the harness's own file after a confirmation
   (`harness_mcp_remove`), and on another row says which file declares it.

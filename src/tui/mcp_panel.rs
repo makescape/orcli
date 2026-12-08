@@ -210,6 +210,12 @@ pub struct Mcps {
     /// before the session for this run of termorcli: a task created gets each one it holds
     /// disconnected as it starts, never another declaration of the same name.
     pub deferred: BTreeSet<McpKey>,
+    /// The engine and the folder `origins` were read for.
+    pub origins_for: Option<(Option<String>, std::path::PathBuf)>,
+    /// The last start that created a task with servers left off (`mcpDisabled`): its task
+    /// and those names, disconnected again once it answers for a harness that does not
+    /// know the field.
+    pub after_start: Option<(String, Vec<String>)>,
     pub panel: Panel,
 }
 
@@ -237,6 +243,31 @@ impl Mcps {
         let journaled = self.journaled.get(&server.name);
         server.tools = journaled.or_else(|| self.found.get(&server.key())).cloned();
         server
+    }
+
+    /// The names the task a start of `engine` in `folder` creates holds of the declarations
+    /// turned off for this run: by the rows read for that engine and folder, each name
+    /// the declaration of its source; without them, an agent's declaration for its own
+    /// engine only, any other for every engine (a name the task lacks is ignored).
+    pub fn disabled_names(&self, engine: &str, folder: &std::path::Path) -> Vec<String> {
+        let read = self
+            .origins_for
+            .as_ref()
+            .is_some_and(|(read, at)| read.as_deref() == Some(engine) && at.as_path() == folder);
+        self.deferred
+            .iter()
+            .filter(|(name, source)| match read {
+                true => self
+                    .origins
+                    .get(name)
+                    .is_some_and(|origin| origin.source == *source),
+                false => match source.as_deref() {
+                    Some(agent @ ("claude" | "codex")) => agent == engine,
+                    _ => true,
+                },
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// The rows the panel shows, in order: a header per origin with its counts, then its
