@@ -11,18 +11,34 @@ use std::time::{Duration, Instant};
 /// declaration to use when Claude's and Codex's own files declare one name differently.
 pub const SOURCES: [&str; 4] = ["claude", "codex", "opencode", "user"];
 
-/// The servers of a listing (`harness_mcp_servers`) for the folder whose project is
-/// `project` (`harness_project_trust`), sorted by name then source, merged as the `/mcp`
-/// report merges them: a trusted declaration of the project replaces the user's servers of
-/// the same name, one not trusted only fills a name the user's files leave free. The user's
-/// rows are kept as listed: a name Claude's and Codex's files both declare is one row each.
-pub fn folder_servers<'a>(listing: &'a Value, project: Option<&str>) -> Vec<&'a Value> {
+/// Whether a listing row reaches a task of `engine`, as the harness reads them
+/// (`mcp_servers::declared_servers`): an agent's own file (`claude`, `codex`) only for that
+/// agent's engine, never for another (OpenCode's included); OpenCode's global files, the
+/// user's and the project's for every engine. `None` (`mcp list`, which has no session):
+/// every row.
+pub fn for_engine(server: &Value, engine: Option<&str>) -> bool {
+    match (server["source"].as_str(), engine) {
+        (Some(source @ ("claude" | "codex")), Some(engine)) => source == engine,
+        _ => true,
+    }
+}
+
+/// The servers of a listing (`harness_mcp_servers`) a task of `engine` would get
+/// ([`for_engine`]) for the folder whose project is `project` (`harness_project_trust`),
+/// sorted by name then source: a trusted declaration of the project replaces the user's
+/// servers of the same name, one not trusted only fills a name the user's files leave
+/// free. With no engine, a name Claude's and Codex's files both declare is one row each.
+pub fn folder_servers<'a>(
+    listing: &'a Value,
+    project: Option<&str>,
+    engine: Option<&str>,
+) -> Vec<&'a Value> {
     let rows = |value: &'a Value| value.as_array().into_iter().flatten();
     let declared = rows(&listing["projects"])
         .filter(|entry| project.is_some() && entry["project"].as_str() == project)
         .flat_map(|entry| rows(&entry["servers"]));
     let mut servers: Vec<&Value> = rows(&listing["servers"])
-        .filter(|server| server["name"].is_string())
+        .filter(|server| server["name"].is_string() && for_engine(server, engine))
         .collect();
     for server in declared {
         let Some(name) = server["name"].as_str() else {
@@ -482,7 +498,7 @@ mod tests {
             { "name": "notion", "status": { "status": "needs_auth", "error": "401" } },
         ] });
         let lines = crate::i18n::with(crate::i18n::Lang::En, || {
-            list_lines(&folder_servers(&listing, None))
+            list_lines(&folder_servers(&listing, None, None))
         });
         assert_eq!(
             lines,
@@ -515,7 +531,7 @@ mod tests {
             ] }],
         });
         let lines = crate::i18n::with(crate::i18n::Lang::En, || {
-            list_lines(&folder_servers(&listing, Some("/work/app")))
+            list_lines(&folder_servers(&listing, Some("/work/app"), None))
         });
         assert_eq!(
             lines,
@@ -526,8 +542,29 @@ mod tests {
                 "✓ shared  connected · .mcp.json"
             ]
         );
-        let french = list_lines(&folder_servers(&listing, None));
+        let french = list_lines(&folder_servers(&listing, None, None));
         assert_eq!(french[2], "✓ docs    connecté · utilisateur");
+        // A session's engine gets its own agent's rows, never the other's.
+        let names = |engine| -> Vec<(&str, &str)> {
+            folder_servers(&listing, None, Some(engine))
+                .iter()
+                .map(|row| {
+                    (
+                        row["name"].as_str().unwrap(),
+                        row["source"].as_str().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            names("claude"),
+            [("both", "claude"), ("docs", "user"), ("shared", "claude")]
+        );
+        assert_eq!(
+            names("codex"),
+            [("both", "codex"), ("docs", "user"), ("shared", "codex")]
+        );
+        assert_eq!(names("openrouter"), [("docs", "user")]);
         assert_eq!(server_ref("both", None), json!({ "name": "both" }));
         assert_eq!(
             server_ref("both", Some("codex")),
@@ -559,7 +596,7 @@ mod tests {
                 ] },
             ],
         });
-        let servers = folder_servers(&listing, Some("/work/app"));
+        let servers = folder_servers(&listing, Some("/work/app"), None);
         let lines = crate::i18n::with(crate::i18n::Lang::En, || list_lines(&servers));
         assert_eq!(
             lines,
@@ -570,6 +607,6 @@ mod tests {
             ]
         );
         assert_eq!(action(status_of(servers[0]).0), Action::Untrusted);
-        assert_eq!(folder_servers(&listing, None).len(), 2);
+        assert_eq!(folder_servers(&listing, None, None).len(), 2);
     }
 }

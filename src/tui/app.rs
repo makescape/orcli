@@ -2797,8 +2797,10 @@ impl App {
                 json!({ "taskId": task, "kinds": kind.events(), "limit": 2000 }),
             ));
         }
+        let mut command = CommandReport::new(report, kind, reads.len());
+        command.engine = self.settings.engine.clone();
         self.dialog = Some(Dialog::Report(Report {
-            command: Some(CommandReport::new(report, kind, reads.len())),
+            command: Some(command),
             ..Default::default()
         }));
         for (read, method, params) in reads {
@@ -8701,7 +8703,7 @@ impl App {
                         let project = self.mcps.project.clone().flatten();
                         let rows = match answer.as_array() {
                             Some(rows) => rows.iter().collect(),
-                            None => crate::mcp::folder_servers(&answer, project.as_deref()),
+                            None => crate::mcp::folder_servers(&answer, project.as_deref(), None),
                         };
                         let mut servers: Vec<McpServer> = rows
                             .into_iter()

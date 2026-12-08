@@ -36,6 +36,9 @@ pub struct CommandReport {
     pub id: u64,
     pub kind: Kind,
     pub pending: usize,
+    /// The session's engine: the listing rows another engine would get are left out
+    /// ([`crate::mcp::for_engine`]).
+    pub engine: Option<String>,
     catalog: Value,
     project: Value,
     journal: Value,
@@ -52,6 +55,7 @@ impl CommandReport {
             id,
             kind,
             pending,
+            engine: None,
             catalog: Value::Null,
             project: Value::Null,
             journal: Value::Null,
@@ -104,7 +108,11 @@ impl CommandReport {
         let project = rows(&self.catalog["projects"]).find(|project| {
             project["project"].is_string() && project["project"] == self.project["project"]
         });
-        for server in rows(&self.catalog["servers"]).chain(
+        // One agent's rows at most: of a name both agents declare, only the engine's.
+        let engine = self.engine.as_deref();
+        let user =
+            rows(&self.catalog["servers"]).filter(|server| crate::mcp::for_engine(server, engine));
+        for server in user.chain(
             project
                 .into_iter()
                 .flat_map(|project| rows(&project["servers"])),
@@ -285,7 +293,8 @@ fn status_text(status: &Value) -> String {
                     "connexion en cours, nouvel essai dans {seconds} s"
                 )
             }
-            None => tr!("connecting", "connexion en cours").to_owned(),
+            // Not tried yet: the next call connects it.
+            None => tr!("not connected yet", "pas encore connecté").to_owned(),
         },
         "disabled" => tr!("disabled for this session", "désactivé dans cette session").to_owned(),
         "failed" => match status["error"].as_str().filter(|error| !error.is_empty()) {
@@ -379,6 +388,50 @@ mod tests {
                 "e · sign-in needed",
             ]
         );
+    }
+
+    /// Of a name Claude's and Codex's files both declare, the report shows the session
+    /// engine's row only, its state and its source, never merged with the other's; an
+    /// agent's row of the other engine is left out; `pending` is a server not tried yet.
+    #[test]
+    fn mcp_shows_the_engine_row_of_a_name_two_agents_declare() {
+        let catalog = json!({ "servers": [
+            { "name": "encephalon", "source": "claude" },
+            { "name": "encephalon", "source": "codex", "error": "unreadable" },
+            { "name": "expo", "source": "codex", "disabled": true },
+            { "name": "opentrack", "source": "opencode" },
+        ] });
+        let report = |engine: &str, journal: Value| {
+            let mut report = CommandReport::new(1, Kind::Mcp, 3);
+            report.engine = Some(engine.to_owned());
+            report.received(Read::Catalog, Ok(catalog.clone()));
+            report.received(Read::Project, Ok(json!({})));
+            report.received(Read::Journal, Ok(journal));
+            report.lines()
+        };
+        assert_eq!(
+            report("claude", json!([])),
+            [
+                "encephalon · configuré · claude",
+                "opentrack · configuré · opencode"
+            ]
+        );
+        assert_eq!(
+            report("codex", json!([])),
+            [
+                "encephalon · indisponible · codex",
+                "expo · désactivé · codex",
+                "opentrack · configuré · opencode"
+            ]
+        );
+        let pending = json!([{ "kind": "mcp.status",
+            "payload": { "server": "encephalon", "status": "pending" } }]);
+        assert_eq!(
+            report("claude", pending.clone())[0],
+            "encephalon · pas encore connecté · claude"
+        );
+        let english = crate::i18n::with(crate::i18n::Lang::En, || report("claude", pending));
+        assert_eq!(english[0], "encephalon · not connected yet · claude");
     }
 
     #[test]
