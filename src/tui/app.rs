@@ -358,10 +358,12 @@ pub enum Call {
     Catalog(u32),
     /// The same from the journal of the task, on a harness without `harness_catalog`.
     CatalogJournal(u32),
-    /// The MCP prompts of that task (`harness_mcp_prompts`), as `/server:prompt` commands.
-    McpPrompts(String),
-    /// The text of a prompt of that task (`harness_mcp_prompt`), for the command as typed.
-    McpPrompt(String, String),
+    /// The MCP prompts of that task (`harness_mcp_prompts`), as `/server:prompt` commands,
+    /// for the `prompts_asked`-th listing: an older one answers for nobody.
+    McpPrompts(String, u32),
+    /// The text of a prompt of that task (`harness_mcp_prompt`), for the draft of that
+    /// revision: an answer to a draft edited since, even back to the same text, drops.
+    McpPrompt(String, u64),
 }
 
 /// Where the last frame drew the text of the input, for a click to find its character.
@@ -880,6 +882,12 @@ pub struct App {
     mcp_prompts: Option<(String, Vec<prompts::Prompt>)>,
     /// The harness has no `harness_mcp_prompts` (before 0.2.28): it is not asked again.
     mcp_prompts_unsupported: bool,
+    /// The latest listing of the prompts, and whether it still waits for its answer.
+    prompts_asked: u32,
+    prompts_listing: bool,
+    /// The count of `turns` the last listing was asked at: it holds until a turn ends or
+    /// `/mcps` connects or disconnects a server (`None`: ask again).
+    prompts_read_at: Option<u32>,
     /// The mode shift+tab comes back to from `plan`: the last other one used.
     build_mode: String,
     /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
@@ -1166,6 +1174,9 @@ impl App {
             catalog_asked: 0,
             mcp_prompts: None,
             mcp_prompts_unsupported: false,
+            prompts_asked: 0,
+            prompts_listing: false,
+            prompts_read_at: None,
             build_mode,
             plan_turn: false,
             dollar_typed: false,
@@ -5206,7 +5217,9 @@ impl App {
                 self.load_catalog();
             }
             (Call::Catalog(_), Err(_)) => self.catalog = Catalog::Loaded(Vec::new()),
-            (Call::McpPrompts(task), Ok(answer)) => {
+            (Call::McpPrompts(_, asked), _) if asked != self.prompts_asked => {}
+            (Call::McpPrompts(task, _), Ok(answer)) => {
+                self.prompts_listing = false;
                 if self.task.as_deref() == Some(task.as_str()) {
                     self.mcp_prompts = Some((task, prompts::read(&answer)));
                     self.refresh_prompt_choices();
@@ -5214,20 +5227,22 @@ impl App {
             }
             // A harness before 0.2.28 has no prompts: the menu goes on without them, and
             // it is not asked again. Any other failure keeps the last list, unsaid.
-            (Call::McpPrompts(_), Err(error)) => {
+            (Call::McpPrompts(..), Err(error)) => {
+                self.prompts_listing = false;
+                self.prompts_read_at = None;
                 if catalog::unknown_method(&error) && error.contains("harness_mcp_prompts") {
                     self.mcp_prompts_unsupported = true;
                 }
             }
             (Call::McpPrompt(task, _), _) if self.task.as_deref() != Some(task.as_str()) => {}
-            (Call::McpPrompt(_, typed), Ok(answer)) => {
+            (Call::McpPrompt(_, revision), Ok(answer)) => {
                 let text = answer["text"].as_str().unwrap_or_default();
                 if text.trim().is_empty() {
                     self.flash(tr!(
                         "the prompt gave no text",
                         "le prompt n’a donné aucun texte"
                     ));
-                } else if self.editor.text() != typed {
+                } else if self.editor.revision != revision {
                     self.flash(tr!(
                         "the input changed: the prompt was not sent",
                         "la saisie a changé : le prompt n’est pas parti"
@@ -6968,7 +6983,7 @@ impl App {
             } else {
                 let name = name.trim_start_matches('/').to_lowercase();
                 let args = args.unwrap_or_default().to_owned();
-                if self.run_custom(&name, &args) || self.run_prompt(&name, &args) {
+                if self.run_custom(&name, &args) || self.run_prompt(&name) {
                     return;
                 }
             }
@@ -7674,7 +7689,7 @@ impl App {
 
     /// `/server:prompt words`: the harness gives the prompt's text, sent then as typed
     /// (`Call::McpPrompt`). The command stays in the input until then.
-    fn run_prompt(&mut self, name: &str, args: &str) -> bool {
+    fn run_prompt(&mut self, name: &str) -> bool {
         let (Some(prompt), Some(task)) = (self.prompt_named(name), self.task.clone()) else {
             return false;
         };
@@ -7682,22 +7697,33 @@ impl App {
             self.flash(busy());
             return true;
         }
+        // The words as a message would send them: a long paste folded in the input counts
+        // whole, not by its placeholder.
+        let expanded = self.editor.expanded();
+        let args = dialog::slash_parts(expanded.trim_start())
+            .1
+            .unwrap_or_default();
         match prompt.params(&task, args) {
             Ok(params) => {
-                let typed = self.editor.text().to_owned();
-                self.call(Call::McpPrompt(task, typed), "harness_mcp_prompt", params);
+                let revision = self.editor.revision;
+                self.call(
+                    Call::McpPrompt(task, revision),
+                    "harness_mcp_prompt",
+                    params,
+                );
             }
             Err(error) => self.flash(error),
         }
         true
     }
 
-    /// The task's prompts the menu offers: those whose name no other command takes.
+    /// The task's prompts the menu offers: those whose name no other command takes, and
+    /// none during a turn, when the harness refuses them.
     fn prompt_choices(&self) -> Vec<Choice> {
         let Some((task, list)) = &self.mcp_prompts else {
             return Vec::new();
         };
-        if self.task.as_ref() != Some(task) {
+        if self.task.as_ref() != Some(task) || self.busy || self.halting {
             return Vec::new();
         }
         let custom = self.custom_commands();
@@ -7715,28 +7741,39 @@ impl App {
         let choices = self.prompt_choices();
         if let Some(Dialog::Picker(picker)) = &mut self.dialog {
             if picker.kind == PickerKind::Command && picker.inline {
+                // The row highlighted stays the same command, wherever the new list puts it.
+                let selected = picker.chosen().map(|choice| choice.id);
                 picker
                     .choices
                     .retain(|choice| !choice.id.starts_with("mcp:"));
                 picker.choices.extend(choices);
+                let visible = picker.visible();
+                let at = selected.and_then(|id| visible.iter().position(|row| row.id == id));
+                picker.selected = at.unwrap_or(0);
             }
         }
     }
 
     /// Asks the harness for the task's prompts, between two turns only: it refuses during
-    /// one. Without a task there are none (the harness needs one).
-    fn ask_prompts(&self) {
-        if self.mcp_prompts_unsupported || self.busy || self.halting {
+    /// one. Without a task there are none (the harness needs one). Once per task until a
+    /// turn ends or `/mcps` changes a connection, and never twice at a time.
+    fn ask_prompts(&mut self) {
+        if self.mcp_prompts_unsupported || self.busy || self.halting || self.prompts_listing {
             return;
         }
-        if let Some(task) = &self.task {
-            let params = json!({ "taskId": task });
-            self.call(
-                Call::McpPrompts(task.clone()),
-                "harness_mcp_prompts",
-                params,
-            );
+        let Some(task) = self.task.clone() else {
+            return;
+        };
+        let listed = self.mcp_prompts.as_ref().is_some_and(|(of, _)| *of == task);
+        if listed && self.prompts_read_at == Some(self.turns) {
+            return;
         }
+        self.prompts_asked += 1;
+        self.prompts_listing = true;
+        self.prompts_read_at = Some(self.turns);
+        let params = json!({ "taskId": task });
+        let call = Call::McpPrompts(task, self.prompts_asked);
+        self.call(call, "harness_mcp_prompts", params);
     }
 
     fn open_slash(&mut self, filter: String) {
@@ -8636,6 +8673,8 @@ impl App {
             }
             (Call::McpSwitch(name), result) => {
                 self.mcps.busy.remove(&name);
+                // A server connected or gone: its prompts too.
+                self.prompts_read_at = None;
                 match result {
                     Ok(status) => {
                         let server = json!({ "status": status });
@@ -14632,12 +14671,41 @@ mod tests {
         assert_eq!(app.flash_text(), Some("nom intégré réservé"));
     }
 
+    /// The answer to the latest listing of the prompts of `desk-t`.
+    fn prompts_listed(app: &mut App, listed: Value) {
+        let reply = Call::McpPrompts("desk-t".into(), app.prompts_asked);
+        app.update(Msg::Reply(reply, Ok(listed)));
+    }
+
+    fn offered_prompts(app: &App) -> Vec<String> {
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing slash menu");
+        };
+        picker
+            .choices
+            .iter()
+            .filter(|choice| choice.id.starts_with("mcp:"))
+            .map(|choice| format!("{} | {}", choice.label, choice.hint))
+            .collect()
+    }
+
+    fn review_prompt() -> Value {
+        json!({ "server": "docs", "name": "review code", "command": "docs:review_code",
+                "description": "Relit", "arguments": [
+                  { "name": "topic", "description": null, "required": true },
+                  { "name": "style", "description": null, "required": false }] })
+    }
+
     #[test]
     fn mcp_prompts_are_slash_commands_whose_text_is_sent_as_typed() {
         let project = tempfile::tempdir().unwrap();
         let commands = project.path().join(".termorcli/commands");
         std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("docs:mine.md"), "File command").unwrap();
+        // Every prompt command holds a `:`, which a Windows file name cannot: a file
+        // command takes a prompt's name on Linux and macOS only.
+        if !cfg!(windows) {
+            std::fs::write(commands.join("docs:mine.md"), "File command").unwrap();
+        }
         let mut app = app();
         app.settings.folder = project.path().to_owned();
         // Without a task, the harness is not asked and no prompt is offered.
@@ -14651,31 +14719,27 @@ mod tests {
             calls_of(&app, "harness_mcp_prompts"),
             [json!({ "taskId": "desk-t" })]
         );
-        let listed = json!([
-            { "server": "docs", "name": "review code", "command": "docs:review_code",
-              "description": "Relit", "arguments": [
-                { "name": "topic", "description": null, "required": true },
-                { "name": "style", "description": null, "required": false }] },
-            // A built-in and a file command of these names win over the prompts.
-            { "server": "x", "name": "help", "command": "help", "description": null, "arguments": [] },
-            { "server": "docs", "name": "mine", "command": "docs:mine", "description": null, "arguments": [] },
-        ]);
-        let reply = Call::McpPrompts("desk-t".into());
-        app.update(Msg::Reply(reply, Ok(listed)));
-        let Some(Dialog::Picker(picker)) = &app.dialog else {
-            panic!("missing slash menu");
-        };
-        let offered: Vec<_> = picker
-            .choices
-            .iter()
-            .filter(|choice| choice.id.starts_with("mcp:"))
-            .map(|choice| (choice.label.as_str(), choice.hint.as_str()))
-            .collect();
-        assert_eq!(offered, [("/docs:review_code", "docs · Relit")]);
+        // A built-in command and a file command of these names win over the prompts.
+        let help = json!({ "server": "x", "name": "help", "command": "help", "arguments": [] });
+        let mine =
+            json!({ "server": "docs", "name": "mine", "command": "docs:mine", "arguments": [] });
+        prompts_listed(&mut app, json!([review_prompt(), help, mine]));
+        let mut offered = vec!["/docs:review_code | docs · Relit".to_owned()];
+        if cfg!(windows) {
+            offered.push("/docs:mine | docs".into());
+        }
+        assert_eq!(offered_prompts(&app), offered);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        app.editor.set("/docs:mine".into());
+        app.editor.set("/help".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "File command");
+        assert!(app.editor.text().is_empty());
+        app.dialog = None;
+        if !cfg!(windows) {
+            app.editor.set("/docs:mine".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(app.editor.text(), "File command");
+            app.editor.take();
+        }
         assert!(calls_of(&app, "harness_mcp_prompt").is_empty());
 
         // Positional words, quotes keeping a value together; the usage error is shown and
@@ -14690,21 +14754,114 @@ mod tests {
                      "arguments": { "topic": "error handling" } })
             ]
         );
-        let call = || Call::McpPrompt("desk-t".into(), typed.into());
+        let call = Call::McpPrompt("desk-t".into(), app.editor.revision);
         let usage = "Usage : /docs:review_code <topic> [style]";
-        app.update(Msg::Reply(call(), Err(usage.into())));
+        app.update(Msg::Reply(call.clone(), Err(usage.into())));
         assert_eq!(app.flash_text(), Some(usage));
         assert_eq!(app.editor.text(), typed);
         let before = app.sent.borrow().len();
-        // The text the harness gives is the message that goes, even one starting with `/`.
-        let text = "/help is not a command here\nReview error handling.";
-        app.update(Msg::Reply(call(), Ok(json!({ "text": text }))));
+        // The text the harness gives is the message that goes, even a command's name.
+        app.update(Msg::Reply(call, Ok(json!({ "text": "/help" }))));
         let sent = app.sent.borrow()[before..].to_vec();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "harness_send");
-        assert_eq!(sent[0].1["consigne"], text);
+        assert_eq!(sent[0].1["consigne"], "/help");
         assert!(app.editor.text().is_empty());
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn a_prompt_answers_only_the_draft_it_was_asked_for_with_its_pastes_whole() {
+        let mut app = app();
+        app.task = Some("desk-t".into());
+        type_text(&mut app, "/");
+        prompts_listed(&mut app, json!([review_prompt()]));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        // A paste long enough to fold in the input goes whole as the argument.
+        let pasted = "word ".repeat(300);
+        app.editor.set("/docs:review_code \"".into());
+        app.update(Msg::Term(Event::Paste(pasted.clone())));
+        type_text(&mut app, "\"");
+        assert_ne!(app.editor.text(), app.editor.expanded());
+        let folded = app.editor.text().to_owned();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let asked = calls_of(&app, "harness_mcp_prompt");
+        assert_eq!(asked[0]["arguments"]["topic"], pasted);
+        let call = Call::McpPrompt("desk-t".into(), app.editor.revision);
+        // The draft cleared and typed again, the same text: the late answer is not for it.
+        app.editor.take();
+        app.editor.set(folded.clone());
+        let before = app.sent.borrow().len();
+        app.update(Msg::Reply(call, Ok(json!({ "text": "Review." }))));
+        assert_eq!(app.sent.borrow().len(), before);
+        assert_eq!(app.editor.text(), folded);
+        assert_eq!(
+            app.flash_text(),
+            Some("la saisie a changé : le prompt n’est pas parti")
+        );
+    }
+
+    #[test]
+    fn the_prompts_are_listed_once_between_turns_and_never_offered_during_one() {
+        let mut app = app();
+        app.task = Some("desk-t".into());
+        let reopen = |app: &mut App| {
+            press(app, KeyCode::Esc, KeyModifiers::NONE);
+            app.editor.take();
+            type_text(app, "/");
+        };
+        type_text(&mut app, "/");
+        // An opening while the listing runs does not ask again.
+        reopen(&mut app);
+        assert_eq!(calls_of(&app, "harness_mcp_prompts").len(), 1);
+        let older = app.prompts_asked;
+        prompts_listed(&mut app, json!([review_prompt()]));
+        reopen(&mut app);
+        assert_eq!(calls_of(&app, "harness_mcp_prompts").len(), 1);
+        assert_eq!(offered_prompts(&app).len(), 1);
+        // A turn runs: none offered; once it ended, the next opening asks again.
+        app.busy = true;
+        reopen(&mut app);
+        assert!(offered_prompts(&app).is_empty());
+        app.busy = false;
+        app.turns += 1;
+        reopen(&mut app);
+        type_text(&mut app, "docs");
+        assert_eq!(calls_of(&app, "harness_mcp_prompts").len(), 2);
+        let Some(Dialog::Picker(picker)) = &mut app.dialog else {
+            panic!("missing slash menu");
+        };
+        let at = picker
+            .visible()
+            .iter()
+            .position(|choice| choice.id == "mcp:docs:review_code")
+            .unwrap();
+        picker.selected = at;
+        // An older listing answers last: it is dropped. The new one puts a prompt before
+        // the highlighted one, which stays highlighted.
+        let late = Call::McpPrompts("desk-t".into(), older);
+        app.update(Msg::Reply(late, Ok(json!([]))));
+        let before = json!({ "server": "docs", "name": "a", "command": "docs:a", "arguments": [] });
+        prompts_listed(&mut app, json!([before, review_prompt()]));
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing slash menu");
+        };
+        assert_eq!(
+            picker
+                .choices
+                .iter()
+                .filter(|c| c.id.starts_with("mcp:"))
+                .count(),
+            2
+        );
+        assert_eq!(picker.chosen().unwrap().id, "mcp:docs:review_code");
+        // A server connected from `/mcps`: its prompts are asked again.
+        app.update(Msg::Reply(
+            Call::McpSwitch("docs".into()),
+            Ok(json!("connected")),
+        ));
+        reopen(&mut app);
+        assert_eq!(calls_of(&app, "harness_mcp_prompts").len(), 3);
     }
 
     #[test]
@@ -14713,12 +14870,13 @@ mod tests {
         app.task = Some("desk-t".into());
         type_text(&mut app, "/");
         let refusal = "méthode inconnue : harness_mcp_prompts";
-        let reply = Call::McpPrompts("desk-t".into());
+        let reply = Call::McpPrompts("desk-t".into(), app.prompts_asked);
         app.update(Msg::Reply(reply, Err(refusal.into())));
         assert_eq!(app.flash_text(), None);
         assert!(matches!(&app.dialog, Some(Dialog::Picker(_))));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
+        app.turns += 1;
         type_text(&mut app, "/");
         assert_eq!(calls_of(&app, "harness_mcp_prompts").len(), 1);
     }
