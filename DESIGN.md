@@ -453,9 +453,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the end of a long one is reached; keys then act on that server) is the selected style across
   the frame; ↑/↓, PageUp/PageDown, the wheel move it and a click selects a row. Enter, → and ←
   fold and unfold a header or a server, which then shows its error in `RED` and its tools
-  (name `TEXT`, first line of its description `HINT`); in a session it shows the tools the
-  probes of this run found, else says the harness lists them only before a session. `/`
-  searches by name (Enter or Esc leave the search line, the search stays), `f` cycles All,
+  (name `TEXT`, first line of its description `HINT`); in a session the tools its journal lists
+  (`harness_journal`: the newest `mcp.tools` result, else the newest `mcp.servers` listing), else
+  those the probes of this run found, else says the session has not listed them yet. `/`
+  searches by name (Enter or Esc leave the search line; each opening starts without a search or
+  a filter), `f` cycles All,
   Ready, Needs sign-in, Failed, Disabled. The keys on the last rows, left-aligned as Grok's,
   `key what | key what`, wrapped: `/ search | f filter | r refresh | a add | i auth | Space
   enable/disable | x remove | Esc close`. What a key cannot do on the selected row is said in

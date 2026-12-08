@@ -89,7 +89,12 @@ impl Server {
 
 /// The tools of a probe's answer, each with the first line of its description.
 pub fn tools_of(probe: &Value) -> Option<Vec<Tool>> {
-    let tools = probe["tools"].as_array()?;
+    tool_list(&probe["tools"])
+}
+
+/// A list of tools, each a name or an object with its name and description.
+fn tool_list(tools: &Value) -> Option<Vec<Tool>> {
+    let tools = tools.as_array()?;
     Some(
         tools
             .iter()
@@ -103,6 +108,35 @@ pub fn tools_of(probe: &Value) -> Option<Vec<Tool>> {
             })
             .collect(),
     )
+}
+
+/// The tools a session's journal lists for each server (newest first, as the journal
+/// reads): the result of its `mcp.tools` calls, else the tools of its `mcp.servers`
+/// listing. The harness has no other list in a session.
+pub fn journal_tools(events: &Value) -> HashMap<String, Vec<Tool>> {
+    let mut found = HashMap::new();
+    for event in events.as_array().into_iter().flatten() {
+        let payload = &event["payload"];
+        if event["kind"] == "host.result"
+            && payload["method"] == "mcp.tools"
+            && payload["ok"] == true
+        {
+            for (name, tools) in payload["result"].as_object().into_iter().flatten() {
+                if let Some(tools) = tool_list(tools) {
+                    found.entry(name.clone()).or_insert(tools);
+                }
+            }
+        }
+        if event["kind"] == "mcp.servers" {
+            for server in payload["servers"].as_array().into_iter().flatten() {
+                let tools = tool_list(&server["tools"]).filter(|tools| !tools.is_empty());
+                if let (Some(name), Some(tools)) = (server["name"].as_str(), tools) {
+                    found.entry(name.to_owned()).or_insert(tools);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Where the start of an MCP sign-in (`harness_mcp_login`) stands, shared with the thread
@@ -160,6 +194,8 @@ pub struct Mcps {
     /// The tools each probe of this run found, shown in a session too, where the harness
     /// gives no list.
     pub found: HashMap<McpKey, Vec<Tool>>,
+    /// The tools the session's journal lists, by server name ([`journal_tools`]).
+    pub journaled: HashMap<String, Vec<Tool>>,
     /// The listing's rows of the engine by name, for the origin of a session's servers.
     pub origins: HashMap<String, Server>,
     /// The opening whose session read the listing for the origins.
@@ -191,7 +227,9 @@ impl Mcps {
             server.file.clone_from(&origin.file);
             server.remote = origin.remote;
         }
-        server.tools = self.found.get(&server.key()).cloned();
+        // What the session listed first, else what a probe of this run found.
+        let journaled = self.journaled.get(&server.name);
+        server.tools = journaled.or_else(|| self.found.get(&server.key())).cloned();
         server
     }
 
@@ -352,8 +390,8 @@ fn details(of: usize, server: &Server, session: bool, room: usize) -> Vec<Row> {
         Some(_) if server.error.is_some() => None,
         Some(_) => Some(tr!("no tools", "aucun outil")),
         None if session => Some(tr!(
-            "no tool list: the harness lists a server's tools only before a session",
-            "pas de liste d’outils : le harness ne liste les outils qu’avant une session"
+            "no tool list yet: the session has not listed this server's tools",
+            "pas encore de liste d’outils : la session n’a pas listé les outils de ce serveur"
         )),
         None if server.error.is_some() => None,
         None => Some(tr!(
@@ -1141,7 +1179,7 @@ mod tests {
         assert!(shown(&mcps, false).iter().any(|row| row == note));
         assert!(shown(&mcps, true)
             .iter()
-            .any(|row| row.contains("ne liste les outils qu’avant")));
+            .any(|row| row.contains("la session n’a pas listé les outils")));
         // The last server unfolded, its lines taller than any panel: the arrows reach its
         // last one, and Left from there folds it and selects it.
         let docs = ("docs".to_owned(), Some(".mcp.json".to_owned()));
@@ -1221,5 +1259,35 @@ mod tests {
         assert_eq!(place(screen, main, Some(composer)), Rect::new(2, 2, 96, 22));
         let low = Rect::new(2, 8, 96, 3);
         assert_eq!(place(screen, main, Some(low)), Rect::new(2, 0, 96, 30));
+    }
+
+    /// In a session, the tools come from its journal: the newest `mcp.tools` result of a
+    /// server, else the tools of the newest `mcp.servers` listing that has some.
+    #[test]
+    fn a_session_s_tools_are_read_from_its_journal() {
+        let journal = json!([
+            { "kind": "host.result", "payload": { "method": "mcp.tools", "ok": true,
+                "result": { "docs": [{ "name": "search", "description": "Finds\npages",
+                    "inputSchema": "omitted" }] } } },
+            { "kind": "host.result", "payload": { "method": "mcp.tools", "ok": false,
+                "result": { "web": [{ "name": "failed" }] } } },
+            { "kind": "mcp.servers", "payload": { "servers": [
+                { "name": "docs", "tools": [{ "name": "older" }] },
+                { "name": "web", "tools": ["fetch"] },
+                { "name": "empty", "tools": [] },
+            ] } },
+        ]);
+        let found = journal_tools(&journal);
+        let names = |name: &str| -> Vec<String> {
+            found[name].iter().map(|tool| tool.name.clone()).collect()
+        };
+        assert_eq!(names("docs"), ["search"]);
+        assert_eq!(found["docs"][0].description, "Finds");
+        assert_eq!(names("web"), ["fetch"]);
+        assert!(!found.contains_key("empty"));
+        let mut mcps = mcps(Vec::new());
+        mcps.journaled = found;
+        let session = mcps.with_origin(server("docs", "user", "connected"));
+        assert_eq!(session.tools.unwrap()[0].name, "search");
     }
 }

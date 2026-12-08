@@ -306,6 +306,8 @@ pub enum Call {
     /// A probe of that server outside a task (`harness_mcp_probe`), for that opening of
     /// the panel.
     McpProbe(u32, McpKey),
+    /// The journal of the task read for its servers' tools, for that opening.
+    McpJournal(u32),
     /// The listing read for the task just created: its servers of the declarations turned
     /// off for this run are disconnected.
     McpDeferred(String),
@@ -5208,6 +5210,7 @@ impl App {
                 call @ (Call::McpStatuses(_)
                 | Call::McpProject(_)
                 | Call::McpOrigins(_)
+                | Call::McpJournal(_)
                 | Call::McpDeferred(_)
                 | Call::McpSwitch(_)
                 | Call::McpProbe(..)
@@ -8507,6 +8510,10 @@ impl App {
                 // declarations take precedence as before the task.
                 if self.mcps.origins_asked != Some(opening) {
                     self.mcps.origins_asked = Some(opening);
+                    // The tools the session listed: the harness gives no other list.
+                    let journal = json!({ "taskId": task, "limit": 2000,
+                        "kinds": ["mcp.servers", "host.result"] });
+                    self.call(Call::McpJournal(opening), "harness_journal", journal);
                     match self.mcps.project {
                         Some(_) => {
                             self.call(Call::McpOrigins(opening), "harness_mcp_servers", folders)
@@ -8841,6 +8848,17 @@ impl App {
                 }
             }
             (Call::McpOrigins(_), Err(_)) => {}
+            (Call::McpJournal(opening), _) if opening != self.mcps.opening => {}
+            (Call::McpJournal(_), Ok(events)) => {
+                self.mcps.journaled = mcp_panel::journal_tools(&events);
+                if let Some(servers) = self.mcps.servers.take() {
+                    let servers = servers
+                        .into_iter()
+                        .map(|server| self.mcps.with_origin(server));
+                    self.mcps.servers = Some(servers.collect());
+                }
+            }
+            (Call::McpJournal(_), Err(_)) => {}
             // A task's server of a name is the declaration its engine and the folder's
             // project give it, as the listing reads: only one turned off is disconnected.
             (Call::McpDeferred(task), result) if self.task.as_ref() == Some(&task) => {
@@ -8875,6 +8893,8 @@ impl App {
                 // The engine resolved or the task started since: what was probed is not it.
                 if self.mcps.scope != self.mcps.asked_for {
                     self.mcps.scope = self.mcps.asked_for.clone();
+                    // Another task's journal is not this one's.
+                    self.mcps.journaled.clear();
                     self.mcps.opening += 1;
                     self.mcps.queue.clear();
                     self.mcps.queued = false;
@@ -15836,6 +15856,44 @@ mod tests {
         assert!(calls_of(&app, "harness_mcp_connect").is_empty());
         assert!(calls_of(&app, "harness_mcp_probe").is_empty());
         assert!(app.mcps.busy.is_empty());
+    }
+
+    /// In a session opened without a panel before it, an unfolded connected server shows
+    /// the tools its journal lists.
+    #[test]
+    fn mcps_in_a_session_shows_the_journaled_tools() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.task = Some("desk-t".into());
+        app.mcps.project = Some(None);
+        app.open_mcps();
+        let statuses = json!([{ "name": "docs", "status": { "status": "connected" } }]);
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(statuses),
+        ));
+        app.read_mcps();
+        assert_eq!(
+            calls_of(&app, "harness_journal").last().unwrap(),
+            &json!({ "taskId": "desk-t", "limit": 2000,
+                "kinds": ["mcp.servers", "host.result"] })
+        );
+        let journal = json!([{ "kind": "host.result", "payload": { "method": "mcp.tools",
+            "ok": true, "result": { "docs": [{ "name": "search" }, { "name": "read" }] } } }]);
+        app.update(Msg::Reply(Call::McpJournal(app.mcps.opening), Ok(journal)));
+        assert_eq!(mcp_rows(&mut app), ["docs | prêt · 2 outils"]);
+        select_mcp(&mut app, "docs");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let tools: Vec<String> = app
+            .mcps
+            .rows(true, 80)
+            .iter()
+            .filter_map(|row| match row {
+                mcp_panel::Row::Tool { tool, .. } => Some(tool.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, ["search", "read"]);
     }
 
     fn review_prompt() -> Value {
