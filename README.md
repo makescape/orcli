@@ -134,14 +134,18 @@ provider, and in a terminal the harness opens for an agent that signs in there (
 Linux, ChatGPT signs in by device code: the box shows the page to open on any device and the code
 to type there (`ctrl+y` copies it); a harness without `harness_login_device_code` keeps the browser
 sign-in.
-`/mcps` lists the session's MCP servers with their live status. Enter acts on the selected one:
-it connects or disconnects it, signs it in when it needs OAuth (its page opens in the browser, the
-address the browser landed on can be pasted back, Esc cancels the sign-in), and shows the error of
-a failed one with a new try. Both `/mcps` and the read-only report `/mcp` list only the servers the
-session's engine gets: Claude's own file for Claude, Codex's for Codex, OpenCode's, the user's and
-the project's for every engine. Before the session's first message, `/mcps` probes each enabled
-server in the background and shows what it found (connected with its tool count, failed, sign-in
-required); Enter probes it again or starts its sign-in. `termorcli mcp list` keeps every source.
+`/mcp` and `/mcps` open one MCP servers panel, as Grok Build's: the servers the session's engine
+gets (Claude's own file for Claude, Codex's for Codex, OpenCode's, the user's and the project's for
+every engine), grouped by origin with their counts, each with its status in brackets and its source.
+The arrows, the wheel and a click move the selection; Enter, → and ← fold a group or unfold a
+server to its error and its tools (in a session, the tools its journal lists). `/` searches by
+name and `f` filters by status. `r` refreshes, `i` signs a server in (its page opens in the
+browser, the address the browser landed on can be pasted back, Esc cancels the sign-in), Space
+connects or disconnects it in a session, `a` adds a server with `termorcli mcp add`'s arguments
+and `x` removes one of the harness's own file. Before the session's first message the panel probes
+each enabled server in the background and shows what it found; there, Space switches a server of
+the harness's own file in that file, and turns another file's server off for the sessions of this
+run. `termorcli mcp list` keeps every source.
 
 ### Session workflow
 

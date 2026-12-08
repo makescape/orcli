@@ -11,6 +11,7 @@ use super::editor::Editor;
 use super::files;
 use super::keymap::{self, Action as KeyAction};
 use super::markdown;
+use super::mcp_panel::{self, McpKey, McpStart, Mcps, Server, MCP_PROBES};
 use super::paste::{self, Image};
 use super::prompts;
 use super::reader::{self, Reader};
@@ -196,96 +197,6 @@ pub struct OwnFolder {
     used: bool,
 }
 
-/// One server of `/mcps`: its name, as the harness names it, and its status. Before the
-/// task, the `source` of its listing row, shown as a hint: a sign-in and a probe name the
-/// row's declaration when it is one of the harness's four sources (`claude`, `codex`,
-/// `opencode`, `user`), never a project's file. The rows are those of the session's engine
-/// only, one per name.
-#[derive(Debug, Clone, PartialEq)]
-struct McpServer {
-    name: String,
-    source: Option<String>,
-    status: String,
-    error: Option<String>,
-    /// How many tools a probe found (`harness_mcp_probe`), before the task.
-    tools: Option<usize>,
-}
-
-impl McpServer {
-    fn key(&self) -> McpKey {
-        (self.name.clone(), self.source.clone())
-    }
-
-    /// The source a probe or a sign-in outside a task names: one of the harness's four.
-    fn user_source(&self) -> Option<&str> {
-        self.source
-            .as_deref()
-            .filter(|source| crate::mcp::SOURCES.contains(source))
-    }
-}
-
-/// How many probes of `/mcps` run at once: each starts a server or opens a connection.
-const MCP_PROBES: usize = 3;
-
-/// A server of `/mcps` before the task: its name and its source. A name may be declared by
-/// a source the rows no longer show (another engine's), so a probe and its answer go by both.
-type McpKey = (String, Option<String>);
-
-/// Where the start of an MCP sign-in (`harness_mcp_login`) stands, shared with the thread
-/// that asked it: the harness answers it only once its discovery is over, and termorcli
-/// may be leaving by then.
-#[derive(Debug)]
-enum McpStart {
-    Asked,
-    /// Its answer went to the interface, with the login it gave.
-    Answered(Option<u64>),
-    /// termorcli is leaving: the thread cancels the login the answer gives.
-    Abandoned,
-}
-
-/// What `/mcps` knows and has under way.
-#[derive(Debug, Default)]
-struct Mcps {
-    /// The servers, as the harness last gave them; `None` until it has.
-    servers: Option<Vec<McpServer>>,
-    /// Servers with a connect or disconnect in flight.
-    busy: HashSet<String>,
-    /// A read of the statuses is out: no other goes before it answers.
-    asked: bool,
-    /// The project of the session's folder once read (`Some(None)`: none), for the
-    /// declarations it adds before the task.
-    project: Option<Option<String>>,
-    /// The OAuth sign-in waiting, `(login, server)`: cancelled by Esc or on leaving.
-    login: Option<(u64, String)>,
-    /// Logins cancelled before their answer reached the interface: that answer is dropped.
-    cancelled: HashSet<u64>,
-    /// The start of the latest sign-in: its attempt, where it stands, and a signal once its
-    /// thread is over.
-    start: Option<(
-        u32,
-        Arc<std::sync::Mutex<McpStart>>,
-        std::sync::mpsc::Receiver<()>,
-    )>,
-    /// A read of where that sign-in stands is out.
-    login_asked: bool,
-    /// The opening of `/mcps` the reads and probes belong to: an answer of an earlier one
-    /// is dropped.
-    opening: u32,
-    /// The engine and the task `servers` were read for: rows read for others are neither
-    /// shown nor acted on.
-    scope: (Option<String>, Option<String>),
-    /// The engine and the task the read out was sent for: an answer for others is dropped.
-    asked_for: (Option<String>, Option<String>),
-    /// The servers waiting for their probe; the next is last.
-    queue: Vec<McpKey>,
-    /// This opening's servers were all queued once (a manual probe queues only its own).
-    queued: bool,
-    /// Servers with a probe out.
-    probing: HashSet<McpKey>,
-    /// What the probes of this opening found: laid over the listing read again each second.
-    probed: HashMap<McpKey, McpServer>,
-}
-
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
@@ -382,17 +293,33 @@ pub enum Call {
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
     Activity(String),
-    /// The servers of `/mcps` and their statuses: `harness_mcp_statuses` for the task, else
-    /// the listing (`harness_mcp_servers`).
+    /// The servers of the MCP panel and their statuses: `harness_mcp_statuses` for the
+    /// task, else the listing (`harness_mcp_servers`).
     McpStatuses(u32),
     /// The project of the session's folder (`harness_project_trust`), whose declarations
-    /// `/mcps` lists before the task.
-    McpProject(u32),
-    /// A connect or disconnect of that server, from `/mcps`: its new status.
+    /// the panel lists before the task.
+    McpProject(u32, PathBuf),
+    /// The listing read in a session for its servers' origins, for that opening.
+    McpOrigins(u32),
+    /// A connect or disconnect of that server, from the panel: its new status.
     McpSwitch(String),
     /// A probe of that server outside a task (`harness_mcp_probe`), for that opening of
-    /// `/mcps`.
+    /// the panel.
     McpProbe(u32, McpKey),
+    /// The journal of the task read for its servers' tools, for that opening.
+    McpJournal(u32),
+    /// That server turned on (`true`) or off in the harness's own file (`harness_mcp_enable`),
+    /// asked in that opening of the panel for that engine and task (none).
+    McpEnable {
+        opening: u32,
+        scope: (Option<String>, Option<String>),
+        name: String,
+        enabled: bool,
+    },
+    /// That server added to the harness's own file (`harness_mcp_add`).
+    McpAdd(String),
+    /// That server removed from the harness's own file (`harness_mcp_remove`).
+    McpRemove(String),
     /// The OAuth sign-in of the MCP server of the box of that attempt (`harness_mcp_login`).
     McpLogin(u32),
     /// Where the OAuth sign-in waiting stands, after a poll or a pasted address.
@@ -565,6 +492,8 @@ pub struct Drawn {
     pub copy: Option<String>,
     /// The `[✗]` of the modal on screen: a click there closes it, as its cancel key does.
     pub close: Option<Area>,
+    /// The rows of the MCP panel a click selects.
+    pub mcp_rows: Vec<(Area, mcp_panel::Sel)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -785,8 +714,8 @@ pub struct App {
     /// A device code request is out, whichever box sent it: no other goes before it
     /// answers.
     device_asked: bool,
-    /// The MCP servers of `/mcps`, and its OAuth sign-in.
-    mcps: Mcps,
+    /// The MCP servers panel, what it knows of the harness, and its OAuth sign-in.
+    pub mcps: Mcps,
     /// The next frame reads the selected text of the conversation, to copy it.
     pub copy_screen: bool,
     pub follow_after_copy: bool,
@@ -1851,6 +1780,7 @@ impl App {
             params["repo"] = json!(self.settings.folder);
             params["placement"] = json!(self.settings.placement);
             self.task = params["taskId"].as_str().map(str::to_owned);
+            self.mcp_disabled_at_start(&mut params);
             self.started = Some(params.clone());
             self.call(Call::Start, "harness_start", params);
             return;
@@ -1864,6 +1794,7 @@ impl App {
                 if let Some(own) = &mut self.own_folder {
                     own.used = true;
                 }
+                self.mcp_disabled_at_start(&mut params);
                 self.call(Call::StartOwn(own.task), "harness_start", params);
             }
             None => {
@@ -2812,22 +2743,10 @@ impl App {
     }
 
     fn open_command_report(&mut self, kind: super::reports::Kind) {
-        use super::reports::{CommandReport, Kind, Read};
+        use super::reports::{CommandReport, Read};
         self.status_reports += 1;
         let report = self.status_reports;
         let mut reads = Vec::new();
-        if kind == Kind::Mcp {
-            reads.push((
-                Read::Catalog,
-                "harness_mcp_servers",
-                json!({ "folders": [self.settings.folder] }),
-            ));
-            reads.push((
-                Read::Project,
-                "harness_project_trust",
-                json!({ "folder": self.settings.folder }),
-            ));
-        }
         if let Some(task) = &self.task {
             reads.push((
                 Read::Journal,
@@ -2835,8 +2754,7 @@ impl App {
                 json!({ "taskId": task, "kinds": kind.events(), "limit": 2000 }),
             ));
         }
-        let mut command = CommandReport::new(report, kind, reads.len());
-        command.engine = self.settings.engine.clone();
+        let command = CommandReport::new(report, kind, reads.len());
         self.dialog = Some(Dialog::Report(Report {
             command: Some(command),
             ..Default::default()
@@ -3561,10 +3479,10 @@ impl App {
                         self.call(call, "harness_login_device_code", params);
                     }
                 }
-                // `/mcps` and its sign-in, each second: the statuses while the list is open,
-                // where the sign-in stands while it waits.
+                // The MCP panel and its sign-in, each second: the statuses while the panel
+                // is open, where the sign-in stands while it waits.
                 if self.tick.is_multiple_of(4) {
-                    if self.mcp_picker().is_some() {
+                    if self.mcp_open() {
                         self.read_mcps();
                     }
                     if let (Some((login, _)), false) = (&self.mcps.login, self.mcps.login_asked) {
@@ -3649,6 +3567,19 @@ impl App {
                     picker
                         .filter
                         .push_str(&text.lines().collect::<Vec<_>>().join(" "));
+                }
+            }
+            // Pasted in the MCP panel: into its line of `a`, else its search line.
+            Msg::Term(Event::Paste(text)) if self.mcp_open() => {
+                let text = text.lines().collect::<Vec<_>>().join(" ");
+                let panel = &mut self.mcps.panel;
+                match &mut panel.adding {
+                    Some((input, error)) => {
+                        input.insert_str(&text);
+                        *error = None;
+                    }
+                    None if panel.searching => panel.search.push_str(&text),
+                    None => {}
                 }
             }
             Msg::Term(Event::Paste(text))
@@ -5276,9 +5207,14 @@ impl App {
             // The answer to an older request: the latest one stands.
             (
                 call @ (Call::McpStatuses(_)
-                | Call::McpProject(_)
+                | Call::McpProject(..)
+                | Call::McpOrigins(_)
+                | Call::McpJournal(_)
                 | Call::McpSwitch(_)
                 | Call::McpProbe(..)
+                | Call::McpEnable { .. }
+                | Call::McpAdd(_)
+                | Call::McpRemove(_)
                 | Call::McpLogin(_)
                 | Call::McpLoginState(_)
                 | Call::McpLoginCancel),
@@ -5578,6 +5514,9 @@ impl App {
                 let up = mouse.kind == MouseEventKind::ScrollUp;
                 match &mut self.dialog {
                     Some(Dialog::Picker(picker)) => picker.step_within(!up),
+                    Some(Dialog::Mcp) => {
+                        self.mcps.step(self.task.is_some(), if up { -1 } else { 1 })
+                    }
                     Some(Dialog::Report(report)) if up => {
                         report.scroll = report.scroll.saturating_sub(WHEEL_ROWS)
                     }
@@ -5613,6 +5552,20 @@ impl App {
                     self.dialog = None;
                 } else if let Some(cancel) = self.keys.event(KeyAction::Cancel) {
                     self.key(cancel);
+                }
+            }
+            // A click on a row of the MCP panel selects it, as the arrows do.
+            MouseEventKind::Down(MouseButton::Left) if self.mcp_open() => {
+                self.drag = None;
+                let row = self
+                    .drawn
+                    .borrow()
+                    .mcp_rows
+                    .iter()
+                    .find(|(area, _)| area.contains(column, row))
+                    .map(|(_, sel)| sel.clone());
+                if let Some(sel) = row {
+                    self.mcps.panel.selected = Some(sel);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) if self.dialog.is_none() => {
@@ -6924,7 +6877,6 @@ impl App {
             PickerKind::Density => "density",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
-            PickerKind::Mcp => "mcps",
             PickerKind::Copy => "copy",
             PickerKind::Review
             | PickerKind::ReviewBase
@@ -8476,7 +8428,6 @@ impl App {
                     "harness_interrupt_agent",
                     json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
                 ),
-                Confirmation::McpRetry { name } => self.mcp_switch(&name, false),
                 Confirmation::DeleteSession { task } => {
                     self.call(
                         Call::SessionDeleted(task.clone()),
@@ -8491,10 +8442,24 @@ impl App {
         }
     }
 
-    /// `/mcps`: the session's MCP servers with their live status; Enter acts on one by its
-    /// status, as OpenCode's list does. Before the task, each opening probes the servers
-    /// again ([`Self::mcp_probe`]).
+    /// The MCP servers panel (`/mcp`, `/mcps`): the session's servers with their live
+    /// status, a key per action. Before the task, each opening probes the servers again
+    /// ([`Self::mcp_probe_next`]).
     fn open_mcps(&mut self) {
+        // Each opening shows every server: a search or a filter left from the last one goes.
+        let panel = &mut self.mcps.panel;
+        panel.searching = false;
+        panel.search.clear();
+        panel.filter = mcp_panel::Filter::All;
+        panel.adding = None;
+        panel.removing = None;
+        self.dialog = Some(Dialog::Mcp);
+        self.reload_mcps();
+    }
+
+    /// A new opening: what the earlier one asked is dropped, everything is read and, before
+    /// the task, probed again.
+    fn reload_mcps(&mut self) {
         self.mcps.opening += 1;
         // A read of an earlier opening is dropped: this one asks again.
         self.mcps.asked = false;
@@ -8505,31 +8470,24 @@ impl App {
         if self.mcps.scope != self.mcp_scope() {
             self.mcps.servers = None;
         }
-        let picker = Picker::new(
-            PickerKind::Mcp,
-            tr!("MCP servers", "Serveurs MCP"),
-            Vec::new(),
-        );
-        self.dialog = Some(Dialog::Picker(picker));
-        self.refresh_mcp_picker();
         self.read_mcps();
     }
 
-    fn mcp_picker(&mut self) -> Option<&mut Picker> {
-        match &mut self.dialog {
-            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Mcp => Some(picker),
-            _ => None,
-        }
+    fn mcp_open(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Mcp))
     }
 
-    /// The engine and the task `/mcps` reads for now.
+    /// The engine and the task the panel reads for now.
     fn mcp_scope(&self) -> (Option<String>, Option<String>) {
         (self.settings.engine.clone(), self.task.clone())
     }
 
-    /// The statuses of the task's servers; before the task, those of the listing, once the
-    /// engine is known (its agent's own servers depend on it): until then the list loads.
+    /// The statuses of the task's servers, and once per opening the listing for their
+    /// origins; before the task, those of the listing, once the engine is known (its
+    /// agent's own servers depend on it): until then the panel loads.
     fn read_mcps(&mut self) {
+        self.mcps.folder.clone_from(&self.settings.folder);
+        self.mcp_forget_other_project();
         if self.task.is_none() && self.settings.engine.is_none() {
             return;
         }
@@ -8538,114 +8496,189 @@ impl App {
         }
         let opening = self.mcps.opening;
         self.mcps.asked_for = self.mcp_scope();
+        let folders = json!({ "folders": [self.settings.folder] });
         match &self.task {
-            Some(task) => self.call(
-                Call::McpStatuses(opening),
-                "harness_mcp_statuses",
-                json!({ "taskId": task }),
-            ),
+            Some(task) => {
+                let params = json!({ "taskId": task });
+                self.call(Call::McpStatuses(opening), "harness_mcp_statuses", params);
+                // The origins once per opening, after the folder's project: its
+                // declarations take precedence as before the task.
+                if self.mcps.origins_asked != Some(opening) {
+                    self.mcps.origins_asked = Some(opening);
+                    // The tools the session listed: the harness gives no other list.
+                    let journal = json!({ "taskId": task, "limit": 2000,
+                        "kinds": ["mcp.servers", "host.result"] });
+                    self.call(Call::McpJournal(opening), "harness_journal", journal);
+                    match self.mcps.project {
+                        Some(_) => {
+                            self.call(Call::McpOrigins(opening), "harness_mcp_servers", folders)
+                        }
+                        None => self.call(
+                            Call::McpProject(opening, self.settings.folder.clone()),
+                            "harness_project_trust",
+                            json!({ "folder": self.settings.folder }),
+                        ),
+                    }
+                }
+            }
             None if self.mcps.project.is_none() => self.call(
-                Call::McpProject(opening),
+                Call::McpProject(opening, self.settings.folder.clone()),
                 "harness_project_trust",
                 json!({ "folder": self.settings.folder }),
             ),
-            None => self.call(
-                Call::McpStatuses(opening),
-                "harness_mcp_servers",
-                json!({ "folders": [self.settings.folder] }),
-            ),
+            None => self.call(Call::McpStatuses(opening), "harness_mcp_servers", folders),
         }
     }
 
-    /// The rows of `/mcps` from what is known, on the server selected before.
-    fn refresh_mcp_picker(&mut self) {
-        let rows: Vec<Choice> = self
-            .mcps
-            .servers
-            .iter()
-            .flatten()
-            .map(|server| {
-                let name = &server.name;
-                let probing = self.mcps.probing.contains(&server.key());
-                let status = match self.mcps.busy.contains(name) || probing {
-                    true => "connecting",
-                    false => &server.status,
-                };
-                let mut hint = crate::mcp::hint(status, server.tools);
-                if let Some(source) = &server.source {
-                    hint = format!("{hint} · {}", crate::mcp::source_label(source));
-                }
-                Choice::new(name, name, &hint)
-            })
-            .collect();
-        let loaded = self.mcps.servers.is_some();
-        let Some(picker) = self.mcp_picker() else {
-            return;
-        };
-        let previous = picker.chosen();
-        picker.choices = rows;
-        picker.empty = Some(match loaded {
-            true => tr!(
-                "no MCP server: termorcli mcp add adds one",
-                "aucun serveur MCP : termorcli mcp add en ajoute un"
-            ),
-            false => tr!("the list is loading…", "la liste se charge…"),
-        });
-        if let Some(previous) = previous {
-            picker.selected = picker
-                .visible()
-                .iter()
-                .position(|choice| choice.id == previous.id)
-                .unwrap_or(0);
+    /// The project read for another folder than the session's is not its project.
+    fn mcp_forget_other_project(&mut self) {
+        if self.mcps.project_folder.as_ref() != Some(&self.settings.folder) {
+            self.mcps.project = None;
         }
     }
 
-    /// Enter on the server of row `id` of `/mcps`, by its status.
-    fn mcp_enter(&mut self, id: &str) {
-        // Rows read for another engine or before the task: none is acted on.
-        if self.mcps.scope != self.mcp_scope() {
-            return;
-        }
-        let Some(server) = self
-            .mcps
-            .servers
-            .iter()
-            .flatten()
-            .find(|server| server.name == id)
-            .cloned()
-        else {
-            return;
-        };
-        let name = server.name.as_str();
-        if self.mcps.busy.contains(name) || self.mcps.probing.contains(&server.key()) {
-            return;
-        }
-        use crate::mcp::Action;
-        match crate::mcp::action(&server.status) {
-            Action::SignIn => self.mcp_sign_in(name, server.user_source()),
-            Action::Untrusted => self.flash(trf!(
-                "{name}: this folder's declaration is not trusted, the harness does not start it",
-                "{name} : la déclaration de ce dossier n’est pas approuvée, le harness ne le lance pas"
-            )),
-            Action::Detail => {
-                let error = server
-                    .error
-                    .unwrap_or_else(|| tr!("no detail", "aucun détail").to_owned());
-                if let Some(Dialog::Picker(picker)) = self.dialog.take() {
-                    self.dialog = Some(Dialog::Confirm {
-                        title: tr!("MCP server failed", "Échec du serveur MCP"),
-                        message: trf!(
-                            "{name}: {error}\nConfirm to try connecting again.",
-                            "{name} : {error}\nConfirme pour réessayer la connexion."
-                        ),
-                        picker,
-                        action: Confirmation::McpRetry {
-                            name: name.to_owned(),
-                        },
-                    });
+    /// A key of the MCP panel: its line of `a` or its confirmation of `x` first, then its
+    /// search line, then the rows and their actions.
+    fn mcp_key(&mut self, key: KeyEvent, action: Option<KeyAction>) {
+        let session = self.task.is_some();
+        // A screen too small for a row of the panel sends nothing: its confirmation and
+        // its line of `a` wait for a screen that shows them.
+        let hidden = self.mcps.panel.hidden.get();
+        if let Some(name) = self.mcps.panel.removing.clone() {
+            match action {
+                Some(KeyAction::Submit) if hidden => {}
+                Some(KeyAction::Submit) => {
+                    self.mcps.panel.removing = None;
+                    let params = json!({ "name": name });
+                    self.call(Call::McpRemove(name), "harness_mcp_remove", params);
                 }
+                Some(KeyAction::Cancel) => self.mcps.panel.removing = None,
+                _ => {}
             }
-            action => self.mcp_switch(name, action == Action::Disconnect),
+            return;
+        }
+        if let Some((input, error)) = &mut self.mcps.panel.adding {
+            match action {
+                Some(KeyAction::Cancel) => self.mcps.panel.adding = None,
+                Some(KeyAction::Submit) if hidden => {}
+                Some(KeyAction::Submit) => {
+                    let parsed = super::custom::words(input.text())
+                        .map_err(str::to_owned)
+                        .and_then(|words| crate::mcp::add_args(&words));
+                    match parsed {
+                        Err(refusal) => *error = Some(refusal),
+                        Ok((name, config)) => {
+                            self.mcps.panel.adding = None;
+                            let params = json!({ "name": name, "config": config });
+                            self.call(Call::McpAdd(name), "harness_mcp_add", params);
+                        }
+                    }
+                }
+                _ => edit_line(input, error, action, key),
+            }
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+        let panel = &mut self.mcps.panel;
+        if panel.searching {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => return panel.searching = false,
+                KeyCode::Backspace => {
+                    panel.search.pop();
+                    return;
+                }
+                KeyCode::Char(ch) if !ctrl => return panel.search.push(ch),
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::Esc => self.dialog = None,
+            KeyCode::Up => self.mcps.step(session, -1),
+            KeyCode::Down => self.mcps.step(session, 1),
+            KeyCode::PageUp => self.mcps.step(session, -10),
+            KeyCode::PageDown => self.mcps.step(session, 10),
+            KeyCode::Enter => self.mcps.fold(session, None),
+            KeyCode::Right => self.mcps.fold(session, Some(true)),
+            KeyCode::Left => self.mcps.fold(session, Some(false)),
+            KeyCode::Char(_) if ctrl => {}
+            KeyCode::Char('/') => self.mcps.panel.searching = true,
+            KeyCode::Char('f') => self.mcps.panel.filter = self.mcps.panel.filter.next(),
+            KeyCode::Char('a') => self.mcps.panel.adding = Some(Default::default()),
+            KeyCode::Char(ch @ ('r' | 'i' | ' ' | 'x')) => self.mcp_act(ch),
+            _ => {}
+        }
+    }
+
+    /// `r`, `i`, Space or `x` on the selected row. Rows read for another engine or before
+    /// the task: none is acted on.
+    fn mcp_act(&mut self, key: char) {
+        if self.mcps.scope != self.mcp_scope() || self.mcps.panel.hidden.get() {
+            return;
+        }
+        let session = self.task.is_some();
+        let Some((server, status)) = self.mcps.selected(session) else {
+            // A header: `r` reads everything again; the others act on a server.
+            return match key {
+                'r' => self.reload_mcps(),
+                _ => self.flash(tr!("select a server first", "choisis d’abord un serveur")),
+            };
+        };
+        let name = server.name.clone();
+        use mcp_panel::Act;
+        let act = match key {
+            // In a session, the statuses again; before it, this server probed again.
+            'r' if session => return self.reload_mcps(),
+            'r' if status == "connecting" => Act::Nothing,
+            'r' => return self.mcp_switch(&name, false),
+            'i' => mcp_panel::auth(&server, &status),
+            ' ' => mcp_panel::space(&server, &status, session),
+            _ => mcp_panel::remove(&server, &status),
+        };
+        match act {
+            Act::Nothing => {}
+            Act::Refuse(said) => self.flash(said),
+            Act::SignIn => self.mcp_sign_in(&name, server.user_source()),
+            Act::Connect => {
+                let deferred = (self.settings.folder.clone(), server.key());
+                self.mcps.deferred.remove(&deferred);
+                self.mcp_switch(&name, false);
+            }
+            Act::Disconnect => self.mcp_switch(&name, true),
+            Act::Enable(enabled) => {
+                self.mcps.busy.insert(name.clone());
+                let params = json!({ "name": name, "enabled": enabled });
+                let (opening, scope) = (self.mcps.opening, self.mcp_scope());
+                let call = Call::McpEnable {
+                    opening,
+                    scope,
+                    name,
+                    enabled,
+                };
+                self.call(call, "harness_mcp_enable", params);
+            }
+            Act::Defer(true) => {
+                let deferred = (self.settings.folder.clone(), server.key());
+                self.mcps.deferred.insert(deferred);
+            }
+            Act::Defer(false) => {
+                let deferred = (self.settings.folder.clone(), server.key());
+                self.mcps.deferred.remove(&deferred);
+            }
+            Act::Remove => self.mcps.panel.removing = Some(name),
+        }
+    }
+
+    /// A start that creates a task (`params` of `harness_start`) leaves off from its first
+    /// turn the servers turned off before the session for this run (`mcpDisabled`, harness
+    /// 0.2.30 on): the names of those declarations its engine and the session's folder
+    /// give, resolved now. A start in a folder of its own is the same session starting
+    /// elsewhere, so it sends the choices of the session's folder; a name its task lacks
+    /// is ignored by the harness.
+    fn mcp_disabled_at_start(&mut self, params: &mut Value) {
+        let engine = params["engine"].as_str().unwrap_or_default();
+        let names = self.mcps.disabled_names(engine, &self.settings.folder);
+        if !names.is_empty() {
+            params["mcpDisabled"] = json!(names);
         }
     }
 
@@ -8683,17 +8716,13 @@ impl App {
         self.mcps.busy.insert(name.to_owned());
         let params = json!({ "taskId": task, "name": name });
         self.call(Call::McpSwitch(name.to_owned()), method, params);
-        self.refresh_mcp_picker();
     }
 
     /// The next probes of the queue outside a task (`harness_mcp_probe`), [`MCP_PROBES`] at
     /// most at once, while `/mcps` is open: each starts or connects its server as a session
     /// would, and its row shows what it found.
     fn mcp_probe_next(&mut self) {
-        while self.mcps.probing.len() < MCP_PROBES
-            && self.task.is_none()
-            && self.mcp_picker().is_some()
-        {
+        while self.mcps.probing.len() < MCP_PROBES && self.task.is_none() && self.mcp_open() {
             let Some(key) = self.mcps.queue.pop() else {
                 break;
             };
@@ -8707,7 +8736,6 @@ impl App {
                 params,
             );
         }
-        self.refresh_mcp_picker();
     }
 
     /// The OAuth sign-in of server `name`: its box opens at once, its page once the harness
@@ -8795,21 +8823,77 @@ impl App {
     fn mcp_answer(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
             // A folder outside any project, or a harness that cannot say: none.
-            (Call::McpProject(opening) | Call::McpStatuses(opening), _)
-                if opening != self.mcps.opening => {}
-            (Call::McpProject(_), result) => {
+            (
+                Call::McpProject(opening, _)
+                | Call::McpStatuses(opening)
+                | Call::McpOrigins(opening),
+                _,
+            ) if opening != self.mcps.opening => {}
+            // Asked for a folder the session left meanwhile: not this folder's project. The
+            // next read asks again for this one.
+            (Call::McpProject(_, folder), _) if folder != self.settings.folder => {
+                self.mcps.asked = false;
+                self.mcps.origins_asked = None;
+            }
+            (Call::McpProject(_, folder), result) => {
                 let project = result
                     .ok()
                     .and_then(|trust| trust["project"].as_str().map(str::to_owned));
                 self.mcps.project = Some(project);
+                self.mcps.project_folder = Some(folder);
+                // In a session the statuses are out already: only the origins follow.
+                if self.task.is_some() {
+                    let folders = json!({ "folders": [self.settings.folder] });
+                    let call = Call::McpOrigins(self.mcps.opening);
+                    return self.call(call, "harness_mcp_servers", folders);
+                }
                 self.mcps.asked = false;
                 self.read_mcps();
             }
+            // A session's servers have no origin in their statuses: the listing's rows of
+            // the engine and of the folder's project give it by name, with the precedence
+            // a task applies.
+            (Call::McpOrigins(_), Ok(listing)) => {
+                self.mcp_forget_other_project();
+                let project = self.mcps.project.clone().flatten();
+                let engine = self.settings.engine.as_deref().unwrap_or_default();
+                let agents = crate::mcp::Agents::Of(engine);
+                let rows = crate::mcp::folder_servers(&listing, project.as_deref(), agents);
+                self.mcps.origins = rows
+                    .into_iter()
+                    .filter_map(Server::read)
+                    .map(|server| (server.name.clone(), server))
+                    .collect();
+                let read_for = (self.settings.engine.clone(), self.settings.folder.clone());
+                self.mcps.origins_for = Some(read_for);
+                if let Some(servers) = self.mcps.servers.take() {
+                    let servers = servers
+                        .into_iter()
+                        .map(|server| self.mcps.with_origin(server));
+                    self.mcps.servers = Some(servers.collect());
+                }
+            }
+            (Call::McpOrigins(_), Err(_)) => {}
+            (Call::McpJournal(opening), _) if opening != self.mcps.opening => {}
+            // The read holds the newest 2000 events of those kinds only (the harness
+            // filters by kind, not by method): a list read before stays for the task
+            // when the events that held it have left that window.
+            (Call::McpJournal(_), Ok(events)) => {
+                let journaled = mcp_panel::journal_tools(&events);
+                self.mcps.journaled.extend(journaled);
+                if let Some(servers) = self.mcps.servers.take() {
+                    let servers = servers
+                        .into_iter()
+                        .map(|server| self.mcps.with_origin(server));
+                    self.mcps.servers = Some(servers.collect());
+                }
+            }
+            (Call::McpJournal(_), Err(_)) => {}
             (Call::McpStatuses(_), result) => {
                 self.mcps.asked = false;
-                // Asked for another engine or before the task: not this list's, asked again.
+                // Asked for another engine or before the task: not this panel's, asked again.
                 if self.mcps.asked_for != self.mcp_scope() {
-                    if self.mcp_picker().is_some() {
+                    if self.mcp_open() {
                         self.read_mcps();
                     }
                     return;
@@ -8817,6 +8901,8 @@ impl App {
                 // The engine resolved or the task started since: what was probed is not it.
                 if self.mcps.scope != self.mcps.asked_for {
                     self.mcps.scope = self.mcps.asked_for.clone();
+                    // Another task's journal is not this one's.
+                    self.mcps.journaled.clear();
                     self.mcps.opening += 1;
                     self.mcps.queue.clear();
                     self.mcps.queued = false;
@@ -8834,35 +8920,32 @@ impl App {
                             Some(rows) => rows.iter().collect(),
                             None => crate::mcp::folder_servers(&answer, project.as_deref(), agents),
                         };
-                        let mut servers: Vec<McpServer> = rows
-                            .into_iter()
-                            .filter_map(|server| {
-                                let (status, error) = crate::mcp::status_of(server);
-                                let source = server["source"]
-                                    .as_str()
-                                    .filter(|source| !source.is_empty());
-                                Some(McpServer {
-                                    name: server["name"].as_str()?.to_owned(),
-                                    source: source.map(str::to_owned),
-                                    status: status.to_owned(),
-                                    error: error.map(str::to_owned),
-                                    tools: None,
-                                })
-                            })
-                            .collect();
-                        servers.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
-                        servers.dedup_by(|a, b| (&a.name, &a.source) == (&b.name, &b.source));
+                        let mut servers: Vec<Server> =
+                            rows.into_iter().filter_map(Server::read).collect();
                         let listing = answer.is_object() && self.task.is_none();
                         if listing {
-                            for server in &mut servers {
-                                if let Some(probed) = self.mcps.probed.get(&server.key()) {
-                                    *server = probed.clone();
+                            self.mcps.origins = servers
+                                .iter()
+                                .map(|server| (server.name.clone(), server.clone()))
+                                .collect();
+                            let read_for =
+                                (self.settings.engine.clone(), self.settings.folder.clone());
+                            self.mcps.origins_for = Some(read_for);
+                        }
+                        for server in &mut servers {
+                            match self.mcps.probed.get(&server.key()) {
+                                Some(probed) if listing => *server = probed.clone(),
+                                None if listing => {
+                                    server.tools = self.mcps.found.get(&server.key()).cloned();
                                 }
+                                _ => *server = self.mcps.with_origin(server.clone()),
                             }
                         }
+                        servers.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
+                        servers.dedup_by(|a, b| (&a.name, &a.source) == (&b.name, &b.source));
                         // Once per opening, before the task: every server the harness may
                         // start, a few at a time; never one turned off or not trusted.
-                        // One asked by Enter meanwhile stays first, and none goes twice.
+                        // One asked by `r` meanwhile stays first, and none goes twice.
                         if listing && !std::mem::replace(&mut self.mcps.queued, true) {
                             let mcps = &self.mcps;
                             let queue: Vec<McpKey> = servers
@@ -8886,12 +8969,11 @@ impl App {
                     }
                     Err(error) => {
                         self.mcps.servers.get_or_insert_with(Vec::new);
-                        if self.mcp_picker().is_some() {
+                        if self.mcp_open() {
                             self.flash(error);
                         }
                     }
                 }
-                self.refresh_mcp_picker();
             }
             (Call::McpSwitch(name), result) => {
                 self.mcps.busy.remove(&name);
@@ -8914,7 +8996,6 @@ impl App {
                     }
                     Err(error) => self.flash(error),
                 }
-                self.refresh_mcp_picker();
             }
             (Call::McpProbe(opening, _), _) if opening != self.mcps.opening => {}
             (Call::McpProbe(_, key), result) => {
@@ -8934,7 +9015,7 @@ impl App {
                             let (status, error) = crate::mcp::status_of(&probe);
                             server.status = status.to_owned();
                             server.error = error.map(str::to_owned);
-                            server.tools = probe["tools"].as_array().map(Vec::len);
+                            server.tools = mcp_panel::tools_of(&probe);
                         }
                         Err(error) => {
                             server.status = "failed".into();
@@ -8942,10 +9023,71 @@ impl App {
                             server.tools = None;
                         }
                     }
+                    if let Some(tools) = &server.tools {
+                        self.mcps.found.insert(key.clone(), tools.clone());
+                    }
                     self.mcps.probed.insert(key, server.clone());
                 }
                 self.mcp_probe_next();
             }
+            // The harness's own file switched: the row says it at once, the listing read
+            // again confirms it, and a server turned on is probed again. An answer of
+            // another opening, engine or task (a session resumed meanwhile) changes no row
+            // and connects nothing: the file is switched, the next read says so.
+            (
+                Call::McpEnable {
+                    opening,
+                    scope,
+                    name,
+                    enabled,
+                },
+                result,
+            ) => {
+                self.mcps.busy.remove(&name);
+                if let Err(error) = result {
+                    return self.flash(error);
+                }
+                if opening != self.mcps.opening || scope != self.mcp_scope() {
+                    return;
+                }
+                let key = (name.clone(), Some("user".to_owned()));
+                self.mcps.probed.remove(&key);
+                self.mcps.queue.retain(|queued| *queued != key);
+                if let Some(server) = self
+                    .mcps
+                    .servers
+                    .iter_mut()
+                    .flatten()
+                    .find(|server| server.key() == key)
+                {
+                    server.status = if enabled { "pending" } else { "disabled" }.into();
+                    server.error = None;
+                    server.tools = None;
+                }
+                if enabled {
+                    self.mcp_switch(&name, false);
+                }
+            }
+            (Call::McpAdd(name), Ok(_)) => {
+                self.toast(trf!(
+                    "MCP server \"{name}\" added",
+                    "Serveur MCP « {name} » ajouté"
+                ));
+                self.reload_mcps();
+            }
+            (Call::McpRemove(name), Ok(_)) => {
+                self.toast(trf!(
+                    "MCP server \"{name}\" removed",
+                    "Serveur MCP « {name} » retiré"
+                ));
+                let key = (name, Some("user".to_owned()));
+                if let Some(servers) = &mut self.mcps.servers {
+                    servers.retain(|server| server.key() != key);
+                }
+                self.mcps.probed.remove(&key);
+                self.mcps.queue.retain(|queued| *queued != key);
+            }
+            (Call::McpAdd(_) | Call::McpRemove(_), Err(error)) => self.flash(error),
             (Call::McpLogin(attempt), result) => {
                 if self
                     .mcps
@@ -9656,8 +9798,7 @@ impl App {
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
             "status" => self.open_status(),
-            "mcp" => self.open_command_report(super::reports::Kind::Mcp),
-            "mcps" => self.open_mcps(),
+            "mcp" | "mcps" => self.open_mcps(),
             "ps" => self.open_command_report(super::reports::Kind::Jobs),
             "editor" => self.open_editor(),
             "find" => self.open_find(),
@@ -9749,6 +9890,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::SignIn(_))) {
             return self.sign_in_key(key);
         }
+        if self.mcp_open() {
+            return self.mcp_key(key, action);
+        }
         if matches!(self.dialog, Some(Dialog::Report(_))) {
             return self.report_key(action);
         }
@@ -9835,13 +9979,6 @@ impl App {
                 if picker.kind == PickerKind::Rules {
                     return self.confirm_revoke_rule();
                 }
-                // The list stays: its row says what Enter did.
-                if picker.kind == PickerKind::Mcp {
-                    if let Some(choice) = picker.chosen() {
-                        self.mcp_enter(&choice.id);
-                    }
-                    return;
-                }
                 if picker.kind == PickerKind::Agents {
                     if let Some(choice) = picker.chosen() {
                         if let Some(Dialog::Picker(picker)) = self.dialog.take() {
@@ -9904,7 +10041,7 @@ impl App {
             }
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
-            PickerKind::Agents | PickerKind::Rules | PickerKind::Mcp => {}
+            PickerKind::Agents | PickerKind::Rules => {}
             PickerKind::Review => match choice.id.as_str() {
                 "working" => {
                     self.run_review("Uncommitted changes: staged, unstaged and untracked files.")
@@ -14974,15 +15111,36 @@ mod tests {
             .collect()
     }
 
-    /// The `/mcps` rows as shown: `name | hint`.
+    /// The MCP panel's server rows as shown: `name | status · n tools · source`.
     fn mcp_rows(app: &mut App) -> Vec<String> {
-        let picker = app.mcp_picker().unwrap();
-        let rows = picker.choices.iter();
-        rows.map(|row| format!("{} | {}", row.id, row.hint))
+        let servers = app.mcps.servers.clone().unwrap_or_default();
+        let rows = app.mcps.rows(app.task.is_some(), 80);
+        rows.iter()
+            .filter_map(|row| match row {
+                mcp_panel::Row::Server { at, status, .. } => {
+                    Some(mcp_panel::row_text(&servers[*at], status))
+                }
+                _ => None,
+            })
             .collect()
     }
 
-    /// `/mcps` before the task lists what the session's engine would get: of a name both
+    /// The selection on the server `name` of the panel's rows.
+    fn select_mcp(app: &mut App, name: &str) {
+        let servers = app.mcps.servers.iter().flatten();
+        let key = servers
+            .clone()
+            .find(|server| server.name == name)
+            .unwrap()
+            .key();
+        app.mcps.panel.selected = Some(mcp_panel::Sel::Server(key));
+    }
+
+    fn mcp_press(app: &mut App, key: char) {
+        press(app, KeyCode::Char(key), KeyModifiers::NONE);
+    }
+
+    /// the MCP panel before the task lists what the session's engine would get: of a name both
     /// agents declare, only the engine's row, and never the other agent's; OpenCode's for
     /// every engine. Its sign-in sends the row's source; with a task, none is sent.
     #[test]
@@ -14997,7 +15155,7 @@ mod tests {
         ] });
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(
@@ -15007,8 +15165,8 @@ mod tests {
         assert_eq!(
             mcp_rows(&mut app),
             [
-                "both | Connexion… · claude",
-                "shared | Connexion… · opencode"
+                "both | connexion… · claude",
+                "shared | connexion… · opencode"
             ]
         );
         assert_eq!(
@@ -15025,7 +15183,8 @@ mod tests {
             Call::McpProbe(opening, ("both".into(), Some("claude".into()))),
             Ok(probe),
         ));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        mcp_press(&mut app, 'i');
         assert_eq!(
             calls_of(&app, "harness_mcp_login"),
             [json!({ "name": "both", "source": "claude" })]
@@ -15036,9 +15195,9 @@ mod tests {
         assert_eq!(
             mcp_rows(&mut app),
             [
-                "both | Connexion… · codex",
-                "only-codex | Connexion… · codex",
-                "shared | Connexion… · opencode"
+                "both | connexion… · codex",
+                "only-codex | connexion… · codex",
+                "shared | connexion… · opencode"
             ]
         );
         app.task = Some("desk-t".into());
@@ -15048,14 +15207,15 @@ mod tests {
             Call::McpStatuses(app.mcps.opening),
             Ok(statuses),
         ));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        select_mcp(&mut app, "both");
+        mcp_press(&mut app, 'i');
         assert_eq!(
             calls_of(&app, "harness_mcp_login")[1],
             json!({ "name": "both", "taskId": "desk-t" })
         );
     }
 
-    /// `/mcps` before the task: a project's declaration shows its file as its source, is
+    /// the MCP panel before the task: a project's declaration shows its file as its source, is
     /// not probed (the harness probes the user's sources only), and its sign-in sends no
     /// `source`, which the harness would refuse.
     #[test]
@@ -15063,24 +15223,28 @@ mod tests {
         let mut app = app();
         app.open_mcps();
         let trust = json!({ "project": "/projets/demo" });
-        app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
         let listing = json!({ "servers": [], "projects": [{ "project": "/projets/demo",
             "servers": [{ "name": "docs", "source": ".mcp.json", "trusted": true,
                           "status": { "status": "needs_auth" } }] }] });
         app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
-        assert_eq!(mcp_rows(&mut app), ["docs | Connexion requise · .mcp.json"]);
+        assert_eq!(mcp_rows(&mut app), ["docs | connexion requise · .mcp.json"]);
         assert!(calls_of(&app, "harness_mcp_probe").is_empty());
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        select_mcp(&mut app, "docs");
+        mcp_press(&mut app, 'i');
         assert_eq!(
             calls_of(&app, "harness_mcp_login"),
             [json!({ "name": "docs" })]
         );
     }
 
-    /// `/mcps` before the task probes each server once per opening, three at a time, never
+    /// the MCP panel before the task probes each server once per opening, three at a time, never
     /// one turned off; each answer gives its row a real state, kept when the listing is
-    /// read again. An answer of an earlier opening is dropped. Enter on a failed row shows
-    /// its error and probes it again; Enter on a row being probed does nothing.
+    /// read again. An answer of an earlier opening is dropped. Unfolded, a failed row
+    /// shows its error; `r` probes it again, and does nothing on a row being probed.
     #[test]
     fn mcps_probes_before_the_task_and_shows_what_they_found() {
         let mut app = app();
@@ -15091,7 +15255,7 @@ mod tests {
         let stale = app.mcps.opening;
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(
@@ -15132,44 +15296,45 @@ mod tests {
         // The listing read again each second keeps what the probes found.
         app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
         let rows = [
-            "a | Connecté · 2 outils · utilisateur",
-            "b | Échec · utilisateur",
-            "c | Connexion requise · utilisateur",
-            "d | Connecté · 1 outil · utilisateur",
-            "off | Désactivé · utilisateur",
+            "a | prêt · 2 outils · utilisateur",
+            "b | échec · utilisateur",
+            "c | connexion requise · utilisateur",
+            "d | prêt · 1 outil · utilisateur",
+            "off | désactivé · utilisateur",
         ];
         assert_eq!(mcp_rows(&mut app), rows);
         assert_eq!(probed(&app).len(), 4);
-        app.mcp_picker().unwrap().selected = 1;
+        // Unfolded, a failed server shows its error; `r` probes it again, once.
+        select_mcp(&mut app, "b");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        let Some(Dialog::Confirm { message, .. }) = &app.dialog else {
-            panic!("missing confirmation");
+        let error = mcp_panel::Row::Note {
+            of: 1,
+            n: 0,
+            text: "spawn npx ENOENT".into(),
+            color: theme::RED,
         };
-        assert!(message.contains("b : spawn npx ENOENT"), "{message}");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.mcps.rows(false, 80).contains(&error));
+        mcp_press(&mut app, 'r');
         assert_eq!(
             calls_of(&app, "harness_mcp_probe")[4],
             json!({ "name": "b", "source": "user" })
         );
-        assert_eq!(mcp_rows(&mut app)[1], "b | Connexion… · utilisateur");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(mcp_rows(&mut app)[1], "b | connexion… · utilisateur");
+        mcp_press(&mut app, 'r');
         assert_eq!(probed(&app).len(), 5);
-        let english = crate::i18n::with(crate::i18n::Lang::En, || {
-            app.refresh_mcp_picker();
-            mcp_rows(&mut app)
-        });
-        assert_eq!(english[0], "a | Connected · 2 tools · user");
+        let english = crate::i18n::with(crate::i18n::Lang::En, || mcp_rows(&mut app));
+        assert_eq!(english[0], "a | ready · 2 tools · user");
     }
 
-    /// Reopening `/mcps` for another engine shows none of the rows read for the former,
-    /// and Enter acts on none of them until the new listing answers.
+    /// Reopening the MCP panel for another engine shows none of the rows read for the former,
+    /// and no key acts on them until the new listing answers.
     #[test]
     fn mcps_reopened_for_another_engine_drops_the_former_rows() {
         let mut app = app();
         app.settings.engine = Some("claude".into());
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let listing = json!({ "servers": [
@@ -15180,28 +15345,30 @@ mod tests {
             Call::McpStatuses(app.mcps.opening),
             Ok(listing.clone()),
         ));
-        assert_eq!(mcp_rows(&mut app), ["both | Connexion… · claude"]);
+        assert_eq!(mcp_rows(&mut app), ["both | connexion… · claude"]);
+        select_mcp(&mut app, "both");
         app.settings.engine = Some("codex".into());
         app.open_mcps();
         assert!(mcp_rows(&mut app).is_empty());
         // A row the former read left, were it still there, is not acted on.
-        app.mcp_enter("both");
+        mcp_press(&mut app, 'i');
         assert!(calls_of(&app, "harness_mcp_login").is_empty());
         app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
-        assert_eq!(mcp_rows(&mut app), ["both | Connexion… · codex"]);
+        assert_eq!(mcp_rows(&mut app), ["both | connexion… · codex"]);
         let opening = app.mcps.opening;
         let probe = json!({ "name": "both", "source": "codex", "tools": [],
             "status": { "status": "needs_auth" } });
         let key = ("both".to_owned(), Some("codex".to_owned()));
         app.update(Msg::Reply(Call::McpProbe(opening, key), Ok(probe)));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        select_mcp(&mut app, "both");
+        mcp_press(&mut app, 'i');
         assert_eq!(
             calls_of(&app, "harness_mcp_login"),
             [json!({ "name": "both", "source": "codex" })]
         );
     }
 
-    /// Enter on a server waiting for its probe moves it up the queue: the limit of three
+    /// `r` on a server waiting for its probe moves it up the queue: the limit of three
     /// probes at once holds and it is probed once.
     #[test]
     fn mcps_enter_on_a_queued_server_keeps_the_limit_and_probes_it_once() {
@@ -15211,7 +15378,7 @@ mod tests {
         let listing = json!({ "servers": [row("a"), row("b"), row("c"), row("d"), row("e")] });
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
@@ -15222,8 +15389,9 @@ mod tests {
                 .collect()
         };
         assert_eq!(probed(&app), ["a", "b", "c"]);
-        app.mcp_enter("e");
-        app.mcp_enter("e");
+        select_mcp(&mut app, "e");
+        mcp_press(&mut app, 'r');
+        mcp_press(&mut app, 'r');
         assert_eq!(probed(&app), ["a", "b", "c"]);
         let opening = app.mcps.opening;
         let answer = |name: &str| {
@@ -15248,7 +15416,7 @@ mod tests {
         app.settings.engine = Some("claude".into());
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let before = app.mcps.opening;
@@ -15265,7 +15433,7 @@ mod tests {
         assert!(calls_of(&app, "harness_mcp_probe").is_empty());
     }
 
-    /// While the engine is not resolved, `/mcps` waits for it rather than list every
+    /// While the engine is not resolved, the MCP panel waits for it rather than list every
     /// agent's servers; a probe's answer reaches the row of its own source only.
     #[test]
     fn mcps_waits_for_the_engine_and_keys_probes_by_source() {
@@ -15276,7 +15444,7 @@ mod tests {
         app.settings.engine = Some("claude".into());
         app.read_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let listing = json!({ "servers": [
@@ -15287,10 +15455,10 @@ mod tests {
             "status": { "status": "failed" }, "error": "codex's" });
         let key = ("both".to_owned(), Some("codex".to_owned()));
         app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(other)));
-        assert_eq!(mcp_rows(&mut app), ["both | Connexion… · claude"]);
+        assert_eq!(mcp_rows(&mut app), ["both | connexion… · claude"]);
     }
 
-    /// Enter on a server of rows kept from the previous opening, before this opening's
+    /// `r` on a server of rows kept from the previous opening, before this opening's
     /// listing answers: that server goes first, and the listing still queues every other
     /// one, none twice.
     #[test]
@@ -15301,7 +15469,7 @@ mod tests {
         let listing = json!({ "servers": [row("a"), row("b"), row("c"), row("d")] });
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(
@@ -15319,7 +15487,8 @@ mod tests {
         }
         app.sent.borrow_mut().clear();
         app.open_mcps();
-        app.mcp_enter("b");
+        select_mcp(&mut app, "b");
+        mcp_press(&mut app, 'r');
         app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
         let probed: Vec<String> = calls_of(&app, "harness_mcp_probe")
             .iter()
@@ -15333,14 +15502,14 @@ mod tests {
     }
 
     /// A listing asked before the task that answers once it started is not taken for the
-    /// task's statuses: no row of it shows or takes Enter, and the statuses are asked.
+    /// task's statuses: no row of it shows or takes a key, and the statuses are asked.
     #[test]
     fn mcps_drops_a_listing_asked_before_the_task() {
         let mut app = app();
         app.settings.engine = Some("claude".into());
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let asked = app.mcps.opening;
@@ -15353,11 +15522,596 @@ mod tests {
         assert_eq!(app.mcps.servers, None);
         app.open_mcps();
         assert!(mcp_rows(&mut app).is_empty());
-        app.mcp_enter("docs");
+        let docs = ("docs".to_owned(), Some("user".to_owned()));
+        app.mcps.panel.selected = Some(mcp_panel::Sel::Server(docs));
+        mcp_press(&mut app, 'i');
         assert!(calls_of(&app, "harness_mcp_login").is_empty());
         assert_eq!(
             calls_of(&app, "harness_mcp_statuses"),
             [json!({ "taskId": "desk-t" })]
+        );
+    }
+
+    /// The listing of `rows` answered to an opening of the panel before the task.
+    fn mcp_listed(app: &mut App, rows: Value) {
+        app.open_mcps();
+        let opening = app.mcps.opening;
+        app.update(Msg::Reply(
+            Call::McpProject(opening, app.settings.folder.clone()),
+            Ok(json!({})),
+        ));
+        let listing = json!({ "servers": rows });
+        app.update(Msg::Reply(Call::McpStatuses(opening), Ok(listing)));
+    }
+
+    /// Space before the session: a server of the harness's own file is switched in that
+    /// file; another file's is turned off for this run, said on its row, and named in the
+    /// task's start (`mcpDisabled`) for the harness to leave off. In the session Space
+    /// connects it again.
+    #[test]
+    fn mcps_space_turns_a_server_off_now_or_for_the_session() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        mcp_listed(
+            &mut app,
+            json!([
+                { "name": "notion", "source": "claude", "file": "/home/u/.claude.json",
+                  "status": { "status": "pending" } },
+                { "name": "own", "source": "user", "status": { "status": "pending" } },
+            ]),
+        );
+        let opening = app.mcps.opening;
+        for (name, source) in [("notion", "claude"), ("own", "user")] {
+            let probe = json!({ "name": name, "source": source, "tools": [],
+                "status": { "status": "connected" } });
+            let key = (name.to_owned(), Some(source.to_owned()));
+            app.update(Msg::Reply(Call::McpProbe(opening, key), Ok(probe)));
+        }
+        select_mcp(&mut app, "own");
+        mcp_press(&mut app, ' ');
+        assert_eq!(
+            calls_of(&app, "harness_mcp_enable"),
+            [json!({ "name": "own", "enabled": false })]
+        );
+        let switched = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: false,
+        };
+        app.update(Msg::Reply(switched, Ok(Value::Null)));
+        select_mcp(&mut app, "notion");
+        mcp_press(&mut app, ' ');
+        assert_eq!(
+            mcp_rows(&mut app),
+            [
+                "notion | désactivé pour cette session · claude",
+                "own | désactivé · utilisateur"
+            ]
+        );
+        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
+        // Space again on the harness's own server turns it on in its file and probes it.
+        select_mcp(&mut app, "own");
+        mcp_press(&mut app, ' ');
+        let switched = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: true,
+        };
+        app.update(Msg::Reply(switched, Ok(Value::Null)));
+        assert_eq!(calls_of(&app, "harness_mcp_enable")[1]["enabled"], true);
+        assert_eq!(
+            calls_of(&app, "harness_mcp_probe").last().unwrap(),
+            &json!({ "name": "own", "source": "user" })
+        );
+        // The first message goes at once, its start naming the server to leave off.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["mcpDisabled"], json!(["notion"]));
+        let task = app.task.clone().unwrap();
+        // The harness leaves it off: nothing more is sent at the start's answer.
+        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
+        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
+        app.busy = false;
+        app.open_mcps();
+        let statuses = json!([{ "name": "notion", "status": { "status": "disabled" } }]);
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(statuses),
+        ));
+        assert_eq!(mcp_rows(&mut app), ["notion | désactivé · claude"]);
+        select_mcp(&mut app, "notion");
+        mcp_press(&mut app, ' ');
+        assert_eq!(
+            calls_of(&app, "harness_mcp_connect"),
+            [json!({ "taskId": task, "name": "notion" })]
+        );
+        assert!(app.mcps.deferred.is_empty());
+    }
+
+    /// `x` removes a server of the harness's own file once confirmed, and names the file
+    /// of any other; `i` refuses a local server; `a` takes `mcp add`'s arguments, its
+    /// refusals said in its box.
+    #[test]
+    fn mcps_add_remove_and_refusals() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        mcp_listed(
+            &mut app,
+            json!([
+                { "name": "notion", "source": "claude", "file": "/home/u/.claude.json",
+                  "transport": "stdio", "status": { "status": "disabled" } },
+                { "name": "own", "source": "user", "status": { "status": "disabled" } },
+            ]),
+        );
+        select_mcp(&mut app, "notion");
+        mcp_press(&mut app, 'x');
+        assert_eq!(
+            app.flash_text(),
+            Some("notion est déclaré dans /home/u/.claude.json : retire-le là")
+        );
+        mcp_press(&mut app, 'i');
+        assert_eq!(
+            app.flash_text(),
+            Some("notion est un serveur local : il n’a pas de connexion")
+        );
+        mcp_press(&mut app, ' ');
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("ne modifie pas ce fichier"));
+        select_mcp(&mut app, "own");
+        mcp_press(&mut app, 'x');
+        assert_eq!(app.mcps.panel.removing.as_deref(), Some("own"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_mcp_remove").is_empty());
+        mcp_press(&mut app, 'x');
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_mcp_remove"),
+            [json!({ "name": "own" })]
+        );
+        app.update(Msg::Reply(Call::McpRemove("own".into()), Ok(Value::Null)));
+        assert_eq!(mcp_rows(&mut app), ["notion | désactivé · claude"]);
+        mcp_press(&mut app, 'a');
+        type_text(&mut app, "web --url nowhere");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Some((_, Some(error))) = &app.mcps.panel.adding else {
+            panic!("no refusal");
+        };
+        assert_eq!(error, "URL invalide : nowhere");
+        for _ in 0.."nowhere".len() {
+            press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        type_text(
+            &mut app,
+            "https://h/mcp --header \"Authorization=Bearer x\"",
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.mcps.panel.adding.is_none());
+        assert_eq!(
+            calls_of(&app, "harness_mcp_add"),
+            [
+                json!({ "name": "web", "config": { "type": "remote", "url": "https://h/mcp",
+                "headers": { "Authorization": "Bearer x" } } })
+            ]
+        );
+        // The panel is still open; Esc closes it.
+        assert!(app.mcp_open());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+    }
+
+    /// The arrows and a click move the selection; `/` searches and Esc leaves the search
+    /// line before closing; `f` cycles the filter.
+    #[test]
+    fn mcps_keys_move_search_and_filter() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let row = |name: &str, status: &str| json!({ "name": name, "source": "user", "status": { "status": status } });
+        mcp_listed(
+            &mut app,
+            json!([row("alpha", "disabled"), row("beta", "disabled")]),
+        );
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.mcps.selected(false).unwrap().0.name, "beta");
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.mcps.selected(false), None);
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert!(mcp_rows(&mut app).is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(mcp_rows(&mut app).len(), 2);
+        mcp_press(&mut app, '/');
+        type_text(&mut app, "et");
+        assert_eq!(mcp_rows(&mut app), ["beta | désactivé · utilisateur"]);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.mcp_open());
+        mcp_press(&mut app, 'f');
+        assert_eq!(app.mcps.panel.filter, mcp_panel::Filter::Ready);
+        assert!(mcp_rows(&mut app).is_empty());
+        // Closed then opened again, the panel shows every server: no search, no filter.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        app.command("mcps");
+        assert_eq!(app.mcps.panel.search, "");
+        assert_eq!(app.mcps.panel.filter, mcp_panel::Filter::All);
+        assert_eq!(mcp_rows(&mut app).len(), 2);
+        // A click selects the row drawn there.
+        let beta = mcp_panel::Sel::Server(("beta".into(), Some("user".into())));
+        let area = Area {
+            x: 10,
+            y: 7,
+            width: 40,
+            height: 1,
+        };
+        app.drawn.borrow_mut().mcp_rows = vec![(area, beta.clone())];
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.update(Msg::Term(Event::Mouse(click)));
+        assert_eq!(app.mcps.panel.selected, Some(beta));
+    }
+
+    /// Opened first in a session, the panel resolves the folder's project before the
+    /// origins: a trusted `.mcp.json` server shows as the project's, not as the user's
+    /// server of the same name, and `x` refuses it instead of removing that namesake.
+    #[test]
+    fn mcps_in_a_session_takes_the_project_precedence_for_origins() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.task = Some("desk-t".into());
+        app.open_mcps();
+        let opening = app.mcps.opening;
+        assert_eq!(
+            calls_of(&app, "harness_project_trust"),
+            [json!({ "folder": "/projets/demo" })]
+        );
+        assert!(calls_of(&app, "harness_mcp_servers").is_empty());
+        let statuses = json!([{ "name": "docs", "status": { "status": "connected" } }]);
+        app.update(Msg::Reply(Call::McpStatuses(opening), Ok(statuses)));
+        // The first statuses of the session start its opening: the next read asks again.
+        app.read_mcps();
+        let opening = app.mcps.opening;
+        assert_eq!(calls_of(&app, "harness_project_trust").len(), 2);
+        let trust = json!({ "project": "/projets/demo" });
+        app.update(Msg::Reply(
+            Call::McpProject(opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
+        assert_eq!(calls_of(&app, "harness_mcp_statuses").len(), 2);
+        let listing = json!({
+            "servers": [{ "name": "docs", "source": "user", "status": { "status": "pending" } }],
+            "projects": [
+                { "project": "/projets/demo", "servers": [{ "name": "docs",
+                  "source": ".mcp.json", "trusted": true, "status": { "status": "pending" } }] },
+                { "project": "/projets/other", "servers": [{ "name": "docs",
+                  "source": "other.json", "trusted": true, "status": { "status": "pending" } }] },
+            ],
+        });
+        app.update(Msg::Reply(Call::McpOrigins(opening), Ok(listing)));
+        assert_eq!(mcp_rows(&mut app), ["docs | prêt · .mcp.json"]);
+        select_mcp(&mut app, "docs");
+        mcp_press(&mut app, 'x');
+        assert!(app.mcps.panel.removing.is_none());
+        assert_eq!(
+            app.flash_text(),
+            Some("docs est déclaré dans .mcp.json : retire-le là")
+        );
+    }
+
+    /// A declaration turned off for this run is that declaration only: Claude's `docs`
+    /// turned off, then the engine switched to Codex before the first message, Codex's
+    /// `docs` stays connected in the task.
+    #[test]
+    fn mcps_deferred_disable_hits_only_its_own_declaration() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let rows = json!([
+            { "name": "docs", "source": "claude", "status": { "status": "connected" } },
+            { "name": "docs", "source": "codex", "status": { "status": "connected" } },
+        ]);
+        mcp_listed(&mut app, rows.clone());
+        let claude = ("docs".to_owned(), Some("claude".to_owned()));
+        let probe = json!({ "name": "docs", "source": "claude", "tools": [],
+            "status": { "status": "connected" } });
+        let answer = Call::McpProbe(app.mcps.opening, claude.clone());
+        app.update(Msg::Reply(answer, Ok(probe)));
+        select_mcp(&mut app, "docs");
+        mcp_press(&mut app, ' ');
+        let here = app.settings.folder.clone();
+        assert!(app.mcps.deferred.contains(&(here, claude)));
+        // Read for Claude, the rows name Claude's declaration for a Claude start only.
+        let folder = app.settings.folder.clone();
+        assert_eq!(app.mcps.disabled_names("claude", &folder), ["docs"]);
+        assert!(app.mcps.disabled_names("codex", &folder).is_empty());
+        // Without rows read for that engine, an agent's declaration goes to its own only.
+        app.mcps.origins_for = None;
+        assert_eq!(app.mcps.disabled_names("claude", &folder), ["docs"]);
+        assert!(app.mcps.disabled_names("codex", &folder).is_empty());
+        // The engine switched to Codex before the first message: its start leaves
+        // nothing off, and its answer disconnects nothing.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.settings.engine = Some("codex".into());
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert!(started[0].get("mcpDisabled").is_none(), "{}", started[0]);
+        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
+        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
+    }
+
+    /// The start refused in the launch folder goes again in a folder of its own: that
+    /// start names the servers to leave off too; with nothing turned off, no start has
+    /// the field.
+    #[test]
+    fn mcps_every_start_leaves_the_deferred_servers_off() {
+        let mut app = app();
+        let notion = ("notion".into(), Some("codex".into()));
+        app.mcps
+            .deferred
+            .insert((app.settings.folder.clone(), notion));
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let first = calls_of(&app, "harness_start");
+        assert_eq!(first[0]["engine"], "codex");
+        assert_eq!(first[0]["mcpDisabled"], json!(["notion"]));
+        let refused = app.task.clone().unwrap();
+        let own = OwnFolder {
+            task: "desk-own".into(),
+            path: Some("/tmp/own".into()),
+            reason: "pas de projet".into(),
+            asked: true,
+            used: false,
+        };
+        app.own_folder = Some(own);
+        app.launch(first[0].clone());
+        let own_start = calls_of(&app, "harness_start");
+        assert_eq!(own_start.len(), 2);
+        assert_eq!(own_start[1]["taskId"], "desk-own");
+        assert_eq!(own_start[1]["mcpDisabled"], json!(["notion"]));
+        assert_ne!(refused, "desk-own");
+        // Nothing deferred: no field at all.
+        let mut app = super::tests::app();
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_start")[0]
+            .get("mcpDisabled")
+            .is_none());
+    }
+
+    /// A declaration turned off in one folder belongs to it: in a session of another
+    /// folder it is neither shown nor sent, even for a namesake of another source.
+    #[test]
+    fn mcps_deferred_choice_stays_in_its_folder() {
+        let mut app = app();
+        app.settings.engine = Some("codex".into());
+        let docs = ("docs".to_owned(), Some(".mcp.json".to_owned()));
+        app.mcps
+            .deferred
+            .insert((app.settings.folder.clone(), docs));
+        app.settings.folder = PathBuf::from("/projets/b");
+        mcp_listed(
+            &mut app,
+            json!([{ "name": "docs", "source": "opencode", "status": { "status": "pending" } }]),
+        );
+        let opencode = ("docs".to_owned(), Some("opencode".to_owned()));
+        let probe = json!({ "name": "docs", "source": "opencode", "tools": [],
+            "status": { "status": "connected" } });
+        app.update(Msg::Reply(
+            Call::McpProbe(app.mcps.opening, opencode),
+            Ok(probe),
+        ));
+        assert_eq!(mcp_rows(&mut app), ["docs | prêt · 0 outils · opencode"]);
+        // Even with no listing read for this folder (a session resumed, `/new`, a message
+        // sent without the panel), the start names nothing.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.mcps.origins_for = None;
+        type_text(&mut app, "bonjour");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let started = calls_of(&app, "harness_start");
+        assert!(started[0].get("mcpDisabled").is_none(), "{}", started[0]);
+        // Back in its folder, a start there names it.
+        let names = app
+            .mcps
+            .disabled_names("codex", std::path::Path::new("/projets/demo"));
+        assert_eq!(names, ["docs"]);
+    }
+
+    /// An answer of `harness_mcp_enable` that comes once a session was resumed meanwhile
+    /// connects nothing in that session and changes no row of it.
+    #[test]
+    fn mcps_late_enable_answer_connects_nothing_in_a_resumed_session() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        mcp_listed(
+            &mut app,
+            json!([{ "name": "own", "source": "user", "status": { "status": "disabled" } }]),
+        );
+        select_mcp(&mut app, "own");
+        mcp_press(&mut app, ' ');
+        let asked = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: true,
+        };
+        assert_eq!(calls_of(&app, "harness_mcp_enable").len(), 1);
+        app.dialog = None;
+        app.task = Some("desk-resumed".into());
+        app.update(Msg::Reply(asked, Ok(Value::Null)));
+        assert!(calls_of(&app, "harness_mcp_connect").is_empty());
+        assert!(calls_of(&app, "harness_mcp_probe").is_empty());
+        assert!(app.mcps.busy.is_empty());
+    }
+
+    /// In a session opened without a panel before it, an unfolded connected server shows
+    /// the tools its journal lists.
+    #[test]
+    fn mcps_in_a_session_shows_the_journaled_tools() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.task = Some("desk-t".into());
+        app.mcps.project = Some(None);
+        app.open_mcps();
+        let statuses = json!([{ "name": "docs", "status": { "status": "connected" } }]);
+        app.update(Msg::Reply(
+            Call::McpStatuses(app.mcps.opening),
+            Ok(statuses),
+        ));
+        app.read_mcps();
+        assert_eq!(
+            calls_of(&app, "harness_journal").last().unwrap(),
+            &json!({ "taskId": "desk-t", "limit": 2000,
+                "kinds": ["mcp.servers", "host.result"] })
+        );
+        let journal = json!([{ "kind": "host.result", "payload": { "method": "mcp.tools",
+            "ok": true, "result": { "docs": [{ "name": "search" }, { "name": "read" }] } } }]);
+        app.update(Msg::Reply(Call::McpJournal(app.mcps.opening), Ok(journal)));
+        assert_eq!(mcp_rows(&mut app), ["docs | prêt · 2 outils"]);
+        select_mcp(&mut app, "docs");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let tools: Vec<String> = app
+            .mcps
+            .rows(true, 80)
+            .iter()
+            .filter_map(|row| match row {
+                mcp_panel::Row::Tool { tool, .. } => Some(tool.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, ["search", "read"]);
+        // A later read whose window no longer holds those events keeps the list.
+        app.open_mcps();
+        app.update(Msg::Reply(
+            Call::McpJournal(app.mcps.opening),
+            Ok(json!([])),
+        ));
+        assert_eq!(app.mcps.journaled["docs"].len(), 2);
+    }
+
+    /// A tiny screen keeps a row of the panel in view, its keys going first; one too
+    /// small for any row takes no action on the selection it cannot show.
+    #[test]
+    fn mcps_on_a_tiny_screen_keeps_a_row_or_acts_on_none() {
+        let draw = |app: &mut App, columns: u16, rows: u16| -> Vec<String> {
+            let backend = ratatui::backend::TestBackend::new(columns, rows);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| super::super::view::draw(frame, app))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..rows)
+                .map(|y| (0..columns).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect()
+        };
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let row = json!({ "name": "own", "source": "user", "status": { "status": "disabled" } });
+        mcp_listed(&mut app, json!([row]));
+        let shown = draw(&mut app, 40, 10);
+        assert!(
+            shown.iter().any(|row| row.contains("v termorcli")),
+            "{shown:#?}"
+        );
+        select_mcp(&mut app, "own");
+        let shown = draw(&mut app, 40, 10);
+        assert!(shown.iter().any(|row| row.contains("› own")), "{shown:#?}");
+        let shown = draw(&mut app, 40, 4);
+        assert!(!shown.iter().any(|row| row.contains("own")), "{shown:#?}");
+        mcp_press(&mut app, ' ');
+        assert!(calls_of(&app, "harness_mcp_enable").is_empty());
+        draw(&mut app, 40, 10);
+        mcp_press(&mut app, ' ');
+        assert_eq!(calls_of(&app, "harness_mcp_enable").len(), 1);
+        let switched = Call::McpEnable {
+            opening: app.mcps.opening,
+            scope: app.mcp_scope(),
+            name: "own".into(),
+            enabled: true,
+        };
+        app.update(Msg::Reply(switched, Ok(Value::Null)));
+        let probe = json!({ "name": "own", "source": "user", "tools": [],
+            "status": { "status": "connected" } });
+        let key = ("own".to_owned(), Some("user".to_owned()));
+        app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(probe)));
+        // Nor its confirmation of `x`, nor its line of `a`, while no row shows.
+        mcp_press(&mut app, 'x');
+        assert_eq!(app.mcps.panel.removing.as_deref(), Some("own"));
+        draw(&mut app, 40, 4);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_mcp_remove").is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.mcp_open());
+        mcp_press(&mut app, 'a');
+        type_text(&mut app, "cat -- /bin/cat");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_mcp_add").is_empty());
+        draw(&mut app, 40, 10);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_mcp_add").len(), 1);
+    }
+
+    /// The project read for one folder is not taken for another: a session resumed in
+    /// another folder reads its own before the origins of its servers.
+    #[test]
+    fn mcps_reads_the_project_again_for_another_folder() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.task = Some("desk-a".into());
+        app.open_mcps();
+        let trust = json!({ "project": "/projets/demo" });
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
+        assert_eq!(calls_of(&app, "harness_mcp_servers").len(), 1);
+        app.dialog = None;
+        app.task = Some("desk-b".into());
+        app.settings.folder = PathBuf::from("/projets/autre");
+        app.open_mcps();
+        assert_eq!(
+            calls_of(&app, "harness_project_trust").last().unwrap(),
+            &json!({ "folder": "/projets/autre" })
+        );
+        assert_eq!(app.mcps.project, None);
+        // Read for this folder, it is kept for the next opening there.
+        let trust = json!({ "project": "/projets/autre" });
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
+        app.open_mcps();
+        assert_eq!(calls_of(&app, "harness_project_trust").len(), 2);
+    }
+
+    /// The project asked for one folder answers once a session of another was resumed:
+    /// it is not taken for that folder's, which is asked again.
+    #[test]
+    fn mcps_drops_a_project_answer_for_a_folder_left_meanwhile() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.open_mcps();
+        let asked = Call::McpProject(app.mcps.opening, app.settings.folder.clone());
+        app.dialog = None;
+        app.task = Some("desk-b".into());
+        app.settings.folder = PathBuf::from("/projets/b");
+        let trust = json!({ "project": "/projets/demo" });
+        app.update(Msg::Reply(asked, Ok(trust)));
+        assert_eq!(app.mcps.project, None);
+        assert_eq!(app.mcps.project_folder, None);
+        app.open_mcps();
+        assert_eq!(
+            calls_of(&app, "harness_project_trust").last().unwrap(),
+            &json!({ "folder": "/projets/b" })
         );
     }
 

@@ -55,6 +55,11 @@ pub fn open(frame: &mut Frame, area: Rect, most: u16, height: u16, title: &str) 
     framed(frame, rect, title, BorderType::Plain)
 }
 
+/// A modal over the whole of `rect`, placed by its caller (the MCP servers panel).
+pub fn open_over(frame: &mut Frame, rect: Rect, title: &str) -> Modal {
+    framed(frame, rect, title, BorderType::Plain)
+}
+
 /// The reader's frame, as Grok's: the whole of `rect`, its corners rounded and no title,
 /// only `[✗]`.
 pub fn open_reader(frame: &mut Frame, rect: Rect) -> Modal {

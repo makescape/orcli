@@ -246,6 +246,45 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         Some(Dialog::Confirm { title, message, .. }) => {
             confirm_box(frame, area, title, message, &app.keys);
         }
+        // Over the screen from under the first row to the composer; its line of `a` and
+        // its confirmation of `x` over it.
+        Some(Dialog::Mcp) => {
+            let rows = super::mcp_panel::draw(frame, area, main, INPUT_SLOT.get(), app);
+            app.drawn.borrow_mut().mcp_rows = rows
+                .into_iter()
+                .map(|(rect, sel)| {
+                    let (x, y, width, height) = (rect.x, rect.y, rect.width, rect.height);
+                    (
+                        Area {
+                            x,
+                            y,
+                            width,
+                            height,
+                        },
+                        sel,
+                    )
+                })
+                .collect();
+            let panel = &app.mcps.panel;
+            if let Some((input, error)) = &panel.adding {
+                line_input_box(
+                    frame,
+                    area,
+                    input,
+                    error.as_deref(),
+                    &app.keys,
+                    tr!("Add an MCP server", "Ajouter un serveur MCP"),
+                    tr!("add", "ajouter"),
+                );
+            } else if let Some(name) = &panel.removing {
+                let message = trf!(
+                    "Remove {name} from the harness's own file?",
+                    "Retirer {name} du fichier propre au harness ?"
+                );
+                let title = tr!("Remove an MCP server", "Retirer un serveur MCP");
+                confirm_box(frame, area, title, &message, &app.keys);
+            }
+        }
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help(_)) | Some(Dialog::Reader(_)) | None => {}
     }
@@ -2430,10 +2469,11 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
     // The row above the input keeps room for a toast. A menu of the message or a quick
     // list open against the input takes the card away, as Grok's does once `/` is typed.
     let above = field_top.saturating_sub(area.y + 2);
+    // The MCP panel takes it away too: beside the panel, its sides would show.
     let menu_open = matches!(
         &app.dialog,
         Some(Dialog::Picker(picker)) if picker.inline || quick(picker.kind)
-    );
+    ) || matches!(app.dialog, Some(Dialog::Mcp));
     if !menu_open {
         card(frame, Rect::new(area.x, area.y + 1, area.width, above), app);
     }
