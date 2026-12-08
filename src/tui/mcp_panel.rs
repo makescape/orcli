@@ -114,8 +114,10 @@ fn tool_list(tools: &Value) -> Option<Vec<Tool>> {
 /// reads): the result of its `mcp.tools` calls, else the tools of its `mcp.servers`
 /// listing. The harness has no other list in a session.
 pub fn journal_tools(events: &Value) -> HashMap<String, Vec<Tool>> {
+    let events = || events.as_array().into_iter().flatten();
     let mut found = HashMap::new();
-    for event in events.as_array().into_iter().flatten() {
+    // The newest `mcp.tools` result of each server first, wherever it sits...
+    for event in events() {
         let payload = &event["payload"];
         if event["kind"] == "host.result"
             && payload["method"] == "mcp.tools"
@@ -127,12 +129,13 @@ pub fn journal_tools(events: &Value) -> HashMap<String, Vec<Tool>> {
                 }
             }
         }
-        if event["kind"] == "mcp.servers" {
-            for server in payload["servers"].as_array().into_iter().flatten() {
-                let tools = tool_list(&server["tools"]).filter(|tools| !tools.is_empty());
-                if let (Some(name), Some(tools)) = (server["name"].as_str(), tools) {
-                    found.entry(name.to_owned()).or_insert(tools);
-                }
+    }
+    // ...then, for a server with none, the newest listing that has its tools.
+    for event in events().filter(|event| event["kind"] == "mcp.servers") {
+        for server in event["payload"]["servers"].as_array().into_iter().flatten() {
+            let tools = tool_list(&server["tools"]).filter(|tools| !tools.is_empty());
+            if let (Some(name), Some(tools)) = (server["name"].as_str(), tools) {
+                found.entry(name.to_owned()).or_insert(tools);
             }
         }
     }
@@ -1272,10 +1275,14 @@ mod tests {
     }
 
     /// In a session, the tools come from its journal: the newest `mcp.tools` result of a
-    /// server, else the tools of the newest `mcp.servers` listing that has some.
+    /// server, even one older than a listing, else the tools of the newest `mcp.servers`
+    /// listing that has some.
     #[test]
     fn a_session_s_tools_are_read_from_its_journal() {
         let journal = json!([
+            { "kind": "mcp.servers", "payload": { "servers": [
+                { "name": "docs", "tools": [{ "name": "listed" }] },
+            ] } },
             { "kind": "host.result", "payload": { "method": "mcp.tools", "ok": true,
                 "result": { "docs": [{ "name": "search", "description": "Finds\npages",
                     "inputSchema": "omitted" }] } } },
