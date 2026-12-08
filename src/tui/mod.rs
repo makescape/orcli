@@ -1072,7 +1072,10 @@ mod tests {
             app.editor.set("/mcp".into());
             press(&mut app, KeyCode::Enter);
             let opening = app.mcps.opening;
-            app.update(Msg::Reply(Call::McpProject(opening), Ok(json!({}))));
+            app.update(Msg::Reply(
+                Call::McpProject(opening, app.settings.folder.clone()),
+                Ok(json!({})),
+            ));
             let listing = json!({ "servers": [
                 { "name": "docs", "source": "user", "status": { "status": "pending" } },
                 { "name": "notion", "source": "claude", "status": { "status": "needs_auth" } },

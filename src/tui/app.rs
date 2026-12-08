@@ -298,7 +298,7 @@ pub enum Call {
     McpStatuses(u32),
     /// The project of the session's folder (`harness_project_trust`), whose declarations
     /// the panel lists before the task.
-    McpProject(u32),
+    McpProject(u32, PathBuf),
     /// The listing read in a session for its servers' origins, for that opening.
     McpOrigins(u32),
     /// A connect or disconnect of that server, from the panel: its new status.
@@ -5207,7 +5207,7 @@ impl App {
             // The answer to an older request: the latest one stands.
             (
                 call @ (Call::McpStatuses(_)
-                | Call::McpProject(_)
+                | Call::McpProject(..)
                 | Call::McpOrigins(_)
                 | Call::McpJournal(_)
                 | Call::McpSwitch(_)
@@ -8516,7 +8516,7 @@ impl App {
                             self.call(Call::McpOrigins(opening), "harness_mcp_servers", folders)
                         }
                         None => self.call(
-                            Call::McpProject(opening),
+                            Call::McpProject(opening, self.settings.folder.clone()),
                             "harness_project_trust",
                             json!({ "folder": self.settings.folder }),
                         ),
@@ -8524,7 +8524,7 @@ impl App {
                 }
             }
             None if self.mcps.project.is_none() => self.call(
-                Call::McpProject(opening),
+                Call::McpProject(opening, self.settings.folder.clone()),
                 "harness_project_trust",
                 json!({ "folder": self.settings.folder }),
             ),
@@ -8841,15 +8841,23 @@ impl App {
         match (call, result) {
             // A folder outside any project, or a harness that cannot say: none.
             (
-                Call::McpProject(opening) | Call::McpStatuses(opening) | Call::McpOrigins(opening),
+                Call::McpProject(opening, _)
+                | Call::McpStatuses(opening)
+                | Call::McpOrigins(opening),
                 _,
             ) if opening != self.mcps.opening => {}
-            (Call::McpProject(_), result) => {
+            // Asked for a folder the session left meanwhile: not this folder's project. The
+            // next read asks again for this one.
+            (Call::McpProject(_, folder), _) if folder != self.settings.folder => {
+                self.mcps.asked = false;
+                self.mcps.origins_asked = None;
+            }
+            (Call::McpProject(_, folder), result) => {
                 let project = result
                     .ok()
                     .and_then(|trust| trust["project"].as_str().map(str::to_owned));
                 self.mcps.project = Some(project);
-                self.mcps.project_folder = Some(self.settings.folder.clone());
+                self.mcps.project_folder = Some(folder);
                 // In a session the statuses are out already: only the origins follow.
                 if self.task.is_some() {
                     let folders = json!({ "folders": [self.settings.folder] });
@@ -15164,7 +15172,7 @@ mod tests {
         ] });
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(
@@ -15232,7 +15240,10 @@ mod tests {
         let mut app = app();
         app.open_mcps();
         let trust = json!({ "project": "/projets/demo" });
-        app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
         let listing = json!({ "servers": [], "projects": [{ "project": "/projets/demo",
             "servers": [{ "name": "docs", "source": ".mcp.json", "trusted": true,
                           "status": { "status": "needs_auth" } }] }] });
@@ -15261,7 +15272,7 @@ mod tests {
         let stale = app.mcps.opening;
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(
@@ -15340,7 +15351,7 @@ mod tests {
         app.settings.engine = Some("claude".into());
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let listing = json!({ "servers": [
@@ -15384,7 +15395,7 @@ mod tests {
         let listing = json!({ "servers": [row("a"), row("b"), row("c"), row("d"), row("e")] });
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(Call::McpStatuses(app.mcps.opening), Ok(listing)));
@@ -15422,7 +15433,7 @@ mod tests {
         app.settings.engine = Some("claude".into());
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let before = app.mcps.opening;
@@ -15450,7 +15461,7 @@ mod tests {
         app.settings.engine = Some("claude".into());
         app.read_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let listing = json!({ "servers": [
@@ -15475,7 +15486,7 @@ mod tests {
         let listing = json!({ "servers": [row("a"), row("b"), row("c"), row("d")] });
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         app.update(Msg::Reply(
@@ -15515,7 +15526,7 @@ mod tests {
         app.settings.engine = Some("claude".into());
         app.open_mcps();
         app.update(Msg::Reply(
-            Call::McpProject(app.mcps.opening),
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
             Ok(json!({})),
         ));
         let asked = app.mcps.opening;
@@ -15542,7 +15553,10 @@ mod tests {
     fn mcp_listed(app: &mut App, rows: Value) {
         app.open_mcps();
         let opening = app.mcps.opening;
-        app.update(Msg::Reply(Call::McpProject(opening), Ok(json!({}))));
+        app.update(Msg::Reply(
+            Call::McpProject(opening, app.settings.folder.clone()),
+            Ok(json!({})),
+        ));
         let listing = json!({ "servers": rows });
         app.update(Msg::Reply(Call::McpStatuses(opening), Ok(listing)));
     }
@@ -15794,7 +15808,10 @@ mod tests {
         let opening = app.mcps.opening;
         assert_eq!(calls_of(&app, "harness_project_trust").len(), 2);
         let trust = json!({ "project": "/projets/demo" });
-        app.update(Msg::Reply(Call::McpProject(opening), Ok(trust)));
+        app.update(Msg::Reply(
+            Call::McpProject(opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
         assert_eq!(calls_of(&app, "harness_mcp_statuses").len(), 2);
         let listing = json!({
             "servers": [{ "name": "docs", "source": "user", "status": { "status": "pending" } }],
@@ -16057,7 +16074,10 @@ mod tests {
         app.task = Some("desk-a".into());
         app.open_mcps();
         let trust = json!({ "project": "/projets/demo" });
-        app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
         assert_eq!(calls_of(&app, "harness_mcp_servers").len(), 1);
         app.dialog = None;
         app.task = Some("desk-b".into());
@@ -16070,9 +16090,34 @@ mod tests {
         assert_eq!(app.mcps.project, None);
         // Read for this folder, it is kept for the next opening there.
         let trust = json!({ "project": "/projets/autre" });
-        app.update(Msg::Reply(Call::McpProject(app.mcps.opening), Ok(trust)));
+        app.update(Msg::Reply(
+            Call::McpProject(app.mcps.opening, app.settings.folder.clone()),
+            Ok(trust),
+        ));
         app.open_mcps();
         assert_eq!(calls_of(&app, "harness_project_trust").len(), 2);
+    }
+
+    /// The project asked for one folder answers once a session of another was resumed:
+    /// it is not taken for that folder's, which is asked again.
+    #[test]
+    fn mcps_drops_a_project_answer_for_a_folder_left_meanwhile() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        app.open_mcps();
+        let asked = Call::McpProject(app.mcps.opening, app.settings.folder.clone());
+        app.dialog = None;
+        app.task = Some("desk-b".into());
+        app.settings.folder = PathBuf::from("/projets/b");
+        let trust = json!({ "project": "/projets/demo" });
+        app.update(Msg::Reply(asked, Ok(trust)));
+        assert_eq!(app.mcps.project, None);
+        assert_eq!(app.mcps.project_folder, None);
+        app.open_mcps();
+        assert_eq!(
+            calls_of(&app, "harness_project_trust").last().unwrap(),
+            &json!({ "folder": "/projets/b" })
+        );
     }
 
     fn review_prompt() -> Value {
