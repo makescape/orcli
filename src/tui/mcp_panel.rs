@@ -164,9 +164,10 @@ pub struct Mcps {
     pub origins: HashMap<String, Server>,
     /// The opening whose session read the listing for the origins.
     pub origins_asked: Option<u32>,
-    /// Servers of a file the harness does not edit, turned off before the session for this
-    /// run of termorcli: each task created has them disconnected as it starts.
-    pub deferred: BTreeSet<String>,
+    /// Declarations of a file the harness does not edit (name and source), turned off
+    /// before the session for this run of termorcli: a task created gets each one it holds
+    /// disconnected as it starts, never another declaration of the same name.
+    pub deferred: BTreeSet<McpKey>,
     pub panel: Panel,
 }
 
@@ -176,7 +177,7 @@ impl Mcps {
     pub fn shown<'a>(&'a self, server: &'a Server, session: bool) -> &'a str {
         if self.busy.contains(&server.name) || self.probing.contains(&server.key()) {
             "connecting"
-        } else if !session && self.deferred.contains(&server.name) {
+        } else if !session && self.deferred.contains(&server.key()) {
             "deferred"
         } else {
             &server.status
@@ -1013,7 +1014,8 @@ mod tests {
     #[test]
     fn filter_and_search_narrow_the_rows() {
         let mut mcps = sample();
-        mcps.deferred.insert("encephalon".into());
+        mcps.deferred
+            .insert(("encephalon".into(), Some("claude".into())));
         mcps.panel.filter = Filter::Ready;
         assert_eq!(
             shown(&mcps, false),

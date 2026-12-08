@@ -306,6 +306,9 @@ pub enum Call {
     /// A probe of that server outside a task (`harness_mcp_probe`), for that opening of
     /// the panel.
     McpProbe(u32, McpKey),
+    /// The listing read for the task just created: its servers of the declarations turned
+    /// off for this run are disconnected.
+    McpDeferred(String),
     /// That server turned on (`true`) or off in the harness's own file (`harness_mcp_enable`).
     McpEnable(String, bool),
     /// That server added to the harness's own file (`harness_mcp_add`).
@@ -5199,6 +5202,7 @@ impl App {
                 call @ (Call::McpStatuses(_)
                 | Call::McpProject(_)
                 | Call::McpOrigins(_)
+                | Call::McpDeferred(_)
                 | Call::McpSwitch(_)
                 | Call::McpProbe(..)
                 | Call::McpEnable(..)
@@ -8615,7 +8619,7 @@ impl App {
             Act::Refuse(said) => self.flash(said),
             Act::SignIn => self.mcp_sign_in(&name, server.user_source()),
             Act::Connect => {
-                self.mcps.deferred.remove(&name);
+                self.mcps.deferred.remove(&server.key());
                 self.mcp_switch(&name, false);
             }
             Act::Disconnect => self.mcp_switch(&name, true),
@@ -8625,20 +8629,22 @@ impl App {
                 self.call(Call::McpEnable(name, enabled), "harness_mcp_enable", params);
             }
             Act::Defer(true) => {
-                self.mcps.deferred.insert(name);
+                self.mcps.deferred.insert(server.key());
             }
             Act::Defer(false) => {
-                self.mcps.deferred.remove(&name);
+                self.mcps.deferred.remove(&server.key());
             }
             Act::Remove => self.mcps.panel.removing = Some(name),
         }
     }
 
-    /// The servers turned off before the session for this run, disconnected from the task
-    /// just created.
+    /// The declarations turned off before the session for this run: the listing is read
+    /// again for the task just created, whose servers of those declarations are then
+    /// disconnected ([`Call::McpDeferred`]).
     fn mcp_apply_deferred(&mut self) {
-        for name in self.mcps.deferred.clone() {
-            self.mcp_switch(&name, true);
+        if let (Some(task), false) = (self.task.clone(), self.mcps.deferred.is_empty()) {
+            let folders = json!({ "folders": [self.settings.folder] });
+            self.call(Call::McpDeferred(task), "harness_mcp_servers", folders);
         }
     }
 
@@ -8822,6 +8828,28 @@ impl App {
                 }
             }
             (Call::McpOrigins(_), Err(_)) => {}
+            // A task's server of a name is the declaration its engine and the folder's
+            // project give it, as the listing reads: only one turned off is disconnected.
+            (Call::McpDeferred(task), result) if self.task.as_ref() == Some(&task) => {
+                let listing = match result {
+                    Ok(listing) => listing,
+                    Err(error) => return self.flash(error),
+                };
+                let project = self.mcps.project.clone().flatten();
+                let engine = self.settings.engine.as_deref().unwrap_or_default();
+                let agents = crate::mcp::Agents::Of(engine);
+                let rows = crate::mcp::folder_servers(&listing, project.as_deref(), agents);
+                let off: Vec<String> = rows
+                    .into_iter()
+                    .filter_map(Server::read)
+                    .filter(|server| self.mcps.deferred.contains(&server.key()))
+                    .map(|server| server.name)
+                    .collect();
+                for name in off {
+                    self.mcp_switch(&name, true);
+                }
+            }
+            (Call::McpDeferred(_), _) => {}
             (Call::McpStatuses(_), result) => {
                 self.mcps.asked = false;
                 // Asked for another engine or before the task: not this panel's, asked again.
@@ -15502,6 +15530,12 @@ mod tests {
         app.dialog = None;
         app.task = Some("desk-t".into());
         app.update(Msg::Reply(Call::Start, Ok(json!({}))));
+        let listing = json!({ "servers": [
+            { "name": "notion", "source": "claude", "status": { "status": "pending" } },
+            { "name": "own", "source": "user", "status": { "status": "pending" } },
+        ] });
+        let read = Call::McpDeferred("desk-t".into());
+        app.update(Msg::Reply(read, Ok(listing)));
         assert_eq!(
             calls_of(&app, "harness_mcp_disconnect"),
             [json!({ "taskId": "desk-t", "name": "notion" })]
@@ -15695,6 +15729,45 @@ mod tests {
             app.flash_text(),
             Some("docs est déclaré dans .mcp.json : retire-le là")
         );
+    }
+
+    /// A declaration turned off for this run is that declaration only: Claude's `docs`
+    /// turned off, then the engine switched to Codex before the first message, Codex's
+    /// `docs` stays connected in the task.
+    #[test]
+    fn mcps_deferred_disable_hits_only_its_own_declaration() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let rows = json!([
+            { "name": "docs", "source": "claude", "status": { "status": "connected" } },
+            { "name": "docs", "source": "codex", "status": { "status": "connected" } },
+        ]);
+        mcp_listed(&mut app, rows.clone());
+        let claude = ("docs".to_owned(), Some("claude".to_owned()));
+        let probe = json!({ "name": "docs", "source": "claude", "tools": [],
+            "status": { "status": "connected" } });
+        let answer = Call::McpProbe(app.mcps.opening, claude.clone());
+        app.update(Msg::Reply(answer, Ok(probe)));
+        select_mcp(&mut app, "docs");
+        mcp_press(&mut app, ' ');
+        assert!(app.mcps.deferred.contains(&claude));
+        app.dialog = None;
+        app.settings.engine = Some("codex".into());
+        app.task = Some("desk-t".into());
+        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
+        let listing = json!({ "servers": rows });
+        app.update(Msg::Reply(Call::McpDeferred("desk-t".into()), Ok(listing)));
+        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
+        // An answer for a task no longer current disconnects nothing either.
+        app.settings.engine = Some("claude".into());
+        let listing = json!({ "servers": [
+            { "name": "docs", "source": "claude", "status": { "status": "connected" } },
+        ] });
+        app.update(Msg::Reply(
+            Call::McpDeferred("desk-old".into()),
+            Ok(listing),
+        ));
+        assert!(calls_of(&app, "harness_mcp_disconnect").is_empty());
     }
 
     fn review_prompt() -> Value {
