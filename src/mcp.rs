@@ -1,0 +1,496 @@
+//! `termorcli mcp`: the MCP servers the harness knows, listed, added, signed in and out, as
+//! OpenCode's `opencode mcp` does (`packages/cli-rs/crates/cli/src/commands/mcp.rs`); and
+//! what the `/mcps` screen does with a server's status.
+use serde_json::{json, Map, Value};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
+/// The servers of a listing (`harness_mcp_servers`) for the folder whose project is
+/// `project` (`harness_project_trust`), one per name, sorted by name, merged as the `/mcp`
+/// report merges them: a trusted declaration of the project replaces the user's server of
+/// the same name, one not trusted only fills a name the user's files leave free.
+pub fn folder_servers<'a>(listing: &'a Value, project: Option<&str>) -> Vec<&'a Value> {
+    let rows = |value: &'a Value| value.as_array().into_iter().flatten();
+    let declared = rows(&listing["projects"])
+        .filter(|entry| project.is_some() && entry["project"].as_str() == project)
+        .flat_map(|entry| rows(&entry["servers"]));
+    let mut servers: Vec<&Value> = Vec::new();
+    for server in rows(&listing["servers"]).chain(declared) {
+        let Some(name) = server["name"].as_str() else {
+            continue;
+        };
+        match servers.iter().position(|known| known["name"] == name) {
+            Some(at) if server["trusted"] != false => servers[at] = server,
+            Some(_) => {}
+            None => servers.push(server),
+        }
+    }
+    servers.sort_by_key(|server| server["name"].as_str().unwrap_or_default());
+    servers
+}
+
+/// A server's status as the harness tags it (`connected`, `pending`, `disabled`, `failed`,
+/// `needs_auth`), and its error when it has one. A server the harness could not read
+/// (`status` null, `error` set) is failed; a project's declaration the user has not
+/// trusted is `untrusted`: the harness starts none of it.
+pub fn status_of(server: &Value) -> (&str, Option<&str>) {
+    if server["trusted"] == false {
+        return ("untrusted", None);
+    }
+    let error = server["status"]["error"]
+        .as_str()
+        .or_else(|| server["error"].as_str())
+        .filter(|error| !error.is_empty());
+    match server["status"]["status"].as_str() {
+        Some(status) => (status, error),
+        None if error.is_some() => ("failed", error),
+        None => ("pending", None),
+    }
+}
+
+/// What Enter does on a server of `/mcps`, by its status, as OpenCode's toggle does. The
+/// harness's `pending` is a server not connected yet (its next call connects it), not one
+/// connecting: Enter connects it. One connecting from `/mcps` takes no Enter until it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Connect,
+    Disconnect,
+    /// The OAuth sign-in (`harness_mcp_login`).
+    SignIn,
+    /// The error of a failed server, with a new try offered.
+    Detail,
+    /// A project's declaration not trusted: said, nothing tried.
+    Untrusted,
+}
+
+pub fn action(status: &str) -> Action {
+    match status {
+        "connected" => Action::Disconnect,
+        "needs_auth" => Action::SignIn,
+        "failed" => Action::Detail,
+        "untrusted" => Action::Untrusted,
+        _ => Action::Connect,
+    }
+}
+
+/// The status as `/mcps` shows it beside the server (OpenCode's labels); `connecting`: a
+/// connect or disconnect from `/mcps` is in flight.
+pub fn label(status: &str) -> &'static str {
+    match status {
+        "connecting" => tr!("Connecting…", "Connexion…"),
+        "connected" => tr!("Connected", "Connecté"),
+        "pending" => tr!("Not connected yet", "Pas encore connecté"),
+        "failed" => tr!("Failed", "Échec"),
+        "needs_auth" => tr!("Sign in required", "Connexion requise"),
+        "untrusted" => tr!("Not trusted", "Non approuvé"),
+        _ => tr!("Disabled", "Désactivé"),
+    }
+}
+
+/// `mcp list`: one line per server of [`folder_servers`], as OpenCode prints them.
+pub fn list_lines(servers: &[&Value]) -> Vec<String> {
+    if servers.is_empty() {
+        return vec![tr!("No MCP servers configured", "Aucun serveur MCP configuré").to_owned()];
+    }
+    let width = servers
+        .iter()
+        .map(|server| server["name"].as_str().unwrap_or_default().chars().count())
+        .max()
+        .unwrap_or_default();
+    servers
+        .iter()
+        .map(|server| {
+            let name = server["name"].as_str().unwrap_or_default();
+            let (icon, description) = match status_of(server) {
+                ("connected", _) => ("✓", tr!("connected", "connecté").to_owned()),
+                ("needs_auth", _) => (
+                    "⚠",
+                    tr!("needs authentication", "connexion requise").to_owned(),
+                ),
+                ("failed", error) => {
+                    let error = error.unwrap_or_default();
+                    ("✗", trf!("failed: {error}", "échec : {error}"))
+                }
+                ("pending", _) => ("○", tr!("pending", "en attente").to_owned()),
+                ("disabled", _) => ("○", tr!("disabled", "désactivé").to_owned()),
+                ("untrusted", _) => ("○", tr!("not trusted", "non approuvé").to_owned()),
+                (status, _) => ("○", status.to_owned()),
+            };
+            format!("{icon} {name:<width$}  {description}")
+        })
+        .collect()
+}
+
+/// `mcp add`: the server's configuration in OpenCode's shape (`type local|remote`,
+/// `command`, `url`, `headers`, `environment`), with OpenCode's refusals.
+pub fn server_config(
+    url: Option<&str>,
+    command: &[String],
+    headers: &[(String, String)],
+    env: &[(String, String)],
+) -> Result<Value, String> {
+    // Repeated names keep their first place and take the last value, as OpenCode's do.
+    let record = |pairs: &[(String, String)]| {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(name, value)| (name.clone(), Value::from(value.as_str())))
+                .collect::<Map<_, _>>(),
+        )
+    };
+    match (url, command.is_empty()) {
+        (Some(_), false) => Err(tr!(
+            "Provide either --url <url> or a command after --, not both",
+            "Donne soit --url <url>, soit une commande après --, pas les deux"
+        )
+        .to_owned()),
+        (None, true) => Err(tr!(
+            "Provide either --url <url> or a command after --",
+            "Donne soit --url <url>, soit une commande après --"
+        )
+        .to_owned()),
+        (Some(url), true) if !web_address(url) => {
+            Err(trf!("Invalid URL: {url}", "URL invalide : {url}"))
+        }
+        (Some(_), true) if !env.is_empty() => Err(tr!(
+            "--env is only valid for local MCP servers",
+            "--env ne vaut que pour un serveur MCP local"
+        )
+        .to_owned()),
+        (None, false) if !headers.is_empty() => Err(tr!(
+            "--header is only valid for remote MCP servers",
+            "--header ne vaut que pour un serveur MCP distant"
+        )
+        .to_owned()),
+        (Some(url), true) => {
+            let mut server = json!({ "type": "remote", "url": url });
+            if !headers.is_empty() {
+                server["headers"] = record(headers);
+            }
+            Ok(server)
+        }
+        (None, false) => {
+            let mut server = json!({ "type": "local", "command": command });
+            if !env.is_empty() {
+                server["environment"] = record(env);
+            }
+            Ok(server)
+        }
+    }
+}
+
+/// An `http` or `https` address with a host: what a remote MCP server answers at.
+fn web_address(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace))
+}
+
+/// `--header name=value`, `--env name=value`.
+pub fn pair(option: &str, value: &str) -> Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((name, value)) if !name.trim().is_empty() => Ok((name.to_owned(), value.to_owned())),
+        _ => Err(trf!(
+            "{option} expects name=value",
+            "{option} attend nom=valeur"
+        )),
+    }
+}
+
+/// Set by Ctrl+C while `mcp auth` waits: the login is cancelled before termorcli ends.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Ctrl+C sets [`INTERRUPTED`] instead of ending the process at once, from the C library or
+/// the system library std already links (no crate). On Unix a closed terminal (SIGHUP) and
+/// `kill` (SIGTERM) too: either would leave the login waiting, its port open.
+fn catch_interrupt() {
+    #[cfg(unix)]
+    {
+        extern "C" fn on_interrupt(_: i32) {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        // SIGHUP, SIGINT and SIGTERM: the same numbers on Linux and macOS.
+        for number in [1, 2, 15] {
+            // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+            unsafe {
+                signal(number, on_interrupt);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" fn on_control(_: u32) -> i32 {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+            1
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        // SAFETY: the handler only stores to an atomic; it runs on a thread of its own.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_control), 1);
+        }
+    }
+}
+
+/// How often `mcp auth` asks where its login stands.
+const LOGIN_POLL: Duration = Duration::from_secs(1);
+
+/// `mcp auth <name>`: the login's address printed and opened, then followed until it ends.
+/// A line typed or pasted on standard input is the address the browser landed on, for a
+/// browser that cannot come back to this machine. Ctrl+C cancels the login.
+pub fn auth(daemon: &crate::daemon::Daemon, name: &str) -> Result<(), String> {
+    catch_interrupt();
+    let login = daemon.call("harness_mcp_login", json!({ "name": name }))?;
+    let Some(id) = login["login"].as_u64() else {
+        return Err(trf!(
+            "the harness gave no login for {name}",
+            "le harness n’a donné aucune connexion pour {name}"
+        ));
+    };
+    let cancel = || {
+        let _ = daemon.call("harness_mcp_login_cancel", json!({ "login": id }));
+    };
+    let url = login["url"].as_str().unwrap_or_default();
+    // Not `say`, which ends termorcli on a closed output: the login is cancelled first.
+    let shown = trf!(
+        "Open this address to sign in to {name}:\n{url}\nIf the browser cannot come back to \
+         this machine, paste here the address it landed on. Ctrl+C cancels.",
+        "Ouvre cette adresse pour te connecter à {name} :\n{url}\nSi le navigateur ne peut pas \
+         revenir sur cette machine, colle ici l’adresse où il a abouti. Ctrl+C annule."
+    );
+    if let Err(error) = writeln!(std::io::stdout(), "{shown}") {
+        cancel();
+        return Err(trf!(
+            "standard output: {error}",
+            "sortie standard : {error}"
+        ));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        if let Err(error) = crate::tui::open_page(url) {
+            eprintln!(
+                "{}",
+                trf!(
+                    "the browser did not open: {error}",
+                    "le navigateur ne s’est pas ouvert : {error}"
+                )
+            );
+        }
+    }
+    let (pasted, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if pasted.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut state = login["state"].clone();
+    loop {
+        match state["status"].as_str() {
+            Some("done") => {
+                crate::say(trf!("Signed in to {name}", "Connecté à {name}"));
+                return Ok(());
+            }
+            Some("failed") => {
+                let error = state["error"].as_str().unwrap_or_default();
+                return Err(trf!(
+                    "sign-in to {name} failed: {error}",
+                    "la connexion à {name} a échoué : {error}"
+                ));
+            }
+            _ => {}
+        }
+        // Paced by the clock, not by what standard input gives: a closed one answers at
+        // once, and the harness would be asked in a tight loop.
+        let until = Instant::now() + LOGIN_POLL;
+        let mut answer = None;
+        while Instant::now() < until && answer.is_none() {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                cancel();
+                return Err(trf!(
+                    "sign-in to {name} cancelled",
+                    "connexion à {name} annulée"
+                ));
+            }
+            let step = Duration::from_millis(100);
+            match lines.recv_timeout(step) {
+                Ok(line) if !line.trim().is_empty() => {
+                    let params = json!({ "login": id, "url": line.trim() });
+                    answer = Some(daemon.call("harness_mcp_login_paste", params));
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(step),
+            }
+        }
+        let answer = answer
+            .unwrap_or_else(|| daemon.call("harness_mcp_login_status", json!({ "login": id })));
+        match answer {
+            Ok(login) => state = login["state"].clone(),
+            // A pasted address the harness refused: said, and the login keeps waiting.
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+}
+
+/// `mcp logout <name>`.
+pub fn logout_line(name: &str, answer: &Value) -> String {
+    match answer["removed"].as_bool() {
+        Some(true) => trf!(
+            "Removed OAuth credentials for {name}",
+            "Identifiants OAuth de {name} supprimés"
+        ),
+        _ => trf!(
+            "No stored credentials for {name}",
+            "Aucun identifiant enregistré pour {name}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn add_refuses_what_opencode_refuses() {
+        let header = [("Authorization".to_owned(), "Bearer x".to_owned())];
+        let env = [("KEY".to_owned(), "v".to_owned())];
+        let cat = strings(&["/bin/cat"]);
+        let url = Some("https://mcp.example/mcp");
+        let refused = |url, command: &[String], headers: &[_], env: &[_]| {
+            crate::i18n::with(crate::i18n::Lang::En, || {
+                server_config(url, command, headers, env).unwrap_err()
+            })
+        };
+        assert_eq!(
+            refused(url, &cat, &[], &[]),
+            "Provide either --url <url> or a command after --, not both"
+        );
+        assert_eq!(
+            refused(None, &[], &[], &[]),
+            "Provide either --url <url> or a command after --"
+        );
+        assert_eq!(
+            refused(url, &[], &[], &env),
+            "--env is only valid for local MCP servers"
+        );
+        assert_eq!(
+            refused(None, &cat, &header, &[]),
+            "--header is only valid for remote MCP servers"
+        );
+        assert_eq!(
+            refused(Some("mcp.example"), &[], &[], &[]),
+            "Invalid URL: mcp.example"
+        );
+        assert!(server_config(Some("https://"), &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn add_writes_opencode_shape() {
+        let env = [
+            ("A".to_owned(), "1".to_owned()),
+            ("A".to_owned(), "2".to_owned()),
+        ];
+        let command = strings(&["npx", "-y", "server", "--stdio"]);
+        assert_eq!(
+            server_config(None, &command, &[], &env).unwrap(),
+            json!({ "type": "local", "command": command, "environment": { "A": "2" } })
+        );
+        let header = [("X-Key".to_owned(), "a=b".to_owned())];
+        assert_eq!(
+            server_config(Some("http://127.0.0.1:8080/mcp"), &[], &header, &[]).unwrap(),
+            json!({ "type": "remote", "url": "http://127.0.0.1:8080/mcp", "headers": { "X-Key": "a=b" } })
+        );
+        assert_eq!(pair("--header", "X-Key=a=b").unwrap().1, "a=b");
+        assert!(pair("--env", "novalue").is_err());
+        assert!(pair("--env", "=v").is_err());
+    }
+
+    #[test]
+    fn enter_acts_by_status_as_opencode_toggles() {
+        assert_eq!(action("connected"), Action::Disconnect);
+        assert_eq!(action("needs_auth"), Action::SignIn);
+        assert_eq!(action("failed"), Action::Detail);
+        assert_eq!(action("pending"), Action::Connect);
+        assert_eq!(action("disabled"), Action::Connect);
+        let unread = json!({ "name": "x", "status": null, "error": "x : url attendue" });
+        assert_eq!(status_of(&unread), ("failed", Some("x : url attendue")));
+        let auth = json!({ "name": "n", "status": { "status": "needs_auth", "error": "401" } });
+        assert_eq!(action(status_of(&auth).0), Action::SignIn);
+    }
+
+    #[test]
+    fn list_is_sorted_by_name_and_aligned() {
+        let listing = json!({ "servers": [
+            { "name": "zeta", "status": { "status": "failed", "error": "boom" } },
+            { "name": "a", "status": { "status": "connected" } },
+            { "name": "notion", "status": { "status": "needs_auth", "error": "401" } },
+        ] });
+        let lines = crate::i18n::with(crate::i18n::Lang::En, || {
+            list_lines(&folder_servers(&listing, None))
+        });
+        assert_eq!(
+            lines,
+            [
+                "✓ a       connected",
+                "⚠ notion  needs authentication",
+                "✗ zeta    failed: boom"
+            ]
+        );
+        let none = crate::i18n::with(crate::i18n::Lang::En, || list_lines(&[]));
+        assert_eq!(none, ["No MCP servers configured"]);
+    }
+
+    /// The folder's project declarations join the user's servers; another trusted project's
+    /// do not. A trusted one replaces the user's server of its name, one not trusted shows
+    /// as such where the name is free.
+    #[test]
+    fn list_includes_the_folder_project_servers() {
+        let listing = json!({
+            "servers": [
+                { "name": "docs", "source": "user", "status": { "status": "pending" } },
+                { "name": "web", "source": "user", "status": { "status": "pending" } },
+            ],
+            "projects": [
+                { "project": "/work/app", "state": "trusted", "servers": [
+                    { "name": "docs", "source": ".mcp.json", "trusted": true,
+                      "status": { "status": "connected" } },
+                    { "name": "db", "source": ".mcp.json", "trusted": false,
+                      "status": { "status": "pending" } },
+                    { "name": "web", "source": ".mcp.json", "trusted": false,
+                      "status": { "status": "pending" } },
+                ] },
+                { "project": "/work/other", "servers": [
+                    { "name": "elsewhere", "trusted": true, "status": { "status": "pending" } },
+                ] },
+            ],
+        });
+        let servers = folder_servers(&listing, Some("/work/app"));
+        let lines = crate::i18n::with(crate::i18n::Lang::En, || list_lines(&servers));
+        assert_eq!(
+            lines,
+            [
+                "○ db    not trusted",
+                "✓ docs  connected",
+                "○ web   pending"
+            ]
+        );
+        assert_eq!(action(status_of(servers[0]).0), Action::Untrusted);
+        assert_eq!(folder_servers(&listing, None).len(), 2);
+    }
+}
