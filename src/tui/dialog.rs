@@ -587,7 +587,8 @@ pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
 /// Every name a slash line may give a command, whatever the language of the interface:
 /// its id (the English name) and its French name.
 const SLASH_NAMES: &[(&str, &[&str])] = &[
-    ("new", &["new", "nouveau"]),
+    // `/clear` as Claude Code, Codex and OpenCode name a fresh conversation.
+    ("new", &["new", "nouveau", "clear", "effacer"]),
     ("resume", &["resume", "reprendre"]),
     ("fork", &["fork", "bifurquer"]),
     ("undo", &["undo", "annuler"]),
@@ -828,6 +829,8 @@ mod tests {
                 for (alias, id) in [
                     ("/new", "new"),
                     ("/nouveau", "new"),
+                    ("/clear", "new"),
+                    ("/effacer", "new"),
                     ("/resume", "resume"),
                     ("/reprendre", "resume"),
                     ("/fork", "fork"),
