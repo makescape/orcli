@@ -66,6 +66,10 @@ session reports an error on stderr and exits nonzero. A `-p` run closes its sess
 ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
 the turn, and the commands it runs, before termorcli exits with code 130.
 
+With `--placement worktree`, the turn works in a detached worktree of the data folder and nothing
+brings its changes back: `-p` names that worktree and its base commit on stderr, and `--json` gives
+them as `worktree` (`path`, `base`; null for a turn in the folder).
+
 In print mode, use `--json` for one final object, or `--json-stream` for live JSON lines on
 stdout. The stream emits `text` (with `text`), `tool` (with `id`, `name`, `target`,
 and `status`), and `question` (with the request in `question` and `status: "skipped"`).

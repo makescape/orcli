@@ -301,6 +301,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
         .map(|events| Activity::read(&events))
         .unwrap_or_default();
     close(&daemon, &rx, &task);
+    let worktree = worktree(&call, &task);
     let saved = request.output.map_or(Ok(()), |path| {
         let answer = last_answer.as_deref().unwrap_or(&outcome.text);
         std::fs::write(&path, answer).map_err(|error| {
@@ -324,6 +325,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
             "contextTokens": spent.tokens,
             "toolCalls": spent.tools,
             "permissionDenials": outcome.denied,
+            "worktree": worktree,
         });
         if request.format == Format::JsonStream {
             answer["type"] = json!("result");
@@ -335,6 +337,9 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
         }
         if let Some(error) = &outcome.error {
             eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
+        }
+        if let Some(worktree) = &worktree {
+            eprintln!("{}", in_worktree(worktree));
         }
         eprintln!("{}", summary(took, &spent, &task));
     }
@@ -368,6 +373,35 @@ fn close(daemon: &Daemon, events: &Receiver<Incoming>, task: &str) {
             return;
         }
     }
+}
+
+/// Where a task that does not work in place keeps its changes, from its `task.created`: its
+/// worktree (`path`, detached, no branch) and the commit it started from (`base`). `None` in
+/// place, or when the journal does not say.
+fn worktree(call: &dyn Fn(&str, Value) -> Result<Value, String>, task: &str) -> Option<Value> {
+    let created = call(
+        "harness_journal",
+        json!({ "limit": 1, "taskId": task, "kind": "task.created" }),
+    )
+    .ok()?;
+    let payload = &created.get(0)?["payload"];
+    (payload["inPlace"] == false && payload["worktree"].is_string())
+        .then(|| json!({ "path": payload["worktree"], "base": payload["base"] }))
+}
+
+/// The line that says where a worktree task's changes are: nothing brings them back here.
+fn in_worktree(worktree: &Value) -> String {
+    let path = worktree["path"].as_str().unwrap_or_default();
+    let base: String = worktree["base"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(7)
+        .collect();
+    trf!(
+        "changes stay in the worktree {path} (detached from {base}, no branch), not in this folder",
+        "les changements restent dans le worktree {path} (détaché de {base}, sans branche), pas dans ce dossier"
+    )
 }
 
 /// What a turn stopped by Ctrl+C or a signal says.
@@ -655,6 +689,34 @@ mod tests {
         assert_eq!(named.id, "new");
         let error = past_session(&call, &Resume::Id("unknown".into()), here).unwrap_err();
         assert_eq!(error, "aucune session unknown dans le journal");
+    }
+
+    /// 09/12/2026: `-p --placement worktree` left its changes in a worktree of the data
+    /// folder and said nowhere which one. The worktree and its base are read from the journal.
+    #[test]
+    fn a_worktree_task_says_where_its_changes_are() {
+        let created = |payload: Value| {
+            move |method: &str, params: Value| {
+                assert_eq!(method, "harness_journal");
+                assert_eq!(params["kind"], "task.created");
+                Ok(json!([{ "kind": "task.created", "payload": payload.clone() }]))
+            }
+        };
+        let away = created(json!({
+            "inPlace": false, "worktree": "/data/worktrees/desk-a", "base": "ddbd9d2a0b1c"
+        }));
+        let found = worktree(&away, "desk-a").unwrap();
+        assert_eq!(
+            found,
+            json!({ "path": "/data/worktrees/desk-a", "base": "ddbd9d2a0b1c" })
+        );
+        assert_eq!(
+            with(Lang::En, || in_worktree(&found)),
+            "changes stay in the worktree /data/worktrees/desk-a (detached from ddbd9d2, no branch), not in this folder"
+        );
+        let here = created(json!({ "inPlace": true, "worktree": "/projets/demo" }));
+        assert_eq!(worktree(&here, "desk-a"), None);
+        assert_eq!(worktree(&|_: &str, _| Ok(json!([])), "desk-a"), None);
     }
 
     #[test]
