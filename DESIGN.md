@@ -848,9 +848,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `title` the model gave the cell, else the line that says what the cell does: the comment it opens
   with, else its first statement past the imports and past the text of a long string, a command it
   runs shown as `$ git log -3`; cut with `…`. Its duration at the right edge in `FAINT` (from the
-  call to its result, on the client's clock). While it runs, `◆ Running name `target`` (French
-  `◆ Exécution de name `target``), `◆` in `VIOLET` and the word bold `HINT` on a row of its own;
-  nothing of a step moves, the status line spins. Once done, `◆` is `GREEN` for a command that
+  call to its result, on the client's clock). While it runs, the same row, `◆` in `VIOLET`: a step
+  keeps one shape from its start to its end, as Claude Code's `● Bash(…)` and Codex's row in place
+  (termorcli #167), so that a call that ends does not flash; nothing of a step moves, the status
+  line spins and counts its time. Once done, `◆` is `GREEN` for a command that
   succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT` for any other step, `RED` for one that
   failed. Steps of one row follow each other with no
   blank row; a step that shows more than its row is parted from its neighbours by one. The tree of
@@ -861,10 +862,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   (`termorcharness.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
   looks for or `fetch` with the hosts of its pages, and says what it brought back before its
   duration: `6 results · 20s`, `2 pages · 2.8s`.
-  - *A command* (a shell, a `Bash`, code that runs), running or opened, or *any step that
-    failed*, stands behind a `┃` on all its rows, as Grok's: `VIOLET` while it runs (a live block,
-    its `◆` `VIOLET` and `Running` bold `STRONG`, as measured on Grok's), `RED` once failed,
-    `GREEN` once it succeeded; what it runs in `STRONG` there, as Grok's `Running`/`Ran <title>`.
+  - *A command* (a shell, a `Bash`, code that runs) opened, or *any step that failed*, stands
+    behind a `┃` on all its rows, as Grok's: `RED` once failed, `GREEN` once it succeeded; what it
+    runs in `STRONG` there, as Grok's `Ran <title>`. A command that runs is not barred: it keeps
+    the row it will have once done.
     Under its row: `$ command` (`$` `FAINT`, the command highlighted as
     shell, its next lines two columns in), or its code highlighted; then a blank row and its output
     in `STRONG` on `PANEL` across the row; then, once failed, a blank row and `exit code 1` in

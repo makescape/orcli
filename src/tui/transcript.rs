@@ -2573,12 +2573,10 @@ fn mark_color(running: bool, ok: bool, kind: Kind) -> ratatui::style::Color {
 }
 
 /// One step, as Grok's: `◆ name target` with the duration at the right edge, the target
-/// cut to what fits; while it runs, `◆ Running name `target``, the word in `running`'s
-/// style.
+/// cut to what fits; the same row while it runs, only its mark's colour differs.
 fn step_row(
     indent: usize,
     mark: ratatui::style::Color,
-    running: Option<Style>,
     name: (&str, Style),
     target: (&str, Style),
     tail: &str,
@@ -2589,11 +2587,6 @@ fn step_row(
         Span::styled("◆ ", theme::fg(mark)),
     ];
     let mut used = indent + 2;
-    if let Some(style) = running {
-        let word = format!("{} ", tr!("Running", "Exécution de"));
-        used += text_width(&word);
-        spans.push(Span::styled(word, style));
-    }
     let name_text = truncate(name.0, width.saturating_sub(used + 1));
     used += text_width(&name_text);
     spans.push(Span::styled(name_text, name.1));
@@ -2603,11 +2596,7 @@ fn step_row(
     };
     let room = width.saturating_sub(used + 1 + tail_width);
     if !target.0.is_empty() && room >= 4 {
-        let shown = match running {
-            Some(_) => format!("`{}`", target.0),
-            None => target.0.to_owned(),
-        };
-        let shown = truncate(&shown, room);
+        let shown = truncate(target.0, room);
         used += 1 + text_width(&shown);
         spans.push(Span::styled(format!(" {shown}"), target.1));
     }
@@ -2656,7 +2645,6 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
         lines.push(step_row(
             indent,
             mark,
-            None,
             (name, theme::fg(TEXT)),
             (&last, theme::fg(MUTED)),
             "",
@@ -3015,9 +3003,10 @@ fn tool_lines(
     };
     let running = tool.status.is_none();
     let ok = matches!(tool.status.as_deref(), None | Some("ok"));
-    // A command opened or running, and any step that failed, stand behind a bar, as
-    // Grok's: red once failed, green once it succeeded, violet while it runs.
-    let barred = !todo_list && (!ok || (kind == Kind::Run && (look.open || running)));
+    // A command opened, and any step that failed, stand behind a bar, as Grok's: red once
+    // failed, green once it succeeded, violet while an opened one runs. A command that runs
+    // keeps the row it will have once done: one shape, no flash as it ends (#167).
+    let barred = !todo_list && (!ok || (kind == Kind::Run && look.open));
     // A step done that shows nothing under its row (no command, no edit, nothing open)
     // is all `HINT`, as Grok's `◆ Read calc.py`.
     let quiet = ok
@@ -3038,11 +3027,6 @@ fn tool_lines(
         _ if quiet => theme::fg(HINT),
         _ => theme::fg(MUTED),
     };
-    // `Running` bold, `STRONG` in a live block and `HINT` on a row of its own.
-    let word = running.then(|| match barred {
-        true => theme::bold(STRONG),
-        false => theme::bold(HINT),
-    });
     let mark = mark_color(running, ok, kind);
     let tail = step_tail(&web_note(tool), tool.took);
     let width = look.width;
@@ -3052,7 +3036,6 @@ fn tool_lines(
         let mut block = vec![step_row(
             0,
             mark,
-            word,
             (name, name_style),
             (&target, target_style),
             &tail,
@@ -3083,7 +3066,6 @@ fn tool_lines(
     lines.push(step_row(
         STEP,
         mark,
-        word,
         (name, name_style),
         (&target, target_style),
         &tail,
@@ -3375,7 +3357,6 @@ fn item_lines(
             lines.push(step_row(
                 STEP,
                 mark_color(running, ok, Kind::Delegate),
-                None,
                 (tr!("sub-agents", "sous-agents"), theme::bold(STRONG)),
                 (&names.join(", "), theme::fg(MUTED)),
                 "",
@@ -3624,7 +3605,7 @@ mod tests {
         ] }]));
         assert_eq!(
             plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines),
-            ["┃  ◆ Exécution de run_code"]
+            ["   ◆ run_code"]
         );
         // Nothing of a running step moves: the ticks leave its lines as they are.
         let before = transcript.rows(40, false);
@@ -3728,9 +3709,9 @@ mod tests {
         assert!(shown[2].starts_with("┃  ◆ Grep fn main"), "{shown:#?}");
         assert_eq!(shown[3..6], ["┃", "┃  motif invalide", "┃  détails"]);
         assert_eq!(shown[6], "");
-        assert_eq!(shown[7], "   ◆ Exécution de WebFetch `https://x.dev`");
-        assert_eq!(shown[8], "   ◆ Exécution de apply_patch");
-        assert_eq!(shown[9], "   ◆ Exécution de mystery");
+        assert_eq!(shown[7], "   ◆ WebFetch https://x.dev");
+        assert_eq!(shown[8], "   ◆ apply_patch");
+        assert_eq!(shown[9], "   ◆ mystery");
         // A step done that shows nothing more is all HINT, as Grok's.
         assert_eq!(colour_of(&lines[0], "◆"), Some(HINT));
         assert_eq!(colour_of(&lines[0], "Read"), Some(HINT));
@@ -3738,20 +3719,14 @@ mod tests {
         assert_eq!(colour_of(&lines[2], "┃"), Some(RED));
         assert_eq!(colour_of(&lines[2], "◆"), Some(RED));
         assert_eq!(colour_of(&lines[4], "motif"), Some(RED));
-        // Running on a row of its own: the live violet, the word bold HINT.
+        // Running: the row it will have once done, its mark the live violet.
         assert_eq!(colour_of(&lines[7], "◆"), Some(VIOLET));
-        assert_eq!(colour_of(&lines[7], "Exécution de"), Some(HINT));
         transcript.push(Item::Assistant {
             text: "Voilà.".into(),
             live: false,
         });
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[9..], ["   ◆ Exécution de mystery", "", "   Voilà."]);
-        // In English, a running step says so.
-        with(Lang::En, || {
-            let shown = rows(&transcript, 60, false);
-            assert_eq!(shown[7], "   ◆ Running WebFetch `https://x.dev`");
-        });
+        assert_eq!(shown[9..], ["   ◆ mystery", "", "   Voilà."]);
     }
 
     #[test]
@@ -4305,7 +4280,7 @@ mod tests {
         // Under the call: one row an agent, with its last step; no row of their own.
         assert_eq!(transcript.items.len(), 2);
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[4], "   ◆ Exécution de delegate `Revue`", "{shown:#?}");
+        assert_eq!(shown[4], "   ◆ delegate Revue", "{shown:#?}");
         assert_eq!(shown[5], "     ◆ Revue cellule: print(1)");
         assert_eq!(shown[6], "     ◆ Tests démarré: Lance");
         transcript.entries(&json!([
@@ -4568,7 +4543,7 @@ mod tests {
         // What it looks for is not written in its code: it stays code that runs.
         assert_eq!(
             shut[2],
-            "┃  ◆ Exécution de run_code `print(termorcharness.web_search(query))`"
+            "   ◆ run_code print(termorcharness.web_search(query))"
         );
         // Opened, the search lists its results and the page previews its output, within
         // the reading column.
@@ -4631,35 +4606,30 @@ mod tests {
     }
 
     #[test]
-    fn a_running_command_is_a_live_violet_block_and_an_edit_done_keeps_its_mark() {
+    /// A step keeps one shape from its start to its end: a call that ends does not flash
+    /// (termorcli #167).
+    fn a_running_command_keeps_the_row_it_has_once_done_and_an_edit_done_keeps_its_mark() {
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "b", "name": "Bash", "input": { "command": "cargo test" } },
         ] }]));
-        let shown = rows(&transcript, 60, false);
-        assert_eq!(
-            shown,
-            ["┃  ◆ Exécution de Bash `cargo test`", "┃  $ cargo test"],
-            "{shown:#?}"
-        );
+        let running = rows(&transcript, 60, false);
+        assert_eq!(running, ["   ◆ Bash cargo test"], "{running:#?}");
         let lines = transcript.lines(60, false);
-        assert!(lines
-            .iter()
-            .all(|line| colour_of(line, "┃") == Some(VIOLET)));
         assert_eq!(colour_of(&lines[0], "◆"), Some(VIOLET));
-        let word = lines[0]
-            .spans
-            .iter()
-            .find(|span| span.content.starts_with("Exécution"))
-            .unwrap();
-        assert_eq!(word.style.fg, Some(STRONG));
-        assert!(word.style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(colour_of(&lines[0], "`cargo test`"), Some(STRONG));
-        assert_eq!(colour_of(&lines[1], "$"), Some(FAINT));
-        // Done and opened: a green bar, what it ran in STRONG, as Grok's `Ran <title>`.
+        assert_eq!(colour_of(&lines[0], "Bash"), Some(STRONG));
+        assert_eq!(colour_of(&lines[0], "cargo test"), Some(MUTED));
         transcript.entries(&json!([{ "role": "tool", "content": [
             { "type": "tool_result", "toolUseId": "b", "status": "ok", "output": "ok" },
         ] }]));
+        // Done: the same row, its mark green, its time at the right edge.
+        let done = rows(&transcript, 60, false);
+        assert_eq!(done.len(), 1, "{done:#?}");
+        assert!(done[0].starts_with(&running[0]), "{done:#?}");
+        let lines = transcript.lines(60, false);
+        assert_eq!(colour_of(&lines[0], "◆"), Some(GREEN));
+        assert_eq!(colour_of(&lines[0], "cargo test"), Some(MUTED));
+        // Opened: a green bar, what it ran in STRONG, as Grok's `Ran <title>`.
         transcript.toggle(0);
         let lines = transcript.lines(60, false);
         assert_eq!(colour_of(&lines[0], "┃"), Some(GREEN));
@@ -4752,7 +4722,7 @@ mod tests {
             } },
         ] }]));
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[0], "   ◆ Exécution de Edit `calc.py`");
+        assert_eq!(shown[0], "   ◆ Edit calc.py");
         // The strings give no line numbers: each line says whether it was added.
         assert_eq!(
             shown[1..],
@@ -4899,7 +4869,7 @@ mod tests {
             "{compact:#?}"
         );
         assert!(
-            compact.iter().any(|row| row.contains("Exécution de Bash")),
+            compact.iter().any(|row| row.contains("◆ Bash sleep 9")),
             "{compact:#?}"
         );
         with(Lang::En, || {
