@@ -30,6 +30,10 @@ package, and its own update. It is a consumer of `makescape/termorcharness`, nev
 - Work on a branch, in a worktree when another session may use the checkout. Once the validation below
   passes, commit, push and merge each finished change without asking (owner's standing request,
   05/12/2026: they test right after). Keep unrelated changes intact.
+- After each merge, rebuild and install termorcli yourself from the main checkout on `main`:
+  `scripts/install.sh --skip-harness` (owner's standing request, 09/12/2026), then check
+  `termorcli --version` and `termorcli status`. Never ask the owner to run it. If it refuses
+  because the installed harness speaks another protocol, run `scripts/install.sh`.
 
 Validation:
 
