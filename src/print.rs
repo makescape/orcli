@@ -167,6 +167,8 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
     };
     // Whether text was streamed since the last committed message.
     let mut streamed = false;
+    // Whether a message ended since the last text: the next one starts a paragraph.
+    let mut new_message = false;
     let mut last_answer = None;
     let mut ran = false;
     let mut stdout = std::io::stdout();
@@ -259,7 +261,8 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
             "delta" if event["kind"].as_str().unwrap_or("text") == "text" => {
                 let text = event["text"].as_str().unwrap_or_default();
                 streamed = true;
-                emit_text(&mut stdout, &mut outcome, request.format, text);
+                let text = separated(&mut new_message, &outcome.text, text);
+                emit_text(&mut stdout, &mut outcome, request.format, &text);
             }
             "entries" => {
                 let entries = &event["entries"];
@@ -267,8 +270,10 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
                 for text in assistant_text(entries) {
                     // A message that was not streamed: its committed text, once.
                     if !streamed {
-                        emit_text(&mut stdout, &mut outcome, request.format, &text);
+                        let shown = separated(&mut new_message, &outcome.text, &text);
+                        emit_text(&mut stdout, &mut outcome, request.format, &shown);
                     }
+                    new_message = true;
                     last_answer = Some(text);
                     committed = true;
                 }
@@ -464,6 +469,22 @@ fn emit_text(stdout: &mut impl Write, outcome: &mut Outcome, format: Format, tex
         Format::Json => {}
         Format::JsonStream => crate::say(json!({ "type": "text", "text": text })),
     }
+}
+
+/// `text`, the start of a new message when one ended before it (`new_message`), as a
+/// paragraph of its own: the turn's messages were written end to end (`…tests.Cause : …`).
+fn separated(new_message: &mut bool, before: &str, text: &str) -> String {
+    if !std::mem::take(new_message) {
+        return text.to_owned();
+    }
+    let gap = if before.is_empty() || before.ends_with("\n\n") {
+        ""
+    } else if before.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{gap}{text}")
 }
 
 /// The result block names its call by id. Keep the start's name and target for it.
@@ -747,6 +768,24 @@ mod tests {
         let here = created(json!({ "inPlace": true, "worktree": "/projets/demo" }));
         assert_eq!(worktree(&here, "desk-a"), None);
         assert_eq!(worktree(&|_: &str, _| Ok(json!([])), "desk-a"), None);
+    }
+
+    /// 09/12/2026: two messages of a turn read `…stops before \`n\`.Kévin, j'ai corrigé…`
+    /// on stdout and in `result`. The second starts a paragraph of its own.
+    #[test]
+    fn a_new_message_starts_a_paragraph() {
+        let mut new_message = true;
+        assert_eq!(separated(&mut new_message, "tests.", "Cause"), "\n\nCause");
+        assert!(!new_message);
+        assert_eq!(separated(&mut new_message, "tests.", "Cause"), "Cause");
+        for (before, gap) in [("a\n", "\n"), ("a\n\n", ""), ("", "")] {
+            let mut new_message = true;
+            assert_eq!(
+                separated(&mut new_message, before, "b"),
+                format!("{gap}b"),
+                "{before:?}"
+            );
+        }
     }
 
     #[test]
