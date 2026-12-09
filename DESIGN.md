@@ -675,7 +675,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   came, at least 80 characters a second, at most 400 characters a second or as many as came over the
   last second, and never more than 1 s after it came. A whole answer that comes in one burst (Claude
   Code sends the answer after a tool result that way) thus types out over up to a second instead of
-  appearing at once. Characters are revealed whole. The committed message goes on being revealed
+  appearing at once. Characters are revealed whole, and an inline marker still open on the last line
+  revealed (`` ` ``, `**`, outside a code block) waits for its pair, so that it never shows raw for a
+  frame (termorcli #171). The committed message goes on being revealed
   where the text received left off when it continues that text, and is shown whole at once otherwise;
   the end of the turn does not cut a reveal short. Each item's lines are kept until it changes, so a
   frame wraps only the text that moved.

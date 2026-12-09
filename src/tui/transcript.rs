@@ -3294,6 +3294,30 @@ fn footer_line(footer: &Footer) -> Line<'static> {
 }
 
 /// The lines of `item`; of a text being revealed, its first `shown` bytes only.
+/// Where `text`, the part of an answer revealed so far, may end so that no inline marker
+/// still open on its last line (`` ` ``, `**`) is drawn raw for a frame (termorcli #171):
+/// before that marker, unless the last line is in a fenced code block.
+fn closed_end(text: &str) -> usize {
+    let start = text.rfind('\n').map_or(0, |at| at + 1);
+    let fences = text[..start]
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    let last = &text[start..];
+    if fences % 2 == 1 || last.trim_start().starts_with("```") {
+        return text.len();
+    }
+    let mut end = text.len();
+    if last.matches('`').count() % 2 == 1 {
+        end = end.min(start + last.rfind('`').expect("an odd count"));
+    }
+    let bold = &text[start..end];
+    if bold.matches("**").count() % 2 == 1 {
+        end = start + bold.rfind("**").expect("an odd count");
+    }
+    end
+}
+
 fn item_lines(
     item: &Item,
     shown: Option<usize>,
@@ -3312,8 +3336,12 @@ fn item_lines(
         Item::Head(head) => lines.push(head_line(head, width)),
         Item::Assistant { text, .. } => {
             let start = lines.len();
+            let mut shown_text = part(text);
+            if shown.is_some() {
+                shown_text.truncate(closed_end(&shown_text));
+            }
             links.extend(markdown::answer_with_find(
-                &part(text),
+                &shown_text,
                 width,
                 lines,
                 search,
@@ -3521,6 +3549,38 @@ mod tests {
         assert_eq!(shown_text(&transcript, 0).chars().count(), 400);
         transcript.advance(at + FRAME * 2);
         assert!(shown_text(&transcript, 0).chars().count() > 400);
+    }
+
+    /// An inline marker open at the end of what is revealed waits for its pair, instead of
+    /// showing raw for a frame (termorcli #171).
+    #[test]
+    fn an_open_inline_marker_waits_for_its_pair_while_revealed() {
+        assert_eq!(closed_end("ils ont affiché `1"), "ils ont affiché ".len());
+        assert_eq!(closed_end("affiché `1`, puis"), "affiché `1`, puis".len());
+        assert_eq!(closed_end("un **gras"), "un ".len());
+        assert_eq!(closed_end("a\n`b` et `c"), "a\n`b` et ".len());
+        assert_eq!(closed_end("```\nlet a = `b"), "```\nlet a = `b".len());
+        let start = Instant::now();
+        let mut transcript = Transcript::default();
+        transcript.delta_at("text", "ils ont affiché `1", start);
+        while transcript.advance(start + Duration::from_secs(2)) {}
+        let shown = rows(&transcript, 60, false);
+        assert!(shown.iter().all(|row| !row.contains('`')), "{shown:#?}");
+        assert!(shown.iter().any(|row| row.contains("ils ont affiché")));
+        transcript.delta_at("text", "`, puis 45.", start + Duration::from_secs(2));
+        while transcript.advance(start + Duration::from_secs(4)) {}
+        let shown = rows(&transcript, 60, false);
+        assert!(
+            shown.iter().any(|row| row.contains("affiché 1, puis 45.")),
+            "{shown:#?}"
+        );
+        // A finished answer is drawn whole, an unbalanced backtick included.
+        let mut done = Transcript::default();
+        done.delta("text", "un `reste");
+        done.show_pending();
+        assert!(rows(&done, 60, false)
+            .iter()
+            .any(|row| row.contains("reste")));
     }
 
     #[test]
