@@ -4599,6 +4599,14 @@ impl App {
                         }
                     }
                 }
+                // Cards and questions already waiting when this client subscribed: no
+                // event will announce them again, and unanswered they expire.
+                for card in snapshot["cards"].as_array().into_iter().flatten() {
+                    self.event(&json!({ "type": "card", "card": card }));
+                }
+                for question in snapshot["questions"].as_array().into_iter().flatten() {
+                    self.event(&json!({ "type": "question", "question": question }));
+                }
                 self.subscribed();
             }
             (Call::Subscribe, Err(error)) => {
@@ -14766,6 +14774,27 @@ mod tests {
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "@docs/src/app.rs ");
         assert!(app.dialog.is_none());
+    }
+
+    /// A card or a question already waiting when termorcli subscribes (a second window,
+    /// a reconnection) comes in the snapshot only: it was dropped, and expired unanswered.
+    #[test]
+    fn cards_and_questions_waiting_at_subscription_are_shown() {
+        let mut app = app();
+        app.task = Some("desk-a".into());
+        app.update(Msg::Reply(
+            Call::Subscribe,
+            Ok(json!({
+                "tasks": [{ "taskId": "desk-a", "state": "running" }],
+                "cards": [{ "id": "c1", "name": "command.once" }],
+                "questions": [{ "id": "q1", "taskId": "desk-a" }, { "id": "q2", "taskId": "desk-b" }],
+            })),
+        ));
+        assert_eq!(app.cards.len(), 1);
+        assert_eq!(app.questions.len(), 1);
+        // The same card announced again later is not shown twice.
+        pushed(&mut app, json!({ "type": "card", "card": { "id": "c1" } }));
+        assert_eq!(app.cards.len(), 1);
     }
 
     #[test]
