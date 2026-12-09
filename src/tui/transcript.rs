@@ -731,7 +731,7 @@ fn code_call(code: &str) -> Option<(&'static str, String)> {
 }
 
 /// The line that says most of what a cell does: the comment it opens with, else its first
-/// statement, past its imports and past the text of a long string. A command it runs is
+/// statement, past its imports, its empty starts and the text of a long string. A command it runs is
 /// shown as typed in a shell.
 fn code_line(code: &str) -> String {
     let mut first = None;
@@ -752,6 +752,28 @@ fn code_line(code: &str) -> String {
         }
         first.get_or_insert(line);
         if line.starts_with("import ") || line.starts_with("from ") {
+            continue;
+        }
+        // An empty start (`c = []`, `n = 0`) says nothing of what the cell does.
+        let empty = line.split_once('=').is_some_and(|(names, value)| {
+            !names.trim().is_empty()
+                && names
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | ',' | ' '))
+                && matches!(
+                    value.trim(),
+                    "[]" | "{}"
+                        | "()"
+                        | "0"
+                        | "\"\""
+                        | "''"
+                        | "None"
+                        | "set()"
+                        | "dict()"
+                        | "list()"
+                )
+        });
+        if empty {
             continue;
         }
         text = ["\"\"\"", "'''"]
@@ -3824,6 +3846,14 @@ mod tests {
                 "$ git log --oneline n",
             ),
             ("os.system('cargo test')", "$ cargo test"),
+            (
+                "import os,glob\nc=[]\nseen = set()\nfor base in ['~/lab','~']:\n    c.append(base)",
+                "for base in ['~/lab','~']:",
+            ),
+            ("a == []\nb = 1", "a == []"),
+            ("a != []", "a != []"),
+            ("x = [1]", "x = [1]"),
+            ("c = []", "c = []"),
             ("import os", "import os"),
             ("", ""),
         ];
