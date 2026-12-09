@@ -224,15 +224,21 @@ fn separated(previous: Option<&Item>, item: &Item) -> bool {
 
 /// The pace of the frames while text is being revealed (about 60 a second).
 pub const FRAME: Duration = Duration::from_millis(16);
-/// Text received is shown within this time, however it came.
-const MOST_LAG: Duration = Duration::from_millis(250);
+/// Text received is shown within this time, however it came: also the window over which
+/// the pace of what came is measured ([`MOST_RATE`]).
+const MOST_LAG: Duration = Duration::from_secs(1);
 /// The text waiting is revealed as a share of it each frame: a steady stream shows about
 /// this many seconds after it arrived.
 const SMOOTHING: f64 = 0.15;
 /// Characters a second revealed at least, so that the end of a message never crawls.
 const LEAST_RATE: f64 = 80.0;
+/// Characters a second revealed at most, unless more came over the last [`MOST_LAG`]: a
+/// whole answer that comes in one burst (Claude Code sends the answer after a tool result
+/// so) types out instead of appearing at once, and a stream faster than this keeps up.
+const MOST_RATE: f64 = 400.0;
 
-/// A live item's text, shown up to `shown` (a byte index on a character boundary).
+/// An item's text being revealed, shown up to `shown` (a byte index on a character
+/// boundary).
 #[derive(Debug)]
 struct Reveal {
     at: usize,
@@ -240,6 +246,9 @@ struct Reveal {
     /// Where each delta ended in the text, and when it came: what came [`MOST_LAG`] ago
     /// is shown by then.
     marks: VecDeque<(usize, Instant)>,
+    /// When each delta of the last [`MOST_LAG`] came, and its characters: the pace of the
+    /// stream, which the reveal never falls behind.
+    came: VecDeque<(Instant, usize)>,
 }
 
 /// What an item's lines were drawn from: the same key, the same lines.
@@ -1305,10 +1314,13 @@ impl Transcript {
                 at,
                 shown: 0,
                 marks: VecDeque::new(),
+                came: VecDeque::new(),
             });
             self.reveals.len() - 1
         });
-        self.reveals[found].marks.push_back((end, now));
+        let reveal = &mut self.reveals[found];
+        reveal.marks.push_back((end, now));
+        reveal.came.push_back((now, text.chars().count()));
     }
 
     /// The text of the item at `at`, if it is a message or a reasoning.
@@ -1334,10 +1346,11 @@ impl Transcript {
         self.stepped = None;
     }
 
-    /// One frame of the reveal at `now`. Each live item shows a share of what waits (so
-    /// that a steady stream shows [`SMOOTHING`] seconds after it came), at least
-    /// [`LEAST_RATE`] characters a second, and fast enough that no text is shown more
-    /// than [`MOST_LAG`] after it came. Whether anything more is shown.
+    /// One frame of the reveal at `now`. Each item being revealed shows a share of what
+    /// waits (so that a steady stream shows [`SMOOTHING`] seconds after it came), at least
+    /// [`LEAST_RATE`] characters a second, at most [`MOST_RATE`] or as many as came over
+    /// the last [`MOST_LAG`], and fast enough that no text is shown more than [`MOST_LAG`]
+    /// after it came. Whether anything more is shown.
     pub fn advance(&mut self, now: Instant) -> bool {
         let elapsed = self
             .stepped
@@ -1361,8 +1374,18 @@ impl Transcript {
             {
                 reveal.marks.pop_front();
             }
+            while reveal
+                .came
+                .front()
+                .is_some_and(|(came, _)| now.saturating_duration_since(*came) > MOST_LAG)
+            {
+                reveal.came.pop_front();
+            }
+            let pace = reveal.came.iter().map(|(_, count)| *count).sum::<usize>() as f64
+                / MOST_LAG.as_secs_f64();
             let share = waiting as f64 * (elapsed / SMOOTHING).min(1.0);
             let least = LEAST_RATE * elapsed;
+            let most = MOST_RATE.max(pace) * elapsed;
             // The oldest text waiting is shown by the time it is MOST_LAG old: faster as
             // that time nears, so that it never comes in one jump.
             let due = reveal.marks.front().map_or(0.0, |&(end, came)| {
@@ -1373,7 +1396,7 @@ impl Transcript {
                     left => before * elapsed / left,
                 }
             });
-            let step = (share.max(least).max(due).ceil() as usize).clamp(1, waiting);
+            let step = (share.min(most).max(least).max(due).ceil() as usize).clamp(1, waiting);
             let shown = rest
                 .char_indices()
                 .nth(step)
@@ -1546,11 +1569,29 @@ impl Transcript {
                 let live = |item: &Item| matches!(item, Item::Assistant { live: true, .. });
                 let at = match self.items.iter().rposition(live) {
                     Some(at) => {
+                        let committed = text("text");
+                        // A burst comes just before its message: when the message continues the
+                        // text received, its reveal goes on where it was, its new end due like
+                        // a delta's. Otherwise it is shown whole.
+                        let so_far = self.live_text(at).unwrap_or_default();
+                        let (received, continues) =
+                            (so_far.len(), committed.starts_with(so_far));
+                        let reveal = self.reveals.iter_mut().find(|reveal| reveal.at == at);
+                        match reveal {
+                            Some(reveal) if continues => {
+                                if committed.len() > received {
+                                    reveal.marks.push_back((committed.len(), now));
+                                    let count = committed[received..].chars().count();
+                                    reveal.came.push_back((now, count));
+                                }
+                                self.forget_lines(at);
+                            }
+                            _ => self.changed(at),
+                        }
                         self.items[at] = Item::Assistant {
-                            text: text("text"),
+                            text: committed,
                             live: false,
                         };
-                        self.changed(at);
                         at
                     }
                     None => {
@@ -1871,12 +1912,11 @@ impl Transcript {
         }
     }
 
-    /// The turn ended: nothing is being written any more, what was is shown whole, a
-    /// reasoning's time ends, and a tool without a result did not return.
+    /// The turn ended: nothing is being written any more, a reasoning's time ends, and a
+    /// tool without a result did not return. What was written goes on being revealed at
+    /// its pace: a burst that came just before the end does not appear at once.
     pub fn settle(&mut self) {
         self.close_thinking(Instant::now());
-        self.reveals.clear();
-        self.stepped = None;
         self.head = None;
         self.cache.get_mut().clear();
         for item in &mut self.items {
@@ -3460,8 +3500,9 @@ mod tests {
             assert!(shown - previous < 70, "{} at once", shown - previous);
             previous = shown;
         }
-        // Not in one jump, and never later than the longest lag.
+        // Typed out, not in a few jumps, and never later than the longest lag.
         assert!(frames > 3, "{frames} frames");
+        assert!(at - start >= Duration::from_millis(500), "{:?}", at - start);
         assert!(at - start <= MOST_LAG + FRAME, "{:?}", at - start);
         // Nothing waits: nothing moves, and no frame is asked for.
         assert!(!transcript.advance(at + FRAME));
@@ -3493,7 +3534,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_or_settled_text_shows_whole_at_once() {
+    fn a_committed_message_other_than_the_text_received_shows_whole_at_once() {
         let start = Instant::now();
         let mut transcript = Transcript::default();
         transcript.delta_at("reasoning", "je réfléchis", start);
@@ -3501,19 +3542,47 @@ mod tests {
         transcript.advance(start + FRAME);
         assert!(shown_text(&transcript, 1).len() < "Bonjour, voici".len());
         transcript.entries(&json!([
-            { "role": "assistant", "content": [{ "type": "text", "text": "Bonjour, voici tout." }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "Bonjour, voilà tout." }] },
         ]));
-        assert_eq!(shown_text(&transcript, 1), "Bonjour, voici tout.");
+        assert_eq!(shown_text(&transcript, 1), "Bonjour, voilà tout.");
         // The reasoning ended when the text began: one row that says how long it took.
         assert_eq!(
             rows(&transcript, 40, false),
-            ["   ◆ Réflexion : 3,0 s ›", "", "   Bonjour, voici tout."]
+            ["   ◆ Réflexion : 3,0 s ›", "", "   Bonjour, voilà tout."]
         );
-        // The reasoning is still being revealed until the turn ends.
+        // The reasoning goes on being revealed, the end of the turn included.
         assert!(transcript.pending());
         transcript.settle();
+        while transcript.advance(start + Duration::from_secs(5)) {}
         assert!(!transcript.pending());
         assert_eq!(shown_text(&transcript, 0), "je réfléchis");
+    }
+
+    /// Claude Code sends the answer that follows a tool result in one burst, its message
+    /// and the end of the turn a few milliseconds later (termorcli #161).
+    #[test]
+    fn a_burst_types_out_through_its_message_and_the_end_of_the_turn() {
+        let start = Instant::now();
+        let mut transcript = Transcript::default();
+        let burst = "Le résultat vaut 4. ".repeat(15);
+        transcript.delta_at("text", &burst, start);
+        transcript.advance(start + FRAME);
+        let message = format!("{burst}Fin.");
+        transcript.entries(&json!([
+            { "role": "assistant", "content": [{ "type": "text", "text": message }] },
+        ]));
+        transcript.settle();
+        assert_eq!(transcript.items.len(), 1);
+        assert!(transcript.pending());
+        assert!(shown_text(&transcript, 0).chars().count() < 20);
+        let mut at = start + FRAME;
+        while transcript.pending() {
+            at += FRAME;
+            transcript.advance(at);
+        }
+        assert_eq!(shown_text(&transcript, 0), message);
+        assert!(at - start >= Duration::from_millis(500), "{:?}", at - start);
+        assert!(at - start <= MOST_LAG + FRAME * 2, "{:?}", at - start);
     }
 
     #[test]
@@ -4000,6 +4069,7 @@ mod tests {
             assert_eq!(transcript.items.len(), 1);
             transcript.delta("text", "Bonjour");
             transcript.settle();
+            transcript.show_pending();
             let lines = transcript.lines(60, false);
             let shown = rows(&transcript, 60, false);
             // The message's block takes three rows, a blank one parts it from the turn.
@@ -4072,6 +4142,7 @@ mod tests {
         // The first other item ends it: one row, with the time it took.
         transcript.delta_at("text", "Voici.", start + Duration::from_secs(6));
         transcript.settle();
+        transcript.show_pending();
         let done = rows(&transcript, 40, false);
         assert_eq!(done[1], "   ◆ Réflexion : 6,0 s ›");
         assert_eq!(done[2..], ["", "   Voici."]);

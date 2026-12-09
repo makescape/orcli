@@ -4325,6 +4325,10 @@ impl App {
                     self.supports("steerProtocol"),
                     self.supports("codexChecklistProtocol"),
                 );
+                // A committed message that goes on from the text received adds its end.
+                if self.reduced_motion {
+                    self.transcript.show_pending();
+                }
                 if self.transcript.items[old..]
                     .iter()
                     .any(|item| matches!(item, Item::Compacted { .. }))
@@ -17115,7 +17119,8 @@ mod tests {
         assert!(frames > 1);
         // All shown: no frame moves anything any more.
         assert!(!app.reveal(start + super::super::transcript::FRAME * (frames + 1)));
-        // The end of the turn shows the rest whole.
+        // The end of the turn does not cut the rest short: it is revealed, then the
+        // screen rests.
         pushed(
             &mut app,
             json!({ "type": "delta", "taskId": task, "kind": "text", "text": " et au revoir" }),
@@ -17125,7 +17130,14 @@ mod tests {
             &mut app,
             json!({ "type": "status", "taskId": task, "state": "idle" }),
         );
-        assert!(!app.revealing() && !app.animated());
+        assert!(app.revealing() && app.animated());
+        let later = Instant::now();
+        let mut frames = 0;
+        while app.revealing() {
+            frames += 1;
+            app.reveal(later + super::super::transcript::FRAME * frames);
+        }
+        assert!(!app.animated());
     }
 
     #[test]

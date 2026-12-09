@@ -671,9 +671,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
   The live item keeps all the text received and shows a part that grows each frame (about 60 a second,
   only while text waits): a share of what waits, so that a steady stream shows about 150 ms after it
-  came, at least 80 characters a second, and never more than 250 ms after it came. Characters are
-  revealed whole. The committed message, or the end of the turn, shows it whole at once. Each item's
-  lines are kept until it changes, so a frame wraps only the text that moved.
+  came, at least 80 characters a second, at most 400 characters a second or as many as came over the
+  last second, and never more than 1 s after it came. A whole answer that comes in one burst (Claude
+  Code sends the answer after a tool result that way) thus types out over up to a second instead of
+  appearing at once. Characters are revealed whole. The committed message goes on being revealed
+  where the text received left off when it continues that text, and is shown whole at once otherwise;
+  the end of the turn does not cut a reveal short. Each item's lines are kept until it changes, so a
+  frame wraps only the text that moved.
 - **Menus of the message** (`/`, `$`, `@`), as Grok shows its own: the character
   typed stays in the composer with what follows it, and a list opens against the composer, above
   it, as wide as it, between two rules `─` in the
