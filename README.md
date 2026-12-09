@@ -75,6 +75,10 @@ stdout. The stream emits `text` (with `text`), `tool` (with `id`, `name`, `targe
 and `status`), and `question` (with the request in `question` and `status: "skipped"`).
 The last line has `type: "result"` and all the fields of `--json`.
 
+Print mode refuses every permission card, since no one is there to answer it (fewer cards come with
+`--mode auto` or `--yolo`; a host command always asks). Each refusal is said on stderr and listed in
+`permissionDenials`, the model is told no one could answer, and the run exits with 1.
+
 Use `-o <file>` or `--output <file>` to also write the last assistant message as plain text to a file.
 A write error goes to stderr and exits nonzero after the turn.
 

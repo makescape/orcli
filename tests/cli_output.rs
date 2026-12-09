@@ -15,7 +15,12 @@ while IFS= read -r line; do
     id=${line#*'"id":'}
     id=${id%%,*}
     case "$line" in
-        *'"method":"harness_status"'*) result="{\"rpcProtocol\":$protocol}" ;;
+        *'"method":"harness_status"'*) result="{\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1}" ;;
+        *'"method":"harness_answer"'*)
+            printf '%s\n' "$line" >> answer.log
+            printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+            result=null
+            ;;
         *'"method":"server_version"'*) result='"test"' ;;
         *'"method":"subscribe"'*) result='{}' ;;
         *'"method":"harness_engines"'*) result='[{"id":"first","accounts":false},{"id":"test","accounts":false}]' ;;
@@ -59,6 +64,7 @@ while IFS= read -r line; do
                 *'"consigne":"two messages"'*) two_messages=yes ;;
                 *'"consigne":"committed last"'*) two_messages=committed ;;
                 *'"consigne":"never ends"'*) two_messages=never ;;
+                *'"consigne":"asks a card"'*) two_messages=card ;;
                 *) two_messages=no ;;
             esac
             result='{}'
@@ -71,7 +77,9 @@ while IFS= read -r line; do
             if [ "$two_messages" = yes ] || [ "$two_messages" = committed ]; then
                 printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"réponse "},{"type":"text","text":"finale"}]}]}}\n' "$task"
             fi
-            if [ "$two_messages" != never ]; then
+            if [ "$two_messages" = card ]; then
+                printf '{"event":{"type":"card","card":{"id":"card-1","taskId":"%s","name":"command.once"}}}\n' "$task"
+            elif [ "$two_messages" != never ]; then
                 printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
             fi
             result='{}'
@@ -630,4 +638,35 @@ fn a_worktree_turn_names_its_worktree() {
     );
     let output = print_cli(dir.path()).arg("Salut").output().unwrap();
     assert!(!String::from_utf8_lossy(&output.stderr).contains("worktree"));
+}
+
+/// 09/12/2026: a card `-p` refused (no one to answer) reached the model as "the user refused
+/// this request", which then offered to ask again, and the run exited 0 although nothing it
+/// asked was done. The refusal carries a note naming print mode, and the run exits with 1.
+#[test]
+fn a_refused_card_tells_the_model_why_and_fails_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = print_cli(dir.path())
+        .args(["--json", "asks a card"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("permission refused: command.once (no one to answer"),
+        "{stderr}"
+    );
+    let object: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        object["permissionDenials"],
+        serde_json::json!(["command.once"])
+    );
+    assert_eq!(object["isError"], false);
+    let answer: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("answer.log")).unwrap())
+            .unwrap();
+    assert_eq!(answer["params"]["decision"], "deny");
+    let note = answer["params"]["note"].as_str().unwrap();
+    assert!(note.contains("print mode (-p)"), "{note}");
+    assert!(note.contains("interactive termorcli"), "{note}");
 }
