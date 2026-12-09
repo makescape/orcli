@@ -3334,10 +3334,11 @@ fn item_lines(
     match item {
         Item::User(text) => bubble(text, look, lines, search),
         Item::Head(head) => lines.push(head_line(head, width)),
-        Item::Assistant { text, .. } => {
+        Item::Assistant { text, live } => {
             let start = lines.len();
             let mut shown_text = part(text);
-            if shown.is_some() {
+            // Only while more may come: a finished answer is drawn whole (#173).
+            if *live || shown.is_some_and(|shown| shown < text.len()) {
                 shown_text.truncate(closed_end(&shown_text));
             }
             links.extend(markdown::answer_with_find(
@@ -3574,13 +3575,20 @@ mod tests {
             shown.iter().any(|row| row.contains("affiché 1, puis 45.")),
             "{shown:#?}"
         );
-        // A finished answer is drawn whole, an unbalanced backtick included.
+        // A finished answer is drawn whole, an unpaired backtick included, through its
+        // message and the end of the turn (termorcli #173).
         let mut done = Transcript::default();
-        done.delta("text", "un `reste");
-        done.show_pending();
-        assert!(rows(&done, 60, false)
-            .iter()
-            .any(|row| row.contains("reste")));
+        done.delta_at("text", "un `reste", start);
+        done.entries(&json!([
+            { "role": "assistant", "content": [{ "type": "text", "text": "un `reste" }] },
+        ]));
+        done.settle();
+        while done.advance(start + Duration::from_secs(2)) {}
+        let shown = rows(&done, 60, false);
+        assert!(
+            shown.iter().any(|row| row.contains("un `reste")),
+            "{shown:#?}"
+        );
     }
 
     #[test]
