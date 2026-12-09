@@ -684,18 +684,18 @@ fn mode_line(mode: &str, restarted: bool) -> String {
     }
 }
 
-/// The harness's notice of a missed prompt cache (`Cache du prompt manqué : 12 616 jetons
-/// renvoyés sans cache (début du contexte modifié)`) in the language of the interface.
+/// The harness's notice of a missed prompt cache (`Prompt cache missed: 12 616 tokens sent
+/// again without the cache (start of the context changed)`) in the language of the interface.
 /// `None`: a text that no longer reads so, shown as received.
 fn cache_miss(said: &str) -> Option<String> {
-    let rest = said.strip_prefix("Cache du prompt manqué : ")?;
-    let (tokens, rest) = rest.split_once(" jetons renvoyés sans cache (")?;
+    let rest = said.strip_prefix("Prompt cache missed: ")?;
+    let (tokens, rest) = rest.split_once(" tokens sent again without the cache (")?;
     let cause = rest.strip_suffix(')')?;
     let digits: String = tokens.chars().filter(char::is_ascii_digit).collect();
     let tokens = super::activity::count(digits.parse().ok()?);
-    let cause = match (cause, cause.strip_suffix(" min sans requête")) {
-        ("changement de modèle", _) => tr!("the model changed", "changement de modèle").to_owned(),
-        ("début du contexte modifié", _) => tr!(
+    let cause = match (cause, cause.strip_suffix(" min without a request")) {
+        ("model changed", _) => tr!("the model changed", "changement de modèle").to_owned(),
+        ("start of the context changed", _) => tr!(
             "the start of the context changed",
             "début du contexte modifié"
         )
@@ -4016,8 +4016,9 @@ mod tests {
         );
         assert!(mode_line("plan", true).ends_with("dans le sandbox, ses variables sont perdues"));
         // A missed cache is said in the language of the interface; an unknown text stays.
-        let missed = "Cache du prompt manqué : 12\u{202f}616 jetons renvoyés sans cache (début du contexte modifié)";
-        let idle = "Cache du prompt manqué : 900 jetons renvoyés sans cache (7 min sans requête)";
+        let missed = "Prompt cache missed: 12\u{202f}616 tokens sent again without the cache (start of the context changed)";
+        let idle = "Prompt cache missed: 900 tokens sent again without the cache (7 min without a request)";
+        let model = "Prompt cache missed: 3 tokens sent again without the cache (model changed)";
         crate::i18n::with(crate::i18n::Lang::En, || {
             assert_eq!(
                 cache_miss(missed).unwrap(),
@@ -4028,7 +4029,10 @@ mod tests {
                 .ends_with("(7 min without a request)"));
         });
         assert!(cache_miss(idle).unwrap().ends_with("(7 min sans requête)"));
-        assert_eq!(cache_miss("Cache du prompt : autre chose"), None);
+        assert!(cache_miss(model)
+            .unwrap()
+            .ends_with("(changement de modèle)"));
+        assert_eq!(cache_miss("Prompt cache missed: something else"), None);
         transcript.entries(&json!([{ "role": "system", "content": [
             { "type": "notice", "kind": "cache.miss", "text": "autre chose" },
             { "type": "notice", "kind": "cache.miss", "text": idle },
@@ -4037,7 +4041,10 @@ mod tests {
             transcript.items[2..],
             [
                 Item::Notice("autre chose".into()),
-                Item::Notice(idle.into()),
+                Item::Notice(
+                    "Cache du prompt manqué : 900 jetons renvoyés sans cache (7 min sans requête)"
+                        .into()
+                ),
             ]
         );
     }
