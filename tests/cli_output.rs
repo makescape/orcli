@@ -291,7 +291,7 @@ fn an_answer_file_preserves_stdout_and_a_write_failure_exits_after_the_turn() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(output.stdout, "bonjour\nréponse finale\n".as_bytes());
+    assert_eq!(output.stdout, "bonjour\n\nréponse finale\n".as_bytes());
     assert_eq!(
         std::fs::read(dir.path().join("answer.txt")).unwrap(),
         "réponse finale".as_bytes()
@@ -339,7 +339,8 @@ fn piped_input_is_context_for_a_prompt_and_a_prompt_on_its_own() {
 }
 
 /// A text the engine commits without streaming it, after one it streamed, is written too,
-/// and the streamed one is not written twice.
+/// and the streamed one is not written twice. Each message starts a paragraph (09/12/2026:
+/// they were written end to end).
 #[test]
 fn a_text_committed_without_a_stream_follows_a_streamed_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -355,18 +356,18 @@ fn a_text_committed_without_a_stream_follows_a_streamed_one() {
     };
     assert_eq!(
         run(&["-o", answer.to_str().unwrap()]),
-        "bonjour\nréponse finale\n"
+        "bonjour\n\nréponse finale\n"
     );
     assert_eq!(std::fs::read_to_string(&answer).unwrap(), "réponse finale");
     let object: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
-    assert_eq!(object["result"], "bonjour\nréponse finale");
+    assert_eq!(object["result"], "bonjour\n\nréponse finale");
     let texts: Vec<String> = run(&["--json-stream"])
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .filter(|event| event["type"] == "text")
         .map(|event| event["text"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(texts, ["bonjour\n", "réponse finale"]);
+    assert_eq!(texts, ["bonjour\n", "\nréponse finale"]);
 }
 
 #[test]
