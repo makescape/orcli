@@ -5,6 +5,10 @@
 //!
 //! The daemon keeps its guarantees: a permission card is refused (no one is there to
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
+//!
+//! The task is closed once its turn ends, so its kernel stops and `-c` or `-s` can reopen it
+//! (the daemon refuses to reopen a task still open). Ctrl+C stops the turn before termorcli
+//! ends, never leaving it to run in the daemon with no one to see it.
 use crate::choices;
 use crate::daemon::{Daemon, Incoming};
 use crate::tui::activity::{self, Activity};
@@ -13,11 +17,20 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// The longest a turn may run before termorcli stops it.
 const TURN_LIMIT: Duration = Duration::from_secs(3600);
+
+/// How often the wait for the daemon looks whether Ctrl+C came.
+const TICK: Duration = Duration::from_millis(100);
+
+/// The exit code of a turn stopped by Ctrl+C or a signal, as a shell gives (128 + SIGINT).
+const INTERRUPTED: u8 = 130;
+
+/// How long termorcli waits for its task to close, behind a turn still stopping.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 pub struct Request {
     pub prompt: String,
@@ -51,7 +64,9 @@ struct Outcome {
     denied: Vec<String>,
 }
 
-pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String> {
+/// The exit code: 0 for a turn that ended well, 1 for one that failed, [`INTERRUPTED`].
+pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> {
+    crate::interrupt::catch();
     let (tx, rx) = channel();
     let daemon = Daemon::start(program, data, move |incoming| {
         let _ = tx.send(incoming);
@@ -138,6 +153,10 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
     }
     params["taskId"] = json!(task);
     params["engine"] = json!(engine);
+    if crate::interrupt::caught() {
+        eprintln!("{}", stopped());
+        return Ok(INTERRUPTED);
+    }
     let started = Instant::now();
     daemon.call(method, params)?;
 
@@ -152,9 +171,15 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
     let mut ran = false;
     let mut stdout = std::io::stdout();
     let mut tools = ToolEvents::default();
+    let mut interrupted = false;
     loop {
-        let left = TURN_LIMIT.saturating_sub(started.elapsed());
-        let event = match rx.recv_timeout(left) {
+        if crate::interrupt::caught() {
+            let _ = daemon.call("harness_stop", json!({ "taskId": task }));
+            outcome.error = Some(stopped());
+            interrupted = true;
+            break;
+        }
+        let event = match rx.recv_timeout(TICK) {
             Ok(Incoming::Event(event)) => event,
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 outcome.error = Some(
@@ -166,6 +191,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
                 );
                 break;
             }
+            Err(RecvTimeoutError::Timeout) if started.elapsed() < TURN_LIMIT => continue,
             Err(RecvTimeoutError::Timeout) => {
                 let _ = daemon.call("harness_stop", json!({ "taskId": task }));
                 outcome.error =
@@ -274,6 +300,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         .call("harness_journal", activity::params(&task))
         .map(|events| Activity::read(&events))
         .unwrap_or_default();
+    close(&daemon, &rx, &task);
     let saved = request.output.map_or(Ok(()), |path| {
         let answer = last_answer.as_deref().unwrap_or(&outcome.text);
         std::fs::write(&path, answer).map_err(|error| {
@@ -312,7 +339,44 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
         eprintln!("{}", summary(took, &spent, &task));
     }
     saved?;
-    Ok(outcome.error.is_none())
+    Ok(match (interrupted, &outcome.error) {
+        (true, _) => INTERRUPTED,
+        (false, Some(_)) => 1,
+        (false, None) => 0,
+    })
+}
+
+/// Closes `task` and waits until the daemon says it is (`closed`), within [`CLOSE_WAIT`]: a
+/// task left open keeps its kernel, and the daemon refuses to reopen it for a `-c` or `-s`
+/// that follows at once. The close is queued behind a turn still stopping.
+fn close(daemon: &Daemon, events: &Receiver<Incoming>, task: &str) {
+    if daemon
+        .call("harness_close", json!({ "taskId": task }))
+        .is_err()
+    {
+        return;
+    }
+    let deadline = Instant::now() + CLOSE_WAIT;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Incoming::Event(event)) = events.recv_timeout(left) else {
+            return;
+        };
+        if event["type"] == "status"
+            && event["taskId"] == task
+            && matches!(event["state"].as_str(), Some("closed" | "failed"))
+        {
+            return;
+        }
+    }
+}
+
+/// What a turn stopped by Ctrl+C or a signal says.
+fn stopped() -> String {
+    tr!(
+        "interrupted: the turn was stopped",
+        "interrompu : le tour a été arrêté"
+    )
+    .to_owned()
 }
 
 /// Whether a card is of `task` or of one of its workers (`<task>-w<n>`).

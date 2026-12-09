@@ -62,7 +62,9 @@ termorcli check-package <dir>  Whether this termorcli can run the harness packag
 ```
 
 Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
-session reports an error on stderr and exits nonzero.
+session reports an error on stderr and exits nonzero. A `-p` run closes its session once the turn
+ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
+the turn, and the commands it runs, before termorcli exits with code 130.
 
 In print mode, use `--json` for one final object, or `--json-stream` for live JSON lines on
 stdout. The stream emits `text` (with `text`), `tool` (with `id`, `name`, `target`,
