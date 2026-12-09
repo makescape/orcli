@@ -902,14 +902,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   When targeted interruptions are available, `ctrl+x` on a running agent in the list opens a
   confirmation naming it. Enter asks the harness to stop that agent, and the footer gives the
   harness's answer. The agent's existing finished step determines when its state changes.
-- **Grouped steps**, as Grok's default density (*Tool density* `grouped`): three or more consecutive steps of one turn that
-  succeeded and read, searched, listed, edited or ran a command share one row: `◈ Edited 2 files,
+- **Grouped steps**, as Grok's default density (*Tool density* `grouped`): two or more consecutive steps of one turn that
+  succeeded or still run, and read, searched, listed, edited or ran a command, share one row (Grok waits for
+  three; termorcli folds from two so that a run never shrinks while it grows, termorcli #169): `◈ Edited 2 files,
   explored 1 directory, 4 files, 2 searches, ran 1 command +16 -2 ›` (French `◈ Modifié 2
   fichiers, exploré 1 dossier, 4 fichiers, 2 recherches, lancé 1 commande +16 -2 ›`): `◈` in
   `HINT`, each verb bold `MUTED` and what it counts `MUTED`, the lines the edits added `GREEN` and
-  removed `RED`, `›` `FAINT` (`▾` once open). Click it or press `ctrl+o` to see the individual
-  steps. A failed or running step, a web step, a shell the user ran, a task list and a delegation
-  stay visible on their own and end the run.
+  removed `RED`, `›` `FAINT` (`▾` once open); the `◈` `VIOLET` while one of its steps runs. Click
+  it or press `ctrl+o` to see the individual steps. A failed step, a web step, a shell the user
+  ran, a task list and a delegation stay visible on their own and end the run.
 - **Tool density** (`/density`, `/densité`), as Grok's `/density` in three levels (Grok has
   five): a quick list `Tool density` (`Densité des outils`), each level with what it shows, the
   one in effect selected.
@@ -919,8 +920,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - `Compact` (`Compacte`): two or more consecutive steps that succeeded, of any kind, share
     one `◈` row, its counts as above plus `used 2 tools` (`utilisé 2 outils`) for a web step, a
     delegation or any other tool, and the `+16 -2` of the edits.
-  In each, a step that failed or still runs stands alone and ends the run, as do a shell the
-  user ran and a task list (their own state, which a count would hide). The choice applies at
+  In each, a step that failed stands alone and ends the run, as do a shell the user ran and a
+  task list (their own state, which a count would hide); a step that still runs joins the run
+  (a web step or a delegation only once done, their progress being their own rows). The choice applies at
   once: the whole conversation is drawn again, the steps clicked open or closed back to the
   level's default. Chosen in the list, it is written to `config.json` as `"density":
   "detailed" | "grouped" | "compact"` (the other keys kept, rewritten in alphabetical order; a

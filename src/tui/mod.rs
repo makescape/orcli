@@ -2639,10 +2639,15 @@ mod tests {
         let label = "◈ Exploré 1 dossier, 2 fichiers, 1 recherche ›";
         let closed = screen(&mut app, 90, 40);
         assert!(has(&closed, label));
-        for target in ["fichier-e", "fichier-f", "fichier-g", "fichier-h"] {
-            assert!(has(&closed, target), "{closed:#?}");
+        // The failure stands alone; the steps after it, the running one included, fold.
+        assert!(has(&closed, "fichier-e"), "{closed:#?}");
+        assert!(has(
+            &closed,
+            "◈ Exploré 1 dossier, 1 fichier, 1 recherche ›"
+        ));
+        for hidden in ["fichier-b", "fichier-f", "fichier-h"] {
+            assert!(!has(&closed, hidden), "{closed:#?}");
         }
-        assert!(!has(&closed, "fichier-b"));
 
         let (x, y) = locate(&frame(&mut app, 90, 40), label).unwrap();
         tap(&mut app, x, y);
@@ -4867,14 +4872,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = a_turn(("codex", "Codex"));
         app.settings.user = Some(directory.path().to_owned());
-        // Two successes in a row: grouped leaves them alone, compact folds them.
+        // A read and a web search: grouped leaves them alone, compact folds them.
         let task = app.task.clone().unwrap();
         app.update(Msg::Daemon(Incoming::Event(
             json!({ "type": "entries", "taskId": task,
             "entries": [
                 { "role": "assistant", "content": [
                     { "type": "tool_use", "id": "r1", "name": "Read", "input": { "path": "a.py" } },
-                    { "type": "tool_use", "id": "r2", "name": "Read", "input": { "path": "b.py" } },
+                    { "type": "tool_use", "id": "r2", "name": "web_search", "input": { "query": "b" } },
                 ] },
                 { "role": "tool", "content": [
                     { "type": "tool_result", "toolUseId": "r1", "status": "ok" },
@@ -4892,7 +4897,10 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.settings.chrome.density, Some(chrome::Density::Compact));
         let shown = screen(&mut app, 100, 30);
-        assert!(has(&shown, "◈ Exploré 2 fichiers ›"), "{shown:#?}");
+        assert!(
+            has(&shown, "◈ Exploré 1 fichier, utilisé 1 outil ›"),
+            "{shown:#?}"
+        );
         assert!(has(&shown, "✓ Densité des outils : Compacte"), "{shown:#?}");
         let saved: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(directory.path().join("config.json")).unwrap(),

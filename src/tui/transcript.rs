@@ -885,6 +885,8 @@ struct Group {
     added: usize,
     removed: usize,
     open: bool,
+    /// One of its steps still runs: its `◈` is violet.
+    running: bool,
 }
 
 impl Group {
@@ -896,17 +898,19 @@ impl Group {
         let Item::Tool(tool) = item else {
             return false;
         };
-        if tool.status.as_deref() != Some("ok")
+        // A step that runs joins, so that the run never folds once it is drawn (#169).
+        let running = tool.status.is_none();
+        if !(running || tool.status.as_deref() == Some("ok"))
             || tool.name == USER_SHELL
             || tool.name == TODO_WRITE
         {
             return false;
         }
         if tool.web || !tool.agents.is_empty() {
-            if any {
+            if any && !running {
                 self.others += 1;
             }
-            return any;
+            return any && !running;
         }
         match Kind::of(&tool.name) {
             Kind::Read => self.reads += 1,
@@ -919,9 +923,10 @@ impl Group {
                 self.removed += removed;
             }
             Kind::Run => self.runs += 1,
-            _ if any => self.others += 1,
+            _ if any && !running => self.others += 1,
             _ => return false,
         }
+        self.running |= running;
         true
     }
 
@@ -964,7 +969,8 @@ impl Group {
         if let Some(used) = count(self.others, tr!("tool", "outil"), tr!("tools", "outils")) {
             parts.push((tr!("used", "utilisé"), used));
         }
-        let mut spans = vec![Span::styled("   ◈ ", theme::fg(HINT))];
+        let mark = if self.running { VIOLET } else { HINT };
+        let mut spans = vec![Span::styled("   ◈ ", theme::fg(mark))];
         for (at, (verb, what)) in parts.into_iter().enumerate() {
             let verb = match at {
                 0 => capitalized(verb),
@@ -2122,11 +2128,11 @@ impl Transcript {
                 collapsed = None;
                 hidden_by = None;
                 let mut run = Group::default();
-                // Detailed: no group; grouped: three steps that read, searched, listed,
+                // Detailed: no group; grouped: two steps that read, searched, listed,
                 // edited or ran; compact: two steps of any kind.
                 let (any, least) = match self.density {
                     Density::Detailed => (false, usize::MAX),
-                    Density::Grouped => (false, 3),
+                    Density::Grouped => (false, 2),
                     Density::Compact => (true, 2),
                 };
                 let len = self.items[at..]
@@ -4815,6 +4821,30 @@ mod tests {
         assert!(open.iter().any(|row| row.contains("raise ValueError")));
     }
 
+    /// Calls that come one after another never make the conversation shrink: from the second,
+    /// one row that counts them, the call that runs included (termorcli #169).
+    #[test]
+    fn a_run_of_steps_grows_in_one_row_and_never_folds() {
+        let mut transcript = Transcript::default();
+        let mut heights = Vec::new();
+        for id in ["a", "b", "c", "d"] {
+            transcript.entries(&json!([{ "role": "assistant", "content": [
+                { "type": "tool_use", "id": id, "name": "run_code", "input": { "code": "print(1)" } },
+            ] }]));
+            heights.push(rows(&transcript, 80, false).len());
+            transcript.entries(&json!([{ "role": "tool", "content": [
+                { "type": "tool_result", "toolUseId": id, "status": "ok", "output": "1" },
+            ] }]));
+            heights.push(rows(&transcript, 80, false).len());
+        }
+        assert!(
+            heights.windows(2).all(|pair| pair[1] >= pair[0]),
+            "{heights:?}"
+        );
+        assert_eq!(heights.iter().max(), Some(&1), "{heights:?}");
+        assert_eq!(rows(&transcript, 80, false), ["   ◈ Lancé 4 commandes ›"]);
+    }
+
     /// A turn of steps: two that succeed (a web search and a read), one that fails, then an
     /// edit and a command that succeed, and one that still runs.
     fn mixed_steps() -> Transcript {
@@ -4846,13 +4876,19 @@ mod tests {
     }
 
     #[test]
-    fn the_density_folds_runs_of_successes_and_keeps_failures_and_running_steps_alone() {
+    fn the_density_folds_runs_that_succeed_or_run_and_keeps_failures_alone() {
         let mut transcript = mixed_steps();
-        // Grouped (the default): no run of three that read, searched, edited or ran.
+        // Grouped (the default): the edit, the command done and the one that runs share a
+        // row; the web step, the read alone and the failure keep theirs.
         let grouped = rows(&transcript, 80, false);
-        assert!(!grouped.iter().any(|row| row.contains('◈')), "{grouped:#?}");
-        // Compact: any two successes in a row share a row; the failure and the step that
-        // runs stand alone between them.
+        let folded: Vec<&String> = grouped.iter().filter(|row| row.contains('◈')).collect();
+        assert_eq!(
+            folded,
+            ["   ◈ Modifié 1 fichier, lancé 2 commandes +1 ›"],
+            "{grouped:#?}"
+        );
+        assert!(grouped.iter().any(|row| row.contains("◆ Read calc.py")));
+        // Compact: any two in a row share a row; the failure stands alone between them.
         transcript.set_density(Density::Compact);
         let compact = rows(&transcript, 80, false);
         let folded: Vec<&String> = compact.iter().filter(|row| row.contains('◈')).collect();
@@ -4860,7 +4896,7 @@ mod tests {
             folded,
             [
                 "   ◈ Exploré 1 fichier, utilisé 1 outil ›",
-                "   ◈ Modifié 1 fichier, lancé 1 commande +1 ›"
+                "   ◈ Modifié 1 fichier, lancé 2 commandes +1 ›"
             ],
             "{compact:#?}"
         );
@@ -4868,10 +4904,17 @@ mod tests {
             compact.iter().any(|row| row.contains("false")),
             "{compact:#?}"
         );
-        assert!(
-            compact.iter().any(|row| row.contains("◆ Bash sleep 9")),
-            "{compact:#?}"
-        );
+        // While one of its steps runs, the `◈` is violet.
+        let lines = transcript.lines(80, false);
+        let violet = lines
+            .iter()
+            .find(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.content.contains("Modifié"))
+            })
+            .unwrap();
+        assert_eq!(colour_of(violet, "◈"), Some(VIOLET));
         with(Lang::En, || {
             let compact = rows(&transcript, 80, false);
             assert!(
