@@ -173,15 +173,28 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
                 break;
             }
         };
-        // A card of this task or of one of its workers: no one is here to allow it.
+        // A card of this task or of one of its workers: no one is here to allow it. The
+        // daemon sends every client every card: another window's is not refused here.
+        if event["type"] == "card" && !card_of(&task, &event["card"]) {
+            continue;
+        }
         if event["type"] == "card" {
             let card = &event["card"];
             let name = card["name"].as_str().unwrap_or_default().to_owned();
+            // A host command asks a human each time, whatever the mode.
+            let hint = if name == "command.once" {
+                tr!(
+                    "a host command needs an interactive termorcli",
+                    "une commande sur la machine demande un termorcli interactif"
+                )
+            } else {
+                tr!("see --mode auto or --yolo", "vois --mode auto ou --yolo")
+            };
             eprintln!(
                 "{}",
                 trf!(
-                    "permission refused: {name} (no one to answer; see --mode auto or --yolo)",
-                    "autorisation refusée : {name} (personne pour répondre ; vois --mode auto ou --yolo)"
+                    "permission refused: {name} (no one to answer; {hint})",
+                    "autorisation refusée : {name} (personne pour répondre ; {hint})"
                 )
             );
             outcome.denied.push(name);
@@ -300,6 +313,17 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<bool, String
     }
     saved?;
     Ok(outcome.error.is_none())
+}
+
+/// Whether a card is of `task` or of one of its workers (`<task>-w<n>`).
+fn card_of(task: &str, card: &Value) -> bool {
+    card["taskId"].as_str().is_some_and(|id| {
+        id == task
+            || id
+                .strip_prefix(task)
+                .and_then(|rest| rest.strip_prefix("-w"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 fn emit_text(stdout: &mut impl Write, outcome: &mut Outcome, format: Format, text: &str) {
@@ -517,6 +541,19 @@ fn summary(took: Duration, spent: &Activity, task: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// 09/12/2026: a `-p` run refused every card the daemon broadcast, a window's
+    /// `command.once` included. Only its own task's and its workers' now.
+    #[test]
+    fn only_cards_of_the_task_and_its_workers_are_refused() {
+        let card = |task: &str| json!({ "id": "c", "taskId": task });
+        assert!(card_of("desk-a", &card("desk-a")));
+        assert!(card_of("desk-a", &card("desk-a-w3")));
+        for other in ["desk-b", "desk-ab", "desk-a-wx", "desk-a-w", "desk-a-w1-w2"] {
+            assert!(!card_of("desk-a", &card(other)), "{other}");
+        }
+        assert!(!card_of("desk-a", &json!({ "id": "c" })));
+    }
+
     use super::*;
     use crate::i18n::{with, Lang};
 
