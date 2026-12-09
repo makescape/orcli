@@ -4331,7 +4331,8 @@ mod tests {
         app.task = Some("desk-test".to_owned());
         app.transcript.push(Item::User("réponds".into()));
         app.reading.snap = Some(app.transcript.items.len() - 1);
-        let answer: Vec<String> = (1..=40).map(|n| format!("ligne {n}")).collect();
+        // An answer shorter than the page: the prompt holds the top (a longer one is followed, #192).
+        let answer: Vec<String> = (1..=5).map(|n| format!("ligne {n}")).collect();
         app.transcript
             .entries(&json!([{ "role": "assistant", "content": [
             { "type": "text", "text": answer.join("\n\n") },
@@ -4939,16 +4940,45 @@ mod tests {
             .unwrap();
         assert!(prompt <= 4, "{shown:#?}");
         assert!(!has(&shown, "ligne 29"), "{shown:#?}");
-        // Its answer comes under it; more than a page says so, without moving.
-        let task = app.task.clone().unwrap();
-        let long: String = (0..40).map(|at| format!("Ligne {at}.\n\n")).collect();
-        app.update(Msg::Daemon(Incoming::Event(
-            json!({ "type": "entries", "taskId": task,
-            "entries": [{ "role": "assistant", "content": [{ "type": "text", "text": long }] }] }),
-        )));
-        let shown = screen(&mut app, 100, 30);
-        assert!(has(&shown, "❯ deuxième question"), "{shown:#?}");
-        assert!(has(&shown, "Ligne 0."), "{shown:#?}");
+        // Its answer comes under it and, once it reaches the bottom, the view follows its
+        // end as it is written: no `new activity` to click (#192).
+        let answer = |app: &mut App| {
+            let task = app.task.clone().unwrap();
+            let text: String = (0..40).map(|at| format!("Ligne {at}.\n\n")).collect();
+            app.update(Msg::Daemon(Incoming::Event(
+                json!({ "type": "entries", "taskId": task,
+                "entries": [{ "role": "assistant", "content": [{ "type": "text", "text": text }] }] }),
+            )));
+            let start = Instant::now();
+            for tenth in 1..=50 {
+                app.transcript
+                    .advance(start + Duration::from_millis(100 * tenth));
+                screen(app, 100, 30);
+            }
+            screen(app, 100, 30)
+        };
+        let shown = answer(&mut app);
+        assert!(has(&shown, "Ligne 39."), "{shown:#?}");
+        assert!(!has(&shown, "❯ deuxième question"), "{shown:#?}");
+        assert!(!has(&shown, "nouvelle activité"), "{shown:#?}");
+        // A reader who scrolls up before the answer fills the page stays where they are.
+        let mut app = a_turn(("codex", "Codex"));
+        for at in 0..30 {
+            app.transcript.push(Item::Info(format!("ligne {at}")));
+        }
+        screen(&mut app, 100, 30);
+        type_text(&mut app, "deuxième question");
+        press(&mut app, KeyCode::Enter);
+        screen(&mut app, 100, 30);
+        mouse(
+            &mut app,
+            ratatui::crossterm::event::MouseEventKind::ScrollUp,
+            10,
+            10,
+        );
+        let held = screen(&mut app, 100, 30);
+        let shown = answer(&mut app);
+        assert_eq!(&shown[3..8], &held[3..8], "{shown:#?}");
         assert!(
             has(&shown, "nouvelle activité · ↓ retour en bas"),
             "{shown:#?}"

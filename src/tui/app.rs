@@ -507,6 +507,9 @@ pub struct ReadingPosition {
     /// The anchor was set by a snap: the prompt stays at the top even while what follows
     /// it is shorter than the screen, blank rows under it.
     pub snapped: bool,
+    /// The snap's prompt, the reader not moved since: once its answer reaches the bottom
+    /// of the screen, the conversation follows its end (#192).
+    pub sent: bool,
 }
 
 pub struct Find {
@@ -5699,6 +5702,7 @@ impl App {
                         let drawn = self.drawn.borrow();
                         if let Some((rows, height)) = &drawn.viewport {
                             self.reading.anchor = rows.anchor(self.first_row(rows, *height));
+                            self.reading.sent = false;
                         }
                     }
                     self.screen_selection = Some(ScreenSelection {
@@ -5853,6 +5857,7 @@ impl App {
             // Up from a snapped prompt with blank rows under it keeps them until the
             // conversation fills the screen.
             self.reading.snapped = next > last;
+            self.reading.sent = false;
         }
     }
 

@@ -790,10 +790,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Prompt to the top on send**, as Grok's "Snap prompt to top on send": a message sent goes
   to the top of the conversation (its block's first row on the conversation's first row) and
   its answer fills the page under it, blank rows under it until it does; what was above is
-  scrolled away. The view then stays there, reading the answer from its start: what comes
-  past the bottom says `new activity · ↓ back to bottom` as below, and `ctrl+end`, a click on
-  that row or scrolling to the end follow the end again. Scrolling up from it keeps the blank
-  rows until the conversation fills the screen. Set `"snap_prompt_to_top": false` in
+  scrolled away. Once the answer reaches the bottom, the conversation follows its end as it is
+  written, as Claude Code's and Codex's do (Grok's stays on the prompt; termorcli #192).
+  A reader who scrolls, searches, drags a selection or focuses an item before that keeps the
+  view where they put it: what comes past the bottom then says `new activity · ↓ back to
+  bottom` as below, and `ctrl+end`, a click on that row or scrolling to the end follow the end
+  again. Scrolling up from it keeps the blank rows until the conversation fills the screen. Set `"snap_prompt_to_top": false` in
   `config.json` (or a profile) to leave the conversation where it is, following its end;
   `/status` Config lists it.
 - **Reading position**: the conversation follows its end while the reader is at the bottom.
