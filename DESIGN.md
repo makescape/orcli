@@ -640,7 +640,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Draft editing**: `ctrl+z` undoes, `ctrl+shift+z` or `alt+z` redoes. Consecutive typing
   and a paste each take one step; the cursor, text and attachments come back together.
   `↑` and `↓` move through wrapped rows before recalling history. `ctrl+k` cuts to the end of
-  the line and `ctrl+y` inserts that cut again.
+  the line and `ctrl+y` inserts that cut again. `ctrl+u` or `alt+delete` clears the draft, as
+  `alt+delete` does in Claude Code.
   `ctrl+r` opens a row below the composer, `history: <query>` (`historique : <requête>`).
   The composer shows the newest match while the query is typed; `ctrl+r` or `↑` goes older,
   `↓` newer, `enter` keeps the match for editing, and `esc` brings back the original draft.

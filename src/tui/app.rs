@@ -13337,6 +13337,20 @@ mod tests {
     }
 
     #[test]
+    fn alt_delete_clears_the_draft_as_ctrl_u_does() {
+        let mut app = app();
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+            type_text(&mut app, "salut\nà toi");
+            let key = match modifiers {
+                KeyModifiers::ALT => KeyCode::Delete,
+                _ => KeyCode::Char('u'),
+            };
+            press(&mut app, key, modifiers);
+            assert!(app.editor.is_empty(), "{modifiers:?}");
+        }
+    }
+
+    #[test]
     fn a_large_paste_keeps_its_text_through_queue_history_and_refusal() {
         let mut app = app();
         let text = format!("  {}\n\tfin  ", "é".repeat(1000));
