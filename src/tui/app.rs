@@ -3412,7 +3412,32 @@ impl App {
     /// default by its own name. Claude Code lists it as `default`, its model named first in
     /// its description (`Opus 5.5 · Best for…`). While the list is read, the name kept from
     /// the session before, else `…`.
+    /// Once a turn ran on the default, the model that answered it (`claude-sonnet-5-5` as
+    /// `Sonnet 5.5`): the list's description says what Claude Code would pick with its own
+    /// settings, and the harness's Claude Code may pick another.
     pub fn model_name(&self) -> String {
+        // `ran` is Claude Code's own report: kept across an engine switch, it says nothing
+        // of another engine.
+        let default = matches!(self.settings.model.as_deref(), None | Some("default"))
+            && self.family() == Family::Claude;
+        if let Some(ran) = self.activity.ran.as_deref().filter(|_| default) {
+            return match ran
+                .strip_prefix("claude-")
+                .and_then(|rest| rest.split_once('-'))
+            {
+                Some((family, version)) => {
+                    let mut family = family.chars();
+                    let first = family.next().map(|c| c.to_uppercase().collect::<String>());
+                    format!(
+                        "{}{} {}",
+                        first.unwrap_or_default(),
+                        family.as_str(),
+                        version.replace('-', ".")
+                    )
+                }
+                None => ran.to_owned(),
+            };
+        }
         let Some(entry) = self.model_entry() else {
             return self
                 .model_kept
@@ -13588,6 +13613,18 @@ mod tests {
         assert_eq!(app.model_name(), "Opus 5.5");
         app.settings.model = Some("sonnet".into());
         assert_eq!(app.model_name(), "Sonnet 5.5");
+        // 09/12/2026: shown "Opus 5.5" while every turn ran on Sonnet. Once a turn ran on
+        // the default, the model Claude Code reported is shown; a model chosen still wins.
+        app.settings.engine = Some("claude".into());
+        app.activity.ran = Some("claude-sonnet-5-5".into());
+        assert_eq!(app.model_name(), "Sonnet 5.5");
+        app.settings.model = None;
+        assert_eq!(app.model_name(), "Sonnet 5.5");
+        app.settings.model = Some("default".into());
+        assert_eq!(app.model_name(), "Sonnet 5.5");
+        app.activity.ran = Some("claude-opus-4-7".into());
+        assert_eq!(app.model_name(), "Opus 4.7");
+        app.activity.ran = None;
         // An engine whose first model is a real one (Codex) shows its name.
         app.settings.model = None;
         app.models = vec![json!({ "id": "gpt-sol", "name": "GPT-Sol", "description": "a · b" })];
