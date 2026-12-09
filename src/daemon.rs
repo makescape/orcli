@@ -45,6 +45,9 @@ pub struct Daemon {
     client: Arc<Client>,
     log: PathBuf,
     data: PathBuf,
+    /// Whether this termorcli started the shared daemon it reached (none answered on the
+    /// socket). A daemon of its own (`spawn`) ends with it: `false`.
+    started: bool,
 }
 
 /// The lock a `termorcharnessd` holds on its data folder for its whole life
@@ -89,18 +92,19 @@ fn in_use(data: &Path) -> String {
 /// The shared daemon of `data`, on a connection of its own: the one that answers on its
 /// socket, else one of `program` started for it. A daemon of another package than
 /// `program`'s (termorcli or its harness was updated since it started) is asked to stop
-/// for the update, then replaced; one still at work refuses and is kept.
+/// for the update, then replaced; one still at work refuses and is kept. With whether it
+/// was started here.
 #[cfg(unix)]
-fn reach(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixStream, String> {
+fn reach(program: &Path, data: &Path) -> Result<(std::os::unix::net::UnixStream, bool), String> {
     use std::os::unix::net::UnixStream;
     let socket = data.join(SOCKET);
     if UnixStream::connect(&socket).is_ok_and(|probe| !replaced(program, probe, &socket)) {
         // The probe read its own connection: the caller gets a fresh one.
         if let Ok(stream) = UnixStream::connect(&socket) {
-            return Ok(stream);
+            return Ok((stream, false));
         }
     }
-    start_shared(program, data)
+    start_shared(program, data).map(|stream| (stream, true))
 }
 
 /// Whether the daemon on `probe` was of another package than `program`'s and has stopped
@@ -270,7 +274,7 @@ impl Daemon {
             on_wait();
             rx.recv()
         });
-        let stream = stream
+        let (stream, started) = stream
             .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))?;
         let lost = |e: std::io::Error| trf!("harness socket: {e}", "socket du harness : {e}");
         let input = stream.try_clone().map_err(lost)?;
@@ -286,6 +290,7 @@ impl Daemon {
             client,
             log: data.join("termorcharnessd.log"),
             data: data.to_owned(),
+            started,
         })
     }
 
@@ -341,6 +346,7 @@ impl Daemon {
             client,
             log,
             data: data.to_owned(),
+            started: false,
         })
     }
 
@@ -607,6 +613,11 @@ impl Daemon {
     /// daemon (a call in flight keeps it alive past termorcli's exit otherwise); again on
     /// drop, where it finds the process already gone.
     /// A shared daemon goes on: only this connection is closed.
+    /// Whether this termorcli started the shared daemon it reached.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
     pub fn shutdown(&self) {
         // A single link on Windows.
         #[cfg_attr(not(unix), allow(clippy::infallible_destructuring_match))]
@@ -788,6 +799,7 @@ pub(crate) mod tests {
         let program = dir.path().join("missing-termorcharnessd");
         let first = Daemon::start(&program, &data, |_| {}).unwrap();
         let second = Daemon::start(&program, &data, |_| {}).unwrap();
+        assert!(!first.started() && !second.started());
         first.shutdown();
         assert!(first.call("harness_status", Value::Null).is_err());
         assert_eq!(
@@ -808,6 +820,7 @@ pub(crate) mod tests {
         let data = dir.path().join("data");
         let first = Daemon::start(&program, &data, |_| {}).unwrap();
         let second = Daemon::start(&program, &data, |_| {}).unwrap();
+        assert!(first.started() && !second.started());
         let version = first.call("server_version", Value::Null).unwrap();
         first.shutdown();
         assert_eq!(second.call("server_version", Value::Null), Ok(version));
@@ -898,6 +911,7 @@ pub(crate) mod tests {
             client,
             log,
             data: data.to_owned(),
+            started: false,
         };
         (daemon, writing)
     }

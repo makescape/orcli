@@ -71,6 +71,16 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
     let daemon = Daemon::start(program, data, move |incoming| {
         let _ = tx.send(incoming);
     })?;
+    let ended = turn(&daemon, &rx, request);
+    // A daemon started for a run that failed (an unknown engine, a model the engine
+    // refuses, a data folder mistyped) is not left behind. A working daemon refuses.
+    if daemon.started() && ended != Ok(0) {
+        let _ = daemon.call("server_shutdown", Value::Null);
+    }
+    ended
+}
+
+fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8, String> {
     daemon.call("subscribe", Value::Null)?;
     let kept = choices::read(choices::path().as_deref());
     let mut params = json!({
@@ -228,7 +238,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
                 )
             );
             let mut answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
-            if *notes.get_or_insert_with(|| takes_notes(&daemon)) {
+            if *notes.get_or_insert_with(|| takes_notes(daemon)) {
                 answer["note"] = json!(refusal_note(&name));
             }
             outcome.denied.push(name);
@@ -311,7 +321,7 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
         .unwrap_or_default();
     let spent = Activity::read(&events);
     let (model, usage) = turn_usage(&events);
-    close(&daemon, &rx, &task);
+    close(daemon, rx, &task);
     let worktree = worktree(&call, &task);
     let saved = request.output.map_or(Ok(()), |path| {
         let answer = last_answer.as_deref().unwrap_or(&outcome.text);
