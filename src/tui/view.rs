@@ -1485,8 +1485,15 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
     if let Some(item) = app.reading.snap.take() {
         app.reading.anchor = rows.top_of(item);
         app.reading.snapped = app.reading.anchor.is_some();
+        app.reading.sent = app.reading.snapped;
     }
-    let anchored = app.reading.anchor.and_then(|anchor| rows.row(anchor));
+    let mut anchored = app.reading.anchor.and_then(|anchor| rows.row(anchor));
+    // The answer under the prompt just sent reaches the bottom: from there the
+    // conversation follows its end as it is written (#192).
+    if app.reading.sent && anchored.is_some_and(|row| row < most) {
+        app.follow_conversation();
+        anchored = None;
+    }
     let mut first = match anchored {
         Some(row) if app.reading.snapped => row.min(rows.total.saturating_sub(1)),
         Some(row) => row.min(most),
@@ -1507,7 +1514,7 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
                 false => bottom - shown,
             }
             .min(most);
-            app.reading.snapped = false;
+            (app.reading.snapped, app.reading.sent) = (false, false);
             app.reading.anchor = (first < most).then(|| rows.anchor(first)).flatten();
         }
     }
@@ -1531,6 +1538,7 @@ fn conversation(frame: &mut Frame, area: Rect, app: &mut App) -> usize {
                     first = target.min(most);
                 }
                 app.reading.anchor = rows.anchor(first);
+                app.reading.sent = false;
             }
         }
     }
