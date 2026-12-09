@@ -172,6 +172,8 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
     let mut stdout = std::io::stdout();
     let mut tools = ToolEvents::default();
     let mut interrupted = false;
+    // Whether the daemon takes a note with a refusal, asked at the first card.
+    let mut notes = None;
     loop {
         if crate::interrupt::caught() {
             let _ = daemon.call("harness_stop", json!({ "taskId": task }));
@@ -223,8 +225,11 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
                     "autorisation refusée : {name} (personne pour répondre ; {hint})"
                 )
             );
+            let mut answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
+            if *notes.get_or_insert_with(|| takes_notes(&daemon)) {
+                answer["note"] = json!(refusal_note(&name));
+            }
             outcome.denied.push(name);
-            let answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
             if let Err(error) = daemon.call("harness_answer", answer) {
                 outcome.error = Some(error);
                 break;
@@ -344,11 +349,36 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
         eprintln!("{}", summary(took, &spent, &task));
     }
     saved?;
+    // A refused card failed what the turn was asked: it says so by its code too.
     Ok(match (interrupted, &outcome.error) {
         (true, _) => INTERRUPTED,
         (false, Some(_)) => 1,
+        (false, None) if !outcome.denied.is_empty() => 1,
         (false, None) => 0,
     })
+}
+
+/// Whether the daemon takes a note with a refusal (`denialNoteProtocol`, harness 0.2.11):
+/// one that does not would leave the card pending on the unknown field.
+fn takes_notes(daemon: &Daemon) -> bool {
+    daemon
+        .call("harness_status", Value::Null)
+        .is_ok_and(|status| status["denialNoteProtocol"].as_u64() >= Some(1))
+}
+
+/// What the model reads with a card refused because no one is here: without it, the daemon
+/// says "the user refused this request", and the model offers to ask again. English, as
+/// every text the model reads.
+fn refusal_note(card: &str) -> &'static str {
+    if card == "command.once" {
+        "No one can answer: termorcli runs this turn in print mode (-p), which refuses every \
+         card. A host command needs an interactive termorcli. Do not ask again in this turn; \
+         tell the user what to run there."
+    } else {
+        "No one can answer: termorcli runs this turn in print mode (-p), which refuses every \
+         card. Do not ask again in this turn; tell the user what it needs: an interactive \
+         termorcli, or a run with --mode auto or --yolo."
+    }
 }
 
 /// Closes `task` and waits until the daemon says it is (`closed`), within [`CLOSE_WAIT`]: a
