@@ -972,7 +972,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the turn cost, as the activity says them (completed when the journal is read after it). A
   stopped turn: `Turn cancelled by user in 5.0s.` in `HINT` (French `Tour annulé par
   l’utilisateur en 5,0 s.`); a failed one: `Turn failed after 4s.` in `RED` (`Échec du tour
-  après 4 s.`).
+  après 4 s.`). It shows once the answer above it is revealed whole, never under text still
+  being written (termorcli #175).
 - **Reading column**: prose (an answer, a user's message, a page a web step read) is at most 100
   columns wide, however wide the terminal: a line read from one edge of a wide screen to the other is
   lost on the way back. Steps, their output and the turn's footer keep the conversation's width; a

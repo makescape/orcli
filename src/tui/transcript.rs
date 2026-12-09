@@ -2109,6 +2109,7 @@ impl Transcript {
         let cache = self.cache.borrow();
         let mut group_end = 0;
         let mut collapsed = None;
+        let waiting = self.pending();
         for (at, item) in self.items.iter().enumerate() {
             let start = rows.total;
             let previous = at.checked_sub(1).map(|before| &self.items[before]);
@@ -2150,7 +2151,9 @@ impl Transcript {
                     exploration = Some(run);
                 }
             }
-            if hidden_by.is_none() {
+            // The footer waits for the answer above it to be revealed whole (#175).
+            let held = waiting && matches!(item, Item::Footer(_));
+            if hidden_by.is_none() && !held {
                 rows.total += usize::from(blank) + usize::from(exploration.is_some());
                 if collapsed.is_none() {
                     rows.total += cache[at].as_ref().map_or(0, |drawn| drawn.lines.len());
@@ -3633,6 +3636,28 @@ mod tests {
         while transcript.advance(start + Duration::from_secs(5)) {}
         assert!(!transcript.pending());
         assert_eq!(shown_text(&transcript, 0), "je réfléchis");
+    }
+
+    /// The footer of a turn waits for its answer to be revealed whole (termorcli #175).
+    #[test]
+    fn the_footer_waits_for_the_answer_to_be_revealed() {
+        let start = Instant::now();
+        let mut transcript = Transcript::default();
+        transcript.delta_at("text", &"Une réponse arrivée d'un bloc. ".repeat(10), start);
+        transcript.end_turn(Outcome::Done, Duration::from_secs(8), None, None);
+        let footer = |transcript: &Transcript| {
+            rows(transcript, 80, false)
+                .iter()
+                .any(|row| row.contains("A travaillé 8 s"))
+        };
+        assert!(transcript.pending());
+        assert!(!footer(&transcript));
+        let mut at = start;
+        while transcript.pending() {
+            at += FRAME;
+            transcript.advance(at);
+        }
+        assert!(footer(&transcript), "{:#?}", rows(&transcript, 80, false));
     }
 
     /// Claude Code sends the answer that follows a tool result in one burst, its message
