@@ -306,10 +306,11 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
         }
     }
     let took = started.elapsed();
-    let spent = daemon
+    let events = daemon
         .call("harness_journal", activity::params(&task))
-        .map(|events| Activity::read(&events))
         .unwrap_or_default();
+    let spent = Activity::read(&events);
+    let (model, usage) = turn_usage(&events);
     close(&daemon, &rx, &task);
     let worktree = worktree(&call, &task);
     let saved = request.output.map_or(Ok(()), |path| {
@@ -330,9 +331,11 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
             "error": outcome.error,
             "taskId": task,
             "engine": engine,
+            "model": model,
             "durationMs": took.as_millis() as u64,
             "costUsd": spent.usd,
             "contextTokens": spent.tokens,
+            "usage": usage,
             "toolCalls": spent.tools,
             "permissionDenials": outcome.denied,
             "worktree": worktree,
@@ -469,6 +472,50 @@ fn emit_text(stdout: &mut impl Write, outcome: &mut Outcome, format: Format, tex
         Format::Json => {}
         Format::JsonStream => crate::say(json!({ "type": "text", "text": text })),
     }
+}
+
+/// The tokens of the turn that just ran and the model that wrote most of them, from its
+/// `budget.usage` events: the counts the cost comes from, whatever the engine. `null` when
+/// the journal has none.
+fn turn_usage(events: &Value) -> (Option<String>, Value) {
+    let counted: Vec<&Value> = events
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["kind"] == "budget.usage")
+        .collect();
+    let Some(turn) = counted
+        .iter()
+        .filter_map(|event| event["turn"].as_u64())
+        .max()
+    else {
+        return (None, Value::Null);
+    };
+    let (mut input, mut output, mut read, mut written) = (0, 0, 0, 0);
+    let mut wrote: HashMap<&str, u64> = HashMap::new();
+    for model in counted
+        .iter()
+        .filter(|event| event["turn"].as_u64() == Some(turn))
+        .flat_map(|event| event["payload"]["models"].as_array().into_iter().flatten())
+    {
+        let count = |key: &str| model[key].as_u64().unwrap_or(0);
+        input += count("input");
+        output += count("output");
+        read += count("cacheRead");
+        written += count("cacheWrite") + count("cacheWriteLong");
+        if let Some(name) = model["model"].as_str() {
+            *wrote.entry(name).or_default() += count("output");
+        }
+    }
+    let model = wrote
+        .into_iter()
+        .max_by_key(|(_, tokens)| *tokens)
+        .map(|(name, _)| name.to_owned());
+    let usage = json!({
+        "inputTokens": input, "outputTokens": output,
+        "cacheReadTokens": read, "cacheWriteTokens": written,
+    });
+    (model, usage)
 }
 
 /// `text`, the start of a new message when one ended before it (`new_message`), as a
@@ -786,6 +833,33 @@ mod tests {
                 "{before:?}"
             );
         }
+    }
+
+    /// 09/12/2026: `--json` gave neither the model nor the tokens of the turn, so a run on
+    /// the wrong model went unseen. Both come from the turn's `budget.usage` events.
+    #[test]
+    fn the_json_says_the_turn_s_model_and_tokens() {
+        let counted = |turn: u64, models: Value| json!({ "kind": "budget.usage", "turn": turn, "payload": { "models": models } });
+        let events = json!([
+            counted(1, json!([{ "model": "old", "input": 9, "output": 900 }])),
+            counted(2, json!([
+                { "model": "claude-opus-5-5", "input": 2, "output": 110,
+                  "cacheRead": 16281, "cacheWrite": 1, "cacheWriteLong": 252 },
+            ])),
+            counted(2, json!([
+                { "model": "claude-haiku-5-5", "input": 5, "output": 20 },
+                { "model": "claude-opus-5-5", "input": 2, "output": 193, "cacheRead": 3225 },
+            ])),
+            { "kind": "tool.requested", "turn": 2 },
+        ]);
+        let (model, usage) = turn_usage(&events);
+        assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            usage,
+            json!({ "inputTokens": 9, "outputTokens": 323,
+                    "cacheReadTokens": 19506, "cacheWriteTokens": 253 })
+        );
+        assert_eq!(turn_usage(&json!([])), (None, Value::Null));
     }
 
     #[test]

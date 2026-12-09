@@ -73,7 +73,10 @@ them as `worktree` (`path`, `base`; null for a turn in the folder).
 In print mode, use `--json` for one final object, or `--json-stream` for live JSON lines on
 stdout. The stream emits `text` (with `text`), `tool` (with `id`, `name`, `target`,
 and `status`), and `question` (with the request in `question` and `status: "skipped"`).
-The last line has `type: "result"` and all the fields of `--json`.
+The last line has `type: "result"` and all the fields of `--json`. Besides `result`, `costUsd` (the
+session's total) and `contextTokens`, the object gives `model`, the model that wrote most of the turn,
+and `usage`, the turn's `inputTokens`, `outputTokens`, `cacheReadTokens` and `cacheWriteTokens`, as
+the harness counted them for the cost (null when it has none).
 
 Print mode refuses every permission card, since no one is there to answer it (fewer cards come with
 `--mode auto` or `--yolo`; a host command always asks). Each refusal is said on stderr and listed in
