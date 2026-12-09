@@ -31,6 +31,12 @@ while IFS= read -r line; do
             esac
             result='{"login":7,"server":"srv","url":"ftp://fake/authorize","redirectUri":"http://127.0.0.1:1/callback","registration":"registered","state":{"status":"waiting"}}'
             ;;
+        *'"method":"harness_stop"'*) printf '%s\n' "$line" >> stop.log; result=true ;;
+        *'"method":"harness_close"'*)
+            printf '%s\n' "$line" >> close.log
+            printf '{"event":{"type":"status","taskId":"%s","state":"closed"}}\n' "$task"
+            result=null
+            ;;
         *'"method":"harness_mcp_login_cancel"'*) printf '%s\n' "$line" >> cancel.log; result='{"login":7,"state":{"status":"failed","error":"cancelled"}}' ;;
         *'"method":"harness_start"'*)
             task=${line#*'"taskId":"'}
@@ -43,6 +49,7 @@ while IFS= read -r line; do
             case "$line" in
                 *'"consigne":"two messages"'*) two_messages=yes ;;
                 *'"consigne":"committed last"'*) two_messages=committed ;;
+                *'"consigne":"never ends"'*) two_messages=never ;;
                 *) two_messages=no ;;
             esac
             result='{}'
@@ -52,10 +59,12 @@ while IFS= read -r line; do
             if [ "$two_messages" = yes ]; then
                 printf '{"event":{"type":"delta","taskId":"%s","text":"réponse finale"}}\n' "$task"
             fi
-            if [ "$two_messages" != no ]; then
+            if [ "$two_messages" = yes ] || [ "$two_messages" = committed ]; then
                 printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"réponse "},{"type":"text","text":"finale"}]}]}}\n' "$task"
             fi
-            printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+            if [ "$two_messages" != never ]; then
+                printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+            fi
             result='{}'
             ;;
         *) exit 1 ;;
@@ -525,4 +534,59 @@ fn mcp_auth_polls_once_a_second_without_standard_input_and_ctrl_c_cancels() {
     assert!((1..=3).contains(&polls), "{polls} polls in 2.5 s");
     let cancelled = std::fs::read_to_string(dir.path().join("cancel.log")).unwrap_or_default();
     assert!(cancelled.contains(r#""login":7"#), "{cancelled}");
+}
+
+/// The task id `harness_start` was given, from the call the fake daemon kept.
+fn started_task(dir: &Path) -> String {
+    let start = std::fs::read(dir.join("start.json")).unwrap();
+    let start: serde_json::Value = serde_json::from_slice(&start).unwrap();
+    start["params"]["taskId"].as_str().unwrap().to_owned()
+}
+
+/// 09/12/2026: a `-p` task stayed open in the daemon, its kernel alive, and `-c` was refused
+/// (« la tâche … est encore ouverte »). Its task is closed once the turn ends.
+#[test]
+fn the_task_is_closed_once_its_turn_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = print_cli(dir.path()).arg("Salut").output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let closed = std::fs::read_to_string(dir.path().join("close.log")).unwrap();
+    assert!(closed.contains(&started_task(dir.path())), "{closed}");
+    assert!(!dir.path().join("stop.log").exists());
+}
+
+/// 09/12/2026: Ctrl+C ended `-p` at once and left its turn, and the command it ran, working
+/// in the daemon. The turn is stopped and its task closed, then termorcli exits with 130.
+#[test]
+fn ctrl_c_stops_the_turn_and_closes_its_task_before_exiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = print_cli(dir.path())
+        .arg("never ends")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !dir.path().join("start.json").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(interrupted.success());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    assert!(
+        stderr.contains("interrupted: the turn was stopped"),
+        "{stderr}"
+    );
+    let task = started_task(dir.path());
+    let stopped = std::fs::read_to_string(dir.path().join("stop.log")).unwrap();
+    assert!(stopped.contains(&task), "{stopped}");
+    let closed = std::fs::read_to_string(dir.path().join("close.log")).unwrap();
+    assert!(closed.contains(&task), "{closed}");
 }

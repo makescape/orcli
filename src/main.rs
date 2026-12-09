@@ -14,6 +14,7 @@ mod config;
 mod daemon;
 mod doctor;
 mod install;
+mod interrupt;
 mod mcp;
 mod print;
 mod trace;
@@ -614,7 +615,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
 }
 
 /// `-p`: a prompt from the command line, standard input, or both.
-fn print_turn(options: &Options) -> Result<bool, String> {
+fn print_turn(options: &Options) -> Result<u8, String> {
     let prompt = options.positional.join(" ");
     let mut stdin = std::io::stdin();
     let mut input = String::new();
@@ -769,8 +770,7 @@ fn main() -> ExitCode {
     }
     if options.print {
         return match print_turn(&options) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::FAILURE,
+            Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
                 ExitCode::FAILURE

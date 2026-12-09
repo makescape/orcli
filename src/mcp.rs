@@ -3,7 +3,6 @@
 //! what the MCP servers panel reads of the harness's answers.
 use serde_json::{json, Map, Value};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -258,49 +257,6 @@ pub fn add_args(words: &[String]) -> Result<(String, Value), String> {
     Ok((name, config))
 }
 
-/// Set by Ctrl+C while `mcp auth` waits: the login is cancelled before termorcli ends.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-/// Ctrl+C sets [`INTERRUPTED`] instead of ending the process at once, from the C library or
-/// the system library std already links (no crate). On Unix a closed terminal (SIGHUP) and
-/// `kill` (SIGTERM) too: either would leave the login waiting, its port open.
-fn catch_interrupt() {
-    #[cfg(unix)]
-    {
-        extern "C" fn on_interrupt(_: i32) {
-            INTERRUPTED.store(true, Ordering::SeqCst);
-        }
-        extern "C" {
-            fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-        }
-        // SIGHUP, SIGINT and SIGTERM: the same numbers on Linux and macOS.
-        for number in [1, 2, 15] {
-            // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
-            unsafe {
-                signal(number, on_interrupt);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        unsafe extern "system" fn on_control(_: u32) -> i32 {
-            INTERRUPTED.store(true, Ordering::SeqCst);
-            1
-        }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn SetConsoleCtrlHandler(
-                handler: Option<unsafe extern "system" fn(u32) -> i32>,
-                add: i32,
-            ) -> i32;
-        }
-        // SAFETY: the handler only stores to an atomic; it runs on a thread of its own.
-        unsafe {
-            SetConsoleCtrlHandler(Some(on_control), 1);
-        }
-    }
-}
-
 /// How often `mcp auth` asks where its login stands.
 const LOGIN_POLL: Duration = Duration::from_secs(1);
 
@@ -312,7 +268,7 @@ pub fn auth(
     name: &str,
     source: Option<&str>,
 ) -> Result<(), String> {
-    catch_interrupt();
+    crate::interrupt::catch();
     let login = daemon.call("harness_mcp_login", server_ref(name, source))?;
     let Some(id) = login["login"].as_u64() else {
         return Err(trf!(
@@ -378,7 +334,7 @@ pub fn auth(
         let until = Instant::now() + LOGIN_POLL;
         let mut answer = None;
         while Instant::now() < until && answer.is_none() {
-            if INTERRUPTED.load(Ordering::SeqCst) {
+            if crate::interrupt::caught() {
                 cancel();
                 return Err(trf!(
                     "sign-in to {name} cancelled",
