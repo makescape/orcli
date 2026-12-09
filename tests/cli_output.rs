@@ -21,7 +21,16 @@ while IFS= read -r line; do
         *'"method":"harness_engines"'*) result='[{"id":"first","accounts":false},{"id":"test","accounts":false}]' ;;
         *'"method":"harness_folder_kind"'*) result='{"kind":"worktree"}' ;;
         *'"method":"harness_provider_instances"'*|*'"method":"harness_models"'*) result='[]' ;;
-        *'"method":"harness_journal"'*) result='[]' ;;
+        *'"method":"harness_journal"'*)
+            result='[]'
+            case "$line" in
+                *'"kind":"task.created"'*)
+                    case "$(cat start.json 2>/dev/null)" in
+                        *'"placement":"worktree"'*) result="[{\"kind\":\"task.created\",\"taskId\":\"$task\",\"payload\":{\"inPlace\":false,\"worktree\":\"/data/worktrees/$task\",\"base\":\"ddbd9d2a0b1c\"}}]" ;;
+                    esac
+                    ;;
+            esac
+            ;;
         *'"method":"harness_mcp_add"'*) printf '%s\n' "$line" > mcp_add.json; result=null ;;
         *'"method":"harness_mcp_servers"'*) result='{"file":"/data/mcp.json","servers":[]}' ;;
         *'"method":"harness_mcp_login"'*|*'"method":"harness_mcp_login_status"'*)
@@ -589,4 +598,36 @@ fn ctrl_c_stops_the_turn_and_closes_its_task_before_exiting() {
     assert!(stopped.contains(&task), "{stopped}");
     let closed = std::fs::read_to_string(dir.path().join("close.log")).unwrap();
     assert!(closed.contains(&task), "{closed}");
+}
+
+/// 09/12/2026: `-p --placement worktree` said nowhere where its changes were. It names the
+/// worktree on stderr and in `--json`; a turn in the folder names none.
+#[test]
+fn a_worktree_turn_names_its_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = print_cli(dir.path())
+        .args(["--placement", "worktree", "Salut"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let task = started_task(dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "changes stay in the worktree /data/worktrees/{task} (detached from ddbd9d2, no branch)"
+        )),
+        "{stderr}"
+    );
+    let output = print_cli(dir.path())
+        .args(["--placement", "worktree", "--json", "Salut"])
+        .output()
+        .unwrap();
+    let object: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let task = started_task(dir.path());
+    assert_eq!(
+        object["worktree"]["path"],
+        format!("/data/worktrees/{task}")
+    );
+    let output = print_cli(dir.path()).arg("Salut").output().unwrap();
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("worktree"));
 }
