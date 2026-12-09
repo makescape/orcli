@@ -234,7 +234,7 @@ bindings! {
     "redo" => Redo, ["ctrl+shift+z", "alt+z"], "Redo draft edits", "Rétablir la saisie";
     "cut_to_line_end" => Kill, ["ctrl+k"], "Cut to the line end", "Couper jusqu’à la fin de la ligne";
     "paste_cut" => Yank, ["ctrl+y"], "Paste cut text / copy the sign-in code", "Recoller le texte coupé / copier le code de connexion";
-    "clear_draft" => ClearDraft, ["ctrl+u"], "Clear the draft", "Effacer la saisie";
+    "clear_draft" => ClearDraft, ["ctrl+u", "alt+delete"], "Clear the draft", "Effacer la saisie";
     "delete_word" => DeleteWord, ["ctrl+w", "ctrl+backspace", "alt+backspace"], "Delete the preceding word", "Effacer le mot précédent";
     "backspace" => Backspace, ["backspace"], "Delete the preceding character", "Effacer le caractère précédent";
     "delete" => Delete, ["delete"], "Delete the next character", "Effacer le caractère suivant";
