@@ -109,6 +109,8 @@ termorcli check-package <dir>  Whether this termorcli can run the harness packag
 termorcli harness update       Installs the newest harness published on the releases of makescape/termorch
                                that speaks this termorcli's RPC protocol, checked against its SHA256SUMS
                                and harness.json; the previous package stays in harness/
+termorcli upgrade [<version>]  Updates termorcli from its releases, then its harness, as `opencode upgrade`
+                               (alias: update). A termorcli built from the sources only updates its harness
 ```
 
 Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
@@ -279,7 +281,7 @@ termorcli release and checks the archive, then has the new termorcli install its
 update`: the newest `termorch-kernel-<target>.tar.gz` of its RPC protocol on the releases of `makescape/termorch`,
 checked against that release's `SHA256SUMS` and every file against its `harness.json`) before termorcli itself
 is put in place, and links `~/.local/bin/termorcli`. Any refusal keeps the previous installation. Run the same
-command again to update both; `termorcli harness update` alone updates the harness. `--version <tag>` installs a
+command again, or `termorcli upgrade`, to update both; `termorcli harness update` alone updates the harness. `--version <tag>` installs a
 given termorcli release, `--home <dir>` another folder. You need Claude Code or Codex signed in (or an API key) for
 an engine to answer: `termorcli doctor` says what is missing.
 
