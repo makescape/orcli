@@ -29,6 +29,10 @@ target="$(rustc -vV | sed -n 's/^host: //p')"
 version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -n 1)"
 sums() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
+# Published binaries name no folder of the machine that built them (the builder's home, in the
+# paths of the sources and of Cargo's registry, would name its user).
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 rm -rf "$out"
@@ -54,6 +58,9 @@ mkdir -p "$work/check"
 tar -xzf "$out/termorcharness-$target.tar.gz" -C "$work/check"
 "$root/target/release/termorcli" check-package "$work/check"
 
+for binary in "$root/target/release/termorcli" "$work/check/bin/termorcharnessd"; do
+    ! grep -q -a "$HOME" "$binary" || fail "$binary still names $HOME"
+done
 (cd "$out" && sums "termorcli-$target.tar.gz" "termorcharness-$target.tar.gz" > SHA256SUMS)
 cp "$root/scripts/install-release.sh" "$out/install.sh"
 step "Release files in $out"
