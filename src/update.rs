@@ -1,8 +1,8 @@
-//! `termorcli harness update`: installs the newest harness package published on the releases of
-//! `makescape/termorch` that speaks this termorcli's RPC protocol, then makes it the active one.
+//! `orcli harness update`: installs the newest harness package published on the releases of
+//! `makescape/orcharness` that speaks this orcli's RPC protocol, then makes it the active one.
 //!
-//! A release carries per target `termorch-kernel-<target>.tar.gz`, its `harness.json` as
-//! `termorch-kernel-<target>.json` and a `SHA256SUMS` (the harness's `scripts-release.ts`). The
+//! A release carries per target `orcharness-kernel-<target>.tar.gz`, its `harness.json` as
+//! `orcharness-kernel-<target>.json` and a `SHA256SUMS` (the harness's `scripts-release.ts`). The
 //! manifests are read first, so only the archive chosen is downloaded. The archive is checked
 //! against `SHA256SUMS`, every file it unpacks against `harness.json`, and the package is read as
 //! `check-package` reads it before `harness/current` changes: any refusal leaves the installation
@@ -13,10 +13,10 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The release list of the harness repository; `TERMORCLI_HARNESS_RELEASES` replaces it (tests,
+/// The release list of the harness repository; `ORCLI_HARNESS_RELEASES` replaces it (tests,
 /// mirrors). Any address `curl` reads, `file://` included.
 pub(crate) const RELEASES: &str =
-    "https://api.github.com/repos/makescape/termorch/releases?per_page=30";
+    "https://api.github.com/repos/makescape/orcharness/releases?per_page=30";
 
 #[derive(Deserialize)]
 struct Release {
@@ -49,7 +49,7 @@ struct Pinned {
     sha256: String,
 }
 
-/// The target triple of the packages this build of termorcli runs.
+/// The target triple of the packages this build of orcli runs.
 pub(crate) fn target() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
@@ -105,11 +105,11 @@ pub(crate) fn listed(sums: &str, name: &str) -> Option<String> {
 
 /// Installs the newest compatible package in `home` and returns what to tell the user.
 pub fn update(home: &Path) -> Result<String, String> {
-    let source = std::env::var("TERMORCLI_HARNESS_RELEASES").unwrap_or_else(|_| RELEASES.into());
+    let source = std::env::var("ORCLI_HARNESS_RELEASES").unwrap_or_else(|_| RELEASES.into());
     update_from(home, &source, target()?)
 }
 
-/// The newest release of `source` whose package for `target` speaks this termorcli's protocol,
+/// The newest release of `source` whose package for `target` speaks this orcli's protocol,
 /// its manifest downloaded into `work`.
 struct Choice {
     tag: String,
@@ -120,7 +120,7 @@ struct Choice {
 }
 
 fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
-    let ours = u64::from(termorch_rpc::PROTOCOL_VERSION);
+    let ours = u64::from(orcharness_rpc::PROTOCOL_VERSION);
     let list = work.join("releases.json");
     fetch(source, &list)?;
     let text = std::fs::read(&list).map_err(|e| e.to_string())?;
@@ -130,8 +130,8 @@ fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
     releases.retain(|release| stable(&release.tag_name).is_some());
     releases.sort_by_key(|release| std::cmp::Reverse(stable(&release.tag_name)));
 
-    let archive_name = format!("termorch-kernel-{target}.tar.gz");
-    let manifest_name = format!("termorch-kernel-{target}.json");
+    let archive_name = format!("orcharness-kernel-{target}.tar.gz");
+    let manifest_name = format!("orcharness-kernel-{target}.json");
     let asset = |release: &Release, name: &str| {
         release
             .assets
@@ -209,8 +209,8 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
         archive_url,
         sums_url,
     } = choose(source, target, &work.0)?;
-    let archive_name = format!("termorch-kernel-{target}.tar.gz");
-    let manifest_name = format!("termorch-kernel-{target}.json");
+    let archive_name = format!("orcharness-kernel-{target}.tar.gz");
+    let manifest_name = format!("orcharness-kernel-{target}.json");
     let build = manifest.version.clone();
     let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
     if current.trim() == build && install::package(&root.join(&build)).is_ok() {
@@ -340,7 +340,7 @@ pub(crate) mod tests {
     pub(crate) fn publish(dir: &Path, tag: &str, build: &str, protocol: u32) -> serde_json::Value {
         let package = dir.join(format!("{tag}-package"));
         std::fs::create_dir_all(package.join("bin")).unwrap();
-        let program = package.join("bin/termorch-kerneld");
+        let program = package.join("bin/orcharness-kerneld");
         std::fs::write(
             &program,
             format!("#!/bin/sh\n[ \"$1\" = --rpc-protocol ] && {{ echo {protocol}; exit 0; }}\nexit 3\n"),
@@ -348,29 +348,29 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let manifest = json!({
-            "format": 1, "id": "termorch", "version": build, "target": TARGET,
-            "launch": { "protocol": 1, "program": "bin/termorch-kerneld" },
+            "format": 1, "id": "orcharness", "version": build, "target": TARGET,
+            "launch": { "protocol": 1, "program": "bin/orcharness-kerneld" },
             "rpcProtocol": protocol,
-            "files": { "bin/termorch-kerneld": { "sha256": sha256(&program).unwrap(), "executable": true } },
+            "files": { "bin/orcharness-kerneld": { "sha256": sha256(&program).unwrap(), "executable": true } },
         })
         .to_string();
         std::fs::write(package.join("harness.json"), &manifest).unwrap();
         let assets = dir.join(tag);
         std::fs::create_dir_all(&assets).unwrap();
-        let archive = assets.join(format!("termorch-kernel-{TARGET}.tar.gz"));
+        let archive = assets.join(format!("orcharness-kernel-{TARGET}.tar.gz"));
         let made = Command::new("tar")
             .arg("-czf")
             .arg(&archive)
             .arg("-C")
             .arg(&package)
-            .args(["harness.json", "bin/termorch-kerneld"])
+            .args(["harness.json", "bin/orcharness-kerneld"])
             .status()
             .unwrap();
         assert!(made.success());
-        let json = assets.join(format!("termorch-kernel-{TARGET}.json"));
+        let json = assets.join(format!("orcharness-kernel-{TARGET}.json"));
         std::fs::write(&json, &manifest).unwrap();
         let sums = format!(
-            "{}  termorch-kernel-{TARGET}.json\n{}  termorch-kernel-{TARGET}.tar.gz\n",
+            "{}  orcharness-kernel-{TARGET}.json\n{}  orcharness-kernel-{TARGET}.tar.gz\n",
             sha256(&json).unwrap(),
             sha256(&archive).unwrap()
         );
@@ -379,8 +379,8 @@ pub(crate) mod tests {
         json!({
             "tag_name": tag, "draft": false, "prerelease": false,
             "assets": [
-                asset(&format!("termorch-kernel-{TARGET}.tar.gz")),
-                asset(&format!("termorch-kernel-{TARGET}.json")),
+                asset(&format!("orcharness-kernel-{TARGET}.tar.gz")),
+                asset(&format!("orcharness-kernel-{TARGET}.json")),
                 asset("SHA256SUMS"),
             ],
         })
@@ -401,8 +401,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(
             folder.join("harness.json"),
-            json!({ "version": build, "rpcProtocol": termorch_rpc::PROTOCOL_VERSION,
-                    "launch": { "program": "bin/termorch-kerneld" } })
+            json!({ "version": build, "rpcProtocol": orcharness_rpc::PROTOCOL_VERSION,
+                    "launch": { "program": "bin/orcharness-kerneld" } })
             .to_string(),
         )
         .unwrap();
@@ -423,7 +423,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_newest_release_of_our_protocol_is_installed_and_the_previous_one_kept() {
-        let ours = termorch_rpc::PROTOCOL_VERSION;
+        let ours = orcharness_rpc::PROTOCOL_VERSION;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         installed_package(&home, "0.2.0+0000001");
@@ -446,7 +446,7 @@ pub(crate) mod tests {
         assert!(install::installed(&home)
             .unwrap()
             .program
-            .ends_with("bin/termorch-kerneld"));
+            .ends_with("bin/orcharness-kerneld"));
         assert!(home.join("harness/0.3.0+0000002").is_dir());
         assert!(!home.join("harness/0.2.0+0000001").exists());
         assert_eq!(leftovers(&home), Vec::<String>::new());
@@ -465,11 +465,11 @@ pub(crate) mod tests {
             dir.path(),
             "v0.3.1",
             "0.3.1+0000003",
-            termorch_rpc::PROTOCOL_VERSION,
+            orcharness_rpc::PROTOCOL_VERSION,
         );
         let archive = dir
             .path()
-            .join(format!("v0.3.1/termorch-kernel-{TARGET}.tar.gz"));
+            .join(format!("v0.3.1/orcharness-kernel-{TARGET}.tar.gz"));
         let mut bytes = std::fs::read(&archive).unwrap();
         bytes.push(0);
         std::fs::write(&archive, bytes).unwrap();
@@ -482,8 +482,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_a_newer_protocol_published_asks_to_update_termorcli() {
-        let ours = termorch_rpc::PROTOCOL_VERSION;
+    fn only_a_newer_protocol_published_asks_to_update_orcli() {
+        let ours = orcharness_rpc::PROTOCOL_VERSION;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let source = list(
@@ -493,7 +493,7 @@ pub(crate) mod tests {
         let error = i18n::with(i18n::Lang::En, || update_from(&home, &source, TARGET)).unwrap_err();
         assert!(
             error.contains(&format!(
-                "update termorcli to a version of protocol {}",
+                "update orcli to a version of protocol {}",
                 ours + 1
             )),
             "{error}"

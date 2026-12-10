@@ -1,56 +1,56 @@
 #!/usr/bin/env bash
-# Builds termorcli and the termorch-kernel daemon from local checkouts and installs both, so that
-# `termorcli` starts the app from any terminal. Linux and macOS; on Windows, scripts/install.cmd.
+# Builds orcli and the orcharness-kernel daemon from local checkouts and installs both, so that
+# `orcli` starts the app from any terminal. Linux and macOS; on Windows, scripts/install.cmd.
 #
-# Installs, under the termorcli folder (TERMORCLI_HOME, else ~/Library/Application Support/termorcli
-# on macOS, $XDG_DATA_HOME/termorcli or ~/.local/share/termorcli on Linux):
-#   bin/termorcli                           the app
-#   harness/<version>+<commit>-local/       a harness package: harness.json and bin/termorch-kerneld
+# Installs, under the orcli folder (ORCLI_HOME, else ~/Library/Application Support/orcli
+# on macOS, $XDG_DATA_HOME/orcli or ~/.local/share/orcli on Linux):
+#   bin/orcli                           the app
+#   harness/<version>+<commit>-local/       a harness package: harness.json and bin/orcharness-kerneld
 #   harness/current                         the name of that package
-# and links ~/.local/bin/termorcli to the app. Run it again after a change to rebuild and replace.
+# and links ~/.local/bin/orcli to the app. Run it again after a change to rebuild and replace.
 #
 #   scripts/install.sh [--harness <dir>] [--home <dir>] [--debug] [--skip-harness] [--no-link]
 #
-#   --harness <dir>   the termorch checkout to build the daemon from (default: ../termorch)
-#   --home <dir>      the termorcli folder (default: see above)
+#   --harness <dir>   the orcharness checkout to build the daemon from (default: ../orcharness)
+#   --home <dir>      the orcli folder (default: see above)
 #   --debug           build both in the dev profile: faster to compile, slower to run
-#   --skip-harness    only rebuild and install termorcli; keep the installed harness (refused if its RPC protocol differs)
-#   --no-link         do not link ~/.local/bin/termorcli
+#   --skip-harness    only rebuild and install orcli; keep the installed harness (refused if its RPC protocol differs)
+#   --no-link         do not link ~/.local/bin/orcli
 set -euo pipefail
 
-# Every message exists in English and in French, as in termorcli itself (src/i18n.rs): English
-# unless TERMORCLI_LANG is fr.
-t() { if [ "${TERMORCLI_LANG:-}" = fr ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+# Every message exists in English and in French, as in orcli itself (src/i18n.rs): English
+# unless ORCLI_LANG is fr.
+t() { if [ "${ORCLI_LANG:-}" = fr ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 step() { printf '\033[33m==> %s\033[0m\n' "$1"; }
 fail() { printf '%s%s\n' "$(t 'error: ' 'erreur : ')" "$1" >&2; exit 1; }
 usage() {
-    if [ "${TERMORCLI_LANG:-}" != fr ]; then
+    if [ "${ORCLI_LANG:-}" != fr ]; then
         sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
         return
     fi
     cat <<'EOF'
-Compile termorcli et le daemon termorch depuis des dépôts locaux et installe les deux, pour que
-`termorcli` lance l'application depuis n'importe quel terminal. Linux et macOS ; sous Windows, scripts/install.cmd.
+Compile orcli et le daemon orcharness depuis des dépôts locaux et installe les deux, pour que
+`orcli` lance l'application depuis n'importe quel terminal. Linux et macOS ; sous Windows, scripts/install.cmd.
 
-Installe, sous le dossier de termorcli (TERMORCLI_HOME, sinon ~/Library/Application Support/termorcli
-sous macOS, $XDG_DATA_HOME/termorcli ou ~/.local/share/termorcli sous Linux) :
-  bin/termorcli                           l'application
-  harness/<version>+<commit>-local/       un paquet du harness : harness.json et bin/termorch-kerneld
+Installe, sous le dossier de orcli (ORCLI_HOME, sinon ~/Library/Application Support/orcli
+sous macOS, $XDG_DATA_HOME/orcli ou ~/.local/share/orcli sous Linux) :
+  bin/orcli                           l'application
+  harness/<version>+<commit>-local/       un paquet du harness : harness.json et bin/orcharness-kerneld
   harness/current                         le nom de ce paquet
-et lie ~/.local/bin/termorcli à l'application. Relance-le après un changement pour recompiler et remplacer.
+et lie ~/.local/bin/orcli à l'application. Relance-le après un changement pour recompiler et remplacer.
 
   scripts/install.sh [--harness <dossier>] [--home <dossier>] [--debug] [--skip-harness] [--no-link]
 
-  --harness <dossier>   le dépôt termorch d'où compiler le daemon (défaut : ../termorch)
-  --home <dossier>      le dossier de termorcli (défaut : voir plus haut)
+  --harness <dossier>   le dépôt orcharness d'où compiler le daemon (défaut : ../orcharness)
+  --home <dossier>      le dossier de orcli (défaut : voir plus haut)
   --debug               compile les deux en profil dev : plus rapide à compiler, plus lent à l'usage
-  --skip-harness        recompile et installe termorcli seul ; garde le harness installé (refusé si son protocole RPC diffère)
-  --no-link             ne lie pas ~/.local/bin/termorcli
+  --skip-harness        recompile et installe orcli seul ; garde le harness installé (refusé si son protocole RPC diffère)
+  --no-link             ne lie pas ~/.local/bin/orcli
 EOF
 }
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-harness="" home="${TERMORCLI_HOME:-}" flavor=release skip_harness=0 link=1
+harness="" home="${ORCLI_HOME:-}" flavor=release skip_harness=0 link=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --harness) [ $# -ge 2 ] || fail "$(t "--harness expects a folder" "--harness attend un dossier")"; harness="$2"; shift 2 ;;
@@ -69,13 +69,13 @@ case "$system" in
     MINGW*|MSYS*|CYGWIN*) fail "$(t "on Windows, run scripts\\install.cmd" "sous Windows, lance scripts\\install.cmd")" ;;
     *) fail "$(t "unsupported system: $system (Linux or macOS)" "système non pris en charge : $system (Linux ou macOS)")" ;;
 esac
-# The folder termorcli itself looks for (src/install.rs): both must agree.
+# The folder orcli itself looks for (src/install.rs): both must agree.
 if [ -z "$home" ]; then
     [ -n "${HOME:-}" ] || fail "$(t "HOME is not set: give --home <folder>" "HOME n'est pas défini : donne --home <dossier>")"
     if [ "$system" = Darwin ]; then
-        home="$HOME/Library/Application Support/termorcli"
+        home="$HOME/Library/Application Support/orcli"
     else
-        home="${XDG_DATA_HOME:-$HOME/.local/share}/termorcli"
+        home="${XDG_DATA_HOME:-$HOME/.local/share}/orcli"
     fi
 fi
 command -v cargo >/dev/null 2>&1 || fail "$(t "cargo not found: install Rust (https://rustup.rs), then run this script again" "cargo est introuvable : installe Rust (https://rustup.rs) puis relance ce script")"
@@ -102,87 +102,87 @@ json_text() {
     sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$1" | head -n 1
 }
 
-step "$(t "Building termorcli ($flavor)" "Compilation de termorcli ($flavor)")"
+step "$(t "Building orcli ($flavor)" "Compilation de orcli ($flavor)")"
 (cd "$root" && cargo "${build_args[@]}")
-# Put in place last: the new termorcli first checks the harness it will run, and a refusal
+# Put in place last: the new orcli first checks the harness it will run, and a refusal
 # keeps the installed pair as it was. So does a copy that fails: with a new harness, what can
 # fail is written first, each file beside its place, and two renames then switch the pair.
-cli="$root/target/$flavor/termorcli"
+cli="$root/target/$flavor/orcli"
 [ -f "$cli" ] || fail "$(t "$cli not found after the build" "$cli introuvable après la compilation")"
 
 if [ "$skip_harness" = 0 ]; then
-    [ -n "$harness" ] || harness="$root/../termorch"
-    [ -f "$harness/Cargo.toml" ] || fail "$(t "termorch checkout not found in $harness: give --harness <folder>" "dépôt termorch introuvable dans $harness : donne --harness <dossier>")"
+    [ -n "$harness" ] || harness="$root/../orcharness"
+    [ -f "$harness/Cargo.toml" ] || fail "$(t "orcharness checkout not found in $harness: give --harness <folder>" "dépôt orcharness introuvable dans $harness : donne --harness <dossier>")"
     harness="$(cd "$harness" && pwd)"
 
     # The package says what it is: the workspace version, the commit, and the RPC protocol of the source.
     version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$harness/Cargo.toml" | head -n 1)"
-    [ -n "$version" ] || fail "$(t "cannot read the termorch workspace version" "version du workspace termorch illisible")"
+    [ -n "$version" ] || fail "$(t "cannot read the orcharness workspace version" "version du workspace orcharness illisible")"
     protocol="$(sed -n 's/.*PROTOCOL_VERSION:[[:space:]]*u32[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
         "$harness/rpc/src/lib.rs" | head -n 1)"
-    [ -n "$protocol" ] || fail "$(t "cannot read the RPC protocol of termorch" "protocole RPC de termorch illisible")"
+    [ -n "$protocol" ] || fail "$(t "cannot read the RPC protocol of orcharness" "protocole RPC de orcharness illisible")"
     commit="$(git -C "$harness" rev-parse --short=7 HEAD 2>/dev/null || true)"
     build="$version+${commit:-inconnu}"
     name="$build-local"
 
-    step "$(t "Building termorch-kerneld ($flavor) from $harness" "Compilation de termorch-kerneld ($flavor) depuis $harness")"
+    step "$(t "Building orcharness-kerneld ($flavor) from $harness" "Compilation de orcharness-kerneld ($flavor) depuis $harness")"
     # Baked into the daemon, so that it reports the build its manifest names.
-    (cd "$harness" && TERMORCH_KERNEL_BUILD_ID="$build" cargo "${build_args[@]}" -p termorch-kernel-host --bin termorch-kerneld)
+    (cd "$harness" && ORCHARNESS_KERNEL_BUILD_ID="$build" cargo "${build_args[@]}" -p orcharness-kernel-host --bin orcharness-kerneld)
 
-    # Staged beside the packages, checked by the new termorcli, then put in place.
+    # Staged beside the packages, checked by the new orcli, then put in place.
     package="$home/harness/$name"
     staging="$home/harness/.staging.$$"
     rm -rf "$staging"
     trap 'rm -rf "$staging"' EXIT
-    put "$harness/target/$flavor/termorch-kerneld" "$staging/bin/termorch-kerneld" 755
+    put "$harness/target/$flavor/orcharness-kerneld" "$staging/bin/orcharness-kerneld" 755
 
     # The Claude engine needs its bridge beside the daemon; it is built apart, with Bun, per system.
     sdk_manifest="$harness/kernel/claude-sdk/dist/manifest.json"
     host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
     if [ -f "$sdk_manifest" ] && [ "$(json_text "$sdk_manifest" target)" = "$host" ]; then
         put "$harness/kernel/claude-sdk/dist/$(json_text "$sdk_manifest" executable)" \
-            "$staging/bin/termorch-kernel-claude-sdk" 755
+            "$staging/bin/orcharness-kernel-claude-sdk" 755
         # The daemon takes a bridge only with its bridge.json beside it, naming it and its sha256.
         put "$harness/kernel/claude-sdk/dist/bridge.json" "$staging/bin/bridge.json" 644
         if command -v sha256sum >/dev/null 2>&1; then
-            digest="$(sha256sum "$staging/bin/termorch-kernel-claude-sdk" | cut -d' ' -f1)"
+            digest="$(sha256sum "$staging/bin/orcharness-kernel-claude-sdk" | cut -d' ' -f1)"
         else
-            digest="$(shasum -a 256 "$staging/bin/termorch-kernel-claude-sdk" | cut -d' ' -f1)"
+            digest="$(shasum -a 256 "$staging/bin/orcharness-kernel-claude-sdk" | cut -d' ' -f1)"
         fi
-        [ "$(json_text "$staging/bin/bridge.json" executable)" = termorch-kernel-claude-sdk ] \
+        [ "$(json_text "$staging/bin/bridge.json" executable)" = orcharness-kernel-claude-sdk ] \
             && [ "$(json_text "$staging/bin/bridge.json" sha256)" = "$digest" ] \
             || fail "$(t "the bridge.json of $harness/kernel/claude-sdk/dist does not match the bridge: run bun run build in claude-sdk again" "le bridge.json de $harness/kernel/claude-sdk/dist ne correspond pas au pont : relance bun run build dans claude-sdk")"
     else
-        printf "$(t '    no Claude SDK bridge for %s: the Claude engine will not start. To add it: cd %s/claude-sdk && bun install && bun run build, then run this script again' \
-            '    pont Claude SDK absent pour %s : le moteur Claude ne démarrera pas. Pour l’ajouter : cd %s/claude-sdk && bun install && bun run build, puis relance ce script')\n" \
+        printf "$(t '    no Claude SDK bridge for %s: the Claude engine will not start. To add it: cd %s/kernel/claude-sdk && bun install && bun run build, then run this script again' \
+            '    pont Claude SDK absent pour %s : le moteur Claude ne démarrera pas. Pour l’ajouter : cd %s/kernel/claude-sdk && bun install && bun run build, puis relance ce script')\n" \
             "${host:-$(t 'this system' 'ce système')}" "$harness"
     fi
 
     cat > "$staging/harness.json" <<EOF
 {
   "format": 1,
-  "id": "termorch",
-  "name": "Termorch",
+  "id": "orcharness",
+  "name": "Orcharness",
   "version": "$build",
-  "launch": { "protocol": 1, "program": "bin/termorch-kerneld", "args": ["--stdio"] },
+  "launch": { "protocol": 1, "program": "bin/orcharness-kerneld", "args": ["--stdio"] },
   "rpcProtocol": $protocol
 }
 EOF
 
     step "$(t "Checking the RPC protocol of harness $build" "Vérification du protocole RPC du harness $build")"
-    "$cli" check-package "$staging" || fail "$(t "harness refused by this termorcli: the previous installation stays in place" "harness refusé par ce termorcli : l'installation précédente reste en place")"
+    "$cli" check-package "$staging" || fail "$(t "harness refused by this orcli: the previous installation stays in place" "harness refusé par ce orcli : l'installation précédente reste en place")"
 
     step "$(t "Installing harness $build" "Installation du harness $build")"
-    trap 'rm -rf "$staging" "$home/bin/termorcli.new.$$" "$home/harness/current.new.$$"' EXIT
-    stage "$cli" "$home/bin/termorcli" 755
-    for file in bin/termorch-kerneld bin/termorch-kernel-claude-sdk; do
+    trap 'rm -rf "$staging" "$home/bin/orcli.new.$$" "$home/harness/current.new.$$"' EXIT
+    stage "$cli" "$home/bin/orcli" 755
+    for file in bin/orcharness-kerneld bin/orcharness-kernel-claude-sdk; do
         if [ -f "$staging/$file" ]; then put "$staging/$file" "$package/$file" 755; fi
     done
     if [ -f "$staging/bin/bridge.json" ]; then put "$staging/bin/bridge.json" "$package/bin/bridge.json" 644; fi
     put "$staging/harness.json" "$package/harness.json" 644
     printf '%s\n' "$name" > "$home/harness/current.new.$$"
     mv -f "$home/harness/current.new.$$" "$home/harness/current"
-    mv -f "$home/bin/termorcli.new.$$" "$home/bin/termorcli"
+    mv -f "$home/bin/orcli.new.$$" "$home/bin/orcli"
     rm -rf "$staging"
     # Only the package just installed stays: the others are no longer reachable from `current`.
     for old in "$home/harness"/*/; do
@@ -191,28 +191,28 @@ EOF
     done
 else
     if [ -f "$home/harness/current" ]; then
-        # The harness stays: the new termorcli must speak its protocol.
+        # The harness stays: the new orcli must speak its protocol.
         step "$(t "Checking the RPC protocol of the installed harness" "Vérification du protocole RPC du harness installé")"
         active="$home/harness/$(head -n 1 "$home/harness/current")"
-        "$cli" check-package "$active" || fail "$(t "installed harness refused by this termorcli: the previous installation stays in place" "harness installé refusé par ce termorcli : l'installation précédente reste en place")"
+        "$cli" check-package "$active" || fail "$(t "installed harness refused by this orcli: the previous installation stays in place" "harness installé refusé par ce orcli : l'installation précédente reste en place")"
     fi
-    put "$cli" "$home/bin/termorcli" 755
+    put "$cli" "$home/bin/orcli" 755
 fi
 
 if [ "$link" = 1 ]; then
     links="$HOME/.local/bin"
     mkdir -p "$links"
-    ln -sf "$home/bin/termorcli" "$links/termorcli"
+    ln -sf "$home/bin/orcli" "$links/orcli"
     case ":$PATH:" in
         *":$links:"*) ;;
         *) printf "$(t '    %s is not in PATH: add to your shell profile' '    %s n’est pas dans PATH : ajoute à ton profil de shell')\n      export PATH=\"%s:\$PATH\"\n" "$links" "$links" ;;
     esac
 fi
 
-installed="$("$home/bin/termorcli" --version)"
+installed="$("$home/bin/orcli" --version)"
 printf "\n\033[32m$(t '%s installed in %s' '%s installé dans %s')\033[0m\n" "$installed" "$home/bin"
 if [ "$link" = 1 ]; then
-    echo "$(t 'Run it with:' 'Lance-le avec :') termorcli"
+    echo "$(t 'Run it with:' 'Lance-le avec :') orcli"
 else
-    echo "$(t 'Run it with:' 'Lance-le avec :') \"$home/bin/termorcli\""
+    echo "$(t 'Run it with:' 'Lance-le avec :') \"$home/bin/orcli\""
 fi

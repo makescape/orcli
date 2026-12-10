@@ -1,15 +1,15 @@
-//! `termorcli upgrade [<version>]` (alias `update`), as `opencode upgrade`: updates termorcli from
+//! `orcli upgrade [<version>]` (alias `update`), as `opencode upgrade`: updates orcli from
 //! its own releases, then its harness (`harness update`), so that the two still speak one RPC
 //! protocol.
 //!
-//! Without a version it takes the release GitHub calls latest; a version (`0.1.0-beta.4` or
-//! `v…`) installs that release, older included. A termorcli already at that version only updates
-//! its harness. A termorcli built from the sources (`scripts/install.sh`; only
-//! `scripts/package-release.sh` sets `TERMORCLI_RELEASE_BUILD`) is never replaced, as OpenCode
+//! Without a version it takes the release GitHub calls latest; a version published as orcli (`0.1.0-beta.7` or
+//! `v…`) installs that release, older included. A orcli already at that version only updates
+//! its harness. A orcli built from the sources (`scripts/install.sh`; only
+//! `scripts/package-release.sh` sets `ORCLI_RELEASE_BUILD`) is never replaced, as OpenCode
 //! never updates a local build: its harness is updated and it says how to update it. A release
-//! build replaces only `<home>/bin/termorcli`, the program the installer put there.
+//! build replaces only `<home>/bin/orcli`, the program the installer put there.
 //!
-//! The new termorcli is checked against the release's `SHA256SUMS`, then installs its harness
+//! The new orcli is checked against the release's `SHA256SUMS`, then installs its harness
 //! itself (`harness update`: the harness of its own protocol) before it replaces this one by a
 //! rename. Any refusal before that rename leaves both as they were.
 use crate::update::{self, Staging};
@@ -17,8 +17,8 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LATEST: &str = "https://api.github.com/repos/makescape/termorcli/releases/latest";
-const DOWNLOAD: &str = "https://github.com/makescape/termorcli/releases/download";
+const LATEST: &str = "https://api.github.com/repos/makescape/orcli/releases/latest";
+const DOWNLOAD: &str = "https://github.com/makescape/orcli/releases/download";
 
 /// Where releases are read: GitHub, or what the environment names (tests, mirrors).
 pub(crate) struct Sources {
@@ -35,20 +35,20 @@ impl Sources {
         let var =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
         Sources {
-            latest: var("TERMORCLI_RELEASES_LATEST", LATEST),
+            latest: var("ORCLI_RELEASES_LATEST", LATEST),
             // The same variable install.sh reads: one folder holds the release's files.
-            assets: var("TERMORCLI_RELEASE_URL", &format!("{DOWNLOAD}/{{tag}}")),
-            harness: var("TERMORCLI_HARNESS_RELEASES", update::RELEASES),
+            assets: var("ORCLI_RELEASE_URL", &format!("{DOWNLOAD}/{{tag}}")),
+            harness: var("ORCLI_HARNESS_RELEASES", update::RELEASES),
         }
     }
 }
 
-/// This termorcli as the upgrade sees it.
+/// This orcli as the upgrade sees it.
 pub(crate) struct Own<'a> {
     pub version: &'a str,
     /// Built by `scripts/package-release.sh`: a release, which may be replaced.
     pub release_build: bool,
-    /// Its own program, which must be `<home>/bin/termorcli` to be replaced.
+    /// Its own program, which must be `<home>/bin/orcli` to be replaced.
     pub program: PathBuf,
 }
 
@@ -60,15 +60,15 @@ struct Latest {
 fn own() -> Result<Own<'static>, String> {
     Ok(Own {
         version: env!("CARGO_PKG_VERSION"),
-        release_build: option_env!("TERMORCLI_RELEASE_BUILD").is_some(),
+        release_build: option_env!("ORCLI_RELEASE_BUILD").is_some(),
         program: std::env::current_exe().map_err(|e| e.to_string())?,
     })
 }
 
-/// Checks and installs take turns, as OpenCode's: two installs never overlap in one termorcli.
+/// Checks and installs take turns, as OpenCode's: two installs never overlap in one orcli.
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// `termorcli upgrade [<version>]`: what happened, one line each.
+/// `orcli upgrade [<version>]`: what happened, one line each.
 pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Upgraded, String> {
     let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     upgrade_from(
@@ -80,7 +80,7 @@ pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Upgraded, String> {
     )
 }
 
-/// When termorcli looks for updates: OpenCode's `update` setting, `notify` by default.
+/// When orcli looks for updates: OpenCode's `update` setting, `notify` by default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
     /// Says an update is there; `/update` installs it.
@@ -105,7 +105,7 @@ impl Policy {
     }
 }
 
-/// What is newer than what runs, as `termorcli X · harness Y`; None when both are current.
+/// What is newer than what runs, as `orcli X · harness Y`; None when both are current.
 pub(crate) fn check_from(
     home: &Path,
     sources: &Sources,
@@ -123,11 +123,11 @@ pub(crate) fn check_from(
     let version = latest.tag_name.trim_start_matches('v');
     match own.release_build {
         // A release is replaced by any other latest release, as OpenCode does.
-        true if version != own.version => newer.push(format!("termorcli {version}")),
+        true if version != own.version => newer.push(format!("orcli {version}")),
         // A source build is never replaced, but hears of a newer release (one built from a
         // `main` ahead of the latest release hears nothing), and how to get it.
         false if later(version, own.version) => {
-            newer.push(format!("termorcli {version} (scripts/install.sh)"))
+            newer.push(format!("orcli {version} (scripts/install.sh)"))
         }
         _ => {}
     }
@@ -187,15 +187,15 @@ pub enum Event {
     Installed(Result<Upgraded, String>),
 }
 
-/// How often a running termorcli looks again, as OpenCode.
+/// How often a running orcli looks again, as OpenCode.
 const EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Looks for updates now and every 10 minutes, as OpenCode's TUI does, and installs them under
 /// `auto`. Stops when `send` says the interface is gone. A failed check says nothing: the next
-/// one tries again (OpenCode logs it). `TERMORCLI_DISABLE_AUTOUPDATE=1` turns it off, as
+/// one tries again (OpenCode logs it). `ORCLI_DISABLE_AUTOUPDATE=1` turns it off, as
 /// `OPENCODE_DISABLE_AUTOUPDATE`.
 pub fn watch(policy: Policy, send: impl Fn(Event) -> bool) {
-    let disabled = std::env::var("TERMORCLI_DISABLE_AUTOUPDATE")
+    let disabled = std::env::var("ORCLI_DISABLE_AUTOUPDATE")
         .is_ok_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true"));
     if policy == Policy::Disable || disabled {
         return;
@@ -242,7 +242,7 @@ pub fn watch(policy: Policy, send: impl Fn(Event) -> bool) {
     }
 }
 
-/// What an upgrade said, one line each, and the short names of what it installed (`termorcli
+/// What an upgrade said, one line each, and the short names of what it installed (`orcli
 /// 0.2.0`, `harness 0.3.1+abc`): what a restart picks up. Empty when nothing changed.
 #[derive(Debug, PartialEq)]
 pub struct Upgraded {
@@ -264,7 +264,7 @@ pub(crate) fn upgrade_from(
     let before = active();
     let (lines, replaced) = steps(home, wanted, sources, target, own)?;
     let mut installed: Vec<String> = replaced
-        .map(|version| format!("termorcli {version}"))
+        .map(|version| format!("orcli {version}"))
         .into_iter()
         .collect();
     let after = active();
@@ -274,7 +274,7 @@ pub(crate) fn upgrade_from(
     Ok(Upgraded { lines, installed })
 }
 
-/// The steps of [`upgrade_from`]: what they said, and the termorcli version put in place.
+/// The steps of [`upgrade_from`]: what they said, and the orcli version put in place.
 fn steps(
     home: &Path,
     wanted: Option<&str>,
@@ -304,8 +304,8 @@ fn steps(
         return Ok((
             vec![
                 trf!(
-                    "termorcli {current} is already installed",
-                    "termorcli {current} est déjà installé"
+                    "orcli {current} is already installed",
+                    "orcli {current} est déjà installé"
                 ),
                 harness,
             ],
@@ -317,11 +317,11 @@ fn steps(
         return Ok((
             vec![
                 trf!(
-                "termorcli {current} is built from the sources: update it with scripts/install.sh \
+                    "orcli {current} is built from the sources: update it with scripts/install.sh \
                  of its repository ({version} is published)",
-                "termorcli {current} est compilé depuis les sources : mets-le à jour avec \
+                    "orcli {current} est compilé depuis les sources : mets-le à jour avec \
                  scripts/install.sh de son dépôt ({version} est publiée)"
-            ),
+                ),
                 harness,
             ],
             None,
@@ -336,16 +336,16 @@ fn steps(
         let shown = own.program.display();
         let expected = installed.display();
         return Err(trf!(
-            "{shown} is not the termorcli the installer put in {expected}: update it the way it was \
+            "{shown} is not the orcli the installer put in {expected}: update it the way it was \
              installed",
-            "{shown} n’est pas le termorcli que l’installeur a mis dans {expected} : mets-le à jour \
+            "{shown} n’est pas le orcli que l’installeur a mis dans {expected} : mets-le à jour \
              comme il a été installé"
         ));
     }
 
     let tag = format!("v{version}");
     let base = sources.assets.replace("{tag}", &tag);
-    let archive_name = format!("termorcli-{target}.tar.gz");
+    let archive_name = format!("orcli-{target}.tar.gz");
     let sums = work.0.join("SHA256SUMS");
     let archive = work.0.join(&archive_name);
     update::fetch(&format!("{base}/SHA256SUMS"), &sums)?;
@@ -369,7 +369,7 @@ fn steps(
         .arg(&unpacked)
         .status()
         .map_err(|e| trf!("tar not found ({e})", "tar introuvable ({e})"))?;
-    // The archive holds one folder, `termorcli-<version>-<target>/`, with the program in it.
+    // The archive holds one folder, `orcli-<version>-<target>/`, with the program in it.
     let new = std::fs::read_dir(&unpacked)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -382,26 +382,26 @@ fn steps(
         ));
     };
 
-    // The new termorcli installs the harness of its own protocol, before it is put in place.
+    // The new orcli installs the harness of its own protocol, before it is put in place.
     let harness = Command::new(&new)
         .args(["harness", "update"])
-        .env("TERMORCLI_HOME", home)
-        .env("TERMORCLI_HARNESS_RELEASES", &sources.harness)
+        .env("ORCLI_HOME", home)
+        .env("ORCLI_HARNESS_RELEASES", &sources.harness)
         .output()
         .map_err(|e| format!("{}: {e}", new.display()))?;
     let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
-    // termorcli answers an unknown command with its usage and code 2: one older than `harness
+    // orcli answers an unknown command with its usage and code 2: one older than `harness
     // update` cannot install its harness this way.
     if harness.status.code() == Some(2) {
         return Err(trf!(
-            "termorcli {version} predates `termorcli upgrade`, nothing was changed: install it with \
+            "orcli {version} predates `orcli upgrade`, nothing was changed: install it with \
              the install.sh of its release",
-            "termorcli {version} est antérieur à `termorcli upgrade`, rien n’a été changé : \
+            "orcli {version} est antérieur à `orcli upgrade`, rien n’a été changé : \
              installe-le avec le install.sh de sa release"
         ));
     }
     if !harness.status.success() {
-        // Its last lines, as OpenCode shortens a failed install's output: an older termorcli
+        // Its last lines, as OpenCode shortens a failed install's output: an older orcli
         // answers an unknown command with its whole usage.
         let text = said(&harness.stderr);
         let lines: Vec<&str> = text
@@ -410,13 +410,13 @@ fn steps(
             .collect();
         let why = lines[lines.len().saturating_sub(3)..].join("\n");
         return Err(trf!(
-            "termorcli {version} could not install its harness, nothing was changed: {why}",
-            "termorcli {version} n’a pas pu installer son harness, rien n’a été changé : {why}"
+            "orcli {version} could not install its harness, nothing was changed: {why}",
+            "orcli {version} n’a pas pu installer son harness, rien n’a été changé : {why}"
         ));
     }
 
     // A rename keeps the running program's file whole; the old one goes once the new one is in.
-    let old = work.0.join("termorcli.old");
+    let old = work.0.join("orcli.old");
     std::fs::rename(&installed, &old).map_err(|e| e.to_string())?;
     if let Err(error) = std::fs::rename(&new, &installed) {
         let _ = std::fs::rename(&old, &installed);
@@ -424,10 +424,7 @@ fn steps(
     }
     Ok((
         vec![
-            trf!(
-                "termorcli {current} → {version}",
-                "termorcli {current} → {version}"
-            ),
+            trf!("orcli {current} → {version}", "orcli {current} → {version}"),
             said(&harness.stdout),
         ],
         Some(version),
@@ -436,9 +433,9 @@ fn steps(
 
 fn program_name() -> &'static str {
     if cfg!(windows) {
-        "termorcli.exe"
+        "orcli.exe"
     } else {
-        "termorcli"
+        "orcli"
     }
 }
 
@@ -449,13 +446,13 @@ mod tests {
     use crate::update::tests::{list, publish, TARGET};
     use std::os::unix::fs::PermissionsExt;
 
-    /// A termorcli release `version` in `dir/v<version>/`, whose program answers `harness update`
+    /// A orcli release `version` in `dir/v<version>/`, whose program answers `harness update`
     /// with `said`, or fails when `said` is None.
     fn release(dir: &Path, version: &str, said: Option<&str>) -> PathBuf {
         let folder = dir.join(format!("v{version}"));
-        let app = folder.join(format!("app/termorcli-{version}-{TARGET}"));
+        let app = folder.join(format!("app/orcli-{version}-{TARGET}"));
         std::fs::create_dir_all(&app).unwrap();
-        let program = app.join("termorcli");
+        let program = app.join("orcli");
         let body = match said {
             Some(said) => format!(
                 "[ \"$1 $2\" = \"harness update\" ] && {{ echo '{said}'; exit 0; }}\nexit 9\n"
@@ -464,13 +461,13 @@ mod tests {
         };
         std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let archive = format!("termorcli-{TARGET}.tar.gz");
+        let archive = format!("orcli-{TARGET}.tar.gz");
         let made = Command::new("tar")
             .arg("-czf")
             .arg(folder.join(&archive))
             .arg("-C")
             .arg(folder.join("app"))
-            .arg(format!("termorcli-{version}-{TARGET}"))
+            .arg(format!("orcli-{version}-{TARGET}"))
             .status()
             .unwrap();
         assert!(made.success());
@@ -492,11 +489,11 @@ mod tests {
         }
     }
 
-    /// A home whose `bin/termorcli` holds `text`, and that program as the running one.
+    /// A home whose `bin/orcli` holds `text`, and that program as the running one.
     fn home(dir: &Path, text: &str) -> (PathBuf, PathBuf) {
         let home = dir.join("home");
         std::fs::create_dir_all(home.join("bin")).unwrap();
-        let program = home.join("bin/termorcli");
+        let program = home.join("bin/orcli");
         std::fs::write(&program, text).unwrap();
         (home, program)
     }
@@ -511,10 +508,10 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_release_replaces_termorcli_after_it_installed_its_harness() {
+    fn a_newer_release_replaces_orcli_after_it_installed_its_harness() {
         let dir = tempfile::tempdir().unwrap();
         release(dir.path(), "0.2.0", Some("harness 9.9.9 installed"));
-        let (home, program) = home(dir.path(), "old termorcli");
+        let (home, program) = home(dir.path(), "old orcli");
         let own = Own {
             version: "0.1.0",
             release_build: true,
@@ -532,9 +529,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             said.lines,
-            ["termorcli 0.1.0 → 0.2.0", "harness 9.9.9 installed"]
+            ["orcli 0.1.0 → 0.2.0", "harness 9.9.9 installed"]
         );
-        assert_eq!(said.installed, ["termorcli 0.2.0"]);
+        assert_eq!(said.installed, ["orcli 0.2.0"]);
         assert!(std::fs::read_to_string(&program)
             .unwrap()
             .contains("harness update"));
@@ -545,7 +542,7 @@ mod tests {
     fn a_release_that_cannot_install_its_harness_or_does_not_match_its_sums_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let folder = release(dir.path(), "0.2.0", None);
-        let (home, program) = home(dir.path(), "old termorcli");
+        let (home, program) = home(dir.path(), "old orcli");
         let own = Own {
             version: "0.1.0",
             release_build: true,
@@ -569,25 +566,25 @@ mod tests {
         );
         std::fs::write(
             folder.join("SHA256SUMS"),
-            format!("{}  termorcli-{TARGET}.tar.gz\n", "0".repeat(64)),
+            format!("{}  orcli-{TARGET}.tar.gz\n", "0".repeat(64)),
         )
         .unwrap();
         let error = run().unwrap_err();
         assert!(error.contains("does not match SHA256SUMS"), "{error}");
-        assert_eq!(std::fs::read_to_string(&program).unwrap(), "old termorcli");
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "old orcli");
         assert_eq!(leftovers(&home), Vec::<String>::new());
     }
 
     #[test]
     fn a_source_build_or_the_same_version_only_updates_the_harness() {
-        let ours = termorch_rpc::PROTOCOL_VERSION;
+        let ours = orcharness_rpc::PROTOCOL_VERSION;
         let dir = tempfile::tempdir().unwrap();
         release(dir.path(), "0.2.0", Some("unused"));
         let harness = list(
             dir.path(),
             &[publish(dir.path(), "v0.3.0", "0.3.0+0000003", ours)],
         );
-        let (home, program) = home(dir.path(), "source termorcli");
+        let (home, program) = home(dir.path(), "source orcli");
         let sources = sources(dir.path(), harness);
         let source_build = Own {
             version: "0.1.0",
@@ -604,7 +601,7 @@ mod tests {
             "{said:?}"
         );
         assert!(said.lines[1].contains("0.3.0+0000003"), "{said:?}");
-        // Only the harness was installed: a source build's termorcli is rebuilt by hand.
+        // Only the harness was installed: a source build's orcli is rebuilt by hand.
         assert_eq!(said.installed, ["harness 0.3.0+0000003"]);
         let same = Own {
             version: "0.2.0",
@@ -615,25 +612,22 @@ mod tests {
             upgrade_from(&home, Some("v0.2.0"), &sources, TARGET, &same)
         })
         .unwrap();
-        assert_eq!(said.lines[0], "termorcli 0.2.0 is already installed");
+        assert_eq!(said.lines[0], "orcli 0.2.0 is already installed");
         assert!(said.lines[1].contains("already the active one"), "{said:?}");
         assert!(said.installed.is_empty(), "{said:?}");
-        assert_eq!(
-            std::fs::read_to_string(&program).unwrap(),
-            "source termorcli"
-        );
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "source orcli");
     }
 
     #[test]
     fn the_check_names_what_is_newer_and_tells_a_source_build_how_to_get_it() {
-        let ours = termorch_rpc::PROTOCOL_VERSION;
+        let ours = orcharness_rpc::PROTOCOL_VERSION;
         let dir = tempfile::tempdir().unwrap();
         release(dir.path(), "0.2.0", Some("unused"));
         let harness = list(
             dir.path(),
             &[publish(dir.path(), "v0.3.1", "0.3.1+0000004", ours)],
         );
-        let (home, program) = home(dir.path(), "termorcli");
+        let (home, program) = home(dir.path(), "orcli");
         let sources = sources(dir.path(), harness);
         let release_build = Own {
             version: "0.1.0",
@@ -643,7 +637,7 @@ mod tests {
         let found = check_from(&home, &sources, TARGET, &release_build).unwrap();
         assert_eq!(
             found.as_deref(),
-            Some("termorcli 0.2.0 · harness 0.3.1+0000004")
+            Some("orcli 0.2.0 · harness 0.3.1+0000004")
         );
         let source_build = Own {
             version: "0.1.0",
@@ -653,7 +647,7 @@ mod tests {
         let found = check_from(&home, &sources, TARGET, &source_build).unwrap();
         assert_eq!(
             found.as_deref(),
-            Some("termorcli 0.2.0 (scripts/install.sh) · harness 0.3.1+0000004")
+            Some("orcli 0.2.0 (scripts/install.sh) · harness 0.3.1+0000004")
         );
         // A source build ahead of the latest release hears only of its harness.
         let ahead = Own {
@@ -692,11 +686,11 @@ mod tests {
     }
 
     #[test]
-    fn a_termorcli_outside_its_home_is_not_replaced() {
+    fn a_orcli_outside_its_home_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         release(dir.path(), "0.2.0", Some("unused"));
-        let (home, _) = home(dir.path(), "installed termorcli");
-        let elsewhere = dir.path().join("termorcli");
+        let (home, _) = home(dir.path(), "installed orcli");
+        let elsewhere = dir.path().join("orcli");
         std::fs::write(&elsewhere, "cargo-installed").unwrap();
         let own = Own {
             version: "0.1.0",
@@ -714,7 +708,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(
-            error.contains("is not the termorcli the installer put"),
+            error.contains("is not the orcli the installer put"),
             "{error}"
         );
         assert_eq!(

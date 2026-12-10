@@ -1,10 +1,10 @@
-//! The `termorch-kerneld` of termorcli's own data folder.
+//! The `orcharness-kerneld` of orcli's own data folder.
 //!
-//! On Linux and macOS, one daemon per data folder, shared by every termorcli on it (sessions,
-//! `-p`, `status`, `call`, `doctor`): reached on its socket `<data>/termorch-kerneld.sock`, started
-//! in the background when none answers, and left running when termorcli closes, its agents
+//! On Linux and macOS, one daemon per data folder, shared by every orcli on it (sessions,
+//! `-p`, `status`, `call`, `doctor`): reached on its socket `<data>/orcharness-kerneld.sock`, started
+//! in the background when none answers, and left running when orcli closes, its agents
 //! with it. Windows has no such socket: there each command starts its own `--stdio` daemon,
-//! ended when termorcli closes its stdin, so one command at a time per data folder.
+//! ended when orcli closes its stdin, so one command at a time per data folder.
 use crate::client::{Client, CALL_LIMIT};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -28,14 +28,14 @@ pub enum Incoming {
     Closed,
 }
 
-/// How termorcli reaches its daemon.
+/// How orcli reaches its daemon.
 enum Link {
-    /// A daemon of its own on its standard streams, ended with termorcli. Behind a lock so
+    /// A daemon of its own on its standard streams, ended with orcli. Behind a lock so
     /// that `shutdown` ends it while calls in flight still hold the daemon. Windows only,
     /// and the tests' fake daemons elsewhere.
     #[cfg_attr(all(unix, not(test)), allow(dead_code))]
     Stdio(Mutex<Child>),
-    /// The daemon shared on the data folder's socket: only this connection ends with termorcli.
+    /// The daemon shared on the data folder's socket: only this connection ends with orcli.
     #[cfg(unix)]
     Shared(std::os::unix::net::UnixStream),
 }
@@ -45,17 +45,18 @@ pub struct Daemon {
     client: Arc<Client>,
     log: PathBuf,
     data: PathBuf,
-    /// Whether this termorcli started the shared daemon it reached (none answered on the
+    /// Whether this orcli started the shared daemon it reached (none answered on the
     /// socket). A daemon of its own (`spawn`) ends with it: `false`.
     started: bool,
 }
 
-/// The lock a `termorch-kerneld` holds on its data folder for its whole life
-/// (`termorch-kernel-host`, `daemon/local.rs`, `LOCK`). A second daemon on the same folder
+/// The lock a `orcharness-kerneld` holds on its data folder for its whole life
+/// (`orcharness-kernel-host`, `daemon/local.rs`, `LOCK`). A second daemon on the same folder
 /// waits up to 15 s for it, longer than [`PROTOCOL_WAIT`], before it gives up.
+// Shared with the previous daemon to detect a data folder that is already open.
 const DATA_LOCK: &str = "termorch-kerneld.lock";
 
-/// Whether another process holds `data`'s daemon lock: another termorcli session, or a
+/// Whether another process holds `data`'s daemon lock: another orcli session, or a
 /// harness, is running on that folder. Asked only once a start failed, so a lock held a
 /// moment by a daemon that is exiting does not refuse a start that would have worked.
 fn data_in_use(data: &Path) -> bool {
@@ -68,12 +69,12 @@ fn data_in_use(data: &Path) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
-/// The socket a shared daemon listens on, in its data folder (`termorch-kernel-host`,
+/// The socket a shared daemon listens on, in its data folder (`orcharness-kernel-host`,
 /// `daemon/local.rs`, `SOCKET`).
 #[cfg(unix)]
-const SOCKET: &str = "termorch-kerneld.sock";
+const SOCKET: &str = "orcharness-kerneld.sock";
 
-/// How long a shared daemon started by termorcli gets to answer on its socket. Longer than
+/// How long a shared daemon started by orcli gets to answer on its socket. Longer than
 /// the 15 s it waits for the data folder's lock, so that it says why it gave up first.
 #[cfg(unix)]
 const START_WAIT: Duration = Duration::from_secs(20);
@@ -82,16 +83,16 @@ const START_WAIT: Duration = Duration::from_secs(20);
 fn in_use(data: &Path) -> String {
     let data = data.display();
     trf!(
-        "the data folder {data} is already used by another termorcli session or harness: \
+        "the data folder {data} is already used by another orcli session or harness: \
          close it, or start this one with --data <another folder>",
-        "le dossier de données {data} est déjà utilisé par une autre session termorcli ou un \
+        "le dossier de données {data} est déjà utilisé par une autre session orcli ou un \
          autre harness : ferme-la, ou lance celle-ci avec --data <autre dossier>"
     )
 }
 
 /// The shared daemon of `data`, on a connection of its own: the one that answers on its
 /// socket, else one of `program` started for it. A daemon of another package than
-/// `program`'s (termorcli or its harness was updated since it started) is asked to stop
+/// `program`'s (orcli or its harness was updated since it started) is asked to stop
 /// for the update, then replaced; one still at work refuses and is kept. With whether it
 /// was started here.
 #[cfg(unix)]
@@ -144,9 +145,9 @@ fn replacement(mut call: impl FnMut(&str) -> Result<Value, String>, ours: &str) 
     }
 }
 
-/// Starts `program` as the shared daemon of `data`, out of termorcli's process group (a
-/// Ctrl+C in this terminal leaves it running), its output in `termorch-kerneld.log`, and
-/// connects to it once it answers. Two termorcli starting at once each start one: the
+/// Starts `program` as the shared daemon of `data`, out of orcli's process group (a
+/// Ctrl+C in this terminal leaves it running), its output in `orcharness-kerneld.log`, and
+/// connects to it once it answers. Two orcli starting at once each start one: the
 /// second sees the first answer, says so in the log and exits, and both connect to the
 /// first.
 #[cfg(unix)]
@@ -158,7 +159,7 @@ fn start_shared(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixS
         trf!("{path}: {e}", "{path} : {e}")
     };
     std::fs::create_dir_all(data).map_err(|e| failed(data, e))?;
-    let log = data.join("termorch-kerneld.log");
+    let log = data.join("orcharness-kerneld.log");
     let output = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -173,10 +174,13 @@ fn start_shared(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixS
         .stdout(output)
         .stderr(errors)
         .process_group(0);
-    // A test's daemon ends with the test (`termorch-kernel-host`, `WATCH_PID_ENV`): none is
+    // A test's daemon ends with the test (`orcharness-kernel-host`, `WATCH_PID_ENV`): none is
     // left behind by `cargo test`.
     #[cfg(test)]
-    command.env("TERMORCH_KERNELD_WATCH_PID", std::process::id().to_string());
+    command.env(
+        "ORCHARNESS_KERNELD_WATCH_PID",
+        std::process::id().to_string(),
+    );
     let mut child = command.spawn().map_err(|e| failed(program, e))?;
     let socket = data.join(SOCKET);
     let deadline = Instant::now() + START_WAIT;
@@ -201,7 +205,7 @@ fn start_shared(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixS
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    // Reaped when it ends, so that it leaves no zombie while termorcli lives.
+    // Reaped when it ends, so that it leaves no zombie while orcli lives.
     std::thread::spawn(move || child.wait());
     outcome
 }
@@ -288,7 +292,7 @@ impl Daemon {
         Ok(Self {
             link: Link::Shared(stream),
             client,
-            log: data.join("termorch-kerneld.log"),
+            log: data.join("orcharness-kerneld.log"),
             data: data.to_owned(),
             started,
         })
@@ -305,7 +309,7 @@ impl Daemon {
     }
 
     /// Starts `program` on `data` as a daemon of its own on its standard streams, unchecked;
-    /// its log (stderr) goes to `termorch-kerneld.log` there. Windows only, and the tests' fake
+    /// its log (stderr) goes to `orcharness-kerneld.log` there. Windows only, and the tests' fake
     /// daemons elsewhere.
     #[cfg_attr(all(unix, not(test)), allow(dead_code))]
     pub fn spawn(
@@ -318,7 +322,7 @@ impl Daemon {
             trf!("{path}: {e}", "{path} : {e}")
         };
         std::fs::create_dir_all(data).map_err(|e| failed(data, e))?;
-        let log = data.join("termorch-kerneld.log");
+        let log = data.join("orcharness-kerneld.log");
         let stderr = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -350,8 +354,8 @@ impl Daemon {
         })
     }
 
-    /// Refuses the daemon unless its `harness_status` announces termorcli's RPC protocol
-    /// within `limit`: another protocol, none, or no answer stops termorcli before any
+    /// Refuses the daemon unless its `harness_status` announces orcli's RPC protocol
+    /// within `limit`: another protocol, none, or no answer stops orcli before any
     /// other call. `on_wait` is called once the answer is late.
     pub fn check(
         &mut self,
@@ -447,11 +451,11 @@ impl Daemon {
 }
 
 /// Why the daemon at `program` is refused, from its answer to `harness_status`: it
-/// announces another RPC protocol than termorcli's, none, or did not answer.
+/// announces another RPC protocol than orcli's, none, or did not answer.
 fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
     let theirs = status
         .and_then(|status| crate::install::announced(&status["rpcProtocol"], "harness_status"));
-    if theirs == Ok(u64::from(termorch_rpc::PROTOCOL_VERSION)) {
+    if theirs == Ok(u64::from(orcharness_rpc::PROTOCOL_VERSION)) {
         return None;
     }
     let program = program.display();
@@ -459,7 +463,7 @@ fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
     Some(crate::install::protocol_refused(&harness, theirs))
 }
 
-/// The flag that makes `termorch-kerneld` print its RPC protocol and exit, touching nothing.
+/// The flag that makes `orcharness-kerneld` print its RPC protocol and exit, touching nothing.
 const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
 
 /// The data folder given to a candidate daemon: a path no folder can be created at (under
@@ -467,16 +471,16 @@ const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
 /// older than the flag, which would start instead, fails to create it and exits, instead
 /// of opening the user's real data.
 ///
-/// On Windows, `\\.\NUL\termorcli-check`: absolute, in the Win32 device namespace (`\\.\`),
+/// On Windows, `\\.\NUL\orcli-check`: absolute, in the Win32 device namespace (`\\.\`),
 /// under the NUL device, which is no folder (Microsoft, "Naming Files, Paths, and
 /// Namespaces": `\\.\` reaches devices directly, and NUL is a reserved device name).
 /// Untested on Windows.
 #[cfg(windows)]
-const NO_DATA: &str = r"\\.\NUL\termorcli-check";
+const NO_DATA: &str = r"\\.\NUL\orcli-check";
 #[cfg(not(windows))]
-const NO_DATA: &str = "/dev/null/termorcli-check";
+const NO_DATA: &str = "/dev/null/orcli-check";
 
-/// Refuses `program` unless `program --rpc-protocol` prints termorcli's RPC protocol and
+/// Refuses `program` unless `program --rpc-protocol` prints orcli's RPC protocol and
 /// exits 0 within `limit`: another number, a failure (a daemon older than the flag), an
 /// output that is no number, or no end in time (killed then) are refused alike.
 pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
@@ -486,7 +490,7 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
         .arg(RPC_PROTOCOL_ARG)
         .arg("--data")
         .arg(NO_DATA)
-        .env("TERMORCH_KERNEL_DATA", NO_DATA)
+        .env("ORCHARNESS_KERNEL_DATA", NO_DATA)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -555,7 +559,7 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
             ))
         }
     };
-    if theirs == Ok(u64::from(termorch_rpc::PROTOCOL_VERSION)) {
+    if theirs == Ok(u64::from(orcharness_rpc::PROTOCOL_VERSION)) {
         return Ok(());
     }
     // Any refusal (another number, an output cut or wrong, no answer in time): nothing it
@@ -593,7 +597,7 @@ fn kill_group(child: &mut Child) {
 
 /// The last lines of the daemon's log in `data`: where it says why it stopped.
 pub fn log_tail(data: &Path, lines: usize) -> Vec<String> {
-    let text = std::fs::read(data.join("termorch-kerneld.log")).unwrap_or_default();
+    let text = std::fs::read(data.join("orcharness-kerneld.log")).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
     let kept: Vec<&str> = text
         .lines()
@@ -610,10 +614,10 @@ impl Daemon {
     /// A write in progress holds the input: closing is tried again within that time, so a
     /// healthy write finishes and the daemon still exits by itself; one stuck on a daemon
     /// that no longer reads ends when the daemon is killed. Runs whoever still holds the
-    /// daemon (a call in flight keeps it alive past termorcli's exit otherwise); again on
+    /// daemon (a call in flight keeps it alive past orcli's exit otherwise); again on
     /// drop, where it finds the process already gone.
     /// A shared daemon goes on: only this connection is closed.
-    /// Whether this termorcli started the shared daemon it reached.
+    /// Whether this orcli started the shared daemon it reached.
     pub fn started(&self) -> bool {
         self.started
     }
@@ -665,7 +669,7 @@ impl Daemon {
         match &self.link {
             Link::Stdio(child) => child,
             #[cfg(unix)]
-            Link::Shared(_) => panic!("a shared daemon is no child of termorcli"),
+            Link::Shared(_) => panic!("a shared daemon is no child of orcli"),
         }
     }
 }
@@ -684,43 +688,43 @@ pub(crate) mod tests {
 
     #[test]
     fn a_daemon_of_another_protocol_or_none_is_refused_with_both_versions() {
-        let program = Path::new("termorch-kerneld");
+        let program = Path::new("orcharness-kerneld");
         let cli = env!("CARGO_PKG_VERSION");
-        assert_eq!(refused(Ok(json!({ "rpcProtocol": 3 })), program), None);
+        assert_eq!(refused(Ok(json!({ "rpcProtocol": 4 })), program), None);
         assert_eq!(
             refused(Ok(json!({ "rpcProtocol": 2 })), program),
             Some(format!(
-                "le harness termorch-kerneld parle le protocole RPC 2, ce termorcli ({cli}) le 3 : \
-                 installe un paquet harness du protocole 3"
+                "le harness orcharness-kerneld parle le protocole RPC 2, ce orcli ({cli}) le 4 : \
+                 installe un paquet harness du protocole 4"
             ))
         );
         assert_eq!(
             with(Lang::En, || refused(
-                Ok(json!({ "rpcProtocol": 4 })),
+                Ok(json!({ "rpcProtocol": 5 })),
                 program
             )),
             Some(format!(
-                "the harness termorch-kerneld speaks RPC protocol 4, this termorcli ({cli}) speaks \
-                 3: update termorcli to a version of protocol 4"
+                "the harness orcharness-kerneld speaks RPC protocol 5, this orcli ({cli}) speaks \
+                 4: update orcli to a version of protocol 5"
             ))
         );
         assert_eq!(
             refused(Ok(json!({ "sandbox": "landlock" })), program),
             Some(format!(
-                "le harness termorch-kerneld n’a pas dit quel protocole RPC il parle \
-                 (harness_status n’a pas de rpcProtocol), ce termorcli ({cli}) parle le 3 : \
-                 installe un paquet harness du protocole 3"
+                "le harness orcharness-kerneld n’a pas dit quel protocole RPC il parle \
+                 (harness_status n’a pas de rpcProtocol), ce orcli ({cli}) parle le 4 : \
+                 installe un paquet harness du protocole 4"
             ))
         );
         assert_eq!(
             with(Lang::En, || refused(
-                Ok(json!({ "rpcProtocol": "3" })),
+                Ok(json!({ "rpcProtocol": "4" })),
                 program
             )),
             Some(format!(
-                "the harness termorch-kerneld did not say which RPC protocol it speaks (its \
-                 rpcProtocol is not a number), this termorcli ({cli}) speaks 3: install a harness \
-                 package of protocol 3"
+                "the harness orcharness-kerneld did not say which RPC protocol it speaks (its \
+                 rpcProtocol is not a number), this orcli ({cli}) speaks 4: install a harness \
+                 package of protocol 4"
             ))
         );
         let error = refused(Err("méthode inconnue".into()), program).unwrap();
@@ -787,7 +791,7 @@ pub(crate) mod tests {
         asked
     }
 
-    /// Issue #48: a second termorcli on the same data folder was refused. Two commands now
+    /// Issue #48: a second orcli on the same data folder was refused. Two commands now
     /// both reach the daemon that answers on the folder's socket, and neither starts one
     /// (the program does not exist); closing one leaves the daemon to the other.
     #[cfg(unix)]
@@ -795,8 +799,8 @@ pub(crate) mod tests {
     fn two_commands_share_the_daemon_on_the_data_folder_socket() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let _asked = socket_daemon(&data, json!({ "rpcProtocol": 3 }));
-        let program = dir.path().join("missing-termorch-kerneld");
+        let _asked = socket_daemon(&data, json!({ "rpcProtocol": 4 }));
+        let program = dir.path().join("missing-orcharness-kerneld");
         let first = Daemon::start(&program, &data, |_| {}).unwrap();
         let second = Daemon::start(&program, &data, |_| {}).unwrap();
         assert!(!first.started() && !second.started());
@@ -804,18 +808,17 @@ pub(crate) mod tests {
         assert!(first.call("harness_status", Value::Null).is_err());
         assert_eq!(
             second.call("harness_status", Value::Null),
-            Ok(json!({ "rpcProtocol": 3 }))
+            Ok(json!({ "rpcProtocol": 4 }))
         );
     }
 
     /// The same with the real harness, which the shared daemon is started from: run by hand
-    /// with `TERMORCLI_HARNESS=<termorch-kerneld> cargo test -- --ignored --nocapture`.
+    /// with `ORCLI_HARNESS=<orcharness-kerneld> cargo test -- --ignored --nocapture`.
     #[cfg(unix)]
     #[test]
     #[ignore]
     fn two_commands_start_and_share_one_real_daemon() {
-        let program =
-            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
+        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let first = Daemon::start(&program, &data, |_| {}).unwrap();
@@ -827,13 +830,13 @@ pub(crate) mod tests {
         second.call("server_shutdown", Value::Null).unwrap();
     }
 
-    /// A fake `termorch-kerneld`: a shell script that answers the first call with `answer`
+    /// A fake `orcharness-kerneld`: a shell script that answers the first call with `answer`
     /// after `delay` seconds (`None`: never), then waits for its stdin to close. Unix only:
     /// the check itself is the same on Windows.
     #[cfg(unix)]
     fn fake_daemon(dir: &Path, delay: &str, answer: Option<&str>) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let program = dir.join("termorch-kerneld");
+        let program = dir.join("orcharness-kerneld");
         let reply = match answer {
             Some(answer) => format!("read line\nsleep {delay}\nprintf '%s\\n' '{answer}'\n"),
             None => String::new(),
@@ -881,7 +884,7 @@ pub(crate) mod tests {
     /// Reads one byte to signal that the caller has started writing, then runs `body`.
     #[cfg(unix)]
     pub(crate) fn shell_daemon(data: &Path, body: &str) -> (Daemon, mpsc::Receiver<()>) {
-        let log = data.join("termorch-kerneld.log");
+        let log = data.join("orcharness-kerneld.log");
         // Execute the installed shell so a concurrent fork cannot hold its program open
         // for writing and cause ETXTBSY.
         let mut child = Command::new("/bin/sh")
@@ -916,11 +919,11 @@ pub(crate) mod tests {
         (daemon, writing)
     }
 
-    /// A fake `termorch-kerneld` of `script` (a shell script body), in `dir`.
+    /// A fake `orcharness-kerneld` of `script` (a shell script body), in `dir`.
     #[cfg(unix)]
     pub(crate) fn script(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let program = dir.join("termorch-kerneld");
+        let program = dir.join("orcharness-kerneld");
         std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         program
@@ -945,26 +948,26 @@ pub(crate) mod tests {
     #[test]
     fn a_candidate_daemon_is_asked_its_protocol_by_flag() {
         let cli = env!("CARGO_PKG_VERSION");
-        // Protocol 2: accepted.
+        // Protocol 4: accepted.
         let dir = tempfile::tempdir().unwrap();
-        let v2 = script(
+        let current = script(
             dir.path(),
-            "[ \"$1\" = --rpc-protocol ] && { echo 3; exit 0; }\nexit 3\n",
+            "[ \"$1\" = --rpc-protocol ] && { echo 4; exit 0; }\nexit 3\n",
         );
-        assert_eq!(check_fake(&v2, PROTOCOL_WAIT), Ok(()));
+        assert_eq!(check_fake(&current, PROTOCOL_WAIT), Ok(()));
         // A daemon of protocol 1 does not know the flag: refused.
         let dir = tempfile::tempdir().unwrap();
         let v1 = script(
             dir.path(),
-            "echo \"termorch-kerneld : option inconnue : $1\" >&2\nexit 1\n",
+            "echo \"orcharness-kerneld : option inconnue : $1\" >&2\nexit 1\n",
         );
         assert_eq!(
             check_fake(&v1, PROTOCOL_WAIT),
             Err(format!(
                 "le harness {} n’a pas dit quel protocole RPC il parle (il ne répond pas à \
                  --rpc-protocol : mets le paquet harness à jour vers une version qui le prend \
-                 en charge), ce termorcli ({cli}) parle le 3 : installe un paquet harness du \
-                 protocole 3",
+                 en charge), ce orcli ({cli}) parle le 4 : installe un paquet harness du \
+                 protocole 4",
                 v1.display()
             ))
         );
@@ -974,7 +977,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let starts = script(
             dir.path(),
-            "data=\"$TERMORCH_KERNEL_DATA\"\n\
+            "data=\"$ORCHARNESS_KERNEL_DATA\"\n\
              while [ $# -gt 0 ]; do [ \"$1\" = --data ] && data=\"$2\"; shift; done\n\
              [ -n \"$data\" ] || data=\"$(dirname \"$0\")/real-data\"\n\
              mkdir -p \"$data\" && echo marker > \"$data/marker\" && sleep 60\n\
@@ -993,9 +996,9 @@ pub(crate) mod tests {
         assert!(!Path::new(NO_DATA).exists());
         // Another number, and an output that is no number.
         let dir = tempfile::tempdir().unwrap();
-        let v3 = script(dir.path(), "echo 4\n");
-        let error = check_fake(&v3, PROTOCOL_WAIT).unwrap_err();
-        assert!(error.contains("parle le protocole RPC 4"), "{error}");
+        let newer = script(dir.path(), "echo 5\n");
+        let error = check_fake(&newer, PROTOCOL_WAIT).unwrap_err();
+        assert!(error.contains("parle le protocole RPC 5"), "{error}");
         let dir = tempfile::tempdir().unwrap();
         let noise = script(dir.path(), "echo protocole\n");
         let error = check_fake(&noise, PROTOCOL_WAIT).unwrap_err();
@@ -1029,14 +1032,14 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_candidate_must_end_its_output_in_time_and_keep_it_short() {
-        // It prints 2 and exits 0, but a helper it started keeps its output open: refused
+        // It prints 4 and exits 0, but a helper it started keeps its output open: refused
         // within the limit, and the helper killed with its group.
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper.pid");
         let wrapper = script(
             dir.path(),
             &format!(
-                "echo 3\nsleep 60 &\necho $! > '{}'\nexit 0\n",
+                "echo 4\nsleep 60 &\necho $! > '{}'\nexit 0\n",
                 helper.display()
             ),
         );
@@ -1066,7 +1069,7 @@ pub(crate) mod tests {
         let long = script(
             dir.path(),
             &format!(
-                "sleep 60 &\necho $! > '{}'\necho 3\nhead -c 1000 /dev/zero\nexit 0\n",
+                "sleep 60 &\necho $! > '{}'\necho 4\nhead -c 1000 /dev/zero\nexit 0\n",
                 helper.display()
             ),
         );
@@ -1156,7 +1159,7 @@ pub(crate) mod tests {
         let program = fake_daemon(
             dir.path(),
             "1",
-            Some(r#"{"id":1,"result":{"rpcProtocol":3}}"#),
+            Some(r#"{"id":1,"result":{"rpcProtocol":4}}"#),
         );
         let waited = std::sync::atomic::AtomicBool::new(false);
         let daemon = start_fake(&program, &dir.path().join("data"), PROTOCOL_WAIT, || {
@@ -1182,7 +1185,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(
-            error.contains("n’a pas dit quel protocole RPC il parle (le daemon termorch-kerneld n’a pas répondu)"),
+            error.contains("n’a pas dit quel protocole RPC il parle (le daemon orcharness-kerneld n’a pas répondu)"),
             "{error}"
         );
     }
@@ -1200,7 +1203,7 @@ pub(crate) mod tests {
             .err()
             .unwrap();
         assert!(
-            error.contains("est déjà utilisé par une autre session termorcli"),
+            error.contains("est déjà utilisé par une autre session orcli"),
             "{error}"
         );
         drop(held);

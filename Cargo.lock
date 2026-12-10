@@ -1000,6 +1000,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "orcharness-rpc"
+version = "0.4.0"
+source = "git+https://github.com/makescape/orcharness.git?rev=6d32bf80d10c7bdb83bbe9be4a8cee8feca64b65#6d32bf80d10c7bdb83bbe9be4a8cee8feca64b65"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "orcli"
+version = "0.1.0-beta.7"
+dependencies = [
+ "chrono",
+ "image",
+ "orcharness-rpc",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "syntect",
+ "tempfile",
+ "unicode-width",
+]
+
+[[package]]
 name = "ordered-float"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1729,31 +1754,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "411c5bf740737c7918b8b1fe232dca4dc9f8e754b8ad5e20966814001ed0ac6b"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "termorch-rpc"
-version = "0.3.0"
-source = "git+https://github.com/makescape/termorch.git?rev=328c1928829493e212333892cdcd1954c2068403#328c1928829493e212333892cdcd1954c2068403"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "termorcli"
-version = "0.1.0-beta.6"
-dependencies = [
- "chrono",
- "image",
- "ratatui",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "syntect",
- "tempfile",
- "termorch-rpc",
- "unicode-width",
 ]
 
 [[package]]

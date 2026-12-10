@@ -15,7 +15,7 @@ pub enum PickerKind {
     Effort,
     Speed,
     Mode,
-    /// A past session to resume (`termorcli resume`).
+    /// A past session to resume (`orcli resume`).
     Session,
     Fork,
     Agents,

@@ -1,7 +1,7 @@
-//! termorcli: a terminal client of the termorch-kernel daemon.
+//! orcli: a terminal client of the orcharness-kernel daemon.
 //!
-//! - [`install`]: termorcli's folder and the harness package it starts
-//! - [`daemon`]: `termorch-kerneld --stdio` as a child, its life and its log
+//! - [`install`]: orcli's folder and the harness package it starts
+//! - [`daemon`]: `orcharness-kerneld --stdio` as a child, its life and its log
 //! - [`client`]: the JSON lines of the RPC
 //! - [`tui`]: the interactive session, full screen in the terminal
 //! - [`print`]: one turn without the interface (`-p`)
@@ -30,10 +30,10 @@ use std::process::ExitCode;
 fn usage() -> String {
     let help = tr!(
         "\
-termorcli [options]            Open an interactive session in the current folder
-termorcli resume               Pick a past session
-termorcli -p <prompt>          One turn without the interface, its answer on standard output
-termorcli <command> [options]
+orcli [options]            Open an interactive session in the current folder
+orcli resume               Pick a past session
+orcli -p <prompt>          One turn without the interface, its answer on standard output
+orcli <command> [options]
 
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
@@ -46,9 +46,9 @@ termorcli <command> [options]
                          auth, logout: [--source claude|codex|opencode|user], the declaration of a
                          name two agents declare differently (the source mcp list shows)
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
-  check-package <folder> Whether this termorcli can run the harness package in that folder (installers)
-  harness update         Install the newest published harness of this termorcli's RPC protocol
-  upgrade [<version>]    Update termorcli and its harness from their releases (alias: update)
+  check-package <folder> Whether this orcli can run the harness package in that folder (installers)
+  harness update         Install the newest published harness of this orcli's RPC protocol
+  upgrade [<version>]    Update orcli and its harness from their releases (alias: update)
   help, --help, -h       This help
 
 Session
@@ -63,21 +63,21 @@ Session
   --placement <place>    worktree or folder (default: folder, in place)
 
 Options
-  --harness <path>       termorch-kerneld to run instead of the installed package (also TERMORCLI_HARNESS)
-  --data <folder>        Data folder (default: <termorcli folder>/data)
-  --lang <en|fr>         Language of the interface (default: en; also TERMORCLI_LANG)
-  --profile <name>       Defaults from a named profile (also TERMORCLI_PROFILE)
+  --harness <path>       orcharness-kerneld to run instead of the installed package (also ORCLI_HARNESS)
+  --data <folder>        Data folder (default: <orcli folder>/data)
+  --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
+  --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
   --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
   --json-stream          -p: live JSON events, one object per line, then the result
   -o, --output <file>    -p: also write the last answer to a file
-  --debug                Keep every RPC line in <termorcli folder>/debug.log (also TERMORCLI_DEBUG=1)
-  --version              Version of termorcli",
+  --debug                Keep every RPC line in <orcli folder>/debug.log (also ORCLI_DEBUG=1)
+  --version              Version of orcli",
         "\
-termorcli [options]            Ouvre une session interactive dans le dossier courant
-termorcli resume               Choisit une session passée
-termorcli -p <consigne>        Un tour sans l’interface, sa réponse sur la sortie standard
-termorcli <commande> [options]
+orcli [options]            Ouvre une session interactive dans le dossier courant
+orcli resume               Choisit une session passée
+orcli -p <consigne>        Un tour sans l’interface, sa réponse sur la sortie standard
+orcli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
@@ -90,9 +90,9 @@ termorcli <commande> [options]
                          auth, logout : [--source claude|codex|opencode|user], la déclaration d’un
                          nom que deux agents déclarent différemment (la source qu’affiche mcp list)
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
-  check-package <chemin> Si ce termorcli peut lancer le paquet harness de ce dossier (installeurs)
-  harness update         Installe le dernier harness publié du protocole RPC de ce termorcli
-  upgrade [<version>]    Met à jour termorcli et son harness depuis leurs releases (alias : update)
+  check-package <chemin> Si ce orcli peut lancer le paquet harness de ce dossier (installeurs)
+  harness update         Installe le dernier harness publié du protocole RPC de ce orcli
+  upgrade [<version>]    Met à jour orcli et son harness depuis leurs releases (alias : update)
   help, --help, -h       Cette aide
 
 Session
@@ -107,16 +107,16 @@ Session
   --placement <lieu>     worktree ou folder (défaut : folder, sur place)
 
 Options
-  --harness <chemin>     termorch-kerneld à lancer au lieu du paquet installé (aussi TERMORCLI_HARNESS)
-  --data <dossier>       Dossier de données (défaut : <dossier de termorcli>/data)
-  --lang <en|fr>         Langue de l’interface (défaut : en ; aussi TERMORCLI_LANG)
-  --profile <nom>        Valeurs d’un profil nommé (aussi TERMORCLI_PROFILE)
+  --harness <chemin>     orcharness-kerneld à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
+  --data <dossier>       Dossier de données (défaut : <dossier de orcli>/data)
+  --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
+  --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
   --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
   -o, --output <fichier> -p : écrit aussi la dernière réponse dans un fichier
-  --debug                Garde chaque ligne RPC dans <dossier de termorcli>/debug.log (aussi TERMORCLI_DEBUG=1)
-  --version              Version de termorcli"
+  --debug                Garde chaque ligne RPC dans <dossier de orcli>/debug.log (aussi ORCLI_DEBUG=1)
+  --version              Version de orcli"
     );
     let config = configuration_location();
     format!("{help}\n\n{config}")
@@ -124,7 +124,7 @@ Options
 
 fn configuration_location() -> String {
     let path = config::path().map_or_else(
-        |_| tr!("~/.termorcli/config.json", "~/.termorcli/config.json").to_owned(),
+        |_| tr!("~/.orcli/config.json", "~/.orcli/config.json").to_owned(),
         |path| path.display().to_string(),
     );
     trf!(
@@ -195,7 +195,7 @@ fn lang_option(args: &[String]) -> Result<Option<i18n::Lang>, String> {
         .transpose()
 }
 
-/// The arguments that may be termorcli's options: those before `--`, after which every
+/// The arguments that may be orcli's options: those before `--`, after which every
 /// word is the command of `mcp add`, its own options included.
 fn options_part(args: &[String]) -> &[String] {
     let end = args
@@ -314,10 +314,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
-/// The harness of this command: `--harness`, `TERMORCLI_HARNESS`, else the installed package.
+/// The harness of this command: `--harness`, `ORCLI_HARNESS`, else the installed package.
 fn harness(options: &Options) -> Result<install::Harness, String> {
     let given = options.harness.clone().or_else(|| {
-        std::env::var_os("TERMORCLI_HARNESS")
+        std::env::var_os("ORCLI_HARNESS")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
     });
@@ -355,7 +355,7 @@ fn status(options: &Options) -> Result<(), String> {
     };
     // Each label padded to the same column, in either language.
     let row = |label: &str, value: &dyn std::fmt::Display| say(format_args!("{label:<13}{value}"));
-    row("termorcli", &env!("CARGO_PKG_VERSION"));
+    row("orcli", &env!("CARGO_PKG_VERSION"));
     row("harness", &text(&version));
     if let Some(announced) = harness
         .version
@@ -377,13 +377,10 @@ fn status(options: &Options) -> Result<(), String> {
         row("", &reason);
     }
     let protocol = text(&status["rpcProtocol"]);
-    let ours = termorch_rpc::PROTOCOL_VERSION;
+    let ours = orcharness_rpc::PROTOCOL_VERSION;
     row(
         tr!("protocol", "protocole"),
-        &trf!(
-            "{protocol} (termorcli: {ours})",
-            "{protocol} (termorcli : {ours})"
-        ),
+        &trf!("{protocol} (orcli: {ours})", "{protocol} (orcli : {ours})"),
     );
     row(
         tr!("available", "disponible"),
@@ -396,7 +393,7 @@ fn status(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this run keeps a trace: `--debug`, or `TERMORCLI_DEBUG` set to anything but `0`.
+/// Whether this run keeps a trace: `--debug`, or `ORCLI_DEBUG` set to anything but `0`.
 fn debug_asked(options: &Options, env: Option<&str>) -> bool {
     options.debug || env.is_some_and(|value| !value.is_empty() && value != "0")
 }
@@ -421,7 +418,7 @@ fn traced_command(options: &Options) -> Vec<String> {
 
 fn start_trace(options: &Options) {
     let header = serde_json::json!({
-        "termorcli": env!("CARGO_PKG_VERSION"),
+        "orcli": env!("CARGO_PKG_VERSION"),
         "command": traced_command(options),
         "print": options.print,
         "engine": options.engine,
@@ -450,14 +447,14 @@ fn keyboard_enhancement() -> Option<bool> {
     ratatui::crossterm::terminal::supports_keyboard_enhancement().ok()
 }
 
-/// `termorcli doctor`: the diagnosis on the data folder's daemon (on Windows, one of its own:
+/// `orcli doctor`: the diagnosis on the data folder's daemon (on Windows, one of its own:
 /// while a session holds the data folder that one stops at once, its log says why, and
 /// `/doctor` there gives the report).
 fn doctor(options: &Options) -> Result<(), String> {
     let harness = harness(options)?;
     let data = data_dir(options)?;
     let mut daemon = daemon::Daemon::open(&harness.program, &data, |_| {})?;
-    // The protocol first, within its 5 s: nothing is asked of a daemon termorcli refuses.
+    // The protocol first, within its 5 s: nothing is asked of a daemon orcli refuses.
     if let Err(refusal) = daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {}) {
         // A shared daemon that stops is said by `Daemon::open`; only Windows' own one is
         // explained here.
@@ -467,10 +464,10 @@ fn doctor(options: &Options) -> Result<(), String> {
         let last = daemon::log_tail(&data, 1).pop().unwrap_or_default();
         return Err(trf!(
             "{refusal}\nthe daemon stopped as it started; its log ends with:\n  {last}\nIf a \
-             termorcli session is open on this data folder, type /doctor in it: one harness \
+             orcli session is open on this data folder, type /doctor in it: one harness \
              per data folder.",
             "{refusal}\nle daemon s’est arrêté en démarrant ; son journal finit par :\n  {last}\nSi \
-             une session termorcli est ouverte sur ce dossier de données, tape /diagnostic \
+             une session orcli est ouverte sur ce dossier de données, tape /diagnostic \
              dedans : un seul harness par dossier de données."
         ));
     }
@@ -506,9 +503,9 @@ fn doctor(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// `termorcli check-package <folder>`, which the installers run before a package becomes
+/// `orcli check-package <folder>`, which the installers run before a package becomes
 /// the active one: its manifest, then its daemon asked `--rpc-protocol`, which must print
-/// termorcli's RPC protocol within `daemon::PROTOCOL_WAIT`. A stale daemon beside a fresh
+/// orcli's RPC protocol within `daemon::PROTOCOL_WAIT`. A stale daemon beside a fresh
 /// manifest is refused, as one older than the flag or one that does not answer. Nothing is
 /// written: the daemon opens no data folder for this flag.
 fn check_package(folder: &Path) -> Result<(), String> {
@@ -516,7 +513,7 @@ fn check_package(folder: &Path) -> Result<(), String> {
     daemon::check_program(&harness.program, daemon::PROTOCOL_WAIT)
 }
 
-/// `termorcli upgrade [<version>]`, each step on its own line.
+/// `orcli upgrade [<version>]`, each step on its own line.
 fn upgrade(version: Option<&str>) -> Result<(), String> {
     for line in upgrade::upgrade(&install::home()?, version)?.lines {
         say(line);
@@ -537,7 +534,7 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-/// `termorcli mcp list`: the servers of the user's files and of the current folder.
+/// `orcli mcp list`: the servers of the user's files and of the current folder.
 fn mcp_list(options: &Options) -> Result<(), String> {
     let folder = std::env::current_dir()
         .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
@@ -567,7 +564,7 @@ fn mcp_list(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// `termorcli mcp add <name> …`: into the harness's own `mcp.json`.
+/// `orcli mcp add <name> …`: into the harness's own `mcp.json`.
 fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), String> {
     let config = mcp::server_config(
         options.url.as_deref(),
@@ -587,7 +584,7 @@ fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), Stri
     Ok(())
 }
 
-/// `termorcli mcp auth <name>`, `termorcli mcp logout <name>`.
+/// `orcli mcp auth <name>`, `orcli mcp logout <name>`.
 fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
     let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
     if !logout {
@@ -619,7 +616,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
                     .unwrap_or_else(|| DEFAULT_MODE.to_owned()),
             },
             resume,
-            // Kept in termorcli's own folder, as Codex keeps `~/.codex/history.jsonl`.
+            // Kept in orcli's own folder, as Codex keeps `~/.codex/history.jsonl`.
             history: install::home().ok().map(|home| home.join("history.jsonl")),
             last: choices::path(),
             user: install::user().ok(),
@@ -687,7 +684,7 @@ fn print_turn(options: &Options) -> Result<u8, String> {
 }
 
 /// A line on standard output. Read through a pipe that closed (`| head`), it ends
-/// termorcli quietly, as a command line tool does, where `println!` panicked.
+/// orcli quietly, as a command line tool does, where `println!` panicked.
 pub fn say(text: impl std::fmt::Display) {
     use std::io::Write;
     if let Err(error) = writeln!(std::io::stdout(), "{text}") {
@@ -727,8 +724,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // The language first: everything termorcli says follows it, the usage included.
-    let env = std::env::var("TERMORCLI_LANG").ok();
+    // The language first: everything orcli says follows it, the usage included.
+    let env = std::env::var("ORCLI_LANG").ok();
     i18n::set(i18n::chosen(None, env.as_deref()));
     let lang = match lang_option(&args) {
         Ok(lang) => lang,
@@ -741,7 +738,7 @@ fn main() -> ExitCode {
     let defaults = early_value(&args, "--profile").and_then(|profile| {
         let profile = profile
             .map(str::to_owned)
-            .or_else(|| std::env::var("TERMORCLI_PROFILE").ok());
+            .or_else(|| std::env::var("ORCLI_PROFILE").ok());
         match config::path() {
             Ok(path) => config::load(&path, profile.as_deref()),
             Err(error) if profile.is_some() => Err(error),
@@ -764,7 +761,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args == ["--version"] {
-        say(format_args!("termorcli {}", env!("CARGO_PKG_VERSION")));
+        say(format_args!("orcli {}", env!("CARGO_PKG_VERSION")));
         return ExitCode::SUCCESS;
     }
     let mut options = match parse(args) {
@@ -779,7 +776,7 @@ fn main() -> ExitCode {
     options.effort = options.effort.or(defaults.effort);
     options.mode = options.mode.or(defaults.mode);
     options.chrome = defaults.chrome;
-    if debug_asked(&options, std::env::var("TERMORCLI_DEBUG").ok().as_deref()) {
+    if debug_asked(&options, std::env::var("ORCLI_DEBUG").ok().as_deref()) {
         start_trace(&options);
     }
     if options.print {
@@ -848,7 +845,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    /// `termorcli --debug call <method> '{"apiKey":…}'`: the header of the trace names the
+    /// `orcli --debug call <method> '{"apiKey":…}'`: the header of the trace names the
     /// method, never its parameters, which are written unmasked there.
     #[test]
     fn the_trace_header_keeps_the_parameters_of_a_call_out() {
@@ -879,7 +876,7 @@ mod tests {
         let asked =
             crate::daemon::tests::socket_daemon(&data, serde_json::json!({ "sandbox": "x" }));
         let options = Options {
-            harness: Some(dir.path().join("missing-termorch-kerneld")),
+            harness: Some(dir.path().join("missing-orcharness-kerneld")),
             data: Some(data),
             ..Options::default()
         };
@@ -1075,9 +1072,9 @@ mod tests {
     #[test]
     fn the_usage_is_whole_in_english_and_documents_the_language() {
         let english = i18n::with(i18n::Lang::En, usage);
-        assert!(english.starts_with("termorcli [options]            Open an interactive session"));
+        assert!(english.starts_with("orcli [options]            Open an interactive session"));
         assert!(english.contains("  --lang <en|fr>         Language of the interface"));
-        assert!(english.contains("TERMORCLI_LANG"));
+        assert!(english.contains("ORCLI_LANG"));
         assert!(!english.contains("Moteur"));
         let french = usage();
         assert!(french.contains("  --lang <en|fr>         Langue de l’interface"));

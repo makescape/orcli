@@ -15,7 +15,7 @@ Tested on Windows with harness `0.2.4+3d0eb48`, one real turn each:
 The second refusal is a rule of the harness (`kernel/engine-claude/src/accounts.rs`,
 `CLI_UNSANDBOXABLE`): nothing under the Windows profile is within an AppContainer's reach, and it
 never runs unsandboxed instead. Codex differs because its default instance borrows the CLI's
-login. So on Windows the only way to Claude is a sign-in of termorcli's own (`/login`), and a
+login. So on Windows the only way to Claude is a sign-in of orcli's own (`/login`), and a
 client-side fallback to `claude-cli` is not a fix (see *Alternatives*). The diagnosis must say
 exactly that.
 
@@ -26,8 +26,8 @@ exactly that.
 | `src/trace.rs` | **new** — the trace file, its line format, the masking of secrets |
 | `src/doctor.rs` | **new** — collects the raw answers, renders the report, gives the verdicts |
 | `src/client.rs` | records each line sent and received when a trace is given; keeps the start time of a pending call for its duration |
-| `src/daemon.rs` | gives the client the active trace; `log_tail()` reads the last lines of `termorch-kerneld.log` |
-| `src/main.rs` | `--debug`, `TERMORCLI_DEBUG`, the `doctor` command, the usage in both languages |
+| `src/daemon.rs` | gives the client the active trace; `log_tail()` reads the last lines of `orcharness-kerneld.log` |
+| `src/main.rs` | `--debug`, `ORCLI_DEBUG`, the `doctor` command, the usage in both languages |
 | `src/tui/mod.rs` | a screen test of the report dialog |
 | `src/tui/dialog.rs` | `/doctor` (`/diagnostic`) in `commands()`; a read-only report dialog |
 | `src/tui/app.rs` | `Call::Doctor`, runs the collection on the session's daemon, opens the report |
@@ -35,7 +35,7 @@ exactly that.
 | `DESIGN.md` | the report dialog and the trace notice, before the code |
 | `README.md` | `doctor`, `--debug` |
 
-No change to `termorch-rpc` or its pin: every call already exists.
+No change to `orcharness-rpc` or its pin: every call already exists.
 
 ## Components
 
@@ -47,9 +47,9 @@ flowchart LR
     trace["trace.rs: debug.log, mask"]:::new
     daemon["daemon.rs: start, call, log_tail"]
     client["client.rs: call, read"]
-    harness(["termorch-kerneld --stdio"])
-    file[("<termorcli folder>/debug.log")]:::new
-    log[("data/termorch-kerneld.log")]
+    harness(["orcharness-kerneld --stdio"])
+    file[("<orcli folder>/debug.log")]:::new
+    log[("data/orcharness-kerneld.log")]
 
     main -- "report on a daemon of its own" --> doctor
     tui -- "report on the session's daemon" --> doctor
@@ -67,7 +67,7 @@ flowchart LR
 ### `trace.rs`
 
 - `Trace::open(path) -> Result<Trace, String>`: appends; starts each run with a header line
-  (termorcli version, arguments with the prompt left out). A file over 5 MB is renamed
+  (orcli version, arguments with the prompt left out). A file over 5 MB is renamed
   `debug.log.1` first, so the trace never grows without bound.
 - One JSON line per RPC line: `{"t": <ms since epoch>, "dir": "out"|"in", "ms": <duration, on an
   answer>, "line": <the JSON, or the text when it is not JSON>}`.
@@ -109,9 +109,9 @@ sequenceDiagram
     participant doctor as doctor.rs
     participant daemon as daemon.rs / client.rs
     participant trace as trace.rs
-    participant h as termorch-kerneld
+    participant h as orcharness-kerneld
 
-    Dev->>main: termorcli doctor --debug
+    Dev->>main: orcli doctor --debug
     main->>trace: trace::start(debug.log)
     main->>daemon: Daemon::start(program, data)
     alt data held by another harness (AC4)
@@ -146,7 +146,7 @@ back as `Msg::Reply(Call::Doctor, report)`; the dialog shows `render(report)`.
   answer with its call, hence no duration. Rejected.
 - **A `--verbose` that prints the RPC on standard error.** Unusable under the full-screen
   interface. Rejected for a file.
-- **`doctor` as a script over `termorcli call`.** Fails while a session holds the data folder,
+- **`doctor` as a script over `orcli call`.** Fails while a session holds the data folder,
   which is when it is needed. Rejected for `/doctor` on the live daemon.
 
 ## Risks
@@ -164,5 +164,5 @@ back as `Msg::Reply(Call::Doctor, report)`; the dialog shows `render(report)`.
 
 Unit tests in each new module (line format, masking, rotation, verdict order, a failed call in a
 report, both languages), `client.rs` with a trace, `main.rs` option parsing and usage columns,
-`tui/app.rs` for `/doctor` and `/diagnostic`. Manual: `termorcli doctor` against the real harness,
+`tui/app.rs` for `/doctor` and `/diagnostic`. Manual: `orcli doctor` against the real harness,
 alone and beside an open session.

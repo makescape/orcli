@@ -512,7 +512,7 @@ impl Keys {
     }
 
     /// The terminal sends keys that share a control byte alike (Ctrl+Enter as Enter or
-    /// Ctrl+J): it did not take the keyboard enhancement termorcli asked for.
+    /// Ctrl+J): it did not take the keyboard enhancement orcli asked for.
     pub fn legacy(&self) -> bool {
         self.legacy
     }

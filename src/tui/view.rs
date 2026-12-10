@@ -2079,8 +2079,8 @@ fn update_notice(app: &App) -> Option<(String, Color)> {
         ),
         UpdateNotice::Installed(what) => (
             trf!(
-                "{what} installed · restart termorcli to use it",
-                "{what} installé · relance termorcli pour l’utiliser"
+                "{what} installed · restart orcli to use it",
+                "{what} installé · relance orcli pour l’utiliser"
             ),
             GREEN,
         ),
@@ -2148,7 +2148,7 @@ fn short_count(value: u64) -> String {
 }
 
 /// A folder as Grok shortens it: the home folder as `~`, every folder but the last two by
-/// its first letter (`~/D/l/sandbox/termorch`).
+/// its first letter (`~/D/l/sandbox/orcharness`).
 fn short_folder(folder: &std::path::Path) -> String {
     use std::path::Component;
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -2539,7 +2539,7 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("▌", theme::fg(STRONG)),
-            Span::styled("termorcli", theme::bold(STRONG)),
+            Span::styled("orcli", theme::bold(STRONG)),
             Span::styled(format!("  {}", env!("CARGO_PKG_VERSION")), theme::fg(HINT)),
         ]),
         Line::styled(
@@ -3334,7 +3334,7 @@ fn options(label: &str, choices: &[&str], chosen: usize) -> Vec<Span<'static>> {
     spans
 }
 
-/// The whole terminal for `termorcli resume`: the filters, what is typed, the sessions with
+/// The whole terminal for `orcli resume`: the filters, what is typed, the sessions with
 /// how long ago they ran, and the keys.
 fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let can_archive = app.daemon_session_metadata();

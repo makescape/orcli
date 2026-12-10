@@ -16,7 +16,7 @@ pub struct Entry {
     pub description: String,
 }
 
-/// What termorcli knows of the list, as the `$` picker says it.
+/// What orcli knows of the list, as the `$` picker says it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Catalog {
     /// Asked, no answer yet.

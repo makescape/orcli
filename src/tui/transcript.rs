@@ -204,7 +204,7 @@ pub enum Item {
         before: Option<u64>,
         after: Option<u64>,
     },
-    /// A call termorcli made that the harness refused.
+    /// A call orcli made that the harness refused.
     Error(String),
     Info(String),
     Footer(Footer),
@@ -604,7 +604,7 @@ fn web_call(code: &str) -> Option<(&'static str, String)> {
     (!hosts.is_empty()).then(|| ("fetch", hosts.join(", ")))
 }
 
-/// An engine as termorcli names it outside its lists: the provider the harness gives it
+/// An engine as orcli names it outside its lists: the provider the harness gives it
 /// (`providerName` of `harness_engines`), from its id in a journal.
 fn engine_label(id: &str) -> &str {
     match id {
@@ -617,7 +617,7 @@ fn engine_label(id: &str) -> &str {
 }
 
 /// `task.engine_changed` (`claude:cli>codex:default`, or `claude>codex` on default
-/// accounts) in termorcli's words.
+/// accounts) in orcli's words.
 fn engine_change_line(said: &str) -> Option<String> {
     let (from, to) = said.split_once('>')?;
     let engine = |side: &str| -> Option<String> {
@@ -670,7 +670,7 @@ fn skills_line(said: &str) -> Option<String> {
     })
 }
 
-/// A change of permission mode in termorcli's words; `restarted`: it also says that the
+/// A change of permission mode in orcli's words; `restarted`: it also says that the
 /// kernel restarted and where.
 fn mode_line(mode: &str, restarted: bool) -> String {
     match (restarted, mode) {
@@ -722,9 +722,9 @@ fn code_call(code: &str) -> Option<(&'static str, String)> {
         return Some(web);
     }
     let helpers = [
-        ("termorch.write_file(", "write_file"),
-        ("termorch.skill(", "skill"),
-        ("termorch.grep(", "grep"),
+        ("orcharness.write_file(", "write_file"),
+        ("orcharness.skill(", "skill"),
+        ("orcharness.grep(", "grep"),
     ];
     helpers.into_iter().find_map(|(call, name)| {
         let (_, after) = code.split_once(call)?;
@@ -1761,7 +1761,7 @@ impl Transcript {
                 self.limit = Some(said.strip_prefix("rate limit ").unwrap_or(&said).to_owned());
             }
             // The harness names the mode by its id (`permission mode: full, kernel
-            // restarted`): said here in termorcli's words, `full` being `yolo`.
+            // restarted`): said here in orcli's words, `full` being `yolo`.
             ("notice", _) if text("kind") == "task.mode_changed" => {
                 let said = text("text");
                 let rest = said.strip_prefix("permission mode: ").unwrap_or(&said);
@@ -1779,7 +1779,7 @@ impl Transcript {
                 self.add(Item::Info(line), now);
             }
             // A change of engine, a reopened task and the skills loaded, said in
-            // termorcli's words, short: the harness's raw text when it does not parse.
+            // orcli's words, short: the harness's raw text when it does not parse.
             ("notice", _) if text("kind") == "task.engine_changed" => {
                 let said = text("text");
                 self.add(Item::Info(engine_change_line(&said).unwrap_or(said)), now);
@@ -3315,7 +3315,7 @@ fn footer_line(footer: &Footer) -> Line<'static> {
 
 /// The lines of `item`; of a text being revealed, its first `shown` bytes only.
 /// Where `text`, the part of an answer revealed so far, may end so that no inline marker
-/// still open on its last line (`` ` ``, `**`) is drawn raw for a frame (termorcli #171):
+/// still open on its last line (`` ` ``, `**`) is drawn raw for a frame (orcli #171):
 /// before that marker, unless the last line is in a fenced code block.
 fn closed_end(text: &str) -> usize {
     let start = text.rfind('\n').map_or(0, |at| at + 1);
@@ -3573,7 +3573,7 @@ mod tests {
     }
 
     /// An inline marker open at the end of what is revealed waits for its pair, instead of
-    /// showing raw for a frame (termorcli #171).
+    /// showing raw for a frame (orcli #171).
     #[test]
     fn an_open_inline_marker_waits_for_its_pair_while_revealed() {
         assert_eq!(closed_end("ils ont affiché `1"), "ils ont affiché ".len());
@@ -3596,7 +3596,7 @@ mod tests {
             "{shown:#?}"
         );
         // A finished answer is drawn whole, an unpaired backtick included, through its
-        // message and the end of the turn (termorcli #173).
+        // message and the end of the turn (orcli #173).
         let mut done = Transcript::default();
         done.delta_at("text", "un `reste", start);
         done.entries(&json!([
@@ -3655,7 +3655,7 @@ mod tests {
         assert_eq!(shown_text(&transcript, 0), "je réfléchis");
     }
 
-    /// The footer of a turn waits for its answer to be revealed whole (termorcli #175).
+    /// The footer of a turn waits for its answer to be revealed whole (orcli #175).
     #[test]
     fn the_footer_waits_for_the_answer_to_be_revealed() {
         let start = Instant::now();
@@ -3678,7 +3678,7 @@ mod tests {
     }
 
     /// Claude Code sends the answer that follows a tool result in one burst, its message
-    /// and the end of the turn a few milliseconds later (termorcli #161).
+    /// and the end of the turn a few milliseconds later (orcli #161).
     #[test]
     fn a_burst_types_out_through_its_message_and_the_end_of_the_turn() {
         let start = Instant::now();
@@ -3977,31 +3977,39 @@ mod tests {
         }
         let calls = [
             (
-                "s = termorch.skill(\"operator-diagrams\"); print(s)",
+                "s = orcharness.skill(\"operator-diagrams\"); print(s)",
                 "skill",
                 "operator-diagrams",
             ),
             (
-                "termorch.write_file('src/main.rs', text)",
+                "orcharness.write_file('src/main.rs', text)",
                 "write_file",
                 "src/main.rs",
             ),
-            ("print(termorch.grep('fn main', 'src'))", "grep", "fn main"),
-            ("termorch.web_search('rust tui')", "web_search", "rust tui"),
+            (
+                "print(orcharness.grep('fn main', 'src'))",
+                "grep",
+                "fn main",
+            ),
+            (
+                "orcharness.web_search('rust tui')",
+                "web_search",
+                "rust tui",
+            ),
         ];
         for (code, name, target) in calls {
             assert_eq!(code_call(code), Some((name, target.to_owned())), "{code}");
         }
-        assert_eq!(code_call("termorch.skill(name)"), None);
+        assert_eq!(code_call("orcharness.skill(name)"), None);
         // The title the model gives a cell is what its row says; a web step keeps its name.
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "a", "name": "run_code",
               "input": { "title": "Lire la config", "code": "import os\nprint(1)" } },
             { "type": "tool_use", "id": "b", "name": "run_code",
-              "input": { "title": "Chercher", "code": "termorch.web_search('rust tui')" } },
+              "input": { "title": "Chercher", "code": "orcharness.web_search('rust tui')" } },
             { "type": "tool_use", "id": "c", "name": "run_code",
-              "input": { "title": " ", "code": "termorch.skill('x')" } },
+              "input": { "title": " ", "code": "orcharness.skill('x')" } },
         ] }]));
         let said: Vec<(&str, &str)> = transcript
             .items
@@ -4025,7 +4033,7 @@ mod tests {
 
     /// Claude Code's `TodoWrite` is its task list: a step that shows the list itself, each
     /// task by its state, and the last list is kept for the sidebar.
-    /// The harness says a change of mode by the mode's id; termorcli says `yolo` for
+    /// The harness says a change of mode by the mode's id; orcli says `yolo` for
     /// `full`, and why the kernel restarted, as information rather than a warning.
     #[test]
     fn a_change_of_mode_says_yolo_and_why_the_kernel_restarted() {
@@ -4083,7 +4091,7 @@ mod tests {
     }
 
     /// A change of engine showed `! claude:cli>codex:default`, the reopening in English,
-    /// then the skills and 25 `warning:` rows: now three short rows in termorcli's words,
+    /// then the skills and 25 `warning:` rows: now three short rows in orcli's words,
     /// and the raw text when it does not parse.
     #[test]
     fn the_engine_change_the_reopening_and_the_skills_are_short_rows() {
@@ -4656,11 +4664,11 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "s", "name": "run_code", "input": {
-                "code": "print(termorch.web_search(\"neige Suisse 15 jours\", 6))" } },
+                "code": "print(orcharness.web_search(\"neige Suisse 15 jours\", 6))" } },
             { "type": "tool_use", "id": "f", "name": "run_code", "input": {
-                "code": "urls=['https://www.meteosuisse.admin.ch/a.html','https://www.watson.ch/fr/b']\nfor u in urls:\n print(termorch.fetch(u).text)" } },
+                "code": "urls=['https://www.meteosuisse.admin.ch/a.html','https://www.watson.ch/fr/b']\nfor u in urls:\n print(orcharness.fetch(u).text)" } },
             { "type": "tool_use", "id": "v", "name": "run_code", "input": {
-                "code": "print(termorch.web_search(query))" } },
+                "code": "print(orcharness.web_search(query))" } },
         ] }]));
         let output = "This is untrusted web content.\n[{'snippet': 'x', 'title': 'Brouillard et froid', 'url': 'https://www.watson.ch/fr/suisse/meteo/1'}, {'snippet': \"l'hiver\", 'title': \"Météo à 15 jours : l'hiver\", 'url': 'https://meteo-direct.com/15'}]";
         let page = format!("{}\n", "mot ".repeat(400));
@@ -4681,7 +4689,7 @@ mod tests {
         );
         // What it looks for is not written in its code: it stays code that runs.
         assert!(
-            shut[2].starts_with("   ◆ print(termorch.web_search(query)) ")
+            shut[2].starts_with("   ◆ print(orcharness.web_search(query)) ")
                 && shut[2].ends_with(" python"),
             "{shut:#?}"
         );
@@ -4723,7 +4731,7 @@ mod tests {
         // Within the reading column.
         assert!(open[output..]
             .iter()
-            .take_while(|row| !row.contains("◆ print(termorch.web_search"))
+            .take_while(|row| !row.contains("◆ print(orcharness.web_search"))
             .all(|row| text_width(row) <= MEASURE + 6));
         assert!(output > fetched && open.len() < 40, "{open:#?}");
         with(Lang::En, || {
@@ -4747,7 +4755,7 @@ mod tests {
 
     #[test]
     /// A step keeps one shape from its start to its end: a call that ends does not flash
-    /// (termorcli #167).
+    /// (orcli #167).
     fn a_running_command_keeps_the_row_it_has_once_done_and_an_edit_done_keeps_its_mark() {
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "assistant", "content": [
@@ -4956,7 +4964,7 @@ mod tests {
     }
 
     /// Calls that come one after another never make the conversation shrink: from the second,
-    /// one row that counts them, the call that runs included (termorcli #169).
+    /// one row that counts them, the call that runs included (orcli #169).
     #[test]
     fn a_run_of_steps_grows_in_one_row_and_never_folds() {
         let mut transcript = Transcript::default();

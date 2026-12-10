@@ -1,5 +1,5 @@
 //! `scripts/install.sh` run without a terminal, with a fake `cargo` that puts this build of
-//! termorcli and a stand-in daemon where the script looks for them: a harness of another
+//! orcli and a stand-in daemon where the script looks for them: a harness of another
 //! RPC protocol is refused before anything installed changes. Unix only: `install.ps1`
 //! follows the same steps on Windows.
 #![cfg(unix)]
@@ -14,7 +14,7 @@ fn executable(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A termorch checkout as the script reads it: its version and its RPC protocol.
+/// A orcharness checkout as the script reads it: its version and its RPC protocol.
 fn harness(dir: &Path, version: &str, protocol: u32) {
     let rpc = dir.join("rpc/src");
     std::fs::create_dir_all(&rpc).unwrap();
@@ -56,8 +56,8 @@ fn install_with(
         .args(extra)
         .env("PATH", path)
         .env("HOME", root)
-        .env("TERMORCLI_LANG", "fr")
-        .env("FAKE_TERMORCLI", env!("CARGO_BIN_EXE_termorcli"))
+        .env("ORCLI_LANG", "fr")
+        .env("FAKE_ORCLI", env!("CARGO_BIN_EXE_orcli"))
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
@@ -78,19 +78,19 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A termorcli checkout with its script, an empty home and a termorch checkout, as
+/// A orcli checkout with its script, an empty home and a orcharness checkout, as
 /// `(root, home, checkout)` under `dir`, and the `cargo` the script will find.
 fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let root = dir.join("termorcli");
+    let root = dir.join("orcli");
     let home = dir.join("home");
-    let checkout = dir.join("termorch");
+    let checkout = dir.join("orcharness");
     std::fs::create_dir_all(root.join("scripts")).unwrap();
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"),
         root.join("scripts/install.sh"),
     )
     .unwrap();
-    // `cargo build` puts this termorcli, or a daemon whose `--rpc-protocol` prints the
+    // `cargo build` puts this orcli, or a daemon whose `--rpc-protocol` prints the
     // protocol of the checkout's lib.rs (FAKE_DAEMON_PROTOCOL instead; `1`: a daemon older
     // than the flag, which refuses it; `mute`: one that never answers).
     executable(
@@ -99,21 +99,21 @@ fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 case " $* " in *" --release "*) flavor=release ;; *) flavor=debug ;; esac
 mkdir -p target/$flavor
 case " $* " in
-  *" termorch-kerneld "*)
+  *" orcharness-kerneld "*)
     protocol=$(sed -n 's/.*PROTOCOL_VERSION: u32 = \([0-9]*\);.*/\1/p' rpc/src/lib.rs)
     protocol=${FAKE_DAEMON_PROTOCOL:-$protocol}
     if [ "$protocol" = mute ]; then
       body='exec sleep 60'
     elif [ "$protocol" = 1 ]; then
-      body='echo "termorch-kerneld : option inconnue : $1" >&2
+      body='echo "orcharness-kerneld : option inconnue : $1" >&2
 exit 1'
     else
       body="[ \"\$1\" = --rpc-protocol ] && { echo $protocol; exit 0; }
 exit 3"
     fi
-    printf '#!/bin/sh\n%s\n' "$body" > target/$flavor/termorch-kerneld
-    chmod 755 target/$flavor/termorch-kerneld ;;
-  *) cp "$FAKE_TERMORCLI" target/$flavor/termorcli ;;
+    printf '#!/bin/sh\n%s\n' "$body" > target/$flavor/orcharness-kerneld
+    chmod 755 target/$flavor/orcharness-kerneld ;;
+  *) cp "$FAKE_ORCLI" target/$flavor/orcli ;;
 esac
 "#,
     );
@@ -126,17 +126,17 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
     let (root, home, checkout) = fixture(dir.path());
 
     // A pair of the same protocol: installed.
-    harness(&checkout, "0.2.5", 3);
+    harness(&checkout, "0.2.5", 4);
     let first = install(&root, &home, &checkout, &[]);
     assert!(first.status.success(), "{first:?}");
     assert_eq!(read(&home.join("harness/current")), "0.2.5+inconnu-local\n");
     let manifest = read(&home.join("harness/0.2.5+inconnu-local/harness.json"));
-    assert!(manifest.contains("\"rpcProtocol\": 3"), "{manifest}");
+    assert!(manifest.contains("\"rpcProtocol\": 4"), "{manifest}");
     assert!(home
-        .join("harness/0.2.5+inconnu-local/bin/termorch-kerneld")
+        .join("harness/0.2.5+inconnu-local/bin/orcharness-kerneld")
         .is_file());
-    // Stands for the termorcli installed before: a refusal must leave it.
-    std::fs::write(home.join("bin/termorcli"), "previous termorcli").unwrap();
+    // Stands for the orcli installed before: a refusal must leave it.
+    std::fs::write(home.join("bin/orcli"), "previous orcli").unwrap();
 
     // A harness of protocol 2: refused, nothing installed changes, nothing left behind.
     harness(&checkout, "0.2.6", 2);
@@ -144,12 +144,12 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success());
     assert!(
-        stderr.contains("parle le protocole RPC 2, ce termorcli")
+        stderr.contains("parle le protocole RPC 2, ce orcli")
             && stderr.contains("l'installation précédente reste en place"),
         "{stderr}"
     );
     assert_eq!(read(&home.join("harness/current")), "0.2.5+inconnu-local\n");
-    assert_eq!(read(&home.join("bin/termorcli")), "previous termorcli");
+    assert_eq!(read(&home.join("bin/orcli")), "previous orcli");
     assert_eq!(
         entries(&home.join("harness")),
         ["0.2.5+inconnu-local", "current"]
@@ -157,7 +157,7 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
 
     // A fresh manifest beside a stale daemon (protocol 1), then a daemon that never answers:
     // check-package starts the daemon, so both are refused, the installed pair kept.
-    harness(&checkout, "0.2.7", 3);
+    harness(&checkout, "0.2.7", 4);
     for (daemon, said) in [
         ("1", "il ne répond pas à --rpc-protocol"),
         ("mute", "il n’a pas répondu à --rpc-protocol"),
@@ -173,77 +173,77 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
         assert!(!refused.status.success(), "{daemon}: {stderr}");
         assert!(stderr.contains(said), "{daemon}: {stderr}");
         assert_eq!(read(&home.join("harness/current")), "0.2.5+inconnu-local\n");
-        assert_eq!(read(&home.join("bin/termorcli")), "previous termorcli");
+        assert_eq!(read(&home.join("bin/orcli")), "previous orcli");
         assert_eq!(
             entries(&home.join("harness")),
             ["0.2.5+inconnu-local", "current"]
         );
     }
 
-    // termorcli alone, while the installed harness speaks protocol 2: refused as well.
+    // orcli alone, while the installed harness speaks protocol 2: refused as well.
     let active = home.join("harness/0.2.5+inconnu-local/harness.json");
     std::fs::write(
         &active,
-        manifest.replace("\"rpcProtocol\": 3", "\"rpcProtocol\": 2"),
+        manifest.replace("\"rpcProtocol\": 4", "\"rpcProtocol\": 2"),
     )
     .unwrap();
     let alone = install(&root, &home, &checkout, &["--skip-harness"]);
     let stderr = String::from_utf8_lossy(&alone.stderr);
     assert!(!alone.status.success());
     assert!(
-        stderr.contains("harness installé refusé par ce termorcli"),
+        stderr.contains("harness installé refusé par ce orcli"),
         "{stderr}"
     );
-    assert_eq!(read(&home.join("bin/termorcli")), "previous termorcli");
+    assert_eq!(read(&home.join("bin/orcli")), "previous orcli");
 
-    // The same, with the installed harness of its protocol: termorcli is replaced.
+    // The same, with the installed harness of its protocol: orcli is replaced.
     std::fs::write(&active, &manifest).unwrap();
     let accepted = install(&root, &home, &checkout, &["--skip-harness"]);
     assert!(accepted.status.success(), "{accepted:?}");
-    assert_ne!(read(&home.join("bin/termorcli")), "previous termorcli");
+    assert_ne!(read(&home.join("bin/orcli")), "previous orcli");
     // The checks wrote nothing: the install's home holds its two folders, nothing else.
     assert_eq!(entries(&home), ["bin", "harness"]);
 }
 
-/// The new termorcli cannot be written (its folder refuses it) after the new harness was
+/// The new orcli cannot be written (its folder refuses it) after the new harness was
 /// accepted: the pair installed before stays whole, its harness still the active one.
 #[test]
-fn a_termorcli_that_cannot_be_copied_leaves_the_installed_pair() {
+fn a_orcli_that_cannot_be_copied_leaves_the_installed_pair() {
     let dir = tempfile::tempdir().unwrap();
     let (root, home, checkout) = fixture(dir.path());
-    harness(&checkout, "0.2.5", 3);
+    harness(&checkout, "0.2.5", 4);
     let first = install(&root, &home, &checkout, &[]);
     assert!(first.status.success(), "{first:?}");
-    std::fs::write(home.join("bin/termorcli"), "previous termorcli").unwrap();
+    std::fs::write(home.join("bin/orcli"), "previous orcli").unwrap();
 
     let bin = home.join("bin");
     let mode = |mode| std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode));
-    harness(&checkout, "0.2.6", 3);
+    harness(&checkout, "0.2.6", 4);
     mode(0o555).unwrap();
     let failed = install(&root, &home, &checkout, &[]);
     mode(0o755).unwrap();
     assert!(!failed.status.success(), "{failed:?}");
     assert_eq!(read(&home.join("harness/current")), "0.2.5+inconnu-local\n");
-    assert_eq!(read(&home.join("bin/termorcli")), "previous termorcli");
+    assert_eq!(read(&home.join("bin/orcli")), "previous orcli");
     assert_eq!(
         entries(&home.join("harness")),
         ["0.2.5+inconnu-local", "current"]
     );
-    assert_eq!(entries(&bin), ["termorcli"]);
+    assert_eq!(entries(&bin), ["orcli"]);
 
     // Once it can be written, the same install switches the pair and drops the older package.
     let second = install(&root, &home, &checkout, &[]);
     assert!(second.status.success(), "{second:?}");
     assert_eq!(read(&home.join("harness/current")), "0.2.6+inconnu-local\n");
-    assert_ne!(read(&home.join("bin/termorcli")), "previous termorcli");
+    assert_ne!(read(&home.join("bin/orcli")), "previous orcli");
     assert_eq!(
         entries(&home.join("harness")),
         ["0.2.6+inconnu-local", "current"]
     );
-    assert_eq!(entries(&bin), ["termorcli"]);
+    assert_eq!(entries(&bin), ["orcli"]);
 }
 
-/// The scripts speak English unless `TERMORCLI_LANG` is `fr`, as termorcli does: an error
+/// The scripts speak English unless `ORCLI_LANG` is `fr`, as orcli does: an error
 /// and the help of each, in both languages.
 #[test]
 fn the_scripts_speak_english_by_default_and_french_when_asked() {
@@ -253,9 +253,9 @@ fn the_scripts_speak_english_by_default_and_french_when_asked() {
         command
             .arg(scripts.join(script))
             .arg(arg)
-            .env_remove("TERMORCLI_LANG");
+            .env_remove("ORCLI_LANG");
         if let Some(lang) = lang {
-            command.env("TERMORCLI_LANG", lang);
+            command.env("ORCLI_LANG", lang);
         }
         let output = command.stdin(Stdio::null()).output().unwrap();
         let said = [output.stdout, output.stderr].concat();

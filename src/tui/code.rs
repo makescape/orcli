@@ -177,8 +177,8 @@ fn highlighting() -> &'static Theme {
     static NIGHT_THEME: OnceLock<Theme> = OnceLock::new();
     static DAY_THEME: OnceLock<Theme> = OnceLock::new();
     match theme::current() {
-        theme::Palette::Dark => NIGHT_THEME.get_or_init(|| theme_of("termorcli night", &NIGHT)),
-        theme::Palette::Light => DAY_THEME.get_or_init(|| theme_of("termorcli day", &DAY)),
+        theme::Palette::Dark => NIGHT_THEME.get_or_init(|| theme_of("orcli night", &NIGHT)),
+        theme::Palette::Light => DAY_THEME.get_or_init(|| theme_of("orcli day", &DAY)),
     }
 }
 

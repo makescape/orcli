@@ -1,4 +1,4 @@
-//! `termorcli mcp`: the MCP servers the harness knows, listed, added, signed in and out, as
+//! `orcli mcp`: the MCP servers the harness knows, listed, added, signed in and out, as
 //! OpenCode's `opencode mcp` does (`packages/cli-rs/crates/cli/src/commands/mcp.rs`); and
 //! what the MCP servers panel reads of the harness's answers.
 use serde_json::{json, Map, Value};
@@ -280,7 +280,7 @@ pub fn auth(
         let _ = daemon.call("harness_mcp_login_cancel", json!({ "login": id }));
     };
     let url = login["url"].as_str().unwrap_or_default();
-    // Not `say`, which ends termorcli on a closed output: the login is cancelled first.
+    // Not `say`, which ends orcli on a closed output: the login is cancelled first.
     let shown = trf!(
         "Open this address to sign in to {name}:\n{url}\nIf the browser cannot come back to \
          this machine, paste here the address it landed on. Ctrl+C cancels.",

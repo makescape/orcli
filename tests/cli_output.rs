@@ -1,6 +1,6 @@
 //! The binary as a shell runs it. Unix only: these tests use Unix pipes and bytes,
 //! and a shell script that stands for the daemon, one per connection to the data folder's
-//! socket, where termorcli looks for its shared daemon.
+//! socket, where orcli looks for its shared daemon.
 #![cfg(unix)]
 
 use std::process::{Command, Stdio};
@@ -8,7 +8,7 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 
 fn cli_with_daemon(dir: &Path) -> Command {
     let daemon = dir.join("harness");
-    let protocol = termorch_rpc::PROTOCOL_VERSION;
+    let protocol = orcharness_rpc::PROTOCOL_VERSION;
     let script = format!("#!/bin/sh\nprotocol={protocol}\n")
         + r#"
 while IFS= read -r line; do
@@ -92,11 +92,11 @@ done
     std::fs::write(&daemon, script).unwrap();
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
     serve(&dir.join("data"), &daemon);
-    let mut cli = Command::new(env!("CARGO_BIN_EXE_termorcli"));
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_orcli"));
     cli.current_dir(dir)
-        .env("TERMORCLI_HOME", dir)
-        .env("TERMORCLI_LANG", "en")
-        .env_remove("TERMORCLI_PROFILE")
+        .env("ORCLI_HOME", dir)
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_PROFILE")
         .arg("--harness")
         .arg(daemon);
     cli
@@ -105,7 +105,7 @@ done
 /// The shared daemon of `data`, once per folder: each connection to its socket gets its own
 /// `script`, the connection as its standard streams.
 fn serve(data: &Path, script: &Path) {
-    let socket = data.join("termorch-kerneld.sock");
+    let socket = data.join("orcharness-kerneld.sock");
     if socket.exists() {
         return;
     }
@@ -159,7 +159,7 @@ fn profile_defaults_are_layered_before_the_turn_and_choose_the_language() {
     let turn = |args: &[&str], env_profile: Option<&str>, summary: &str| {
         let mut cli = print_cli(dir.path());
         if let Some(profile) = env_profile {
-            cli.env("TERMORCLI_PROFILE", profile);
+            cli.env("ORCLI_PROFILE", profile);
         }
         let output = cli.args(args).arg("Salut").output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -415,15 +415,15 @@ fn json_stream_writes_only_live_json_lines_and_the_same_result_as_json() {
     assert_eq!(Value::Object(streamed), final_object);
 }
 
-/// `termorcli --help | head -0`: the pipe is gone before the usage is written, and
-/// termorcli ends quietly rather than with a panic.
+/// `orcli --help | head -0`: the pipe is gone before the usage is written, and
+/// orcli ends quietly rather than with a panic.
 #[test]
-fn a_pipe_closed_early_ends_termorcli_quietly() {
+fn a_pipe_closed_early_ends_orcli_quietly() {
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_termorcli"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_orcli"))
         .arg("--help")
-        .env("TERMORCLI_HOME", dir.path())
-        .env_remove("TERMORCLI_PROFILE")
+        .env("ORCLI_HOME", dir.path())
+        .env_remove("ORCLI_PROFILE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -439,9 +439,9 @@ fn a_pipe_closed_early_ends_termorcli_quietly() {
 #[test]
 fn an_argument_that_is_not_utf8_is_refused_without_a_panic() {
     use std::os::unix::ffi::OsStrExt;
-    let output = Command::new(env!("CARGO_BIN_EXE_termorcli"))
+    let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
         .arg(std::ffi::OsStr::from_bytes(b"r\xffx"))
-        .env("TERMORCLI_LANG", "en")
+        .env("ORCLI_LANG", "en")
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
@@ -450,10 +450,10 @@ fn an_argument_that_is_not_utf8_is_refused_without_a_panic() {
     assert_eq!(output.status.code(), Some(2));
 }
 
-/// `mcp add`: what follows `--` is the server's command, even words that are termorcli's
+/// `mcp add`: what follows `--` is the server's command, even words that are orcli's
 /// options (`--lang`, `--profile`, `--help`): no pre-pass of the entry reads them.
 #[test]
-fn mcp_add_keeps_termorcli_options_after_the_double_dash_for_the_server() {
+fn mcp_add_keeps_orcli_options_after_the_double_dash_for_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let output = cli_with_daemon(dir.path())
         .args([
@@ -574,7 +574,7 @@ fn the_task_is_closed_once_its_turn_ends() {
 }
 
 /// 09/12/2026: Ctrl+C ended `-p` at once and left its turn, and the command it ran, working
-/// in the daemon. The turn is stopped and its task closed, then termorcli exits with 130.
+/// in the daemon. The turn is stopped and its task closed, then orcli exits with 130.
 #[test]
 fn ctrl_c_stops_the_turn_and_closes_its_task_before_exiting() {
     let dir = tempfile::tempdir().unwrap();
@@ -669,5 +669,5 @@ fn a_refused_card_tells_the_model_why_and_fails_the_run() {
     assert_eq!(answer["params"]["decision"], "deny");
     let note = answer["params"]["note"].as_str().unwrap();
     assert!(note.contains("print mode (-p)"), "{note}");
-    assert!(note.contains("interactive termorcli"), "{note}");
+    assert!(note.contains("interactive orcli"), "{note}");
 }

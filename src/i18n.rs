@@ -1,5 +1,5 @@
-//! The language of what termorcli says: English by default, French on request
-//! (`--lang fr`, or `TERMORCLI_LANG=fr`). Every text the user reads is written in both, side
+//! The language of what orcli says: English by default, French on request
+//! (`--lang fr`, or `ORCLI_LANG=fr`). Every text the user reads is written in both, side
 //! by side where it is used: [`tr!`] for a fixed text, [`trf!`] for one with values.
 //!
 //! What the harness says (a refusal, a turn's error) comes as it wrote it.
@@ -57,7 +57,7 @@ pub fn parse(text: &str) -> Option<Lang> {
     }
 }
 
-/// The language asked for: the option, else `TERMORCLI_LANG`, else English. An unknown
+/// The language asked for: the option, else `ORCLI_LANG`, else English. An unknown
 /// value of the environment is ignored; one of the option is the caller's error.
 pub fn chosen(option: Option<Lang>, env: Option<&str>) -> Lang {
     option.or_else(|| env.and_then(parse)).unwrap_or(Lang::En)

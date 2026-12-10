@@ -1,19 +1,19 @@
-# termorcli
+# orcli
 
-[![Release](https://img.shields.io/github/v/release/makescape/termorcli?include_prereleases&label=release)](https://github.com/makescape/termorcli/releases/latest)
+[![Release](https://img.shields.io/github/v/release/makescape/orcli?include_prereleases&label=release)](https://github.com/makescape/orcli/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2021-orange)
 ![Platforms](https://img.shields.io/badge/builds-Linux%20x86__64-lightgrey)
 ![CI: none](https://img.shields.io/badge/CI-none%20(local%20checks)-inactive)
 
-A coding agent in your terminal. termorcli drives Claude Code, Codex and other engines through the
-[termorch-kernel](https://github.com/makescape/termorch) harness, which runs the model's code in a
+A coding agent in your terminal. orcli drives Claude Code, Codex and other engines through the
+[orcharness-kernel](https://github.com/makescape/orcharness) harness, which runs the model's code in a
 sandboxed Python kernel and asks you before anything risky.
 
 > [!NOTE]
 > Open beta. Published builds cover **Linux x86_64**; macOS and Windows install from the sources
 > ([Install from local checkouts](#install-from-local-checkouts)). Feedback is welcome in the
-> [issues](https://github.com/makescape/termorcli/issues).
+> [issues](https://github.com/makescape/orcli/issues).
 
 ## Contents
 
@@ -32,27 +32,36 @@ sandboxed Python kernel and asks you before anything risky.
 - **Interactive sessions** with a sidebar: session, context used, cost, the account's quotas, changed files.
 - **Permission cards** before a command or a write: allow once, for the turn, or deny with a note.
 - **Modes**: `ask`, `auto` (default), `plan`, and `full` (`--yolo`, outside the sandbox, at your own risk).
-- **One-shot mode** for scripts: `termorcli -p "<prompt>"`, with `--json` or `--json-stream` output.
+- **One-shot mode** for scripts: `orcli -p "<prompt>"`, with `--json` or `--json-stream` output.
 - **Sessions** to resume, in this folder (`-c`) or any (`resume --all`).
-- **MCP servers** from your own configuration (`termorcli mcp list`, `mcp add`, `mcp auth`).
+- **MCP servers** from your own configuration (`orcli mcp list`, `mcp add`, `mcp auth`).
 - English or French interface (`--lang fr`).
 
 ## Quick start
 
 ```sh
-curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
 cd your-project
-termorcli doctor            # which engines can run, and why one cannot
-termorcli                   # open an interactive session in this folder
-termorcli -p "Explain this repository in five lines"
+orcli doctor            # which engines can run, and why one cannot
+orcli                   # open an interactive session in this folder
+orcli -p "Explain this repository in five lines"
 ```
 
-termorcli is a client of the termorch-kernel daemon: it installs a termorch-kernel package, starts its
-`termorch-kerneld` and drives it over the JSON-lines RPC. The CLI and the harness are updated separately as
+orcli is a client of the orcharness-kernel daemon: it installs an orcharness-kernel package, starts its
+`orcharness-kerneld` and drives it over the JSON-lines RPC. The CLI and the harness are updated separately as
 long as both speak the same RPC protocol (`rpcProtocol` of the package manifest and of `harness_status`):
-termorcli refuses a package, or a daemon given with `--harness`, of another protocol, or one that does not say
+orcli refuses a package, or a daemon given with `--harness`, of another protocol, or one that does not say
 which, and names both versions and the side to update. Protocol 2 (December 2026, the OpenCode RPC methods
-removed) and protocol 3 (10/12/2026, the harness renamed termorch-kernel) each needed both updated together.
+removed), protocol 3 (the move to termorch-kernel), and protocol 4 (Orcharness) each needed
+the client and harness updated together.
+
+Upgrading from the former `termorcli` beta requires running the installer above once. Its
+updater expects the old archive names. orcli installs in its own directory, so the former
+config, sessions and logins remain in the former data directories. To keep global
+harness rules, put them in `$XDG_CONFIG_HOME/orcharness` (defaults to
+`~/.config/orcharness`). The previous global hooks remain active until there is an
+Orcharness `hooks.json`. Move project declarations to `.orcharness/` when switching
+that project. Re-register shell completions with `orcli completions <shell>`.
 
 ## Layout on a machine
 
@@ -60,63 +69,63 @@ removed) and protocol 3 (10/12/2026, the harness renamed termorch-kernel) each n
 <home>/
   harness/
     current                  text file: the name of the active package folder
-    <build id>-<target>/     a termorch-kernel package as published
+    <build id>-<target>/     an orcharness-kernel package as published
       harness.json           version, rpcProtocol, launch program, SHA-256 of each file
-      bin/termorch-kerneld
-  data/                      journal, tasks, accounts: termorcli's own, never shared
+      bin/orcharness-kerneld
+  data/                      journal, tasks, accounts: orcli's own, never shared
   history.jsonl              the messages sent, for the arrows of the composer
   last.json                  the engine last used, and each engine's model and effort: the next session opens on them
 ```
 
-`<home>` is `%LOCALAPPDATA%\termorcli` on Windows, `~/Library/Application Support/termorcli` on macOS,
-`$XDG_DATA_HOME/termorcli` or `~/.local/share/termorcli` on Linux.
+`<home>` is `%LOCALAPPDATA%\orcli` on Windows, `~/Library/Application Support/orcli` on macOS,
+`$XDG_DATA_HOME/orcli` or `~/.local/share/orcli` on Linux.
 
-What you edit by hand lives apart, in `~/.termorcli` on every system (`%USERPROFILE%\.termorcli` on
+What you edit by hand lives apart, in `~/.orcli` on every system (`%USERPROFILE%\.orcli` on
 Windows), as Claude Code has `~/.claude`:
 
 ```
-~/.termorcli/
+~/.orcli/
   config.json                your defaults, profiles and keys (optional)
   commands/*.md              your own slash commands
 ```
 
-`TERMORCLI_HOME` replaces both folders with one.
+`ORCLI_HOME` replaces both folders with one.
 
 ## Commands
 
 ```
-termorcli                      Opens an interactive session in the current folder
-termorcli resume               Picks a past session
-termorcli -c                   Opens the latest session of this folder
-termorcli -s <id>              Opens a specific session
-termorcli -c -p <prompt>        Continues the latest session for one turn
-termorcli -s <id> -p <prompt>   Continues a specific session for one turn
-termorcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
-termorcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
-termorcli call <method> [JSON] One raw RPC call, its answer on stdout
-termorcli mcp list [--json]    The MCP servers of your file and of this folder, with their status and source
-termorcli mcp add <name> --url <url> [--header name=value]...
-termorcli mcp add <name> [--env name=value]... -- <command>...
+orcli                      Opens an interactive session in the current folder
+orcli resume               Picks a past session
+orcli -c                   Opens the latest session of this folder
+orcli -s <id>              Opens a specific session
+orcli -c -p <prompt>        Continues the latest session for one turn
+orcli -s <id> -p <prompt>   Continues a specific session for one turn
+orcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
+orcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
+orcli call <method> [JSON] One raw RPC call, its answer on stdout
+orcli mcp list [--json]    The MCP servers of your file and of this folder, with their status and source
+orcli mcp add <name> --url <url> [--header name=value]...
+orcli mcp add <name> [--env name=value]... -- <command>...
                                Adds a remote or a local MCP server to the harness's own mcp.json
-termorcli mcp auth <name>      Signs in to an MCP server with OAuth: its page in the browser, or the
+orcli mcp auth <name>      Signs in to an MCP server with OAuth: its page in the browser, or the
                                address the browser landed on pasted back; Ctrl+C cancels the sign-in
-termorcli mcp logout <name>    Removes the OAuth credentials of an MCP server
+orcli mcp logout <name>    Removes the OAuth credentials of an MCP server
                                auth, logout: --source claude|codex|opencode|user names the declaration
                                of a name Claude's and Codex's own files declare differently
-termorcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
-termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
+orcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
+orcli check-package <dir>  Whether this orcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
-termorcli harness update       Installs the newest harness published on the releases of makescape/termorch
-                               that speaks this termorcli's RPC protocol, checked against its SHA256SUMS
+orcli harness update       Installs the newest harness published on the releases of makescape/orcharness
+                               that speaks this orcli's RPC protocol, checked against its SHA256SUMS
                                and harness.json; the previous package stays in harness/
-termorcli upgrade [<version>]  Updates termorcli from its releases, then its harness, as `opencode upgrade`
-                               (alias: update). A termorcli built from the sources only updates its harness
+orcli upgrade [<version>]  Updates orcli from its releases, then its harness, as `opencode upgrade`
+                               (alias: update). An orcli build from the sources only updates its harness
 ```
 
 Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
 session reports an error on stderr and exits nonzero. A `-p` run closes its session once the turn
 ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
-the turn, and the commands it runs, before termorcli exits with code 130.
+the turn, and the commands it runs, before orcli exits with code 130.
 
 With `--placement worktree`, the turn works in a detached worktree of the data folder and nothing
 brings its changes back: `-p` names that worktree and its base commit on stderr, and `--json` gives
@@ -137,17 +146,17 @@ Print mode refuses every permission card, since no one is there to answer it (fe
 Use `-o <file>` or `--output <file>` to also write the last assistant message as plain text to a file.
 A write error goes to stderr and exits nonzero after the turn.
 
-With `git diff | termorcli -p "review this"`, the diff follows the prompt in a `<stdin>`
-block. With `termorcli -p` and no prompt argument, stdin provides the whole prompt.
+With `git diff | orcli -p "review this"`, the diff follows the prompt in a `<stdin>`
+block. With `orcli -p` and no prompt argument, stdin provides the whole prompt.
 
 Enable completions with the command for your shell.
 
 ```bash
-source <(termorcli completions bash)         # Bash
+source <(orcli completions bash)         # Bash
 autoload -Uz compinit && compinit           # Zsh, if not already initialized
-source <(termorcli completions zsh)          # Zsh
-termorcli completions fish | source          # Fish
-termorcli completions powershell | Out-String | Invoke-Expression  # PowerShell
+source <(orcli completions zsh)          # Zsh
+orcli completions fish | source          # Fish
+orcli completions powershell | Out-String | Invoke-Expression  # PowerShell
 ```
 
 The session is a full-screen interface (ratatui) that reads as a chat: the conversation, a status
@@ -169,13 +178,13 @@ a word lists the skills and agents of the folder (`harness_catalog`, or the task
 harness) and inserts the one chosen as `$name`; `@` lists its files and folders and inserts
 `@path`. The task works in the folder itself, as OpenCode and Codex do, so the project's dev server
 and editor see each change at once; with `--placement worktree` it works in an isolated worktree of a
-git repository and `/appliquer` brings its changes back. termorcli refuses to open outside a terminal.
+git repository and `/appliquer` brings its changes back. orcli refuses to open outside a terminal.
 
-As soon as the engine and the folder are known, termorcli asks the harness to prepare the session
+As soon as the engine and the folder are known, orcli asks the harness to prepare the session
 (`harness_prepare`): the task, its worktree, its sandbox and the engine's own program are then ready
 when the first message is sent, as Claude Code's CLI is by the time one has typed. A session opens
 on the engine last used, with the model and effort last chosen for it and the model's name shown
-before the engine lists its models (`last.json`; `--engine`, `--model` and `--effort` win), so that this starts with termorcli and not when
+before the engine lists its models (`last.json`; `--engine`, `--model` and `--effort` win), so that this starts with orcli and not when
 the engine is picked again: an engine's own start takes seconds (about seven for Claude Code under
 the sandbox on Windows), and a message sent before it is over waits for the rest. Another engine
 prepares another task; one never used is removed (on `/new`, on leaving, or by the harness itself
@@ -186,12 +195,12 @@ Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktr
 `--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: the
 kernel (the code the model runs) leaves the sandbox and runs with the user's own rights, said in red in
 the composer; the usual permission cards are lifted, the harness's own decisions still ask (see
-termorch's `docs/agents/permission-modes.md`); Codex and Claude Code keep their engine sandbox
+orcharness's `docs/agents/permission-modes.md`); Codex and Claude Code keep their engine sandbox
 while `engine.sandbox` is on;
-`--harness <path>` (or `TERMORCLI_HARNESS`) runs a given `termorch-kerneld` instead of the installed
+`--harness <path>` (or `ORCLI_HARNESS`) runs a given `orcharness-kerneld` instead of the installed
 package; `--data <dir>` uses another data folder.
 
-The interface speaks English by default; `--lang fr` (or `TERMORCLI_LANG=fr`) switches it to French, and
+The interface speaks English by default; `--lang fr` (or `ORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Menus name slash commands the same in both languages (`/new`, `/status`); only their
 descriptions are translated, and a French name typed whole (`/nouveau`, `/reprendre`…) still runs its command. What the harness says is shown as it wrote it.
 `/login` (`/connexion`) signs an engine in: in the browser for an account, with a key for an API
@@ -206,24 +215,24 @@ The arrows, the wheel and a click move the selection; Enter, → and ← fold a 
 server to its error and its tools (in a session, the tools its journal lists). `/` searches by
 name and `f` filters by status. `r` refreshes, `i` signs a server in (its page opens in the
 browser, the address the browser landed on can be pasted back, Esc cancels the sign-in), Space
-connects or disconnects it in a session, `a` adds a server with `termorcli mcp add`'s arguments
+connects or disconnects it in a session, `a` adds a server with `orcli mcp add`'s arguments
 and `x` removes one of the harness's own file. Before the session's first message the panel probes
 each enabled server in the background and shows what it found; there, Space switches a server of
 the harness's own file in that file, and turns another file's server off for the sessions of this
-run. `termorcli mcp list` keeps every source.
+run. `orcli mcp list` keeps every source.
 
 ### Session workflow
 
 Use Auto for day-to-day work. A session works in the folder it opens on; on Linux, approve the
-specific SSH command when the harness shows its card. Use `termorcli --placement worktree` for
-changes that should live in an isolated Git worktree. Continue with `termorcli -c`. If more than one session matches the project, pick it with
+specific SSH command when the harness shows its card. Use `orcli --placement worktree` for
+changes that should live in an isolated Git worktree. Continue with `orcli -c`. If more than one session matches the project, pick it with
 `/resume` in the terminal. Use `--yolo` in a disposable container or VM without host credentials.
 
 ### Defaults and profiles
 
-The optional `config.json` lives in [`~/.termorcli`](#layout-on-a-machine). Without it, a session
+The optional `config.json` lives in [`~/.orcli`](#layout-on-a-machine). Without it, a session
 opens in mode `auto`. Help and
-`termorcli doctor` display its path.
+`orcli doctor` display its path.
 
 ```json
 {
@@ -236,46 +245,46 @@ opens in mode `auto`. Help and
 ```
 
 The file and each profile can set `engine`, `model`, `effort`, `mode` and `lang`.
-Select a profile with `--profile <name>` or `TERMORCLI_PROFILE`. For each setting, an
+Select a profile with `--profile <name>` or `ORCLI_PROFILE`. For each setting, an
 explicit option takes precedence, followed by the chosen profile, the file defaults,
-the saved engine, model or effort, and the built-in default. `TERMORCLI_LANG` sets the
+the saved engine, model or effort, and the built-in default. `ORCLI_LANG` sets the
 fallback language when neither the options nor the file supply one. A resumed session
 keeps its engine and account. Invalid settings and unknown profiles report the file and key.
 
 ### Updates
 
-As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer termorcli
+As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer orcli
 release and a newer harness of its RPC protocol. A build from the sources is never replaced: it hears of a
-newer release only (`termorcli 0.1.0-beta.6 (scripts/install.sh)`), to rebuild it. `update` in `config.json` (or a profile) says what it does then:
+newer release only (`orcli 0.1.0-beta.7 (scripts/install.sh)`), to rebuild it. `update` in `config.json` (or a profile) says what it does then:
 
 | `update` | What happens |
 | --- | --- |
 | `notify` (default) | the footer says it once, the sidebar keeps it; `/update` (`/upgrade`, `/maj`) installs it |
-| `auto` | it is installed in the background; the sidebar says to restart termorcli to use it |
+| `auto` | it is installed in the background; the sidebar says to restart orcli to use it |
 | `disable` | nothing is looked for |
 
-`TERMORCLI_DISABLE_AUTOUPDATE=1` turns the check off, as `OPENCODE_DISABLE_AUTOUPDATE`. Outside a
-session, `termorcli upgrade` does the same install (see Commands).
+`ORCLI_DISABLE_AUTOUPDATE=1` turns the check off, as `OPENCODE_DISABLE_AUTOUPDATE`. Outside a
+session, `orcli upgrade` does the same install (see Commands).
 
 ### When an engine cannot be used
 
-`termorcli doctor` reads, in one go, the harness (version, sandbox, RPC protocol) and each engine it
+`orcli doctor` reads, in one go, the harness (version, sandbox, RPC protocol) and each engine it
 announces: whether it is enabled, its account, the sign-in of its own CLI when the harness sees one,
 its program, its provider instances and its models. Each engine ends with a verdict: usable, or the
 first check that fails and what to do. What the harness says is shown as received; `--json` gives
 every raw answer. `/doctor` (`/diagnostic`) gives the same report from inside a session.
 
-One harness holds a data folder. On Linux and macOS every termorcli on it (sessions in several
-terminals, `-p`, `status`, `call`, `doctor`) shares one daemon, reached on `<data>/termorch-kerneld.sock`
-and started in the background by the first command that finds none. Closing termorcli leaves it
+One harness holds a data folder. On Linux and macOS every orcli on it (sessions in several
+terminals, `-p`, `status`, `call`, `doctor`) shares one daemon, reached on `<data>/orcharness-kerneld.sock`
+and started in the background by the first command that finds none. Closing orcli leaves it
 running with its agents; a daemon of another harness package than the active one is replaced at the
-next start unless it is at work, and `termorcli call server_shutdown` stops it. A `-p` run that
+next start unless it is at work, and `orcli call server_shutdown` stops it. A `-p` run that
 started the daemon and then failed (an unknown engine, a model refused) stops it. On Windows each command
 starts its own `--stdio` daemon, so one at a time per data folder. Several sessions at once need harness 0.2.15 or later: an older daemon
 sends its updates to the newest session only.
 
-`--debug` (or `TERMORCLI_DEBUG=1`), on any command, appends every line exchanged with the daemon to
-`<termorcli folder>/debug.log`, one JSON object per line: its time (`t`, milliseconds), its direction
+`--debug` (or `ORCLI_DEBUG=1`), on any command, appends every line exchanged with the daemon to
+`<orcli folder>/debug.log`, one JSON object per line: its time (`t`, milliseconds), its direction
 (`dir`: `out` or `in`), the line itself (`line`) and, for an answer, how long its call took (`ms`).
 API keys, sign-in codes and tokens are replaced by `***`; prompts, answers, file contents and account
 emails are not, so read the file before sharing it. Past 5 MB it starts again and the previous one is
@@ -288,17 +297,17 @@ The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([j
 Linux x86_64, without Rust or the sources:
 
 ```sh
-curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
 ```
 
-`install.sh` (`scripts/install-release.sh`) downloads `termorcli-<target>.tar.gz` and `SHA256SUMS` from the
-termorcli release and checks the archive, then has the new termorcli install its harness (`termorcli harness
-update`: the newest `termorch-kernel-<target>.tar.gz` of its RPC protocol on the releases of `makescape/termorch`,
-checked against that release's `SHA256SUMS` and every file against its `harness.json`) before termorcli itself
-is put in place, and links `~/.local/bin/termorcli`. Any refusal keeps the previous installation. Run the same
-command again, or `termorcli upgrade`, to update both; `termorcli harness update` alone updates the harness. `--version <tag>` installs a
-given termorcli release, `--home <dir>` another folder. You need Claude Code or Codex signed in (or an API key) for
-an engine to answer: `termorcli doctor` says what is missing.
+`install.sh` (`scripts/install-release.sh`) downloads `orcli-<target>.tar.gz` and `SHA256SUMS` from the
+orcli release and checks the archive, then has the new orcli install its harness (`orcli harness
+update`: the newest `orcharness-kernel-<target>.tar.gz` of its RPC protocol on the releases of `makescape/orcharness`,
+checked against that release's `SHA256SUMS` and every file against its `harness.json`) before orcli itself
+is put in place, and links `~/.local/bin/orcli`. Any refusal keeps the previous installation. Run the same
+command again, or `orcli upgrade`, to update both; `orcli harness update` alone updates the harness. `--version <tag>` installs a
+given orcli release, `--home <dir>` another folder. You need Claude Code or Codex signed in (or an API key) for
+an engine to answer: `orcli doctor` says what is missing.
 
 macOS and Windows have no published build yet: install from the sources below. A release is built by
 `scripts/package-release.sh` on each system it covers.
@@ -310,7 +319,7 @@ macOS and Windows have no published build yet: install from the sources below. A
 - Published builds for macOS and Windows.
 - Attachments other than pasted images.
 - A data compatibility floor that refuses a harness older than the data.
-- On Windows, a job object that ends the daemon when termorcli is killed.
+- On Windows, a job object that ends the daemon when orcli is killed.
 
 ## Install from local checkouts
 
@@ -320,14 +329,14 @@ Windows:
 .\scripts\install.cmd
 ```
 
-Builds termorcli and `termorch-kerneld` (from `..\termorch`, or `-Harness <dir>`) in release, installs
-them under `%LOCALAPPDATA%\termorcli` as the layout above describes, and adds `bin\` to the user's
-PATH: `termorcli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
-only replaces termorcli, `-NoPath` leaves PATH alone. The new harness is staged and checked by the new
-termorcli (`check-package`) before anything installed changes: a pair of different RPC protocols is refused and
-the previous pair stays, as it does when the new termorcli cannot be written. Once the new pair is in place, the older packages under `harness\` are deleted:
+Builds orcli and `orcharness-kerneld` (from `..\orcharness`, or `-Harness <dir>`) in release, installs
+them under `%LOCALAPPDATA%\orcli` as the layout above describes, and adds `bin\` to the user's
+PATH: `orcli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
+only replaces orcli, `-NoPath` leaves PATH alone. The new harness is staged and checked by the new
+orcli (`check-package`) before anything installed changes: a pair of different RPC protocols is refused and
+the previous pair stays, as it does when the new orcli cannot be written. Once the new pair is in place, the older packages under `harness\` are deleted:
 only the latest stays. `-SkipHarness` keeps the installed harness, so it is refused when that harness speaks
-another protocol: across a protocol change (to 2), install both.
+another protocol: across a protocol change (to 4), install both.
 
 Linux and macOS:
 
@@ -335,22 +344,22 @@ Linux and macOS:
 scripts/install.sh
 ```
 
-The same, under the `<home>` of the layout above, and `~/.local/bin/termorcli` linked to the app (the
+The same, under the `<home>` of the layout above, and `~/.local/bin/orcli` linked to the app (the
 script says what to add to the shell's profile when that folder is not in PATH). `--harness <dir>`,
 `--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options, the protocol check and
 the refusal of `--skip-harness` across a protocol change included. The Claude
-engine's bridge (`kernel/claude-sdk/dist` of termorch, built with Bun) is installed when it was built
+engine's bridge (`kernel/claude-sdk/dist` of orcharness, built with Bun) is installed when it was built
 for this system.
 
 ```
 scripts/uninstall.sh [--home <dir>] [--purge]
 ```
 
-Removes the app, the harness packages and the `~/.local/bin/termorcli` link (only when it still points at this
+Removes the app, the harness packages and the `~/.local/bin/orcli` link (only when it still points at this
 installation). The data (`data/`, `history.jsonl`, `last.json`) stays for a later install; `--purge` deletes the
-whole `<home>`. Linux and macOS only: on Windows, delete `%LOCALAPPDATA%\termorcli` and its `bin\` from the
+whole `<home>`. Linux and macOS only: on Windows, delete `%LOCALAPPDATA%\orcli` and its `bin\` from the
 user's PATH by hand. Both scripts speak
-English, and French with `TERMORCLI_LANG=fr`; `install.ps1` still speaks French only.
+English, and French with `ORCLI_LANG=fr`; `install.ps1` still speaks French only.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
 `[Image #N]` and the image is sent with the message, in its `images` (at most 10, 3.75 MB each; the harness
@@ -377,11 +386,11 @@ before a merge.
 `src/tui` holds the interface: `app` (state and what changes it), `view` (the screen), `transcript`,
 `editor`, `dialog`. The screen is tested on ratatui's `TestBackend`; nine ignored tests go through a real
 daemon (eight in `src/tui/mod.rs` run real turns, one in `src/daemon.rs` shares a daemon between two
-commands; see their comments). Run them after a change to how termorcli talks to the harness.
+commands; see their comments). Run them after a change to how orcli talks to the harness.
 
-The dependency on `termorch-rpc` is fetched from a private repository with the machine's git
+The dependency on `orcharness-rpc` is fetched from the public Orcharness repository with the machine's git
 (`.cargo/config.toml`).
 
 ## License
 
-Apache-2.0 (`LICENSE`), as the termorch-kernel harness.
+Apache-2.0 (`LICENSE`), as the orcharness-kernel harness.

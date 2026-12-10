@@ -77,7 +77,7 @@ pub fn script(shell: &str) -> Result<String, String> {
     let candidates = words.join(" ");
     Ok(match shell {
         "bash" => format!(
-            r#"_termorcli() {{
+            r#"_orcli() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
     local prev="${{COMP_WORDS[COMP_CWORD-1]}}"
     COMPREPLY=()
@@ -88,12 +88,12 @@ pub fn script(shell: &str) -> Result<String, String> {
         *) COMPREPLY=( $(compgen -W '{candidates}' -- "$cur") ) ;;
     esac
 }}
-complete -F _termorcli termorcli
+complete -F _orcli orcli
 "#
         ),
         "zsh" => format!(
-            r#"#compdef termorcli
-_termorcli() {{
+            r#"#compdef orcli
+_orcli() {{
     case "${{words[CURRENT-1]}}" in
         completions) compadd -- {shells} ;;
         {paths}) _files ;;
@@ -101,10 +101,10 @@ _termorcli() {{
         *) compadd -- {candidates} ;;
     esac
 }}
-if [[ "$funcstack[1]" == _termorcli ]]; then
-    _termorcli "$@"
+if [[ "$funcstack[1]" == _orcli ]]; then
+    _orcli "$@"
 else
-    compdef _termorcli termorcli
+    compdef _orcli orcli
 fi
 "#
         ),
@@ -115,7 +115,7 @@ fi
                 if *kind == Command {
                     let _ = writeln!(
                         script,
-                        "complete -c termorcli -f -n 'not __fish_seen_subcommand_from {commands}' -a {word}"
+                        "complete -c orcli -f -n 'not __fish_seen_subcommand_from {commands}' -a {word}"
                     );
                     continue;
                 }
@@ -129,11 +129,11 @@ fi
                     Some(name) => ("-l", name),
                     None => ("-s", &word[1..]),
                 };
-                let _ = writeln!(script, "complete -c termorcli {flag} {name}{argument}");
+                let _ = writeln!(script, "complete -c orcli {flag} {name}{argument}");
             }
             let _ = writeln!(
                 script,
-                "complete -c termorcli -f -n '__fish_seen_subcommand_from completions' -a '{shells}'"
+                "complete -c orcli -f -n '__fish_seen_subcommand_from completions' -a '{shells}'"
             );
             script
         }
@@ -141,7 +141,7 @@ fi
             let candidates = format!("'{}'", words.join("', '"));
             let shells = format!("'{}'", SHELLS.join("', '"));
             format!(
-                r#"Register-ArgumentCompleter -Native -CommandName termorcli -ScriptBlock {{
+                r#"Register-ArgumentCompleter -Native -CommandName orcli -ScriptBlock {{
     param($wordToComplete, $commandAst, $cursorPosition)
     $previous = $commandAst.CommandElements |
         Where-Object {{ $_.Extent.EndOffset -le ($cursorPosition - $wordToComplete.Length) }} |
