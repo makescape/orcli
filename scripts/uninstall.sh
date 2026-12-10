@@ -58,7 +58,7 @@ if [ -L "$link" ] && [ "$(readlink "$link")" = "$home/bin/termorcli" ]; then
 fi
 
 # The shared daemon outlives termorcli: stopped before its program goes.
-if pkill -f "^$home/harness/[^/]*/bin/termorcharnessd --data " 2>/dev/null; then
+if pkill -f "^$home/harness/[^/]*/bin/termorch-kerneld --data " 2>/dev/null; then
     step "$(t "Stopping the harness running in the background" "Arrêt du harness lancé en arrière-plan")"
 fi
 

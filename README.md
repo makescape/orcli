@@ -7,7 +7,7 @@
 ![CI: none](https://img.shields.io/badge/CI-none%20(local%20checks)-inactive)
 
 A coding agent in your terminal. termorcli drives Claude Code, Codex and other engines through the
-[termorcharness](https://github.com/makescape/termorcharness) harness, which runs the model's code in a
+[termorch-kernel](https://github.com/makescape/termorch) harness, which runs the model's code in a
 sandboxed Python kernel and asks you before anything risky.
 
 > [!NOTE]
@@ -47,8 +47,8 @@ termorcli                   # open an interactive session in this folder
 termorcli -p "Explain this repository in five lines"
 ```
 
-termorcli is a client of the termorcharness daemon: it installs a termorcharness package, starts its
-`termorcharnessd` and drives it over the JSON-lines RPC. The CLI and the harness are updated separately as
+termorcli is a client of the termorch-kernel daemon: it installs a termorch-kernel package, starts its
+`termorch-kerneld` and drives it over the JSON-lines RPC. The CLI and the harness are updated separately as
 long as both speak the same RPC protocol (`rpcProtocol` of the package manifest and of `harness_status`):
 termorcli refuses a package, or a daemon given with `--harness`, of another protocol, or one that does not say
 which, and names both versions and the side to update. Protocol 2 (December 2026, the OpenCode RPC methods
@@ -60,9 +60,9 @@ removed) needs both updated together: a termorcli of protocol 2 with a harness o
 <home>/
   harness/
     current                  text file: the name of the active package folder
-    <build id>-<target>/     a termorcharness package as published
+    <build id>-<target>/     a termorch-kernel package as published
       harness.json           version, rpcProtocol, launch program, SHA-256 of each file
-      bin/termorcharnessd
+      bin/termorch-kerneld
   data/                      journal, tasks, accounts: termorcli's own, never shared
   history.jsonl              the messages sent, for the arrows of the composer
   last.json                  the engine last used, and each engine's model and effort: the next session opens on them
@@ -181,9 +181,9 @@ Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktr
 `--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: the
 kernel (the code the model runs) leaves the sandbox and runs with the user's own rights, said in red in
 the composer; the usual permission cards are lifted, the harness's own decisions still ask (see
-termorcharness's `docs/agents/permission-modes.md`); Codex and Claude Code keep their engine sandbox
+termorch's `docs/agents/permission-modes.md`); Codex and Claude Code keep their engine sandbox
 while `engine.sandbox` is on;
-`--harness <path>` (or `TERMORCLI_HARNESS`) runs a given `termorcharnessd` instead of the installed
+`--harness <path>` (or `TERMORCLI_HARNESS`) runs a given `termorch-kerneld` instead of the installed
 package; `--data <dir>` uses another data folder.
 
 The interface speaks English by default; `--lang fr` (or `TERMORCLI_LANG=fr`) switches it to French, and
@@ -246,7 +246,7 @@ first check that fails and what to do. What the harness says is shown as receive
 every raw answer. `/doctor` (`/diagnostic`) gives the same report from inside a session.
 
 One harness holds a data folder. On Linux and macOS every termorcli on it (sessions in several
-terminals, `-p`, `status`, `call`, `doctor`) shares one daemon, reached on `<data>/termorcharnessd.sock`
+terminals, `-p`, `status`, `call`, `doctor`) shares one daemon, reached on `<data>/termorch-kerneld.sock`
 and started in the background by the first command that finds none. Closing termorcli leaves it
 running with its agents; a daemon of another harness package than the active one is replaced at the
 next start unless it is at work, and `termorcli call server_shutdown` stops it. A `-p` run that
@@ -272,7 +272,7 @@ curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/insta
 ```
 
 `install.sh` (`scripts/install-release.sh`) downloads `termorcli-<target>.tar.gz`, the harness package
-`termorcharness-<target>.tar.gz` and `SHA256SUMS` from the release, checks both archives against `SHA256SUMS`
+`termorch-kernel-<target>.tar.gz` and `SHA256SUMS` from the release, checks both archives against `SHA256SUMS`
 and every file of the harness against the SHA-256 its `harness.json` pins, has the new termorcli check the
 package's RPC protocol (`check-package`), then puts both in place under the layout above and links
 `~/.local/bin/termorcli`. Any refusal keeps the previous installation. Run the same command again to update;
@@ -298,7 +298,7 @@ Windows:
 .\scripts\install.cmd
 ```
 
-Builds termorcli and `termorcharnessd` (from `..\termorcharness`, or `-Harness <dir>`) in release, installs
+Builds termorcli and `termorch-kerneld` (from `..\termorch`, or `-Harness <dir>`) in release, installs
 them under `%LOCALAPPDATA%\termorcli` as the layout above describes, and adds `bin\` to the user's
 PATH: `termorcli` then opens the app from any terminal. `-DebugBuild` compiles faster, `-SkipHarness`
 only replaces termorcli, `-NoPath` leaves PATH alone. The new harness is staged and checked by the new
@@ -317,7 +317,7 @@ The same, under the `<home>` of the layout above, and `~/.local/bin/termorcli` l
 script says what to add to the shell's profile when that folder is not in PATH). `--harness <dir>`,
 `--home <dir>`, `--debug`, `--skip-harness` and `--no-link` match the Windows options, the protocol check and
 the refusal of `--skip-harness` across a protocol change included. The Claude
-engine's bridge (`claude-sdk/dist` of termorcharness, built with Bun) is installed when it was built
+engine's bridge (`kernel/claude-sdk/dist` of termorch, built with Bun) is installed when it was built
 for this system.
 
 ```
@@ -357,9 +357,9 @@ before a merge.
 daemon (eight in `src/tui/mod.rs` run real turns, one in `src/daemon.rs` shares a daemon between two
 commands; see their comments). Run them after a change to how termorcli talks to the harness.
 
-The dependency on `termorcharness-rpc` is fetched from a private repository with the machine's git
+The dependency on `termorch-rpc` is fetched from a private repository with the machine's git
 (`.cargo/config.toml`).
 
 ## License
 
-Apache-2.0 (`LICENSE`), as the termorcharness harness.
+Apache-2.0 (`LICENSE`), as the termorch-kernel harness.

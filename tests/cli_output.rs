@@ -8,7 +8,7 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 
 fn cli_with_daemon(dir: &Path) -> Command {
     let daemon = dir.join("harness");
-    let protocol = termorcharness_rpc::PROTOCOL_VERSION;
+    let protocol = termorch_rpc::PROTOCOL_VERSION;
     let script = format!("#!/bin/sh\nprotocol={protocol}\n")
         + r#"
 while IFS= read -r line; do
@@ -105,7 +105,7 @@ done
 /// The shared daemon of `data`, once per folder: each connection to its socket gets its own
 /// `script`, the connection as its standard streams.
 fn serve(data: &Path, script: &Path) {
-    let socket = data.join("termorcharnessd.sock");
+    let socket = data.join("termorch-kerneld.sock");
     if socket.exists() {
         return;
     }

@@ -487,7 +487,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   another engine's declaration of the same name): the harness leaves them off from its first
   turn, the message going at once. A start in a folder of its own is the same session starting
   elsewhere: it sends the choices made for the session's folder, and the harness ignores a name
-  its task lacks. The field needs harness 0.2.30 (termorcharness#159): an
+  its task lacks. The field needs harness 0.2.30 (termorch#159): an
   older harness ignores it and connects them as any other; `a` opens a line taking `termorcli mcp add`'s arguments
   (`name [--url URL] [--header k=v] [--env k=v] [-- command…]`, its refusals) for
   `harness_mcp_add`; `x` removes a server of the harness's own file after a confirmation
@@ -869,7 +869,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   step, its name says its kind. A Grok web step's name is bold `BLUE`. Code that calls a helper of
   the harness is a step named for it, with what it acts on: `skill operator-diagrams`, `write_file
   src/main.rs`, `grep fn main`. Code that searches the web or fetches pages
-  (`termorcharness.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
+  (`termorch.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
   looks for or `fetch` with the hosts of its pages, and says what it brought back before its
   duration: `6 results · 20s`, `2 pages · 2.8s`.
   - *A command* (a shell, a `Bash`, code that runs) opened, or *any step that failed*, stands

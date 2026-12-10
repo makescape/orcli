@@ -1,17 +1,17 @@
 ﻿<#
 .SYNOPSIS
-  Builds termorcli and the termorcharness daemon from local checkouts and installs both, so that
+  Builds termorcli and the termorch-kernel daemon from local checkouts and installs both, so that
   `termorcli` starts the app from any terminal.
 
 .DESCRIPTION
   Installs, under the termorcli folder (%LOCALAPPDATA%\termorcli unless TERMORCLI_HOME or -TermorcliHome):
     bin\termorcli.exe                         the app
-    harness\<version>+<commit>-local\       a harness package: harness.json and bin\termorcharnessd.exe
+    harness\<version>+<commit>-local\       a harness package: harness.json and bin\termorch-kerneld.exe
     harness\current                         the name of that package
   and adds bin\ to the user's PATH. Run it again after a change to rebuild and replace.
 
 .PARAMETER Harness
-  The termorcharness checkout to build the daemon from. Default: ..\termorcharness beside this repository.
+  The termorch checkout to build the daemon from. Default: ..\termorch beside this repository.
 .PARAMETER DebugBuild
   Build both in the dev profile: faster to compile, slower to run.
 .PARAMETER SkipHarness
@@ -90,46 +90,46 @@ $cli = Join-Path $root "target\$flavor\termorcli.exe"
 if (-not (Test-Path $cli)) { throw "$cli introuvable après la compilation" }
 
 if (-not $SkipHarness) {
-    if (-not $Harness) { $Harness = Join-Path $root '..\termorcharness' }
+    if (-not $Harness) { $Harness = Join-Path $root '..\termorch' }
     if (-not (Test-Path (Join-Path $Harness 'Cargo.toml'))) {
-        throw "dépôt termorcharness introuvable dans $Harness : donne -Harness <dossier>"
+        throw "dépôt termorch introuvable dans $Harness : donne -Harness <dossier>"
     }
     $Harness = (Resolve-Path $Harness).Path
 
     # The package says what it is: the workspace version, the commit, and the RPC protocol of the source.
     $manifestToml = Get-Content -Raw (Join-Path $Harness 'Cargo.toml')
-    if ($manifestToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'version du workspace termorcharness illisible' }
+    if ($manifestToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'version du workspace termorch illisible' }
     $version = $Matches[1]
-    $rpcSource = Get-Content -Raw (Join-Path $Harness 'host\termorcharness-rpc\src\lib.rs')
-    if ($rpcSource -notmatch 'PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)') { throw 'protocole RPC de termorcharness illisible' }
+    $rpcSource = Get-Content -Raw (Join-Path $Harness 'rpc\src\lib.rs')
+    if ($rpcSource -notmatch 'PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)') { throw 'protocole RPC de termorch illisible' }
     $protocol = [int]$Matches[1]
     $commit = (& git -C $Harness rev-parse --short=7 HEAD)
     if ($LASTEXITCODE -ne 0 -or -not $commit) { $commit = 'inconnu' }
     $build = "$version+$commit"
     $name = "$build-local"
     # Baked into the daemon, so that it reports the build its manifest names.
-    $env:TERMORCHARNESS_BUILD_ID = $build
+    $env:TERMORCH_KERNEL_BUILD_ID = $build
 
-    Write-Step "Compilation de termorcharnessd ($flavor) depuis $Harness"
-    Invoke-Cargo $Harness ($buildArgs + @('-p', 'termorcharness-host', '--bin', 'termorcharnessd'))
+    Write-Step "Compilation de termorch-kerneld ($flavor) depuis $Harness"
+    Invoke-Cargo $Harness ($buildArgs + @('-p', 'termorch-kernel-host', '--bin', 'termorch-kerneld'))
 
     # Staged beside the packages, checked by the new termorcli, then put in place.
     $package = Join-Path $TermorcliHome "harness\$name"
     $staging = Join-Path $TermorcliHome "harness\.staging.$PID"
     if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $staging 'bin') | Out-Null
-    Copy-Item -LiteralPath (Join-Path $Harness "target\$flavor\termorcharnessd.exe") -Destination (Join-Path $staging 'bin\termorcharnessd.exe')
+    Copy-Item -LiteralPath (Join-Path $Harness "target\$flavor\termorch-kerneld.exe") -Destination (Join-Path $staging 'bin\termorch-kerneld.exe')
 
     # The Claude engine needs its bridge beside the daemon; it is built apart, with Bun.
     $sdkManifest = Join-Path $Harness 'claude-sdk\dist\manifest.json'
     if (Test-Path $sdkManifest) {
         $sdk = Get-Content -Raw $sdkManifest | ConvertFrom-Json
-        Copy-Item -LiteralPath (Join-Path $Harness "claude-sdk\dist\$($sdk.executable)") -Destination (Join-Path $staging 'bin\termorcharness-claude-sdk.exe')
+        Copy-Item -LiteralPath (Join-Path $Harness "claude-sdk\dist\$($sdk.executable)") -Destination (Join-Path $staging 'bin\termorch-kernel-claude-sdk.exe')
         # The daemon takes a bridge only with its bridge.json beside it, naming it and its sha256.
         Copy-Item -LiteralPath (Join-Path $Harness 'claude-sdk\dist\bridge.json') -Destination (Join-Path $staging 'bin\bridge.json')
         $bridge = Get-Content -Raw (Join-Path $staging 'bin\bridge.json') | ConvertFrom-Json
-        $digest = (Get-FileHash -Algorithm SHA256 (Join-Path $staging 'bin\termorcharness-claude-sdk.exe')).Hash.ToLowerInvariant()
-        if ($bridge.executable -ne 'termorcharness-claude-sdk.exe' -or $bridge.sha256 -ne $digest) {
+        $digest = (Get-FileHash -Algorithm SHA256 (Join-Path $staging 'bin\termorch-kernel-claude-sdk.exe')).Hash.ToLowerInvariant()
+        if ($bridge.executable -ne 'termorch-kernel-claude-sdk.exe' -or $bridge.sha256 -ne $digest) {
             throw "le bridge.json de $Harness\claude-sdk\dist ne correspond pas au pont : relance bun run build dans claude-sdk"
         }
     } else {
@@ -138,10 +138,10 @@ if (-not $SkipHarness) {
 
     $manifest = [ordered]@{
         format      = 1
-        id          = 'termorcharness'
-        name        = 'Termorcharness'
+        id          = 'termorch'
+        name        = 'Termorch'
         version     = $build
-        launch      = [ordered]@{ protocol = 1; program = 'bin/termorcharnessd.exe'; args = @('--stdio') }
+        launch      = [ordered]@{ protocol = 1; program = 'bin/termorch-kerneld.exe'; args = @('--stdio') }
         rpcProtocol = $protocol
     }
     # Without a byte order mark: termorcli reads these two files as plain UTF-8.
@@ -156,7 +156,7 @@ if (-not $SkipHarness) {
 
     Write-Step "Installation du harness $build"
     New-Item -ItemType Directory -Force (Join-Path $package 'bin') | Out-Null
-    foreach ($file in @('bin\termorcharnessd.exe', 'bin\termorcharness-claude-sdk.exe', 'bin\bridge.json')) {
+    foreach ($file in @('bin\termorch-kerneld.exe', 'bin\termorch-kernel-claude-sdk.exe', 'bin\bridge.json')) {
         if (Test-Path (Join-Path $staging $file)) { Copy-Program (Join-Path $staging $file) (Join-Path $package $file) }
     }
     Copy-Item -LiteralPath (Join-Path $staging 'harness.json') -Destination (Join-Path $package 'harness.json') -Force

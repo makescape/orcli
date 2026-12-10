@@ -1668,9 +1668,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "termorcharness-rpc"
-version = "0.2.11"
-source = "git+https://github.com/makescape/termorcharness.git?rev=944e3ee5a9484260f17fe3b5ffe5adefeb672a74#944e3ee5a9484260f17fe3b5ffe5adefeb672a74"
+name = "termorch-rpc"
+version = "0.3.0"
+source = "git+https://github.com/makescape/termorch.git?rev=328c1928829493e212333892cdcd1954c2068403#328c1928829493e212333892cdcd1954c2068403"
 dependencies = [
  "serde",
  "serde_json",
@@ -1687,7 +1687,7 @@ dependencies = [
  "serde_json",
  "syntect",
  "tempfile",
- "termorcharness-rpc",
+ "termorch-rpc",
  "unicode-width",
 ]
 

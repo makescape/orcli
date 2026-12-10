@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds what a termorcli release publishes for this system, into <out> (default dist/release):
 #   termorcli-<target>.tar.gz        the app, in a folder termorcli-<version>-<target>/
-#   termorcharness-<target>.tar.gz   the harness package (scripts-package.ts of termorcharness)
+#   termorch-kernel-<target>.tar.gz   the harness package (scripts-package.ts of termorch)
 #   SHA256SUMS                       the sums of both archives
 #   install.sh                       the online installer (scripts/install-release.sh)
 # The harness checkout must be clean at its release tag: a `.dirty` build is refused.
@@ -13,7 +13,7 @@ step() { printf '\033[33m==> %s\033[0m\n' "$1"; }
 fail() { printf 'error: %s\n' "$1" >&2; exit 1; }
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-harness="$root/../termorcharness" out="$root/dist/release"
+harness="$root/../termorch" out="$root/dist/release"
 while [ $# -gt 0 ]; do
     case "$1" in
         --harness) [ $# -ge 2 ] || fail "--harness expects a folder"; harness="$2"; shift 2 ;;
@@ -22,7 +22,7 @@ while [ $# -gt 0 ]; do
         *) fail "unknown option: $1 (see --help)" ;;
     esac
 done
-[ -f "$harness/scripts-package.ts" ] || fail "termorcharness checkout not found in $harness: give --harness <folder>"
+[ -f "$harness/scripts-package.ts" ] || fail "termorch checkout not found in $harness: give --harness <folder>"
 harness="$(cd "$harness" && pwd)"
 command -v bun >/dev/null 2>&1 || fail "bun not found: the harness package is built with Bun"
 target="$(rustc -vV | sed -n 's/^host: //p')"
@@ -48,20 +48,20 @@ cp "$root/LICENSE" "$work/$app/LICENSE"
 tar -czf "$out/termorcli-$target.tar.gz" -C "$work" "$app"
 
 step "Building the harness package from $harness"
-(cd "$harness/claude-sdk" && bun install --frozen-lockfile && bun run build) >&2
+(cd "$harness/kernel/claude-sdk" && bun install --frozen-lockfile && bun run build) >&2
 archive="$(cd "$harness" && bun scripts-package.ts --archive --out "$work/harness")"
 case "$archive" in *.dirty.*) fail "the harness build $archive is dirty: commit or stash its changes" ;; esac
-cp "$archive" "$out/termorcharness-$target.tar.gz"
+cp "$archive" "$out/termorch-kernel-$target.tar.gz"
 
 step "Checking that this termorcli runs that package"
 mkdir -p "$work/check"
-tar -xzf "$out/termorcharness-$target.tar.gz" -C "$work/check"
+tar -xzf "$out/termorch-kernel-$target.tar.gz" -C "$work/check"
 "$root/target/release/termorcli" check-package "$work/check"
 
-for binary in "$root/target/release/termorcli" "$work/check/bin/termorcharnessd"; do
+for binary in "$root/target/release/termorcli" "$work/check/bin/termorch-kerneld"; do
     ! grep -q -a "$HOME" "$binary" || fail "$binary still names $HOME"
 done
-(cd "$out" && sums "termorcli-$target.tar.gz" "termorcharness-$target.tar.gz" > SHA256SUMS)
+(cd "$out" && sums "termorcli-$target.tar.gz" "termorch-kernel-$target.tar.gz" > SHA256SUMS)
 cp "$root/scripts/install-release.sh" "$out/install.sh"
 step "Release files in $out"
 ls -l "$out"

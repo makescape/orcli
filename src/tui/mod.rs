@@ -5712,7 +5712,7 @@ mod tests {
     }
 
     /// A real turn through the real daemon, on the screen of a test: run by hand with
-    /// `TERMORCLI_HARNESS=<termorcharnessd> TERMORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
+    /// `TERMORCLI_HARNESS=<termorch-kerneld> TERMORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
     /// It spends one small turn of the default engine's account.
     #[test]
     #[ignore]

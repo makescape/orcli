@@ -75,11 +75,11 @@ surrounding code without modifying files. Report actionable findings from most t
 severe, with the file and line, what can go wrong, and when. If you find no issues, say so.";
 
 /// The images one message may join, and the size of each, as the harness takes them
-/// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorcharness-core`: 5 MB in base64).
+/// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorch-kernel-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
 const MAX_IMAGE_BYTES: usize = 3_750_000;
 /// The longest side of an image the harness takes (`MAX_USER_IMAGE_EDGE` of
-/// `termorcharness-core`), in pixels: a larger one is scaled down before it is sent.
+/// `termorch-kernel-core`), in pixels: a larger one is scaled down before it is sent.
 const MAX_IMAGE_EDGE: u32 = 3000;
 
 /// What a turn that has shown nothing yet is waiting for, read from the task's journal:
@@ -180,7 +180,7 @@ impl Prepared {
     }
 }
 
-/// A session without a project, as termorcharness makes one: a task working in its own
+/// A session without a project, as termorch makes one: a task working in its own
 /// folder (`sessions/<task>` in the harness's data, `harness_session_folder`), used when the
 /// harness refuses the folder termorcli was launched in.
 #[derive(Debug, Clone, PartialEq)]
@@ -3684,8 +3684,8 @@ impl App {
                 }
                 self.transcript.push(Item::Error(
                     tr!(
-                        "the termorcharnessd daemon stopped; restart termorcli",
-                        "le daemon termorcharnessd s’est arrêté ; relance termorcli"
+                        "the termorch-kerneld daemon stopped; restart termorcli",
+                        "le daemon termorch-kerneld s’est arrêté ; relance termorcli"
                     )
                     .to_owned(),
                 ));

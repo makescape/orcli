@@ -198,8 +198,8 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 outcome.error = Some(
                     tr!(
-                        "the termorcharnessd daemon stopped",
-                        "le daemon termorcharnessd s’est arrêté"
+                        "the termorch-kerneld daemon stopped",
+                        "le daemon termorch-kerneld s’est arrêté"
                     )
                     .to_owned(),
                 );

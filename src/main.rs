@@ -1,7 +1,7 @@
-//! termorcli: a terminal client of the termorcharness daemon.
+//! termorcli: a terminal client of the termorch-kernel daemon.
 //!
 //! - [`install`]: termorcli's folder and the harness package it starts
-//! - [`daemon`]: `termorcharnessd --stdio` as a child, its life and its log
+//! - [`daemon`]: `termorch-kerneld --stdio` as a child, its life and its log
 //! - [`client`]: the JSON lines of the RPC
 //! - [`tui`]: the interactive session, full screen in the terminal
 //! - [`print`]: one turn without the interface (`-p`)
@@ -59,7 +59,7 @@ Session
   --placement <place>    worktree or folder (default: folder, in place)
 
 Options
-  --harness <path>       termorcharnessd to run instead of the installed package (also TERMORCLI_HARNESS)
+  --harness <path>       termorch-kerneld to run instead of the installed package (also TERMORCLI_HARNESS)
   --data <folder>        Data folder (default: <termorcli folder>/data)
   --lang <en|fr>         Language of the interface (default: en; also TERMORCLI_LANG)
   --profile <name>       Defaults from a named profile (also TERMORCLI_PROFILE)
@@ -101,7 +101,7 @@ Session
   --placement <lieu>     worktree ou folder (défaut : folder, sur place)
 
 Options
-  --harness <chemin>     termorcharnessd à lancer au lieu du paquet installé (aussi TERMORCLI_HARNESS)
+  --harness <chemin>     termorch-kerneld à lancer au lieu du paquet installé (aussi TERMORCLI_HARNESS)
   --data <dossier>       Dossier de données (défaut : <dossier de termorcli>/data)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi TERMORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi TERMORCLI_PROFILE)
@@ -371,7 +371,7 @@ fn status(options: &Options) -> Result<(), String> {
         row("", &reason);
     }
     let protocol = text(&status["rpcProtocol"]);
-    let ours = termorcharness_rpc::PROTOCOL_VERSION;
+    let ours = termorch_rpc::PROTOCOL_VERSION;
     row(
         tr!("protocol", "protocole"),
         &trf!(
@@ -860,7 +860,7 @@ mod tests {
         let asked =
             crate::daemon::tests::socket_daemon(&data, serde_json::json!({ "sandbox": "x" }));
         let options = Options {
-            harness: Some(dir.path().join("missing-termorcharnessd")),
+            harness: Some(dir.path().join("missing-termorch-kerneld")),
             data: Some(data),
             ..Options::default()
         };
