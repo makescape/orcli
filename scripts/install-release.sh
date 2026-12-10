@@ -5,14 +5,16 @@
 #   curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
 #   bash install.sh [--version <tag>] [--home <dir>] [--no-link]
 #
-# Downloads termorcli-<target>.tar.gz, termorch-kernel-<target>.tar.gz and SHA256SUMS, checks both
-# archives against SHA256SUMS and every file of the harness against its harness.json, has the new
-# termorcli check the package's RPC protocol, then puts both in place. Any refusal keeps the
-# previous installation. Run it again to update.
+# Downloads termorcli-<target>.tar.gz and SHA256SUMS and checks the archive, then has the new
+# termorcli install its harness (`termorcli harness update`: the newest package of its RPC protocol
+# published on the releases of makescape/termorch, checked against its SHA256SUMS and harness.json)
+# before termorcli itself is put in place. Any refusal keeps the previous installation. Run it
+# again to update.
 #
 # Installs, under the termorcli folder (TERMORCLI_HOME, else $XDG_DATA_HOME/termorcli or
 # ~/.local/share/termorcli), bin/termorcli, harness/<build>/ and harness/current, and links
-# ~/.local/bin/termorcli. TERMORCLI_RELEASE_URL replaces the download address (tests, mirrors).
+# ~/.local/bin/termorcli. TERMORCLI_RELEASE_URL replaces the download address (tests, mirrors);
+# TERMORCLI_HARNESS_RELEASES, the harness release list `harness update` reads.
 set -euo pipefail
 
 t() { if [ "${TERMORCLI_LANG:-}" = fr ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
@@ -52,70 +54,33 @@ command -v tar >/dev/null 2>&1 || fail "$(t "tar not found" "tar est introuvable
 sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 work="$(mktemp -d)"
-staging=""
-trap 'rm -rf "$work" ${staging:+"$staging"} "$home/bin/termorcli.new.$$" "$home/harness/current.new.$$"' EXIT
+trap 'rm -rf "$work" "$home/bin/termorcli.new.$$"' EXIT
 
 step "$(t "Downloading from $base" "Téléchargement depuis $base")"
-for file in SHA256SUMS "termorcli-$target.tar.gz" "termorch-kernel-$target.tar.gz"; do
+for file in SHA256SUMS "termorcli-$target.tar.gz"; do
     curl -fsSL --retry 2 -o "$work/$file" "$base/$file" || fail "$(t "cannot download $base/$file" "impossible de télécharger $base/$file")"
 done
 
 step "$(t "Checking the downloads" "Vérification des téléchargements")"
-for file in "termorcli-$target.tar.gz" "termorch-kernel-$target.tar.gz"; do
+for file in "termorcli-$target.tar.gz"; do
     expected="$(awk -v name="$file" '$2 == name || $2 == "*" name { print $1 }' "$work/SHA256SUMS")"
     [ -n "$expected" ] || fail "$(t "$file is not in SHA256SUMS" "$file n'est pas dans SHA256SUMS")"
     [ "$(sum "$work/$file")" = "$expected" ] || fail "$(t "$file does not match its SHA-256: nothing was changed" "$file ne correspond pas à son SHA-256 : rien n'a été changé")"
 done
-mkdir -p "$work/app" "$work/harness"
+mkdir -p "$work/app"
 tar -xzf "$work/termorcli-$target.tar.gz" -C "$work/app"
-tar -xzf "$work/termorch-kernel-$target.tar.gz" -C "$work/harness"
 cli="$(find "$work/app" -type f -name termorcli | head -n 1)"
-# The package's files sit at the archive's root (scripts-package.ts).
-package="$work/harness"
-[ -x "$cli" ] && [ -f "$package/harness.json" ] || fail "$(t "unexpected archive layout" "contenu d'archive inattendu")"
+[ -x "$cli" ] || fail "$(t "unexpected archive layout" "contenu d'archive inattendu")"
 
-# Every file the manifest pins, by its sha256 (harness.json as scripts-package.ts writes it:
-# `"path": {` then `"sha256": "…"` on the next line, under "files").
-pinned="$(awk '
-    /"files"[[:space:]]*:/ { files = 1; next }
-    files && /^[[:space:]]*"[^"]+"[[:space:]]*:[[:space:]]*\{/ { match($0, /"[^"]+"/); path = substr($0, RSTART + 1, RLENGTH - 2); next }
-    files && path != "" && /"sha256"/ { match($0, /[0-9a-f]{64}/); print substr($0, RSTART, RLENGTH) "  " path; path = "" }
-' "$package/harness.json")"
-[ -n "$pinned" ] || fail "$(t "the harness package pins no file" "le paquet harness n'épingle aucun fichier")"
-while read -r digest path; do
-    [ -f "$package/$path" ] && [ "$(sum "$package/$path")" = "$digest" ] \
-        || fail "$(t "harness file $path does not match its harness.json: nothing was changed" "le fichier $path du harness ne correspond pas à son harness.json : rien n'a été changé")"
-done <<EOF
-$pinned
-EOF
-
-step "$(t "Checking the RPC protocol of the harness" "Vérification du protocole RPC du harness")"
-"$cli" check-package "$package" || fail "$(t "harness refused by this termorcli: the previous installation stays in place" "harness refusé par ce termorcli : l'installation précédente reste en place")"
-build="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$package/harness.json" | head -n 1)"
-case "$build" in ""|*/*|.*) fail "$(t "invalid harness version: $build" "version du harness invalide : $build")" ;; esac
-
-step "$(t "Installing termorcli and harness $build" "Installation de termorcli et du harness $build")"
+step "$(t "Installing the harness of this termorcli" "Installation du harness de ce termorcli")"
 mkdir -p "$home/bin" "$home/harness"
-staging="$home/harness/.staging.$$"
-rm -rf "$staging"
-cp -R "$package" "$staging"
+TERMORCLI_HOME="$home" "$cli" harness update \
+    || fail "$(t "no harness installed: the previous installation stays in place" "aucun harness installé : l'installation précédente reste en place")"
+
+step "$(t "Installing termorcli" "Installation de termorcli")"
 cp "$cli" "$home/bin/termorcli.new.$$"
 chmod 755 "$home/bin/termorcli.new.$$"
-# The same build again (a repair) replaces its folder by two renames, never a half-written one.
-if [ -d "$home/harness/$build" ]; then
-    mv "$home/harness/$build" "$home/harness/.replaced.$$"
-fi
-mv "$staging" "$home/harness/$build"
-staging=""
-rm -rf "$home/harness/.replaced.$$"
-printf '%s\n' "$build" > "$home/harness/current.new.$$"
-mv -f "$home/harness/current.new.$$" "$home/harness/current"
 mv -f "$home/bin/termorcli.new.$$" "$home/bin/termorcli"
-# Only the package just installed stays: the others are no longer reachable from `current`.
-for old in "$home/harness"/*/; do
-    old="${old%/}"
-    [ "$(basename "$old")" = "$build" ] || [ ! -f "$old/harness.json" ] || rm -rf "$old"
-done
 
 if [ "$link" = 1 ]; then
     links="$HOME/.local/bin"
