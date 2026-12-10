@@ -181,7 +181,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   update notice, the update the background check found (`update: termorcli 0.2.0 · harness 0.3.1 ·
   /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart termorcli to use
   it` in `GREEN`; the footer says a new finding once (`update available: … (/update)`), and a failed
-  install there (`update failed: …`), which drops the notice. Its headings are bold `TEXT`,
+  install there (`update failed: …`), which drops the notice. Without the sidebar the notice stays:
+  under the actions of the home card, and on the status line of a session under 110 columns. Its headings are bold `TEXT`,
   its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
   colour, model and effort `BLUE`, mode `plan` `PLAN`, `auto` `AUTO_REVIEW` and bypass `RED`,
   place isolated worktree `GREEN` (`no project`, `sans projet`, for a folder of its own), state ready `GREEN`, running `CYAN`, waiting for an answer

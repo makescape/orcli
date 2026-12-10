@@ -1878,12 +1878,11 @@ impl App {
             Event::Installed(Ok(lines)) => {
                 let said = lines.join(" · ");
                 match self.update.take() {
-                    Some(UpdateNotice::Installing(Some(_))) => {
-                        self.toast(trf!(
-                            "updated: restart termorcli to use it",
-                            "mis à jour : relance termorcli pour l’utiliser"
-                        ));
-                        self.update = Some(UpdateNotice::Installed(said));
+                    // The notice names what the check found, short enough to keep its
+                    // `restart` in view; the install's own words are in the toast.
+                    Some(UpdateNotice::Installing(Some(what))) => {
+                        self.toast(said);
+                        self.update = Some(UpdateNotice::Installed(what));
                     }
                     // A `/update` with nothing known to install: what it did, nothing to restart.
                     _ => self.toast(said),

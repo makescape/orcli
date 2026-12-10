@@ -2049,7 +2049,42 @@ fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
             theme::fg(color),
         ));
     }
+    // Without the sidebar the update stays said here, after the footer's word has gone.
+    if let (Some((text, color)), false) = (update_notice(app), sidebar) {
+        let left = room.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
+        if left > 2 {
+            spans.push(Span::styled(
+                truncate(&format!(" {text}"), left),
+                theme::fg(color),
+            ));
+        }
+    }
     Line::from(spans)
+}
+
+/// The update the background check found, being installed or installed, in its colour, as
+/// OpenCode's update notice: in the sidebar's foot, or on the status line without the sidebar.
+fn update_notice(app: &App) -> Option<(String, Color)> {
+    app.update.as_ref().map(|notice| match notice {
+        UpdateNotice::Available(what) => (
+            trf!("update: {what} · /update", "mise à jour : {what} · /update"),
+            YELLOW,
+        ),
+        UpdateNotice::Installing(what) => (
+            match what {
+                Some(what) => trf!("updating {what}…", "mise à jour de {what}…"),
+                None => tr!("updating…", "mise à jour…").to_owned(),
+            },
+            CYAN,
+        ),
+        UpdateNotice::Installed(what) => (
+            trf!(
+                "{what} installed · restart termorcli to use it",
+                "{what} installé · relance termorcli pour l’utiliser"
+            ),
+            GREEN,
+        ),
+    })
 }
 
 /// The status line: what the turn does on the left, its time, `[↓]` and `[stop]` on the
@@ -2543,7 +2578,12 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
         let path = path.display();
         trf!("debug: trace in {path}", "debug : trace dans {path}")
     });
-    let text_rows = lines.len() + actions.len() + trace.as_ref().map_or(0, |_| 2);
+    // The update notice stays on the home screen, as OpenCode's does on its home.
+    let update = update_notice(app);
+    let text_rows = lines.len()
+        + actions.len()
+        + trace.as_ref().map_or(0, |_| 2)
+        + update.as_ref().map_or(0, |_| 2);
     // Inside the border, a column of margin on each side and a row above and below.
     let inner_width = usize::from(card_width.saturating_sub(4));
     let icon_width = icon::SIZE + 3;
@@ -2587,6 +2627,10 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(trace) = trace {
         lines.push(Line::default());
         lines.push(Line::styled(truncate(&trace, room), theme::fg(YELLOW)));
+    }
+    if let Some((text, color)) = update {
+        lines.push(Line::default());
+        lines.push(Line::styled(truncate(&text, room), theme::fg(color)));
     }
     frame.render_widget(Paragraph::new(lines), inside);
 }
@@ -2778,26 +2822,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         );
     }
     // The update notice, as OpenCode's, above the build it would replace.
-    let notice = app.update.as_ref().map(|notice| match notice {
-        UpdateNotice::Available(what) => (
-            trf!("update: {what} · /update", "mise à jour : {what} · /update"),
-            YELLOW,
-        ),
-        UpdateNotice::Installing(what) => (
-            match what {
-                Some(what) => trf!("updating {what}…", "mise à jour de {what}…"),
-                None => tr!("updating…", "mise à jour…").to_owned(),
-            },
-            CYAN,
-        ),
-        UpdateNotice::Installed(what) => (
-            trf!(
-                "{what} · restart termorcli to use it",
-                "{what} · relance termorcli pour l’utiliser"
-            ),
-            GREEN,
-        ),
-    });
+    let notice = update_notice(app);
     let notice_rows: Vec<String> = notice
         .as_ref()
         .map(|(text, _)| wrap(text, room).into_iter().take(3).collect())
