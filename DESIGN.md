@@ -1047,7 +1047,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   numbered from 1 without a gap (Grok skips some numbers; termorcli does not): `1 (●) Allow (y)`
   chosen in the selected style to both edges, `2 (○) Whole turn (t)` otherwise (the digit `TEXT`,
   `(○)` `HINT`, the label `STRONG`; a refusal not chosen all `HINT`, as Grok's `No, reject`). A digit chooses and answers at once; the letter after each
-  label still does, and `↑` `↓` `tab` move, `enter` answers the chosen one, `esc` denies. The
+  label still does, and `↑` `↓` `tab` move, `enter` answers the chosen one, `esc` denies. An
+  answer waits 600 ms after the card came and after the key before it: letters typed in a
+  burst, meant for the composer, never answer a card that appeared under them (`↑` `↓` `tab`
+  still move). The card stays until the harness took the answer; on an error it can be
+  answered again. The
   rule a harness proposes (`Always for this project: <tool> on <server> (p)`) is the last
   numbered row, as Grok's `Always allow`; no answer of the daemon goes without a digit (Grok's
   `always-approve` row has none: termorcli's daemon offers no such answer, and `--yolo` is a mode

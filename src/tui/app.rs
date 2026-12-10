@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Settings {
     pub chrome: chrome::Settings,
@@ -783,6 +783,15 @@ pub struct App {
     pub card_selected: usize,
     card_payload: Option<(String, Option<Result<Value, String>>)>,
     answering_card: Option<String>,
+    /// The card in front and when it came: its answers wait `card_grace` after it.
+    card_shown: Option<(String, Instant)>,
+    /// When the last key and the one before it were pressed: a card does not take an
+    /// answer from keys typed in a burst, meant for the composer (#156).
+    last_key: Option<Instant>,
+    previous_key: Option<Instant>,
+    /// How long a card's answers wait after it came and after the key before: 600 ms, none
+    /// in tests but the one that checks it.
+    pub card_grace: Duration,
     rules_read: u64,
     rules_project: Option<String>,
     /// What the model asks during a turn (`question` events), oldest first, and how far
@@ -1133,6 +1142,14 @@ impl App {
             card_selected: 0,
             card_payload: None,
             answering_card: None,
+            card_shown: None,
+            last_key: None,
+            previous_key: None,
+            card_grace: if cfg!(test) {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(600)
+            },
             rules_read: 0,
             rules_project: None,
             questions: VecDeque::new(),
@@ -3484,6 +3501,9 @@ impl App {
         // A paste goes to the composer, which takes the focus back, as typed text does.
         if self.dialog.is_none() && matches!(msg, Msg::Term(Event::Paste(_))) {
             self.leave_focus();
+        }
+        if matches!(&msg, Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release) {
+            self.previous_key = self.last_key.replace(Instant::now());
         }
         let pending = self.clipboard_read.map(|id| (id, self.draft_position()));
         let revision = self.editor.revision;
@@ -10474,6 +10494,9 @@ impl App {
 
     fn read_card_payload(&mut self) {
         let current = self.cards.front().and_then(|card| card["id"].as_str());
+        if self.card_shown.as_ref().map(|(id, _)| id.as_str()) != current {
+            self.card_shown = current.map(|id| (id.to_owned(), Instant::now()));
+        }
         if matches!(&self.dialog, Some(Dialog::Report(report))
             if report.card.as_deref().is_some_and(|id| Some(id) != current))
             || matches!(&self.dialog, Some(Dialog::DenialNote { card, .. })
@@ -10542,6 +10565,18 @@ impl App {
                 self.card_selected = (self.card_selected + 1) % count;
                 return;
             }
+            // A card that just came, or keys typed in a burst: they were meant for the
+            // composer, never an answer. Only a key after a pause answers.
+            _ if [
+                self.card_shown.as_ref().map(|(_, at)| *at),
+                self.previous_key,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|at| at.elapsed() < self.card_grace) =>
+            {
+                return;
+            }
             KeyCode::Enter if self.card_selected == answers.len() && count > answers.len() => {
                 return self.allow_project();
             }
@@ -10565,10 +10600,11 @@ impl App {
             _ => return,
         };
         let (_, _, decision, scope) = answers[chosen];
-        let params = json!({ "cardId": card["id"], "decision": decision, "scope": scope });
-        self.cards.pop_front();
-        self.card_selected = 0;
-        self.call(Call::Answer, "harness_answer", params);
+        // The card leaves once the harness took the answer: on an error it can be answered
+        // again (#179).
+        if let Some(id) = card["id"].as_str().map(str::to_owned) {
+            self.answer_card(id, decision, scope, None);
+        }
     }
 
     fn denial_note_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
@@ -10601,6 +10637,13 @@ impl App {
             }
             _ => edit_line(input, error, action, key),
         }
+    }
+
+    /// The harness took the answer being sent: what its reply to `harness_answer` does.
+    #[cfg(test)]
+    pub fn acknowledge_card(&mut self) {
+        let id = self.answering_card.clone().expect("no answer sent");
+        self.update(Msg::Reply(Call::CardAnswer(id), Ok(Value::Null)));
     }
 
     fn answer_card(&mut self, card: String, decision: &str, scope: &str, note: Option<&str>) {
@@ -14932,11 +14975,54 @@ mod tests {
         assert_eq!(app.cards.len(), 2);
         assert_ne!(app.expanded, expanded);
         press(&mut app, KeyCode::Char('T'), KeyModifiers::SHIFT);
+        app.acknowledge_card();
         assert_eq!(app.cards.len(), 1);
         pushed(
             &mut app,
             json!({ "type": "cardClosed", "taskId": "t", "cardId": "c2" }),
         );
+        assert!(app.cards.is_empty());
+    }
+
+    #[test]
+    fn letters_typed_across_a_cards_arrival_never_answer_it() {
+        let mut app = app();
+        app.card_grace = Duration::from_millis(150);
+        type_text(&mut app, "ok fais");
+        pushed(
+            &mut app,
+            json!({ "type": "card", "card": { "id": "c1", "summary": "x" } }),
+        );
+        // The burst goes on over the card that just came: `o` (Allow) answers nothing.
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        std::thread::sleep(Duration::from_millis(200));
+        // Still a burst: the key before was too close.
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_answer").is_empty());
+        // After a pause, the same key answers at once.
+        std::thread::sleep(Duration::from_millis(200));
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_answer")[0]["decision"], "allow");
+    }
+
+    #[test]
+    fn a_card_whose_answer_failed_stays_answerable() {
+        let mut app = app();
+        pushed(
+            &mut app,
+            json!({ "type": "card", "card": { "id": "c1", "summary": "x" } }),
+        );
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(app.cards.len(), 1);
+        app.update(Msg::Reply(
+            Call::CardAnswer("c1".into()),
+            Err("connexion perdue".into()),
+        ));
+        assert_eq!(app.cards.len(), 1);
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_answer").len(), 2);
+        app.acknowledge_card();
         assert!(app.cards.is_empty());
     }
 
@@ -14959,6 +15045,7 @@ mod tests {
             assert!(!menu_open(&app));
             assert_eq!(app.editor.text(), "/mo");
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            app.acknowledge_card();
             assert!(app.cards.is_empty() && app.dialog.is_none());
             assert_eq!(app.editor.take(), "/mo");
         }
