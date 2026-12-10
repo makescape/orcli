@@ -127,6 +127,12 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         return Err(trf!("keys: {why}", "keys : {why}"));
     }
     app.boot();
+    // Updates, looked for now and every 10 minutes as OpenCode's TUI does (`update` setting).
+    let updates = tx.clone();
+    let policy = app.settings.chrome.update.unwrap_or_default();
+    std::thread::spawn(move || {
+        crate::upgrade::watch(policy, |event| updates.send(Msg::Update(event)).is_ok())
+    });
     let keys = tx.clone();
     for event in pending {
         let _ = keys.send(Msg::Term(event));
@@ -2931,6 +2937,36 @@ mod tests {
         let english = crate::i18n::with(crate::i18n::Lang::En, || screen(&mut app, 140, 40));
         assert!(has(&english, "(partial"), "{english:#?}");
         assert!(has(&english, "all of it: /doctor"), "{english:#?}");
+    }
+
+    #[test]
+    fn an_update_is_named_in_the_sidebar_until_it_is_installed() {
+        use crate::upgrade::Event;
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        type_text(&mut app, "ajoute un test");
+        press(&mut app, KeyCode::Enter);
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.update(Msg::Update(Event::Available("termorcli 0.2.0".into())));
+            let shown = screen(&mut app, 140, 40);
+            assert!(
+                has(&shown, "update: termorcli 0.2.0 · /update"),
+                "{shown:#?}"
+            );
+            app.update(Msg::Update(Event::Installing("termorcli 0.2.0".into())));
+            assert!(has(&screen(&mut app, 140, 40), "updating termorcli 0.2.0…"));
+            app.update(Msg::Update(Event::Installed(Ok(vec![
+                "termorcli 0.1.0 → 0.2.0".into(),
+            ]))));
+            let shown = screen(&mut app, 140, 40);
+            assert!(has(&shown, "restart termorcli to use it"), "{shown:#?}");
+            // A failed install says why and drops the notice.
+            app.update(Msg::Update(Event::Installed(Err("offline".into()))));
+            let shown = screen(&mut app, 140, 40);
+            assert!(has(&shown, "update failed: offline"), "{shown:#?}");
+            assert!(!has(&shown, "restart termorcli"), "{shown:#?}");
+        });
     }
 
     #[test]

@@ -109,14 +109,19 @@ pub fn update(home: &Path) -> Result<String, String> {
     update_from(home, &source, target()?)
 }
 
-/// [`update`] from the release list at `source`, for the packages of `target`.
-pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<String, String> {
+/// The newest release of `source` whose package for `target` speaks this termorcli's protocol,
+/// its manifest downloaded into `work`.
+struct Choice {
+    tag: String,
+    manifest: Manifest,
+    manifest_path: PathBuf,
+    archive_url: String,
+    sums_url: String,
+}
+
+fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
     let ours = u64::from(termorch_rpc::PROTOCOL_VERSION);
-    let root = home.join("harness");
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let work = Staging(root.join(format!(".download.{}", std::process::id())));
-    std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
-    let list = work.0.join("releases.json");
+    let list = work.join("releases.json");
     fetch(source, &list)?;
     let text = std::fs::read(&list).map_err(|e| e.to_string())?;
     let mut releases: Vec<Release> = serde_json::from_slice(&text)
@@ -144,7 +149,7 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
         ) else {
             continue;
         };
-        let path = work.0.join(format!("{}.json", release.tag_name));
+        let path = work.join(format!("{}.json", release.tag_name));
         fetch(&manifest_url, &path)?;
         let text = std::fs::read(&path).map_err(|e| e.to_string())?;
         let manifest: Manifest = serde_json::from_slice(&text)
@@ -171,14 +176,48 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
             ),
         });
     };
+    Ok(Choice {
+        tag: release.tag_name.clone(),
+        manifest,
+        manifest_path,
+        archive_url,
+        sums_url,
+    })
+}
 
+/// The build of a newer compatible harness than the active one, read without downloading it.
+pub(crate) fn newer(home: &Path, source: &str, target: &str) -> Result<Option<String>, String> {
+    let root = home.join("harness");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let work = Staging(root.join(format!(".check.{}", std::process::id())));
+    std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
+    let build = choose(source, target, &work.0)?.manifest.version;
+    let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
+    Ok((current.trim() != build).then_some(build))
+}
+
+/// [`update`] from the release list at `source`, for the packages of `target`.
+pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<String, String> {
+    let root = home.join("harness");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let work = Staging(root.join(format!(".download.{}", std::process::id())));
+    std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
+    let Choice {
+        tag,
+        manifest,
+        manifest_path,
+        archive_url,
+        sums_url,
+    } = choose(source, target, &work.0)?;
+    let archive_name = format!("termorch-kernel-{target}.tar.gz");
+    let manifest_name = format!("termorch-kernel-{target}.json");
     let build = manifest.version.clone();
     let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
     if current.trim() == build && install::package(&root.join(&build)).is_ok() {
         return Ok(trf!(
             "harness {build} ({}) is already the active one",
             "le harness {build} ({}) est déjà celui en service",
-            release.tag_name
+            tag
         ));
     }
     if !install::stays_inside(Path::new(&build)) || Path::new(&build).components().count() != 1 {
@@ -268,12 +307,12 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
         true => trf!(
             "harness {build} ({}) installed",
             "harness {build} ({}) installé",
-            release.tag_name
+            tag
         ),
         false => trf!(
             "harness {build} ({}) installed; the previous one, {previous}, stays in {}",
             "harness {build} ({}) installé ; le précédent, {previous}, reste dans {}",
-            release.tag_name,
+            tag,
             root.display()
         ),
     })

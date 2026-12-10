@@ -242,6 +242,21 @@ the saved engine, model or effort, and the built-in default. `TERMORCLI_LANG` se
 fallback language when neither the options nor the file supply one. A resumed session
 keeps its engine and account. Invalid settings and unknown profiles report the file and key.
 
+### Updates
+
+As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer termorcli
+release (for a release build; a build from the sources is never offered one) and a newer harness of its
+RPC protocol. `update` in `config.json` (or a profile) says what it does then:
+
+| `update` | What happens |
+| --- | --- |
+| `notify` (default) | the footer says it once, the sidebar keeps it; `/update` (`/upgrade`, `/maj`) installs it |
+| `auto` | it is installed in the background; the sidebar says to restart termorcli to use it |
+| `disable` | nothing is looked for |
+
+`TERMORCLI_DISABLE_AUTOUPDATE=1` turns the check off, as `OPENCODE_DISABLE_AUTOUPDATE`. Outside a
+session, `termorcli upgrade` does the same install (see Commands).
+
 ### When an engine cannot be used
 
 `termorcli doctor` reads, in one go, the harness (version, sandbox, RPC protocol) and each engine it
