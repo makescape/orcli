@@ -2940,6 +2940,42 @@ mod tests {
     }
 
     #[test]
+    fn without_the_sidebar_the_status_line_keeps_the_update_once_the_footer_moved_on() {
+        use crate::upgrade::Event;
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            // The home screen, no session: no sidebar.
+            app.update(Msg::Update(Event::Available("harness 0.3.1+abc".into())));
+            for _ in 0..30 {
+                app.update(Msg::Tick);
+            }
+            let shown = screen(&mut app, 100, 30);
+            assert!(!has(&shown, "update available"), "{shown:#?}");
+            assert!(
+                has(&shown, "update: harness 0.3.1+abc · /update"),
+                "{shown:#?}"
+            );
+            app.update(Msg::Update(Event::Installing("harness 0.3.1+abc".into())));
+            app.update(Msg::Update(Event::Installed(Ok(vec![
+                "harness 0.3.1+abc installed".into(),
+            ]))));
+            for _ in 0..30 {
+                app.update(Msg::Tick);
+            }
+            let shown = screen(&mut app, 100, 30);
+            assert!(has(&shown, "restart termorcli to use it"), "{shown:#?}");
+            // In a session under 110 columns, no sidebar: the status line says it.
+            type_text(&mut app, "ajoute un test");
+            press(&mut app, KeyCode::Enter);
+            app.busy = false;
+            let shown = screen(&mut app, 100, 30);
+            assert!(has(&shown, "restart termorcli to use it"), "{shown:#?}");
+        });
+    }
+
+    #[test]
     fn an_update_is_named_in_the_sidebar_until_it_is_installed() {
         use crate::upgrade::Event;
         let (tx, _rx) = channel();
@@ -2960,12 +2996,18 @@ mod tests {
                 "termorcli 0.1.0 → 0.2.0".into(),
             ]))));
             let shown = screen(&mut app, 140, 40);
-            assert!(has(&shown, "restart termorcli to use it"), "{shown:#?}");
+            // In the sidebar's 40 columns, over two rows; the toast says what the install did.
+            assert!(
+                has(&shown, "termorcli 0.2.0 installed · restart"),
+                "{shown:#?}"
+            );
+            assert!(has(&shown, "termorcli to use it"), "{shown:#?}");
+            assert!(has(&shown, "✓ termorcli 0.1.0 → 0.2.0"), "{shown:#?}");
             // A failed install says why and drops the notice.
             app.update(Msg::Update(Event::Installed(Err("offline".into()))));
             let shown = screen(&mut app, 140, 40);
             assert!(has(&shown, "update failed: offline"), "{shown:#?}");
-            assert!(!has(&shown, "restart termorcli"), "{shown:#?}");
+            assert!(!has(&shown, "installed · restart"), "{shown:#?}");
         });
     }
 
