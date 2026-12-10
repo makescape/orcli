@@ -40,6 +40,7 @@ app="termorcli-$version-$target"
 mkdir -p "$work/$app"
 cp "$root/target/release/termorcli" "$work/$app/termorcli"
 cp "$root/README.md" "$work/$app/README.md"
+cp "$root/LICENSE" "$work/$app/LICENSE"
 tar -czf "$out/termorcli-$target.tar.gz" -C "$work" "$app"
 
 step "Building the harness package from $harness"
