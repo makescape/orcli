@@ -1,11 +1,58 @@
 # termorcli
 
-Terminal client of the termorcharness daemon. termorcli is a product of its own: it installs a termorcharness
-package, starts its `termorcharnessd` and drives it over the JSON-lines RPC. The CLI and the harness are
-updated separately as long as both speak the same RPC protocol (`rpcProtocol` of the package manifest and of
-`harness_status`): termorcli refuses a package, or a daemon given with `--harness`, of another protocol, or one
-that does not say which, and names both versions and the side to update. Protocol 2 (December 2026, the
-OpenCode RPC methods removed) needs both updated together: a termorcli of protocol 2 with a harness of protocol 2.
+[![Release](https://img.shields.io/github/v/release/makescape/termorcli?include_prereleases&label=release)](https://github.com/makescape/termorcli/releases/latest)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-2021-orange)
+![Platforms](https://img.shields.io/badge/builds-Linux%20x86__64-lightgrey)
+![CI: none](https://img.shields.io/badge/CI-none%20(local%20checks)-inactive)
+
+A coding agent in your terminal. termorcli drives Claude Code, Codex and other engines through the
+[termorcharness](https://github.com/makescape/termorcharness) harness, which runs the model's code in a
+sandboxed Python kernel and asks you before anything risky.
+
+> [!NOTE]
+> Open beta. Published builds cover **Linux x86_64**; macOS and Windows install from the sources
+> ([Install from local checkouts](#install-from-local-checkouts)). Feedback is welcome in the
+> [issues](https://github.com/makescape/termorcli/issues).
+
+## Contents
+
+- [Features](#features)
+- [Quick start](#quick-start)
+- [Install (beta)](#install-beta)
+- [Layout on a machine](#layout-on-a-machine)
+- [Commands](#commands)
+- [Not there yet](#not-there-yet)
+- [Install from local checkouts](#install-from-local-checkouts)
+- [Development](#development)
+- [License](#license)
+
+## Features
+
+- **Interactive sessions** with a sidebar: session, context used, cost, the account's quotas, changed files.
+- **Permission cards** before a command or a write: allow once, for the turn, or deny with a note.
+- **Modes**: `ask`, `auto` (default), `plan`, and `full` (`--yolo`, outside the sandbox, at your own risk).
+- **One-shot mode** for scripts: `termorcli -p "<prompt>"`, with `--json` or `--json-stream` output.
+- **Sessions** to resume, in this folder (`-c`) or any (`resume --all`).
+- **MCP servers** from your own configuration (`termorcli mcp list`, `mcp add`, `mcp auth`).
+- English or French interface (`--lang fr`).
+
+## Quick start
+
+```sh
+curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
+cd your-project
+termorcli doctor            # which engines can run, and why one cannot
+termorcli                   # open an interactive session in this folder
+termorcli -p "Explain this repository in five lines"
+```
+
+termorcli is a client of the termorcharness daemon: it installs a termorcharness package, starts its
+`termorcharnessd` and drives it over the JSON-lines RPC. The CLI and the harness are updated separately as
+long as both speak the same RPC protocol (`rpcProtocol` of the package manifest and of `harness_status`):
+termorcli refuses a package, or a daemon given with `--harness`, of another protocol, or one that does not say
+which, and names both versions and the side to update. Protocol 2 (December 2026, the OpenCode RPC methods
+removed) needs both updated together: a termorcli of protocol 2 with a harness of protocol 2.
 
 ## Layout on a machine
 
@@ -221,7 +268,7 @@ The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([j
 Linux x86_64, without Rust or the sources:
 
 ```sh
-curl -fsSL https://github.com/makescape/termorcli-releases/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
 ```
 
 `install.sh` (`scripts/install-release.sh`) downloads `termorcli-<target>.tar.gz`, the harness package

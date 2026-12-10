@@ -4096,9 +4096,9 @@ mod tests {
     #[test]
     fn the_engine_change_the_reopening_and_the_skills_are_short_rows() {
         let skills = "skills: shuttle-bay (user), frontend-design (user), audit (user) (cut at 8192 bytes)\n\
-            warning: /home/kev/.codex/skills/audit: lien hors des dossiers de skills de l'utilisateur, non suivi\n\
-            warning: /home/kev/.agents/skills/audit: lien hors des dossiers de skills de l'utilisateur, non suivi\n\
-            warning: /home/kev/.codex/skills/shuttle-bay: même nom que /home/kev/.agents/skills/shuttle-bay, qui prévaut";
+            warning: /home/user/.codex/skills/audit: lien hors des dossiers de skills de l'utilisateur, non suivi\n\
+            warning: /home/user/.agents/skills/audit: lien hors des dossiers de skills de l'utilisateur, non suivi\n\
+            warning: /home/user/.codex/skills/shuttle-bay: même nom que /home/user/.agents/skills/shuttle-bay, qui prévaut";
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "system", "content": [
             { "type": "notice", "kind": "task.engine_changed", "text": "claude:cli>codex:default" },
