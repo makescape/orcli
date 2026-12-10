@@ -72,7 +72,7 @@ pub fn home() -> Result<PathBuf, String> {
 }
 
 /// A single plain name or a relative path that stays inside its folder.
-fn stays_inside(path: &Path) -> bool {
+pub(crate) fn stays_inside(path: &Path) -> bool {
     path.components().next().is_some()
         && path
             .components()

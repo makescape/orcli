@@ -19,6 +19,7 @@ const WORDS: &[(&str, Kind)] = &[
     ("mcp", Command),
     ("completions", Command),
     ("check-package", Command),
+    ("harness", Command),
     ("help", Command),
     ("--engine", Value),
     ("--model", Value),
