@@ -1,5 +1,5 @@
 //! The trace of `--debug`: every line exchanged with the daemon, appended to
-//! `<termorcli folder>/debug.log` as one JSON line with its time, its direction and, for an
+//! `<orcli folder>/debug.log` as one JSON line with its time, its direction and, for an
 //! answer, how long its call took. Secrets are masked before anything is written.
 use serde_json::{json, Value};
 use std::fs::File;
@@ -38,7 +38,7 @@ pub struct Trace {
 
 static ACTIVE: OnceLock<Arc<Trace>> = OnceLock::new();
 
-/// Turns the trace on for this run of termorcli, on `path`.
+/// Turns the trace on for this run of orcli, on `path`.
 pub fn start(path: &Path, header: Value) -> Result<(), String> {
     let trace = Trace::open(path, header)?;
     let _ = ACTIVE.set(Arc::new(trace));
@@ -150,7 +150,7 @@ pub fn mask(line: &mut Value) {
 
 impl Trace {
     /// Opens the trace of a run: appended to what is there, after a first line that says
-    /// which termorcli ran and how.
+    /// which orcli ran and how.
     pub fn open(path: &Path, header: Value) -> Result<Self, String> {
         let failed = |e: std::io::Error| {
             let path = path.display();
@@ -251,7 +251,7 @@ mod tests {
     fn each_line_is_kept_with_its_direction_and_an_answer_with_its_duration() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("deep").join("debug.log");
-        let trace = Trace::open(&path, json!({ "termorcli": "0.1.0" })).unwrap();
+        let trace = Trace::open(&path, json!({ "orcli": "0.1.0" })).unwrap();
         trace.line(
             "out",
             r#"{"id":1,"method":"harness_engines","params":null}"#,
@@ -264,7 +264,7 @@ mod tests {
         );
         trace.line("in", "not json", None);
         let written = lines(&path);
-        assert_eq!(written[0]["start"]["termorcli"], "0.1.0");
+        assert_eq!(written[0]["start"]["orcli"], "0.1.0");
         assert_eq!(written[1]["dir"], "out");
         assert_eq!(written[1]["line"]["method"], "harness_engines");
         assert!(written[1].get("ms").is_none());
@@ -324,7 +324,7 @@ mod tests {
     }
 
     /// The trace holds the sessions' messages: only its user reads it, a trace left by an
-    /// older termorcli included.
+    /// older orcli included.
     #[cfg(unix)]
     #[test]
     fn the_trace_is_readable_by_its_user_alone() {

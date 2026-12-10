@@ -1,4 +1,4 @@
-//! `termorcli -p`: one turn without the interface, as `claude -p` does. The answer is
+//! `orcli -p`: one turn without the interface, as `claude -p` does. The answer is
 //! written to standard output as the engine writes it; what the turn spent goes to
 //! standard error, so a pipe receives the answer alone. With `--json`, one JSON object
 //! on standard output instead, or live JSON lines with `--json-stream`.
@@ -7,7 +7,7 @@
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
 //!
 //! The task is closed once its turn ends, so its kernel stops and `-c` or `-s` can reopen it
-//! (the daemon refuses to reopen a task still open). Ctrl+C stops the turn before termorcli
+//! (the daemon refuses to reopen a task still open). Ctrl+C stops the turn before orcli
 //! ends, never leaving it to run in the daemon with no one to see it.
 use crate::choices;
 use crate::daemon::{Daemon, Incoming};
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-/// The longest a turn may run before termorcli stops it.
+/// The longest a turn may run before orcli stops it.
 const TURN_LIMIT: Duration = Duration::from_secs(3600);
 
 /// How often the wait for the daemon looks whether Ctrl+C came.
@@ -29,7 +29,7 @@ const TICK: Duration = Duration::from_millis(100);
 /// The exit code of a turn stopped by Ctrl+C or a signal, as a shell gives (128 + SIGINT).
 const INTERRUPTED: u8 = 130;
 
-/// How long termorcli waits for its task to close, behind a turn still stopping.
+/// How long orcli waits for its task to close, behind a turn still stopping.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 pub struct Request {
@@ -198,8 +198,8 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 outcome.error = Some(
                     tr!(
-                        "the termorch-kerneld daemon stopped",
-                        "le daemon termorch-kerneld s’est arrêté"
+                        "the orcharness-kerneld daemon stopped",
+                        "le daemon orcharness-kerneld s’est arrêté"
                     )
                     .to_owned(),
                 );
@@ -224,8 +224,8 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
             // A host command asks a human each time, whatever the mode.
             let hint = if name == "command.once" {
                 tr!(
-                    "a host command needs an interactive termorcli",
-                    "une commande sur la machine demande un termorcli interactif"
+                    "a host command needs an interactive orcli",
+                    "une commande sur la machine demande un orcli interactif"
                 )
             } else {
                 tr!("see --mode auto or --yolo", "vois --mode auto ou --yolo")
@@ -389,13 +389,13 @@ fn takes_notes(daemon: &Daemon) -> bool {
 /// every text the model reads.
 fn refusal_note(card: &str) -> &'static str {
     if card == "command.once" {
-        "No one can answer: termorcli runs this turn in print mode (-p), which refuses every \
-         card. A host command needs an interactive termorcli. Do not ask again in this turn; \
+        "No one can answer: orcli runs this turn in print mode (-p), which refuses every \
+         card. A host command needs an interactive orcli. Do not ask again in this turn; \
          tell the user what to run there."
     } else {
-        "No one can answer: termorcli runs this turn in print mode (-p), which refuses every \
+        "No one can answer: orcli runs this turn in print mode (-p), which refuses every \
          card. Do not ask again in this turn; tell the user what it needs: an interactive \
-         termorcli, or a run with --mode auto or --yolo."
+         orcli, or a run with --mode auto or --yolo."
     }
 }
 

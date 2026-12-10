@@ -44,11 +44,11 @@ pub struct Settings {
     /// `worktree` or `folder`. `None` until the harness says what the folder gets, unless
     /// the user chose.
     pub placement: Option<String>,
-    /// A past session to open instead of a new one (`termorcli resume`).
+    /// A past session to open instead of a new one (`orcli resume`).
     pub resume: Option<Resume>,
     /// Where the messages sent are kept across sessions; `None`: this session only.
     pub history: Option<PathBuf>,
-    /// Where the engine last used is kept: the next termorcli opens on it, and prepares its
+    /// Where the engine last used is kept: the next orcli opens on it, and prepares its
     /// session at once. `None`: every session opens on the first engine announced.
     pub last: Option<PathBuf>,
     /// The folder of what the user edits by hand: its `commands/` hold the custom commands.
@@ -75,11 +75,11 @@ surrounding code without modifying files. Report actionable findings from most t
 severe, with the file and line, what can go wrong, and when. If you find no issues, say so.";
 
 /// The images one message may join, and the size of each, as the harness takes them
-/// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `termorch-kernel-core`: 5 MB in base64).
+/// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `orcharness-kernel-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
 const MAX_IMAGE_BYTES: usize = 3_750_000;
 /// The longest side of an image the harness takes (`MAX_USER_IMAGE_EDGE` of
-/// `termorch-kernel-core`), in pixels: a larger one is scaled down before it is sent.
+/// `orcharness-kernel-core`), in pixels: a larger one is scaled down before it is sent.
 const MAX_IMAGE_EDGE: u32 = 3000;
 
 /// What a turn that has shown nothing yet is waiting for, read from the task's journal:
@@ -180,9 +180,9 @@ impl Prepared {
     }
 }
 
-/// A session without a project, as termorch makes one: a task working in its own
+/// A session without a project, as orcharness makes one: a task working in its own
 /// folder (`sessions/<task>` in the harness's data, `harness_session_folder`), used when the
-/// harness refuses the folder termorcli was launched in.
+/// harness refuses the folder orcli was launched in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwnFolder {
     /// The task the folder is made for: the harness grants it to that task only.
@@ -193,7 +193,7 @@ pub struct OwnFolder {
     pub reason: String,
     /// `harness_session_folder` was asked: the folder may exist in the harness's data.
     asked: bool,
-    /// A start was sent there: the folder is a session's, never removed by termorcli.
+    /// A start was sent there: the folder is a session's, never removed by orcli.
     used: bool,
 }
 
@@ -588,7 +588,7 @@ struct ModelOrder {
     recent: Vec<String>,
 }
 
-/// How long quitting waits, in all, for the harness to delete what termorcli leaves unused.
+/// How long quitting waits, in all, for the harness to delete what orcli leaves unused.
 const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct App {
@@ -1498,12 +1498,12 @@ impl App {
         match self.sessions.first() {
             Some(past) => self.open_past(past.clone()),
             None => self.flash(match self.sessions_all {
-                    true => tr!("no session to resume", "aucune session à reprendre"),
-                    false => tr!(
-                        "no session to resume in this folder (termorcli resume --all for every folder)",
-                        "aucune session à reprendre dans ce dossier (termorcli resume --all pour toutes)"
-                    ),
-                }),
+                true => tr!("no session to resume", "aucune session à reprendre"),
+                false => tr!(
+                    "no session to resume in this folder (orcli resume --all for every folder)",
+                    "aucune session à reprendre dans ce dossier (orcli resume --all pour toutes)"
+                ),
+            }),
         }
         // The message was for the session the resume opens: it waits for that one.
         self.pending_send = waited
@@ -1877,7 +1877,7 @@ impl App {
             Event::Installing(what) => self.update = Some(UpdateNotice::Installing(Some(what))),
             Event::Installed(Ok(upgraded)) => {
                 // The toast says what the install did; the notice keeps what a restart picks
-                // up, or goes when nothing changed (a source build's termorcli is rebuilt by
+                // up, or goes when nothing changed (a source build's orcli is rebuilt by
                 // hand, its next check says so again).
                 self.toast(upgraded.lines.join(" · "));
                 self.update = (!upgraded.installed.is_empty())
@@ -2023,7 +2023,7 @@ impl App {
             .and_then(|engine| engine["provider"].as_str())
     }
 
-    /// The engine in use as termorcli names it outside its lists: its provider (`Claude`,
+    /// The engine in use as orcli names it outside its lists: its provider (`Claude`,
     /// `ChatGPT`), not the program behind it (`Claude Code`, `Codex`), else its name.
     pub fn engine_name(&self) -> String {
         let id = self.settings.engine.as_deref().unwrap_or_default();
@@ -2757,7 +2757,7 @@ impl App {
         self.release_pending();
     }
 
-    /// Opens the diagnosis and asks the session's own daemon for it: another termorcli
+    /// Opens the diagnosis and asks the session's own daemon for it: another orcli
     /// could not, one harness holding the data folder.
     fn open_doctor(&mut self) {
         self.dialog = Some(Dialog::Report(Report::default()));
@@ -3053,8 +3053,8 @@ impl App {
             ));
         } else {
             self.flash(trf!(
-                "{name} does not sign in from termorcli",
-                "{name} ne se connecte pas depuis termorcli"
+                "{name} does not sign in from orcli",
+                "{name} ne se connecte pas depuis orcli"
             ));
         }
     }
@@ -3749,8 +3749,8 @@ impl App {
                 }
                 self.transcript.push(Item::Error(
                     tr!(
-                        "the termorch-kerneld daemon stopped; restart termorcli",
-                        "le daemon termorch-kerneld s’est arrêté ; relance termorcli"
+                        "the orcharness-kerneld daemon stopped; restart orcli",
+                        "le daemon orcharness-kerneld s’est arrêté ; relance orcli"
                     )
                     .to_owned(),
                 ));
@@ -4236,7 +4236,7 @@ impl App {
         });
     }
 
-    /// What termorcli kept of the sessions before (`last.json`): the engine last used, and
+    /// What orcli kept of the sessions before (`last.json`): the engine last used, and
     /// for each engine the model and effort chosen and the model's name. `{}` when nothing
     /// is kept or the file cannot be read.
     fn kept(&self) -> Value {
@@ -4251,7 +4251,7 @@ impl App {
         }
     }
 
-    /// Keeps `engine` as the one the next termorcli opens on.
+    /// Keeps `engine` as the one the next orcli opens on.
     fn remember_engine(&self, engine: &str) {
         self.keep(|kept| kept["engine"] = json!(engine));
     }
@@ -4299,7 +4299,7 @@ impl App {
             .flatten();
     }
 
-    /// termorcli leaves: the task prepared and never used is removed before the daemon
+    /// orcli leaves: the task prepared and never used is removed before the daemon
     /// goes, rather than at the next harness that opens the data folder.
     pub fn leave(&mut self) {
         let mut gone: Vec<String> = self.prepared.take().map(|p| p.task).into_iter().collect();
@@ -4310,7 +4310,7 @@ impl App {
             }
         }
         // Bounded, the writes included: a daemon that does not answer or no longer reads
-        // never holds termorcli's exit, and its drop then ends it. A task prepared ahead and
+        // never holds orcli's exit, and its drop then ends it. A task prepared ahead and
         // left so is swept by the harness as it opens next; a folder of its own never
         // prepared there is not, and stays in its data.
         let deadline = Instant::now() + LEAVE_WAIT;
@@ -5134,8 +5134,8 @@ impl App {
                         }
                     }
                     Ok(_) => self.flash(trf!(
-                        "fork created: termorcli -s {}",
-                        "bifurcation créée : termorcli -s {}",
+                        "fork created: orcli -s {}",
+                        "bifurcation créée : orcli -s {}",
                         past.id
                     )),
                     Err(error) => {
@@ -6957,7 +6957,7 @@ impl App {
 
     /// Ctrl-C: stops the turn, else clears what is typed, else leaves.
     fn interrupt_or_quit(&mut self) {
-        // The session screen is a screen of its own: leaving it leaves termorcli.
+        // The session screen is a screen of its own: leaving it leaves orcli.
         if let Some(Dialog::Picker(picker)) = &self.dialog {
             if picker.kind == PickerKind::Session && self.task.is_none() {
                 self.quit = true;
@@ -7203,8 +7203,8 @@ impl App {
     fn submit_message(&mut self) {
         if self.lost {
             return self.flash(tr!(
-                "the daemon stopped: restart termorcli",
-                "le daemon s’est arrêté : relance termorcli"
+                "the daemon stopped: restart orcli",
+                "le daemon s’est arrêté : relance orcli"
             ));
         }
         // A resume is pending: the message is for the session it opens, never the queue
@@ -7565,8 +7565,8 @@ impl App {
         }
         if self.lost {
             return self.flash(tr!(
-                "the daemon stopped: restart termorcli",
-                "le daemon s’est arrêté : relance termorcli"
+                "the daemon stopped: restart orcli",
+                "le daemon s’est arrêté : relance orcli"
             ));
         }
         if self.settings.resume.is_some() {
@@ -9668,8 +9668,8 @@ impl App {
         }
         let Some(path) = &self.titles_path else {
             return Err(tr!(
-                "termorcli’s data folder is unavailable",
-                "le dossier de données de termorcli est indisponible"
+                "orcli’s data folder is unavailable",
+                "le dossier de données de orcli est indisponible"
             )
             .to_owned());
         };
@@ -12410,7 +12410,7 @@ mod tests {
         );
         press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(app.copy.borrow().as_deref(), Some("ABCD-1234"));
-        // termorcli opens no page for it, and asks the code again while the box is open.
+        // orcli opens no page for it, and asks the code again while the box is open.
         assert_eq!(app.opened, None);
         tick(&mut app, 4);
         assert_eq!(calls_of(&app, "harness_login_device_code").len(), 2);
@@ -13389,7 +13389,7 @@ mod tests {
         app.leave();
         assert!(calls_of(&app, "harness_session_folder").is_empty());
         assert!(calls_of(&app, "harness_delete").is_empty());
-        // One made for a start stopped before it ran goes when termorcli quits.
+        // One made for a start stopped before it ran goes when orcli quits.
         let (mut app, task) = waiting_for_own_folder();
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.leave();
@@ -14016,7 +14016,7 @@ mod tests {
         assert!(app.dialog.is_some());
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none() && app.task.is_none() && !app.quit);
-        // Ctrl+C on the screen leaves termorcli.
+        // Ctrl+C on the screen leaves orcli.
         let mut app = resumed(Resume::Pick { all: false });
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.quit);
@@ -14988,7 +14988,7 @@ mod tests {
         assert!(app.dialog.is_none());
     }
 
-    /// A card or a question already waiting when termorcli subscribes (a second window,
+    /// A card or a question already waiting when orcli subscribes (a second window,
     /// a reconnection) comes in the snapshot only: it was dropped, and expired unanswered.
     #[test]
     fn cards_and_questions_waiting_at_subscription_are_shown() {
@@ -15398,7 +15398,7 @@ mod tests {
         let user = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let local = user.path().join("commands");
-        let shared = project.path().join(".termorcli/commands");
+        let shared = project.path().join(".orcli/commands");
         std::fs::create_dir_all(&local).unwrap();
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::write(local.join("mode.md"), "Reserved").unwrap();
@@ -16359,7 +16359,7 @@ mod tests {
         mcp_listed(&mut app, json!([row]));
         let shown = draw(&mut app, 40, 10);
         assert!(
-            shown.iter().any(|row| row.contains("v termorcli")),
+            shown.iter().any(|row| row.contains("v orcli")),
             "{shown:#?}"
         );
         select_mcp(&mut app, "own");
@@ -16465,7 +16465,7 @@ mod tests {
     #[test]
     fn mcp_prompts_are_slash_commands_whose_text_is_sent_as_typed() {
         let project = tempfile::tempdir().unwrap();
-        let commands = project.path().join(".termorcli/commands");
+        let commands = project.path().join(".orcli/commands");
         std::fs::create_dir_all(&commands).unwrap();
         // Every prompt command holds a `:`, which a Windows file name cannot: a file
         // command takes a prompt's name on Linux and macOS only.
@@ -16725,7 +16725,7 @@ mod tests {
     #[test]
     fn merged_builtin_names_and_aliases_are_reserved_in_the_custom_menu() {
         let project = tempfile::tempdir().unwrap();
-        let commands = project.path().join(".termorcli/commands");
+        let commands = project.path().join(".orcli/commands");
         std::fs::create_dir_all(&commands).unwrap();
         let reserved = [
             "agents",
@@ -16780,7 +16780,7 @@ mod tests {
     #[test]
     fn turn_commands_keep_their_daemon_gate_even_with_a_matching_custom_file() {
         let project = tempfile::tempdir().unwrap();
-        let commands = project.path().join(".termorcli/commands");
+        let commands = project.path().join(".orcli/commands");
         std::fs::create_dir_all(&commands).unwrap();
         let mut app = app();
         app.settings.folder = project.path().to_owned();

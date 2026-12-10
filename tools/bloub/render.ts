@@ -1,5 +1,5 @@
 // Renders Bloub (https://github.com/jeremy-prt/bloub, MIT) at rest into `assets/bloub.bin`, the
-// frames termorcli draws on its opening screen.
+// frames orcli draws on its opening screen.
 //
 //   git clone https://github.com/jeremy-prt/bloub /tmp/bloub
 //   git -C /tmp/bloub checkout b4bb3c1b5f93c7b87a2e8d620f667c4093d97749

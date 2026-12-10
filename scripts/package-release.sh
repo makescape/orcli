@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds what a termorcli release publishes for this system, into <out> (default dist/release):
-#   termorcli-<target>.tar.gz        the app, in a folder termorcli-<version>-<target>/
+# Builds what a orcli release publishes for this system, into <out> (default dist/release):
+#   orcli-<target>.tar.gz        the app, in a folder orcli-<version>-<target>/
 #   SHA256SUMS                       its sum
 #   install.sh                       the online installer (scripts/install-release.sh)
-# The harness is not part of it: each version is published on the releases of makescape/termorch,
-# where `termorcli harness update` takes it.
+# The harness is not part of it: each version is published on the releases of makescape/orcharness,
+# where `orcli harness update` takes it.
 #
 #   scripts/package-release.sh [--out <dir>]
 set -euo pipefail
@@ -28,25 +28,25 @@ sums() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shas
 # Published binaries name no folder of the machine that built them (the builder's home, in the
 # paths of the sources and of Cargo's registry, would name its user).
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
-# A release build: `termorcli upgrade` may replace it (a source build is never replaced).
-export TERMORCLI_RELEASE_BUILD=1
+# A release build: `orcli upgrade` may replace it (a source build is never replaced).
+export ORCLI_RELEASE_BUILD=1
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 rm -rf "$out"
 mkdir -p "$out"
 
-step "Building termorcli $version ($target)"
+step "Building orcli $version ($target)"
 (cd "$root" && cargo build --release --locked)
-app="termorcli-$version-$target"
+app="orcli-$version-$target"
 mkdir -p "$work/$app"
-cp "$root/target/release/termorcli" "$work/$app/termorcli"
+cp "$root/target/release/orcli" "$work/$app/orcli"
 cp "$root/README.md" "$work/$app/README.md"
 cp "$root/LICENSE" "$work/$app/LICENSE"
-tar -czf "$out/termorcli-$target.tar.gz" -C "$work" "$app"
+tar -czf "$out/orcli-$target.tar.gz" -C "$work" "$app"
 
-! grep -q -a "$HOME" "$root/target/release/termorcli" || fail "termorcli still names $HOME"
-(cd "$out" && sums "termorcli-$target.tar.gz" > SHA256SUMS)
+! grep -q -a "$HOME" "$root/target/release/orcli" || fail "orcli still names $HOME"
+(cd "$out" && sums "orcli-$target.tar.gz" > SHA256SUMS)
 cp "$root/scripts/install-release.sh" "$out/install.sh"
 step "Release files in $out"
 ls -l "$out"

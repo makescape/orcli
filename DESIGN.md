@@ -1,6 +1,6 @@
-# termorcli design
+# orcli design
 
-termorcli is a full-screen terminal interface (ratatui). It takes Grok CLI's look (xAI's `grok`
+orcli is a full-screen terminal interface (ratatui). It takes Grok CLI's look (xAI's `grok`
 1.0.104, measured on screen in `grok-rea/RAPPORT.md`): a canvas of its own painted under everything,
 neutral greys, the hues of Tokyo Night for what carries a meaning, and a grey selection. It keeps
 its own icon, its sidebar and its two languages. This file is the reference for the interface;
@@ -8,7 +8,7 @@ its own icon, its sidebar and its two languages. This file is the reference for 
 
 ## Principles
 
-- **A painted canvas.** termorcli paints its own background (`CANVAS`) under the whole screen, in
+- **A painted canvas.** orcli paints its own background (`CANVAS`) under the whole screen, in
   the dark palette as in the light one, as Grok does: no cell shows the terminal's own background.
   Raised things are lighter greys over it (`SURFACE`, `PANEL`); there is no accent colour.
 - **Grey for structure, colour for meaning.** Text is one of five greys (`STRONG`, `TEXT`,
@@ -91,10 +91,10 @@ header, and the spinner of its reasoning.
 
 **The engine's name**, outside the engine lists, is its provider as the harness names it
 (`providerName`: `Claude`, `ChatGPT`, `OpenRouter`), never the program behind it (`Claude Code`,
-`Codex`), which would read as another application than termorcli; an engine without one keeps its
+`Codex`), which would read as another application than orcli; an engine without one keeps its
 name. The engine lists and the sign-in name the program, its provider in the hint.
 
-**Code highlighting** is termorcli's own syntect theme of the Tokyo Night palette (enkia, MIT),
+**Code highlighting** is orcli's own syntect theme of the Tokyo Night palette (enkia, MIT),
 as Grok highlights code: keywords `#BB9AF7`, functions `#7AA2F7`, strings `#9ECE6A`, numbers and
 constants `#FF9E64`, operators and punctuation `#89DDFF`, brackets `#9ABDF5`, types and built-ins
 `#0DB9D7`, imports `#7DCFFF`, parameters `#E0AF68`, comments `#565F89`, plain text `#B2B2B2`; a
@@ -140,7 +140,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   it, the branch in `STRONG` dimmed and the folder in `FAINT`, then where the task will work
   (` · isolated worktree`) in `FAINT`. A folder the harness refuses (too big without git, one the
   sandbox must not grant, a task's own worktree…), at `harness_folder_kind` or at the first
-  `harness_start` (a repository moved or removed since included), never stops termorcli: the
+  `harness_start` (a repository moved or removed since included), never stops orcli: the
   session works without a project, in a folder of its own the harness gives it
   (`harness_session_folder`, `sessions/<task>` in its data), and the row
   says only ` · no project` (` · sans projet`) in `FAINT` after the folder, as a session's first
@@ -151,13 +151,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   an answer that names the folder; any other error (a timeout, a lost connection) and a folder
   the harness cannot give either are said in red in the row's place, as before. The folder of
   its own is asked for only when a task is prepared or started there, and one made but never
-  started in is deleted when termorcli leaves it (another session resumed, termorcli quit).
+  started in is deleted when orcli leaves it (another session resumed, orcli quit).
   Quitting gives the harness two seconds for that, after the terminal is given back: a folder
   a daemon that does not answer keeps stays in its data, swept by nothing. The
   input at the bottom, on the footer; the row above it is kept for a toast. Between them, centred
   in height, a card as Grok's (as wide as the screen less three columns on each side, a rounded
   `BORDER_DIM` border, a row and two columns of margin): Bloub (24 × 12 cells) on its left, then
-  `▌termorcli` bold `STRONG` with its version in `HINT`, its tagline in `MUTED`, and the keys that
+  `▌orcli` bold `STRONG` with its version in `HINT`, its tagline in `MUTED`, and the keys that
   start something, one a row, the action bold `STRONG` and its key bold `TEXT` against the right
   edge (send, new line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low
   or too narrow for it, the card when there is no room for its text. A menu of the message (`/`,
@@ -166,7 +166,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **First row**, as Grok's, in a session: the Git branch in `FAINT` (the short commit when detached, nothing
   outside a repository; read from `HEAD`, a worktree's `.git` file followed, at most every two
   seconds), then the folder shortened in `TEXT`: the home folder as `~`, every folder but the
-  last two by its first letter (`~/D/l/sandbox/termorch`), then ` · no project` (` · sans
+  last two by its first letter (`~/D/l/sandbox/orcharness`), then ` · no project` (` · sans
   projet`) in `FAINT` for a session working in a folder of its own. In a session, on the right: the context
   `29k / 256k` (French `29 k / 256 k`) in `STRONG` once the activity knows it (`YELLOW` from 70 %,
   `RED` from 90 %; the tokens alone without the window), then `│` in `FAINT` and `[Sidebar]`
@@ -178,8 +178,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   edge, its title on the first row's: the session's title in
   bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context, the
   files it changed, and the harness build at the bottom in `FAINT`. Above that build, as OpenCode's
-  update notice, the update the background check found (`update: termorcli 0.2.0 · harness 0.3.1 ·
-  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart termorcli to use
+  update notice, the update the background check found (`update: orcli 0.2.0 · harness 0.3.1 ·
+  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart orcli to use
   it` in `GREEN`; the footer says a new finding once (`update available: … (/update)`), and a failed
   install there (`update failed: …`), which drops the notice. Without the sidebar the notice stays:
   under the actions of the home card, and on the status line of a session under 110 columns. Its headings are bold `TEXT`,
@@ -194,12 +194,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   from a session's history too (`harness_account`), as the *Usage* tab of /status draws them, the noticed window named by the
   notice in its colour. It never goes in the conversation. Without the sidebar (under 110
   columns), the status line says the notice in words in the same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
-  is said in termorcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
+  is said in orcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
   on screen; with `--debug` it also says why the kernel restarted (`mode yolo : le noyau Python a
   redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
   cache (`cache.miss`, which it writes in French) is said in the language of the interface:
   `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`. Three more are information rows in `MUTED`, in termorcli's words, the raw text kept
+  changed)`. Three more are information rows in `MUTED`, in orcli's words, the raw text kept
   when it does not parse: a change of engine (`task.engine_changed`, `claude:cli>codex:default`)
   is `engine changed: Claude → ChatGPT`, by the engines' provider names; a reopened task
   (`task.reopened`) is `session resumed: new Python kernel, the engine starts from a summary of
@@ -262,17 +262,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   requested from the terminal. Until it reports focus, only a turn of at least five seconds can
   alert. A plan choice takes the place of the completion alert. Set `"alerts": "off"` to silence
   alerts, or `"alerts": "bell"` for only the bell (default: `"desktop"`).
-- **Terminal title**: `termorcli` at the opening screen and `termorcli · <title>` in a session,
+- **Terminal title**: `orcli` at the opening screen and `orcli · <title>` in a session,
   prefixed with `!` when a card, question or plan choice waits. The terminal's previous title is
   restored on exit where its title stack is supported. Set `"terminal_title": false` to leave it alone.
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
   input; with nothing left the footer says only `Ctrl+c:press again to quit` (`Ctrl+c:appuie
   encore pour quitter`), as Grok's, and a second one while it stays quits. Any other key forgets
   the first, and the footer its hint. `ctrl+d` on an empty input and `/quit` quit
-  at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌termorcli`
-  (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue termorcli -s
+  at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌orcli`
+  (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue orcli -s
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
-- **Resume** (`termorcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
+- **Resume** (`orcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint
   bars (`Enter:resume  │  Ctrl+e:preview  │  …`, then the archive keys on a second row) and `n / N`. Each session is one row as Grok's: `❯ title  ·  how long ago` (the marker on the
   selected one, the title `TEXT`, the time `HINT`), its folder at the right edge when all are
@@ -295,7 +295,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
   a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
   The rename box starts with the existing title, Enter saves and Esc cancels. The harness
-  stores titles and sends updates to the picker and session. With an older harness, termorcli
+  stores titles and sends updates to the picker and session. With an older harness, orcli
   stores titles by task id in its own folder.
 - **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
   checkpoints newest first, with the start of each prompt. Enter opens a new session there.
@@ -377,18 +377,18 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the footer says where to go.
 - **Diagnosis** (`/doctor`, `/diagnostic`): a modal as tall as four
   fifths of the screen at most, titled `Diagnosis`. `asking the harness…` until its answers
-  are in, then the report of `termorcli doctor` in `TEXT`: the installation, then one block per engine,
+  are in, then the report of `orcli doctor` in `TEXT`: the installation, then one block per engine,
   its name in bold, its rows indented under it, and its verdict after `→`, `GREEN` when the engine is
   usable and `RED` otherwise. Last, as `grok doctor` does, a block `Terminal` in bold: only what
   the process observes, `unknown` otherwise. `program` (`TERM_PROGRAM`, `TERM`); `new line`:
   whether Ctrl+Enter and Shift+Enter are told apart from Enter (the keyboard enhancement the
-  interface asked for and got; the Windows console reports modifiers; `termorcli doctor` asks
+  interface asked for and got; the Windows console reports modifiers; `orcli doctor` asks
   the terminal only when both standard input and output are one); `clipboard`: OSC 52, which no
   terminal confirms, and unverified over SSH (`SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`);
   `colours`: 24-bit when `COLORTERM` says `truecolor` or `24bit`; `multiplexer`: tmux, zellij or
   screen from their variables. Each finding that can get in the way has a row `fix: …` in
   `YELLOW` with the exact thing to do (`export COLORTERM=truecolor`, `set -g set-clipboard on` in
-  tmux…). `termorcli doctor --json` carries the same facts as `terminal`. A row too long goes on
+  tmux…). `orcli doctor --json` carries the same facts as `terminal`. A row too long goes on
   under its value, in the same colour. The arrows, the page keys and the wheel scroll it; its
   keys centred: `↑/↓ scroll  |  Esc close`.
 - **Task changes** (`/diff` or a click on a changed file in the sidebar): a list of files
@@ -408,7 +408,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `shift+tab` back, as do `→` and `←`; the tabs stay in place while the open one scrolls. The same for every engine: what
   an engine does not report is left out, never guessed. Labels are bold `TEXT` in one column,
   values `TEXT`, what explains a value `MUTED`.
-  - *Status*: termorcli's and the harness's versions, the session's name (`/rename to add a name`
+  - *Status*: orcli's and the harness's versions, the session's name (`/rename to add a name`
     in `MUTED` without one), its id, folder and placement (a session without a project names its
     own folder, and its placement says `no project, a folder of its own`, `sans projet, un dossier
     à part`, then `Why` (`Pourquoi`) gives the harness's refusal of the folder in `MUTED`, wrapped
@@ -430,7 +430,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
     the session (estimated cost, context, tool calls); each quota window of the account
-    by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when termorcli
+    by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when orcli
     does not know it), a gauge up to fifty cells as Grok's (`██████████░░░░░░░░░░`, filled in
     `MUTED`, `YELLOW` from 70% and `RED` from 90%, the rest `░` in `FAINT`), the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
     the daemon's last 24 hours, 7 days and 30 days of that engine's provider, one row a model
@@ -452,7 +452,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   file, `claude` or `codex`, for that agent's engine; OpenCode's, the user's and the project's
   for every engine; none of an agent's own while the engine is not resolved), grouped by
   origin under a header `v Claude (5 ready, 6 total)` in bold `STRONG` (`>` folded): the
-  engine's agent, OpenCode, termorcli (the harness's own file), Project. Each server
+  engine's agent, OpenCode, orcli (the harness's own file), Project. Each server
   `  › name [status] · 12 tools        (source)`: its name `STRONG`, its status in brackets
   (`[ready]` `GREEN`; `[connecting…]`, `[not connected yet]`, `[disabled]` and
   `[disabled for this session]` `HINT`; `[needs sign-in]` and `[not trusted]` `YELLOW`;
@@ -485,15 +485,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   row's source before the task); Space in a session disconnects a server or connects a
   disabled one; before a session it turns a server of the harness's own file off or on in
   that file (`harness_mcp_enable`), and for another file's server (an agent's, OpenCode's, a
-  project's), which the harness does not edit, remembers the choice for this run of termorcli
+  project's), which the harness does not edit, remembers the choice for this run of orcli
   and this folder (another folder neither shows nor sends it):
   the row says `[disabled for this session]`, and each start that creates a task names those
   of its engine and folder in `mcpDisabled` (resolved by name and source as it is sent, never
   another engine's declaration of the same name): the harness leaves them off from its first
   turn, the message going at once. A start in a folder of its own is the same session starting
   elsewhere: it sends the choices made for the session's folder, and the harness ignores a name
-  its task lacks. The field needs harness 0.2.30 (termorch#159): an
-  older harness ignores it and connects them as any other; `a` opens a line taking `termorcli mcp add`'s arguments
+  its task lacks. The field needs harness 0.2.30 (orcharness#159): an
+  older harness ignores it and connects them as any other; `a` opens a line taking `orcli mcp add`'s arguments
   (`name [--url URL] [--header k=v] [--env k=v] [-- command…]`, its refusals) for
   `harness_mcp_add`; `x` removes a server of the harness's own file after a confirmation
   (`harness_mcp_remove`), and on another row says which file declares it.
@@ -519,11 +519,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   as plain text to the file as well. A write error goes to standard error and fails the command.
 - **Piped input**: with a print prompt on the command line, text read from a pipe follows it
   between `<stdin>` and `</stdin>`. With no argument, the pipe supplies the whole prompt.
-- **Completions** (`termorcli completions <shell>`): writes a script for Bash, Zsh, Fish or
+- **Completions** (`orcli completions <shell>`): writes a script for Bash, Zsh, Fish or
   PowerShell to standard output. Its commands and options come from a single table.
 - **Configuration**: help and diagnosis show the path to `config.json` in the user's
-  `~/.termorcli` folder. A session that names no mode opens in `auto`. Its engine, model, effort, mode and language are defaults. `--profile <name>`
-  (or `TERMORCLI_PROFILE`) can override them, followed by explicit options. Where the
+  `~/.orcli` folder. A session that names no mode opens in `auto`. Its engine, model, effort, mode and language are defaults. `--profile <name>`
+  (or `ORCLI_PROFILE`) can override them, followed by explicit options. Where the
   file and options give no value, the last engine, model and effort are recalled before
   the built-in defaults. A configuration error says which file and key caused it.
 - **Keys**: the `keys` object overrides one action at a time (the focus on the conversation
@@ -675,7 +675,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │
   ↑:edit`). The status line of a
-  running turn adds `· n queued`. On Linux and macOS termorcli asks the terminal to report
+  running turn adds `· n queued`. On Linux and macOS orcli asks the terminal to report
   Ctrl+Enter apart from Enter; a terminal that cannot sends it as Ctrl+J, a new line.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
   The live item keeps all the text received and shows a part that grows each frame (about 60 a second,
@@ -685,7 +685,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Code sends the answer after a tool result that way) thus types out over up to a second instead of
   appearing at once. Characters are revealed whole, and an inline marker still open on the last line
   revealed (`` ` ``, `**`, outside a code block) waits for its pair, so that it never shows raw for a
-  frame (termorcli #171). The committed message goes on being revealed
+  frame (orcli #171). The committed message goes on being revealed
   where the text received left off when it continues that text, and is shown whole at once otherwise;
   the end of the turn does not cut a reveal short. Each item's lines are kept until it changes, so a
   frame wraps only the text that moved.
@@ -713,8 +713,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
   the valid values in the footer.
-- **Custom commands**: `commands/*.md` in the user's `~/.termorcli` folder and
-  `.termorcli/commands/*.md` in the session folder appear after built-in commands.
+- **Custom commands**: `commands/*.md` in the user's `~/.orcli` folder and
+  `.orcli/commands/*.md` in the session folder appear after built-in commands.
   The filename names the command. Its hint is the front matter's `description:` or
   the body's first line, with the origin of a project command. The project copy wins
   when both folders define a name. A built-in name, including its aliases, reserves
@@ -727,7 +727,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   per task until a turn ends or `/mcps` connects or disconnects a server, never while a
   listing is still on its way, and shows the last list meanwhile. During a turn it
   offers none (the harness refuses them then). Without a task there are
-  none: the harness needs one, and termorcli does not open a task for them. A built-in
+  none: the harness needs one, and orcli does not open a task for them. A built-in
   or custom command of the same name wins and hides the prompt (a custom one only on
   Linux and macOS: a Windows file name cannot hold the `:` of every prompt command). The words after the
   command go to the prompt's arguments in their declared order, quotes grouping words;
@@ -794,12 +794,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   list, it moves the selection. The terminal's own selection
   stays at hand with shift held. A click without a drag on a block's `[Copy]` button copies it.
   Set `"mouse": false` to leave all mouse events to the terminal.
-  In tmux with mouse off, termorcli also leaves them to the terminal.
+  In tmux with mouse off, orcli also leaves them to the terminal.
 - **Prompt to the top on send**, as Grok's "Snap prompt to top on send": a message sent goes
   to the top of the conversation (its block's first row on the conversation's first row) and
   its answer fills the page under it, blank rows under it until it does; what was above is
   scrolled away. Once the answer reaches the bottom, the conversation follows its end as it is
-  written, as Claude Code's and Codex's do (Grok's stays on the prompt; termorcli #192).
+  written, as Claude Code's and Codex's do (Grok's stays on the prompt; orcli #192).
   A reader who scrolls, searches, drags a selection or focuses an item before that keeps the
   view where they put it: what comes past the bottom then says `new activity · ↓ back to
   bottom` as below, and `ctrl+end`, a click on that row or scrolling to the end follow the end
@@ -843,7 +843,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   its last three lines in `MUTED`, after a `…` in `HINT` when earlier ones are left out. The orb
   (`src/tui/orb.rs`) is a sphere of 26 dots turning about every six seconds, in braille, 4 columns
   by 2 rows, in the engine's colour, beside the label and the first line (it stays: it is
-  termorcli's, Grok has none). Once anything else comes, one row: `◆ Thought for 2.5s ›`
+  orcli's, Grok has none). Once anything else comes, one row: `◆ Thought for 2.5s ›`
   (French `◆ Réflexion : 2,5 s ›`), `◆` and the time `HINT`, the word bold `HINT`, timed from its
   first delta to the first item after it, with its tenth under ten seconds. Codex reasons
   (`Reasoning…`, `Reasoned for 2.5s`, `Raisonnement`); the others think. A reasoning committed
@@ -861,11 +861,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   with, else its first statement past the imports and past the text of a long string, a command it
   runs shown as `$ git log -3`; cut with `…`. A cell of the harness's Python kernel (`run_code`)
   is named by that alone, bold `STRONG`, and says `python` before its duration: `◆ Lire la config
-  python · 0.1s` (termorcli #193), the tool's name being the harness's word, not the reader's;
+  python · 0.1s` (orcli #193), the tool's name being the harness's word, not the reader's;
   one with no code yet says `◆ python`. Its duration at the right edge in `FAINT` (from the
   call to its result, on the client's clock), a name alone cut before it. While it runs, the same row, `◆` in `VIOLET`: a step
   keeps one shape from its start to its end, as Claude Code's `● Bash(…)` and Codex's row in place
-  (termorcli #167), so that a call that ends does not flash; nothing of a step moves, the status
+  (orcli #167), so that a call that ends does not flash; nothing of a step moves, the status
   line spins and counts its time. Once done, `◆` is `GREEN` for a command that
   succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT` for any other step, `RED` for one that
   failed. Steps of one row follow each other with no
@@ -874,7 +874,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   step, its name says its kind. A Grok web step's name is bold `BLUE`. Code that calls a helper of
   the harness is a step named for it, with what it acts on: `skill operator-diagrams`, `write_file
   src/main.rs`, `grep fn main`. Code that searches the web or fetches pages
-  (`termorch.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
+  (`orcharness.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
   looks for or `fetch` with the hosts of its pages, and says what it brought back before its
   duration: `6 results · 20s`, `2 pages · 2.8s`.
   - *A command* (a shell, a `Bash`, code that runs) opened, or *any step that failed*, stands
@@ -919,7 +919,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   harness's answer. The agent's existing finished step determines when its state changes.
 - **Grouped steps**, as Grok's default density (*Tool density* `grouped`): two or more consecutive steps of one turn that
   succeeded or still run, and read, searched, listed, edited or ran a command, share one row (Grok waits for
-  three; termorcli folds from two so that a run never shrinks while it grows, termorcli #169): `◈ Edited 2 files,
+  three; orcli folds from two so that a run never shrinks while it grows, orcli #169): `◈ Edited 2 files,
   explored 1 directory, 4 files, 2 searches, ran 1 command +16 -2 ›` (French `◈ Modifié 2
   fichiers, exploré 1 dossier, 4 fichiers, 2 recherches, lancé 1 commande +16 -2 ›`): `◈` in
   `HINT`, each verb bold `MUTED` and what it counts `MUTED`, the lines the edits added `GREEN` and
@@ -986,7 +986,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   stopped turn: `Turn cancelled by user in 5.0s.` in `HINT` (French `Tour annulé par
   l’utilisateur en 5,0 s.`); a failed one: `Turn failed after 4s.` in `RED` (`Échec du tour
   après 4 s.`). It shows once the answer above it is revealed whole, never under text still
-  being written (termorcli #175).
+  being written (orcli #175).
 - **Reading column**: prose (an answer, a user's message, a page a web step read) is at most 100
   columns wide, however wide the terminal: a line read from one edge of a wide screen to the other is
   lost on the way back. Steps, their output and the turn's footer keep the conversation's width; a
@@ -1024,7 +1024,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `[1] https://host/path` with the host in `LINK` underlined and the rest `FAINT`. An address is whole when the conversation is wide
   enough (the terminal then opens it on its own click), cut with `…` otherwise. The same address has
   one number; an address that is its own label is just `LINK`.
-- **Opening a link**: termorcli captures the mouse, so it does what the terminal would. The mouse over
+- **Opening a link**: orcli captures the mouse, so it does what the terminal would. The mouse over
   a link (a label and its number, an address under the answer, a result of an opened web search from
   its title to its host) underlines all of it and the footer says `ctrl+click opens <address>` in `LINK`;
   a click with ctrl held opens the page in the system's browser and the footer says `opened
@@ -1033,7 +1033,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Code block** of an answer, as Grok's: its code on `PANEL` without a frame, a label or a
   margin row, from the indent across the reading column (further when a row of code is longer,
   never past the conversation), highlighted by its fence's language (syntect, the grammars `bat`
-  uses, termorcli's Tokyo Night theme of *Colours*; TypeScript and JSX read as JavaScript). An
+  uses, orcli's Tokyo Night theme of *Colours*; TypeScript and JSX read as JavaScript). An
   unknown language is plain `TEXT`. A row too long goes on under its indentation, not at the
   left edge (Grok wraps at column 0 and loses it). Under it, its footer: `◇ python   [Copy]`
   (French `[Copier]`), `◇ python` in `FAINT` (`◇ code` without a language), `[Copy]` in `HINT`;
@@ -1049,7 +1049,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   it names none), any other input as JSON in `TEXT`, on `SURFACE`: the first line behind `│`, the
   next ones behind `┆`, and `·` where a line too long for the card goes on (the bars `HINT`).
   Then a blank row and the answers the daemon offers, one radio row each,
-  numbered from 1 without a gap (Grok skips some numbers; termorcli does not): `1 (●) Allow (y)`
+  numbered from 1 without a gap (Grok skips some numbers; orcli does not): `1 (●) Allow (y)`
   chosen in the selected style to both edges, `2 (○) Whole turn (t)` otherwise (the digit `TEXT`,
   `(○)` `HINT`, the label `STRONG`; a refusal not chosen all `HINT`, as Grok's `No, reject`). A digit chooses and answers at once; the letter after each
   label still does, and `↑` `↓` `tab` move, `enter` answers the chosen one, `esc` denies. An
@@ -1059,7 +1059,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   answered again. The
   rule a harness proposes (`Always for this project: <tool> on <server> (p)`) is the last
   numbered row, as Grok's `Always allow`; no answer of the daemon goes without a digit (Grok's
-  `always-approve` row has none: termorcli's daemon offers no such answer, and `--yolo` is a mode
+  `always-approve` row has none: orcli's daemon offers no such answer, and `--yolo` is a mode
   asked before the session, never an answer here). Its keys are the footer's, as Grok's: `1–4:answer  │
   Tab:next option  │  Ctrl+n:deny with a note  │  p:this project  │  Ctrl+f:details  │
   Esc:deny`, each only when it works here; those that do not fit the row go from the last.
@@ -1082,7 +1082,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   against the composer, from its `❯` on.
 - **Spinner**: Grok's six-dot braille wheel (`⠋⠙⠹⠸⠼⠴⠦⠧`) in `TEXT`, one frame per 250 ms tick,
   before what the turn does (*Status line*). Each frame is one synchronized update (mode 2026), so the cursor never shows on its way.
-  With `"reduced_motion": true`, `NO_MOTION`, `TERMORCLI_SCREEN_READER` or `SCREEN_READER` set,
+  With `"reduced_motion": true`, `NO_MOTION`, `ORCLI_SCREEN_READER` or `SCREEN_READER` set,
   the indicators are static and streamed text appears as soon as it arrives.
 
 ## Icon
@@ -1095,7 +1095,7 @@ light one, as Bloub's icon does. No rings, no other state.
 - `assets/bloub.bin`: frames on a 24 × 24 pixel grid, for each of the two palettes: the head turned to
   each look of a grid (7 yaws by 5 pitches), its eyes open, half shut and shut. `tools/bloub/render.ts`
   makes it from Bloub's own engine (its `idle` state), at a pinned commit: change the script and run it
-  again, never the file. termorcli embeds the file and draws it with `▀`/`▄`, two pixels a cell
+  again, never the file. orcli embeds the file and draws it with `▀`/`▄`, two pixels a cell
   (`src/tui/icon.rs`); an empty pixel shows the canvas.
 - Bloub holds a look 1.8 s, turns its eyes to another one drawn at random in 0.3 s, and blinks in one
   hold out of three. The opening screen redraws every 50 ms for it, and only then. With reduced motion,

@@ -19,7 +19,7 @@ pub struct Settings {
     /// `false`: a message sent leaves the conversation where it is, at its end.
     pub snap_prompt_to_top: Option<bool>,
     pub keys: keymap::Overrides,
-    /// When termorcli looks for updates (`update`: notify, auto, disable).
+    /// When orcli looks for updates (`update`: notify, auto, disable).
     pub update: Option<crate::upgrade::Policy>,
 }
 
@@ -82,11 +82,9 @@ impl Settings {
     pub fn motion_reduced(&self) -> bool {
         self.reduced_motion == Some(true)
             || std::env::var_os("NO_MOTION").is_some()
-            || ["TERMORCLI_SCREEN_READER", "SCREEN_READER"]
-                .iter()
-                .any(|name| {
-                    std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
-                })
+            || ["ORCLI_SCREEN_READER", "SCREEN_READER"].iter().any(|name| {
+                std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+            })
     }
 
     pub fn capture_mouse(&self) -> bool {
@@ -264,8 +262,8 @@ impl Drop for TabTitle {
 fn tab_title(title: Option<&str>, waiting: bool) -> String {
     let prefix = if waiting { "! " } else { "" };
     match title.map(safe_text).filter(|title| !title.is_empty()) {
-        Some(title) => format!("{prefix}termorcli · {title}"),
-        None => format!("{prefix}termorcli"),
+        Some(title) => format!("{prefix}orcli · {title}"),
+        None => format!("{prefix}orcli"),
     }
 }
 
@@ -279,7 +277,7 @@ pub fn write_alert(
         Alerts::Off => return Ok(()),
         Alerts::Bell => out.write_all(b"\x07")?,
         Alerts::Desktop => {
-            let title = if title.is_empty() { "termorcli" } else { title };
+            let title = if title.is_empty() { "orcli" } else { title };
             let message = match alert {
                 Alert::Done => tr!("Turn complete", "Tour terminé"),
                 Alert::Failed => tr!("Turn failed", "Échec du tour"),
@@ -328,8 +326,8 @@ mod tests {
 
     #[test]
     fn tab_title_marks_an_answer_and_strips_terminal_commands() {
-        assert_eq!(tab_title(None, false), "termorcli");
-        assert_eq!(tab_title(Some("a\x07b\x1b"), true), "! termorcli · ab");
+        assert_eq!(tab_title(None, false), "orcli");
+        assert_eq!(tab_title(Some("a\x07b\x1b"), true), "! orcli · ab");
     }
 
     #[test]

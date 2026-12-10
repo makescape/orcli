@@ -24,7 +24,7 @@ const LOCK_STALE: Duration = Duration::from_secs(10);
 #[derive(Debug, Default)]
 pub struct History {
     pub entries: Vec<String>,
-    /// `None`: nothing is written (a test, or no termorcli folder).
+    /// `None`: nothing is written (a test, or no orcli folder).
     path: Option<PathBuf>,
 }
 
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn messages_come_back_in_a_later_session_and_a_repeat_is_kept_once() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("termorcli").join("history.jsonl");
+        let path = dir.path().join("orcli").join("history.jsonl");
         let mut history = History::open(Some(path.clone()));
         assert!(history.entries.is_empty());
         for text in ["un", "deux", "deux", "trois\nsur deux lignes"] {

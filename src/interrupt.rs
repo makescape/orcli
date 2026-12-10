@@ -1,4 +1,4 @@
-//! Ctrl+C caught instead of ending termorcli at once, for a command that started work in the
+//! Ctrl+C caught instead of ending orcli at once, for a command that started work in the
 //! daemon and must stop it first: `mcp auth` cancels its login, `-p` stops its turn.
 use std::sync::atomic::{AtomicBool, Ordering};
 

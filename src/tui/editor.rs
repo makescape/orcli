@@ -536,7 +536,7 @@ fn editor_command(editor: &OsStr, path: &Path) -> Command {
         command
             .arg("-c")
             .arg(format!("exec {editor} \"$1\""))
-            .arg("termorcli")
+            .arg("orcli")
             .arg(path);
         command
     }
@@ -546,8 +546,8 @@ fn editor_command(editor: &OsStr, path: &Path) -> Command {
         let mut command = Command::new("cmd.exe");
         command
             .args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{editor} \"%TERMORCLI_EDITOR_FILE%\"\""))
-            .env("TERMORCLI_EDITOR_FILE", path);
+            .raw_arg(format!("\"{editor} \"%ORCLI_EDITOR_FILE%\"\""))
+            .env("ORCLI_EDITOR_FILE", path);
         command
     }
 }

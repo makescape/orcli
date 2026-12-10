@@ -1,4 +1,4 @@
-//! `termorcli doctor` and `/doctor`: what the harness answers about itself and about each
+//! `orcli doctor` and `/doctor`: what the harness answers about itself and about each
 //! engine, read in one go, and for each engine whether a session can run on it or the
 //! first thing that stops it. Read-only calls; what the harness says is shown as received.
 use serde_json::{json, Map, Value};
@@ -30,11 +30,11 @@ fn cli_instances<'a>(instances: &'a [Value], engine: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The instance of the engine's own CLI a session of termorcli runs on: none unless the
+/// The instance of the engine's own CLI a session of orcli runs on: none unless the
 /// engine's own account reads signed out (`own_signed_out`), then the first borrowed
 /// instance the harness lists ready whose account reads signed in (`connected`, asked
 /// in that order and no further). The harness never puts the CLI's login in place of an
-/// account or instance it is given, so termorcli names it.
+/// account or instance it is given, so orcli names it.
 pub fn cli_login<'a>(
     own_signed_out: bool,
     engine: &str,
@@ -168,7 +168,7 @@ pub fn collect(call: &dyn Fn(&str, Value) -> Result<Value, String>) -> Value {
 pub enum Verdict {
     Usable,
     /// Usable on the login of the engine's own CLI (`via_cli`): its own account borrows
-    /// it, or termorcli names that CLI's instance.
+    /// it, or orcli names that CLI's instance.
     UsableViaCli(String),
     /// Turned off, or not installed, on this machine.
     Off,
@@ -335,7 +335,7 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
         format!("{label}{}{value}", " ".repeat(pad))
     };
     let indented = |label: &str, value: String| format!("  {}", row(label, value));
-    let mut lines = vec![row("termorcli", env!("CARGO_PKG_VERSION").to_owned())];
+    let mut lines = vec![row("orcli", env!("CARGO_PKG_VERSION").to_owned())];
     lines.push(row("harness", said(&report["version"], text)));
     lines.extend(head.iter().map(|(label, value)| row(label, value.clone())));
     let status = &report["status"];
@@ -344,15 +344,12 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     if let Some(reason) = sandbox_reason(&status["ok"]) {
         lines.push(row("", reason));
     }
-    let ours = termorch_rpc::PROTOCOL_VERSION;
+    let ours = orcharness_rpc::PROTOCOL_VERSION;
     lines.push(row(
         tr!("protocol", "protocole"),
         said(status, |status| {
             let theirs = text(&status["rpcProtocol"]);
-            trf!(
-                "{theirs} (termorcli: {ours})",
-                "{theirs} (termorcli : {ours})"
-            )
+            trf!("{theirs} (orcli: {ours})", "{theirs} (orcli : {ours})")
         }),
     ));
     if let Some(error) = report["engines"]["error"].as_str() {
@@ -445,7 +442,7 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     lines
 }
 
-/// How the keyboard reaches termorcli, as the caller observed it: `Some(true)` when the
+/// How the keyboard reaches orcli, as the caller observed it: `Some(true)` when the
 /// terminal took the keyboard enhancement (Ctrl+Enter told apart from Enter), `Some(false)`
 /// when it did not, `None` when it could not be asked (no terminal).
 pub fn terminal(keyboard: Option<bool>) -> Value {
@@ -600,8 +597,8 @@ fn terminal_lines(terminal: &Value) -> Vec<String> {
     if !truecolor {
         lines.push(fix(
             tr!(
-                "termorcli paints its greys in 24-bit colour: if the terminal draws it, export COLORTERM=truecolor",
-                "termorcli peint ses gris en couleurs 24 bits : si le terminal les affiche, exporte COLORTERM=truecolor"
+                "orcli paints its greys in 24-bit colour: if the terminal draws it, export COLORTERM=truecolor",
+                "orcli peint ses gris en couleurs 24 bits : si le terminal les affiche, exporte COLORTERM=truecolor"
             )
             .to_owned(),
         ));
@@ -635,7 +632,7 @@ mod tests {
             params["instance"].as_str(),
         ) {
             ("server_version", ..) => Ok(json!("0.2.4+3d0eb48")),
-            ("harness_status", ..) => Ok(json!({ "sandbox": "appcontainer", "rpcProtocol": 3 })),
+            ("harness_status", ..) => Ok(json!({ "sandbox": "appcontainer", "rpcProtocol": 4 })),
             ("harness_engines", ..) => Ok(json!([
                 { "id": "codex", "name": "Codex", "accounts": true, "provider": "chatgpt" },
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
@@ -798,8 +795,8 @@ mod tests {
         let head = [("données".to_owned(), "/d".to_owned())];
         let french = render(&report, &head).join("\n");
         assert!(french.starts_with(&format!(
-            "termorcli      {}\nharness        0.2.4+3d0eb48\ndonnées        /d\n\
-             sandbox        appcontainer\nprotocole      3 (termorcli : 3)\n",
+            "orcli          {}\nharness        0.2.4+3d0eb48\ndonnées        /d\n\
+             sandbox        appcontainer\nprotocole      4 (orcli : 4)\n",
             env!("CARGO_PKG_VERSION")
         )));
         assert!(french.contains(
@@ -848,7 +845,7 @@ mod tests {
     fn landlock_without_namespaces_is_said_partial_with_the_harness_s_reason() {
         let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
                       Cause : kernel.apparmor_restrict_unprivileged_userns=1";
-        let status = json!({ "sandbox": "landlock", "sandboxReason": reason, "rpcProtocol": 3 });
+        let status = json!({ "sandbox": "landlock", "sandboxReason": reason, "rpcProtocol": 4 });
         let report = json!({ "status": { "ok": status } });
         let french = render(&report, &[]);
         assert_eq!(french[2], "sandbox        landlock (confinement partiel)");

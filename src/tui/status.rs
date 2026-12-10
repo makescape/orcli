@@ -321,7 +321,7 @@ pub fn quota_lines(account: &Value, limit: &str, room: usize, now: i64) -> Vec<L
     lines
 }
 
-/// A quota window as the provider names it, said in words when termorcli knows it.
+/// A quota window as the provider names it, said in words when orcli knows it.
 fn limit_name(raw: &str) -> String {
     let model = |model: &str| {
         let mut name = model.replace('_', " ");
@@ -557,10 +557,7 @@ impl StatusReport {
             (
                 tr!("Version", "Version").to_owned(),
                 said(
-                    format!(
-                        "termorcli {} · harness {harness}",
-                        env!("CARGO_PKG_VERSION")
-                    ),
+                    format!("orcli {} · harness {harness}", env!("CARGO_PKG_VERSION")),
                     TEXT,
                 ),
             ),
@@ -1101,14 +1098,14 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
     ];
     let mut lines = fields(rows);
     let path = crate::config::path().map_or_else(
-        |_| "~/.termorcli/config.json".to_owned(),
+        |_| "~/.orcli/config.json".to_owned(),
         |path| path.display().to_string(),
     );
     lines.push(Line::default());
     lines.push(Line::from(said(
         trf!(
-            "Edit {path}, then restart termorcli.",
-            "Modifie {path}, puis relance termorcli."
+            "Edit {path}, then restart orcli.",
+            "Modifie {path}, puis relance orcli."
         ),
         MUTED,
     )));

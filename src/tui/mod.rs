@@ -11,7 +11,7 @@
 //! - [`paste`]: a paste told apart from typing, its images and file references
 //! - [`code`]: code blocks of answers on a neutral panel, highlighted; inline code
 //! - [`history`]: the messages sent, kept across sessions for the arrows
-//! - [`sessions`]: past sessions read from the journal, for `termorcli resume`
+//! - [`sessions`]: past sessions read from the journal, for `orcli resume`
 //! - [`icon`]: Bloub on the opening screen, drawn from `assets/bloub.bin`
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 pub(crate) mod activity;
@@ -82,8 +82,8 @@ const TICK: Duration = Duration::from_millis(250);
 pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
-            "termorcli opens in an interactive terminal; for a script, see `termorcli help`",
-            "termorcli s’ouvre dans un terminal interactif ; pour un script, vois `termorcli help`"
+            "orcli opens in an interactive terminal; for a script, see `orcli help`",
+            "orcli s’ouvre dans un terminal interactif ; pour un script, vois `orcli help`"
         )
         .to_owned());
     }
@@ -110,7 +110,7 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     )?);
     let mut app = App::new(Some(daemon), tx.clone(), settings);
 
-    // `init` also restores the terminal if termorcli panics.
+    // `init` also restores the terminal if orcli panics.
     let mut terminal = ratatui::init();
     // Asked before the key reader starts: the reader would take the terminal's answer,
     // and crossterm would wait 2 s for it at every launch.
@@ -278,7 +278,7 @@ fn edit_draft(
     Ok(())
 }
 
-/// What stays in the terminal once termorcli closes on a session, as OpenCode and Codex
+/// What stays in the terminal once orcli closes on a session, as OpenCode and Codex
 /// leave it: the name, the session's title, the command that takes it up again, and
 /// what it cost. Nothing when no message was sent.
 fn epilogue(app: &App) -> Option<String> {
@@ -293,7 +293,7 @@ fn epilogue(app: &App) -> Option<String> {
     });
     let row = |label: &str, value: &str| format!("  {muted}{label:<10}{RESET}{BOLD}{value}{RESET}");
     let mut lines = vec![
-        format!("  {accent}▌{RESET}{BOLD}termorcli{RESET}"),
+        format!("  {accent}▌{RESET}{BOLD}orcli{RESET}"),
         String::new(),
     ];
     // The title is the first line of a message: its control characters would reach the
@@ -307,7 +307,7 @@ fn epilogue(app: &App) -> Option<String> {
     }
     lines.push(row(
         tr!("Continue", "Reprendre"),
-        &format!("termorcli -s {task}"),
+        &format!("orcli -s {task}"),
     ));
     if let Some(tokens) = app.activity.tokens.filter(|tokens| *tokens > 0) {
         let tokens = activity::count(tokens);
@@ -651,7 +651,7 @@ mod tests {
             "↑↓:déplacer  │  Entrée:choisir  │  Échap:fermer"
         );
         assert_eq!(at(&home, "Demande quelque chose…"), top + 7, "{home:#?}");
-        assert!(!has(&home, "▌termorcli"), "{home:#?}");
+        assert!(!has(&home, "▌orcli"), "{home:#?}");
         // The selected row's grey starts at its marker, two columns in, as Grok's.
         let buffer = frame(&mut app, 100, 36);
         let (x, y) = locate(&buffer, "❯ ask").unwrap();
@@ -675,7 +675,7 @@ mod tests {
         );
         // Closed, the card is back.
         press(&mut app, KeyCode::Esc);
-        assert!(has(&screen(&mut app, 100, 36), "▌termorcli"));
+        assert!(has(&screen(&mut app, 100, 36), "▌orcli"));
         // In a session: above the input, under the conversation.
         app.task = Some("desk-status".into());
         app.transcript.push(Item::User("salut".into()));
@@ -959,7 +959,7 @@ mod tests {
         let status = tab(
             &mut app,
             &[
-                "Version        termorcli",
+                "Version        orcli",
                 "Session        /rename pour lui donner un nom",
                 "Identifiant    desk-status",
                 "Modèle         sol · high · Rapide",
@@ -987,7 +987,7 @@ mod tests {
                 "Langue                          Français",
                 "Thème                           auto (par défaut)",
                 "Mettre en file pendant un tour  non (par défaut)",
-                "config.json, puis relance termorcli.",
+                "config.json, puis relance orcli.",
             ],
         );
         press(&mut app, KeyCode::Right);
@@ -1109,7 +1109,7 @@ mod tests {
                 "{shown:#?}"
             );
             assert!(
-                from(7).starts_with("│ v termorcli (1 prêt, 1 au total)"),
+                from(7).starts_with("│ v orcli (1 prêt, 1 au total)"),
                 "{shown:#?}"
             );
             assert!(
@@ -1299,7 +1299,7 @@ mod tests {
         let mut app = App::new(None, tx, settings());
         app.update(engines());
         let screen = screen(&mut app, 100, 30);
-        assert!(has(&screen, "▌termorcli"), "{screen:#?}");
+        assert!(has(&screen, "▌orcli"), "{screen:#?}");
         assert!(has(&screen, "❯ Demande quelque chose…"));
         // What the next turn runs with is on the composer's border, as Grok writes it;
         // `ask`, Grok's Normal, has no word.
@@ -1821,7 +1821,7 @@ mod tests {
         assert!(has(&screen_here, "il y a 14 min") && has(&screen_here, "Recenser les features"));
         assert!(has(&screen_here, "1 / 1"));
         // Nothing of the opening screen behind it.
-        assert!(!has(&screen_here, "Demande quelque chose") && !has(&screen_here, "termorcli"));
+        assert!(!has(&screen_here, "Demande quelque chose") && !has(&screen_here, "orcli"));
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::Tab,
             KeyModifiers::NONE,
@@ -2968,13 +2968,13 @@ mod tests {
                 app.update(Msg::Tick);
             }
             let shown = screen(&mut app, 100, 30);
-            assert!(has(&shown, "restart termorcli to use it"), "{shown:#?}");
+            assert!(has(&shown, "restart orcli to use it"), "{shown:#?}");
             // In a session under 110 columns, no sidebar: the status line says it.
             type_text(&mut app, "ajoute un test");
             press(&mut app, KeyCode::Enter);
             app.busy = false;
             let shown = screen(&mut app, 100, 30);
-            assert!(has(&shown, "restart termorcli to use it"), "{shown:#?}");
+            assert!(has(&shown, "restart orcli to use it"), "{shown:#?}");
         });
     }
 
@@ -2987,40 +2987,34 @@ mod tests {
         type_text(&mut app, "ajoute un test");
         press(&mut app, KeyCode::Enter);
         crate::i18n::with(crate::i18n::Lang::En, || {
-            app.update(Msg::Update(Event::Available("termorcli 0.2.0".into())));
+            app.update(Msg::Update(Event::Available("orcli 0.2.0".into())));
             let shown = screen(&mut app, 140, 40);
-            assert!(
-                has(&shown, "update: termorcli 0.2.0 · /update"),
-                "{shown:#?}"
-            );
-            app.update(Msg::Update(Event::Installing("termorcli 0.2.0".into())));
-            assert!(has(&screen(&mut app, 140, 40), "updating termorcli 0.2.0…"));
+            assert!(has(&shown, "update: orcli 0.2.0 · /update"), "{shown:#?}");
+            app.update(Msg::Update(Event::Installing("orcli 0.2.0".into())));
+            assert!(has(&screen(&mut app, 140, 40), "updating orcli 0.2.0…"));
             app.update(Msg::Update(Event::Installed(Ok(
                 crate::upgrade::Upgraded {
-                    lines: vec!["termorcli 0.1.0 → 0.2.0".into()],
-                    installed: vec!["termorcli 0.2.0".into()],
+                    lines: vec!["orcli 0.1.0 → 0.2.0".into()],
+                    installed: vec!["orcli 0.2.0".into()],
                 },
             ))));
             let shown = screen(&mut app, 140, 40);
             // In the sidebar's 40 columns, over two rows; the toast says what the install did.
-            assert!(
-                has(&shown, "termorcli 0.2.0 installed · restart"),
-                "{shown:#?}"
-            );
-            assert!(has(&shown, "termorcli to use it"), "{shown:#?}");
-            assert!(has(&shown, "✓ termorcli 0.1.0 → 0.2.0"), "{shown:#?}");
+            assert!(has(&shown, "orcli 0.2.0 installed · restart"), "{shown:#?}");
+            assert!(has(&shown, "orcli to use it"), "{shown:#?}");
+            assert!(has(&shown, "✓ orcli 0.1.0 → 0.2.0"), "{shown:#?}");
             // An update that installed nothing (a source build told to rebuild) keeps no
             // restart reminder.
             app.update(Msg::Update(Event::Installed(Ok(
                 crate::upgrade::Upgraded {
-                    lines: vec!["termorcli 0.1.0 is built from the sources".into()],
+                    lines: vec!["orcli 0.1.0 is built from the sources".into()],
                     installed: Vec::new(),
                 },
             ))));
             let shown = screen(&mut app, 140, 40);
             assert!(!has(&shown, "installed · restart"), "{shown:#?}");
             assert!(
-                has(&shown, "✓ termorcli 0.1.0 is built from the sources"),
+                has(&shown, "✓ orcli 0.1.0 is built from the sources"),
                 "{shown:#?}"
             );
             // A failed install says why and drops the notice.
@@ -5249,10 +5243,7 @@ mod tests {
         // `/` typed: the card goes, the menu stays against the composer.
         type_text(&mut app, "/mo");
         let menu = screen(&mut app, 120, 40);
-        assert!(
-            !has(&menu, "▌termorcli") && has(&menu, "/model"),
-            "{menu:#?}"
-        );
+        assert!(!has(&menu, "▌orcli") && has(&menu, "/model"), "{menu:#?}");
         // The command typed in blue, as Grok's; text in STRONG, its prompt TEXT.
         let buffer = frame(&mut app, 120, 40);
         // The composer's row, under the menu's own `❯ /model`.
@@ -5261,7 +5252,7 @@ mod tests {
         assert_eq!(buffer[(x + 2, y)].fg, theme::BLUE);
         assert_eq!(buffer[(x + 4, y)].fg, theme::BLUE);
         press(&mut app, KeyCode::Esc);
-        assert!(has(&screen(&mut app, 120, 40), "▌termorcli"));
+        assert!(has(&screen(&mut app, 120, 40), "▌orcli"));
         app.editor.set("/model gpt bonjour".into());
         let buffer = frame(&mut app, 120, 40);
         let (x, y) = locate(&buffer, "/model gpt").unwrap();
@@ -5695,7 +5686,7 @@ mod tests {
         };
         let said = plain(epilogue(&app).unwrap());
         assert!(said.contains("  Session   la météo à Paris"), "{said}");
-        assert!(said.contains("  Reprendre termorcli -s desk-42"), "{said}");
+        assert!(said.contains("  Reprendre orcli -s desk-42"), "{said}");
         assert!(said.contains("  Contexte  24"), "{said}");
         // A title's control characters never reach the terminal.
         app.title = Some("météo\x1b]52;c;bad\x07".into());
@@ -5706,7 +5697,7 @@ mod tests {
         );
         crate::i18n::with(crate::i18n::Lang::En, || {
             let said = plain(epilogue(&app).unwrap());
-            assert!(said.contains("  Continue  termorcli -s desk-42"), "{said}");
+            assert!(said.contains("  Continue  orcli -s desk-42"), "{said}");
             assert!(said.contains("  Spent     $0.08"), "{said}");
         });
     }
@@ -5810,15 +5801,13 @@ mod tests {
     }
 
     /// A real turn through the real daemon, on the screen of a test: run by hand with
-    /// `TERMORCLI_HARNESS=<termorch-kerneld> TERMORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
+    /// `ORCLI_HARNESS=<orcharness-kerneld> ORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
     /// It spends one small turn of the default engine's account.
     #[test]
     #[ignore]
     fn a_real_turn_reaches_the_screen() {
-        let program =
-            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
-        let data =
-            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
@@ -5882,16 +5871,14 @@ mod tests {
         assert!(app.transcript.tools() >= 1);
     }
 
-    /// Run with `TERMORCLI_HARNESS`, `TERMORCLI_E2E_DATA` and `TERMORCLI_E2E_ENGINE`
+    /// Run with `ORCLI_HARNESS`, `ORCLI_E2E_DATA` and `ORCLI_E2E_ENGINE`
     /// set for a harness with turn editing and a signed-in engine. It spends one turn.
     #[test]
     #[ignore]
     fn a_real_turn_undoes_and_redoes_its_files_and_conversation() {
-        let program =
-            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
-        let data =
-            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
-        let engine = std::env::var("TERMORCLI_E2E_ENGINE").expect("TERMORCLI_E2E_ENGINE");
+        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
+        let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
         // A plain folder matches the in-place placement and gets private checkpoints.
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
@@ -6031,11 +6018,9 @@ mod tests {
 
     impl RealApprovals {
         fn start(mode: &str) -> Self {
-            let program =
-                PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
-            let data =
-                PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
-            let engine = std::env::var("TERMORCLI_E2E_ENGINE").expect("TERMORCLI_E2E_ENGINE");
+            let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+            let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
+            let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
             let folder = tempfile::tempdir().unwrap();
             let (tx, rx) = channel();
             let events = tx.clone();
@@ -6195,7 +6180,7 @@ mod tests {
         assert!(run.app.supports("userShellProtocol"));
         run.submit("Reply exactly READY and do not use any tools.");
         run.wait("session ready for shell", |run| !run.app.busy);
-        type_text(&mut run.app, "!printf 'TERMORCLI_LIVE_%s\\n' SHELL");
+        type_text(&mut run.app, "!printf 'ORCLI_LIVE_%s\\n' SHELL");
         assert!(has(&screen(&mut run.app, 100, 30), "! Shell"));
         press(&mut run.app, KeyCode::Enter);
         run.wait("shell response", |run| {
@@ -6212,13 +6197,13 @@ mod tests {
         assert_eq!(answer["status"], "ok", "harness_user_shell: {answer}");
         assert_eq!(answer["exitCode"], 0, "harness_user_shell: {answer}");
         assert_eq!(
-            answer["output"], "TERMORCLI_LIVE_SHELL\n",
+            answer["output"], "ORCLI_LIVE_SHELL\n",
             "harness_user_shell: {answer}"
         );
         run.wait("projected shell output", |run| run.app.transcript.items.iter().any(|item|
-            matches!(item, Item::Tool(tool) if tool.name == "user_shell" && tool.output == "TERMORCLI_LIVE_SHELL\n")
+            matches!(item, Item::Tool(tool) if tool.name == "user_shell" && tool.output == "ORCLI_LIVE_SHELL\n")
         ));
-        assert!(has(&screen(&mut run.app, 100, 30), "TERMORCLI_LIVE_SHELL"));
+        assert!(has(&screen(&mut run.app, 100, 30), "ORCLI_LIVE_SHELL"));
         assert!(!run.app.shell_mode);
     }
 
@@ -6250,7 +6235,7 @@ mod tests {
             "{:?}",
             run.app.transcript.items
         );
-        let message = "Stop the list now and reply exactly TERMORCLI_LIVE_STEERING.";
+        let message = "Stop the list now and reply exactly ORCLI_LIVE_STEERING.";
         type_text(&mut run.app, message);
         press(&mut run.app, KeyCode::Enter);
         run.wait("steering response", |run| run.steer.is_some());
@@ -6273,15 +6258,13 @@ mod tests {
 
     /// A plan turn through the real daemon: the model's question is answered on screen, its
     /// plan comes framed, and the choice to build it follows. Run by hand as
-    /// [`a_real_turn_reaches_the_screen`], `TERMORCLI_E2E_ENGINE` (`claude`, `codex`) naming
+    /// [`a_real_turn_reaches_the_screen`], `ORCLI_E2E_ENGINE` (`claude`, `codex`) naming
     /// the engine; it spends one turn.
     #[test]
     #[ignore]
     fn a_real_plan_turn_asks_a_question_and_proposes_a_plan() {
-        let program =
-            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
-        let data =
-            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("main.py"), "print('bonjour')\n").unwrap();
         let (tx, rx) = channel();
@@ -6299,7 +6282,7 @@ mod tests {
                 folder: folder.path().to_owned(),
                 placement: Some("folder".into()),
                 mode: "plan".into(),
-                engine: std::env::var("TERMORCLI_E2E_ENGINE").ok(),
+                engine: std::env::var("ORCLI_E2E_ENGINE").ok(),
                 ..settings()
             },
         );
@@ -6314,8 +6297,8 @@ mod tests {
         while app.settings.engine.is_none() || app.harness_version.is_none() || app.starting {
             next(&mut app);
         }
-        // `TERMORCLI_E2E_PROMPT` asks something else; the question is then the model's choice.
-        let prompt = std::env::var("TERMORCLI_E2E_PROMPT").unwrap_or_else(|_| {
+        // `ORCLI_E2E_PROMPT` asks something else; the question is then the model's choice.
+        let prompt = std::env::var("ORCLI_E2E_PROMPT").unwrap_or_else(|_| {
             "Planifie l'ajout d'une option --version à main.py. Avant le plan, pose-moi une \
              seule question à choix sur le format de sortie."
                 .to_owned()
@@ -6369,10 +6352,8 @@ mod tests {
             64, 32, 16, 8, 4, 130, 47, 193, 2, 50, 195, 252, 46, 112, 253, 35, 61, 0, 0, 0, 0, 73,
             69, 78, 68, 174, 66, 96, 130,
         ];
-        let program =
-            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
-        let data =
-            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let pictures = tempfile::tempdir().unwrap();
         let image = pictures.path().join("carré rouge.png");
@@ -6433,16 +6414,14 @@ mod tests {
         assert!(answer.contains("rouge"), "{answer}");
     }
 
-    /// A session closed, then resumed by `termorcli resume <id>`: its conversation is back on
+    /// A session closed, then resumed by `orcli resume <id>`: its conversation is back on
     /// screen and its engine remembers it. Run by hand as [`a_real_turn_reaches_the_screen`];
     /// it spends two small turns.
     #[test]
     #[ignore]
     fn a_closed_session_is_resumed_with_its_memory() {
-        let program =
-            PathBuf::from(std::env::var_os("TERMORCLI_HARNESS").expect("TERMORCLI_HARNESS"));
-        let data =
-            PathBuf::from(std::env::var_os("TERMORCLI_E2E_DATA").expect("TERMORCLI_E2E_DATA"));
+        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
@@ -6483,7 +6462,7 @@ mod tests {
         }
         wait(&mut first, &|app| !app.busy);
         let task = first.task.clone().expect("a task");
-        // `/nouveau` closes the task, as leaving termorcli does; resumed once it is closed.
+        // `/nouveau` closes the task, as leaving orcli does; resumed once it is closed.
         type_text(&mut first, "/nouveau");
         press(&mut first, KeyCode::Enter);
         drop(first);

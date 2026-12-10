@@ -78,7 +78,7 @@ impl Server {
         })
     }
 
-    /// The file named when termorcli does not edit it: the listing's, else its source.
+    /// The file named when orcli does not edit it: the listing's, else its source.
     fn file_label(&self) -> &str {
         self.file
             .as_deref()
@@ -143,14 +143,14 @@ pub fn journal_tools(events: &Value) -> HashMap<String, Vec<Tool>> {
 }
 
 /// Where the start of an MCP sign-in (`harness_mcp_login`) stands, shared with the thread
-/// that asked it: the harness answers it only once its discovery is over, and termorcli
+/// that asked it: the harness answers it only once its discovery is over, and orcli
 /// may be leaving by then.
 #[derive(Debug)]
 pub enum McpStart {
     Asked,
     /// Its answer went to the interface, with the login it gave.
     Answered(Option<u64>),
-    /// termorcli is leaving: the thread cancels the login the answer gives.
+    /// orcli is leaving: the thread cancels the login the answer gives.
     Abandoned,
 }
 
@@ -207,7 +207,7 @@ pub struct Mcps {
     /// The opening whose session read the listing for the origins.
     pub origins_asked: Option<u32>,
     /// Declarations of a file the harness does not edit (the folder they were turned off
-    /// in, name and source), turned off before the session for this run of termorcli: a
+    /// in, name and source), turned off before the session for this run of orcli: a
     /// task created in that folder leaves each one it holds off from its start
     /// (`mcpDisabled`), never another declaration of the name; elsewhere none is shown
     /// or sent.
@@ -220,7 +220,7 @@ pub struct Mcps {
 }
 
 impl Mcps {
-    /// The status a row shows: `connecting` while termorcli connects or probes it,
+    /// The status a row shows: `connecting` while orcli connects or probes it,
     /// `deferred` before the session for one turned off for this run.
     pub fn shown<'a>(&'a self, server: &'a Server, session: bool) -> &'a str {
         if self.busy.contains(&server.name) || self.probing.contains(&server.key()) {
@@ -474,7 +474,7 @@ pub enum Group {
     /// An agent's own file (`claude`, `codex`).
     Agent(String),
     OpenCode,
-    /// The harness's own file, the one `termorcli mcp add` writes.
+    /// The harness's own file, the one `orcli mcp add` writes.
     Harness,
     /// A project's declaration.
     Project,
@@ -498,7 +498,7 @@ impl Group {
             Self::Agent(agent) if agent == "codex" => "Codex",
             Self::Agent(_) => "Claude",
             Self::OpenCode => "OpenCode",
-            Self::Harness => "termorcli",
+            Self::Harness => "orcli",
             Self::Project => tr!("Project", "Projet"),
             Self::Session => tr!("This session", "Cette session"),
         }
@@ -662,8 +662,8 @@ pub fn space(server: &Server, status: &str, session: bool) -> Act {
         "disabled" => {
             let file = server.file_label();
             Act::Refuse(trf!(
-                "{name} is turned off in {file}: termorcli does not edit that file",
-                "{name} est désactivé dans {file} : termorcli ne modifie pas ce fichier"
+                "{name} is turned off in {file}: orcli does not edit that file",
+                "{name} est désactivé dans {file} : orcli ne modifie pas ce fichier"
             ))
         }
         _ => Act::Defer(true),
@@ -1113,7 +1113,7 @@ mod tests {
     }
 
     /// Each origin is a header with its ready and total counts, in the panel's order: the
-    /// engine's agent, OpenCode, termorcli, the project.
+    /// engine's agent, OpenCode, orcli, the project.
     #[test]
     fn servers_are_grouped_by_origin_with_their_counts() {
         let mcps = sample();
@@ -1125,7 +1125,7 @@ mod tests {
                 "  notion [connexion requise]",
                 "v OpenCode (1, 1)",
                 "  opentrack [prêt]",
-                "v termorcli (0, 2)",
+                "v orcli (0, 2)",
                 "  logic [échec]",
                 "  off [désactivé]",
                 "v Projet (0, 1)",
@@ -1163,7 +1163,7 @@ mod tests {
             [
                 "v Claude (0, 2)",
                 "  encephalon [désactivé pour cette session]",
-                "v termorcli (0, 2)",
+                "v orcli (0, 2)",
                 "  off [désactivé]",
             ]
         );

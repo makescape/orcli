@@ -11,7 +11,7 @@ pub struct Custom {
 }
 
 pub fn commands(user: Option<&Path>, folder: &Path) -> BTreeMap<String, Custom> {
-    let project = folder.join(".termorcli/commands");
+    let project = folder.join(".orcli/commands");
     let mut commands = BTreeMap::new();
     for (directory, project) in user
         .map(|path| (path.join("commands"), false))
