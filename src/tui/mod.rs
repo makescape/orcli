@@ -1240,6 +1240,7 @@ mod tests {
         assert!(!has(&shown, tagline), "{shown:#?}");
         // Drawn, it is answered by its shortcut; the next letters are the message's.
         press(&mut app, KeyCode::Char('o'));
+        app.acknowledge_card();
         assert!(app.cards.is_empty());
         type_text(&mut app, "bonjour test");
         assert_eq!(app.editor.text(), "bonjour test");
@@ -1369,6 +1370,7 @@ mod tests {
             assert_eq!(buffer[(x + 4, y)].fg, theme::STRONG);
             // Its digit chooses and answers: the third, the whole task.
             press(&mut app, KeyCode::Char('3'));
+            app.acknowledge_card();
             assert!(app.cards.is_empty());
             app.editor.set("/help".into());
             press(&mut app, KeyCode::Enter);
@@ -4562,6 +4564,7 @@ mod tests {
             "1–4:répondre  │  Tab:option suivante  │  Échap:refuser"
         );
         press(&mut app, KeyCode::Char('n'));
+        app.acknowledge_card();
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::Char('p'),
             KeyModifiers::CONTROL,
