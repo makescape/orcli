@@ -20,6 +20,8 @@ unicode-width = "0.2.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # The local time of a message (`12:26 PM`), read from the system's time zone on the three systems.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# `harness update` checks a downloaded package against its SHA256SUMS (owner decision of 10/12/2026).
+sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"

@@ -19,6 +19,7 @@ mod mcp;
 mod print;
 mod trace;
 mod tui;
+mod update;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,7 @@ termorcli <command> [options]
                          name two agents declare differently (the source mcp list shows)
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <folder> Whether this termorcli can run the harness package in that folder (installers)
+  harness update         Install the newest published harness of this termorcli's RPC protocol
   help, --help, -h       This help
 
 Session
@@ -87,6 +89,7 @@ termorcli <commande> [options]
                          nom que deux agents déclarent différemment (la source qu’affiche mcp list)
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Si ce termorcli peut lancer le paquet harness de ce dossier (installeurs)
+  harness update         Installe le dernier harness publié du protocole RPC de ce termorcli
   help, --help, -h       Cette aide
 
 Session
@@ -807,6 +810,9 @@ fn main() -> ExitCode {
         ["mcp", "logout", name] => mcp_auth(&options, name, true),
         ["completions", shell] => completions::script(shell).map(say),
         ["check-package", folder] => check_package(Path::new(folder)),
+        ["harness", "update"] => install::home()
+            .and_then(|home| update::update(&home))
+            .map(say),
         ["help"] => {
             say(usage());
             Ok(())
