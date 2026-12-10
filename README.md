@@ -312,3 +312,7 @@ commands; see their comments). Run them after a change to how termorcli talks to
 
 The dependency on `termorcharness-rpc` is fetched from a private repository with the machine's git
 (`.cargo/config.toml`).
+
+## License
+
+Apache-2.0 (`LICENSE`), as the termorcharness harness.
