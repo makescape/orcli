@@ -518,7 +518,7 @@ fn check_package(folder: &Path) -> Result<(), String> {
 
 /// `termorcli upgrade [<version>]`, each step on its own line.
 fn upgrade(version: Option<&str>) -> Result<(), String> {
-    for line in upgrade::upgrade(&install::home()?, version)? {
+    for line in upgrade::upgrade(&install::home()?, version)?.lines {
         say(line);
     }
     Ok(())

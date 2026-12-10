@@ -1875,18 +1875,13 @@ impl App {
                 self.update = Some(UpdateNotice::Available(what));
             }
             Event::Installing(what) => self.update = Some(UpdateNotice::Installing(Some(what))),
-            Event::Installed(Ok(lines)) => {
-                let said = lines.join(" · ");
-                match self.update.take() {
-                    // The notice names what the check found, short enough to keep its
-                    // `restart` in view; the install's own words are in the toast.
-                    Some(UpdateNotice::Installing(Some(what))) => {
-                        self.toast(said);
-                        self.update = Some(UpdateNotice::Installed(what));
-                    }
-                    // A `/update` with nothing known to install: what it did, nothing to restart.
-                    _ => self.toast(said),
-                }
+            Event::Installed(Ok(upgraded)) => {
+                // The toast says what the install did; the notice keeps what a restart picks
+                // up, or goes when nothing changed (a source build's termorcli is rebuilt by
+                // hand, its next check says so again).
+                self.toast(upgraded.lines.join(" · "));
+                self.update = (!upgraded.installed.is_empty())
+                    .then(|| UpdateNotice::Installed(upgraded.installed.join(" · ")));
             }
             Event::Installed(Err(why)) => {
                 self.flash(trf!(
