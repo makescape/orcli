@@ -216,10 +216,29 @@ kept as `debug.log.1`.
 
 The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([jeremy-prt/bloub](https://github.com/jeremy-prt/bloub), MIT) from `assets/bloub.bin`, made by `tools/bloub/render.ts`.
 
+## Install (beta)
+
+Linux x86_64, without Rust or the sources:
+
+```sh
+curl -fsSL https://github.com/makescape/termorcli-releases/releases/latest/download/install.sh | bash
+```
+
+`install.sh` (`scripts/install-release.sh`) downloads `termorcli-<target>.tar.gz`, the harness package
+`termorcharness-<target>.tar.gz` and `SHA256SUMS` from the release, checks both archives against `SHA256SUMS`
+and every file of the harness against the SHA-256 its `harness.json` pins, has the new termorcli check the
+package's RPC protocol (`check-package`), then puts both in place under the layout above and links
+`~/.local/bin/termorcli`. Any refusal keeps the previous installation. Run the same command again to update;
+`--version <tag>` installs a given release, `--home <dir>` another folder. You need Claude Code or Codex
+signed in (or an API key) for an engine to answer: `termorcli doctor` says what is missing.
+
+macOS and Windows have no published build yet: install from the sources below. A release is built by
+`scripts/package-release.sh` on each system it covers.
+
 ## Not there yet
 
-- Installing and updating the harness package (signed catalog, SHA-256 check, switch, rollback).
-- Updating termorcli itself.
+- A signed release catalog and a rollback to the previous version (the beta checks SHA-256 sums only).
+- Published builds for macOS and Windows.
 - Attachments other than pasted images.
 - A data compatibility floor that refuses a harness older than the data.
 - On Windows, a job object that ends the daemon when termorcli is killed.
