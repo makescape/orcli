@@ -84,6 +84,8 @@ pub enum TodoState {
 /// Claude Code's call that sets its task list.
 const TODO_WRITE: &str = "TodoWrite";
 pub(crate) const USER_SHELL: &str = "user_shell";
+/// The harness's tool that runs a cell of its Python kernel.
+pub(crate) const RUN_CODE: &str = "run_code";
 
 /// The task list a `TodoWrite` call sets, empty for any other call.
 fn todos_of(name: &str, input: &Value) -> Vec<Todo> {
@@ -2596,13 +2598,18 @@ fn step_row(
         Span::styled("◆ ", theme::fg(mark)),
     ];
     let mut used = indent + 2;
-    let name_text = truncate(name.0, width.saturating_sub(used + 1));
-    used += text_width(&name_text);
-    spans.push(Span::styled(name_text, name.1));
     let tail_width = match tail.is_empty() {
         true => 0,
         false => text_width(tail) + 2,
     };
+    // A name alone (a cell named by what it does) leaves the tail its room.
+    let beside = match target.0.is_empty() {
+        true => tail_width,
+        false => 0,
+    };
+    let name_text = truncate(name.0, width.saturating_sub(used + 1 + beside));
+    used += text_width(&name_text);
+    spans.push(Span::styled(name_text, name.1));
     let room = width.saturating_sub(used + 1 + tail_width);
     if !target.0.is_empty() && room >= 4 {
         let shown = truncate(target.0, room);
@@ -2994,6 +3001,7 @@ fn tool_lines(
 ) -> Option<usize> {
     // A task list: `tasks 1/3`, named in the language of the moment.
     let todo_list = tool.name == TODO_WRITE;
+    let cell = tool.name == RUN_CODE;
     let kind = match todo_list {
         true => Kind::Other,
         false => Kind::of(&tool.name),
@@ -3008,6 +3016,10 @@ fn tool_lines(
             (tr!("tasks", "tâches"), count)
         }
         false if tool.name == USER_SHELL => (tr!("Shell", "Shell"), tool.target.clone()),
+        // A cell is named by what it does; its tool's name says nothing to the reader
+        // (#193). One with no code yet says its language.
+        false if cell && !tool.target.is_empty() => (tool.target.as_str(), String::new()),
+        false if cell => ("python", String::new()),
         false => (tool.name.as_str(), tool.target.clone()),
     };
     let running = tool.status.is_none();
@@ -3037,7 +3049,12 @@ fn tool_lines(
         _ => theme::fg(MUTED),
     };
     let mark = mark_color(running, ok, kind);
-    let tail = step_tail(&web_note(tool), tool.took);
+    // A cell named by what it does says `python` before its time.
+    let note = match cell && !tool.target.is_empty() {
+        true => "python".to_owned(),
+        false => web_note(tool),
+    };
+    let tail = step_tail(&note, tool.took);
     let width = look.width;
     if barred {
         let inner = width.saturating_sub(BAR).max(8);
@@ -3704,7 +3721,7 @@ mod tests {
         ] }]));
         assert_eq!(
             plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines),
-            ["   ◆ run_code"]
+            ["   ◆ python"]
         );
         // Nothing of a running step moves: the ticks leave its lines as they are.
         let before = transcript.rows(40, false);
@@ -3714,12 +3731,27 @@ mod tests {
             { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "" },
         ] }]));
         let done = plain(&transcript.window(&transcript.rows(40, false), 100, 5).lines);
-        assert!(done[0].starts_with("   ◆ run_code "), "{done:?}");
+        assert!(done[0].starts_with("   ◆ python "), "{done:?}");
         // Its duration at the right edge.
         assert!(
             done[0].ends_with(" s") && done[0].chars().count() == 40,
             "{done:?}"
         );
+    }
+
+    /// A cell's title too long for its row is cut before `python` and its time (#193).
+    #[test]
+    fn a_long_cell_title_is_cut_before_its_language_and_time() {
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([
+            { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "run_code",
+              "input": { "code": "1", "title": "Recherche web et lecture de l'architecture du harness" } }] },
+            { "role": "tool", "content": [
+                { "type": "tool_result", "toolUseId": "t1", "status": "ok", "output": "" }] }
+        ]));
+        let row = &rows(&transcript, 40, false)[0];
+        assert!(row.starts_with("   ◆ Recherche web"), "{row:?}");
+        assert!(row.contains("… ") && row.contains(" python · "), "{row:?}");
     }
 
     #[test]
@@ -3753,18 +3785,27 @@ mod tests {
         assert!(tool.took.is_some());
         let collapsed = rows(&transcript, 40, false);
         assert_eq!(collapsed.len(), 1);
-        assert!(collapsed[0].starts_with("   ◆ run_code print(1)"));
+        // A cell is named by what it does, `python` before its time at the right (#193).
+        assert!(collapsed[0].starts_with("   ◆ print(1) "), "{collapsed:?}");
+        assert!(collapsed[0].contains(" python · "), "{collapsed:?}");
+        assert!(!collapsed[0].contains("run_code"), "{collapsed:?}");
         let lines = transcript.lines(40, false);
-        // A command that succeeded: its mark green, its name bold `STRONG`.
+        // A command that succeeded: its mark green, what it does bold `STRONG`.
         assert_eq!(colour_of(&lines[0], "◆"), Some(GREEN));
-        assert_eq!(colour_of(&lines[0], "run_code"), Some(STRONG));
+        assert_eq!(colour_of(&lines[0], "print(1)"), Some(STRONG));
+        assert!(lines[0]
+            .spans
+            .iter()
+            .any(|span| span.content.contains("print(1)")
+                && span.style.add_modifier.contains(Modifier::BOLD)));
+        assert_eq!(colour_of(&lines[0], "python"), Some(FAINT));
         // A click on its row opens it, as Grok shows a command: behind a green bar, its
         // code highlighted as Python, then its output on the panel.
         let window = transcript.window(&transcript.rows(40, false), 0, 10);
         assert_eq!(window.actions, [Some(Action::Item(0))]);
         transcript.toggle(0);
         let open = rows(&transcript, 40, false);
-        assert!(open[0].starts_with("┃  ◆ run_code print(1)"), "{open:#?}");
+        assert!(open[0].starts_with("┃  ◆ print(1) "), "{open:#?}");
         assert_eq!(open[1..4], ["┃    print(1)", "┃    print(2)", "┃"]);
         assert_eq!(open[4].trim_end(), "┃  1");
         assert_eq!(open[5].trim_end(), "┃  2");
@@ -4161,7 +4202,7 @@ mod tests {
         let lines = transcript.lines(60, false);
         assert_eq!(colour_of(&lines[0], "GPT-6.2-Sol"), Some(BLUE));
         assert_eq!(colour_of(&lines[1], "web_search"), Some(BLUE));
-        assert_eq!(colour_of(&lines[2], "run_code"), Some(STRONG));
+        assert_eq!(colour_of(&lines[2], "1"), Some(STRONG));
     }
 
     #[test]
@@ -4647,9 +4688,10 @@ mod tests {
             "{shut:#?}"
         );
         // What it looks for is not written in its code: it stays code that runs.
-        assert_eq!(
-            shut[2],
-            "   ◆ run_code print(termorcharness.web_search(query))"
+        assert!(
+            shut[2].starts_with("   ◆ print(termorcharness.web_search(query)) ")
+                && shut[2].ends_with(" python"),
+            "{shut:#?}"
         );
         // Opened, the search lists its results and the page previews its output, within
         // the reading column.
@@ -4689,7 +4731,7 @@ mod tests {
         // Within the reading column.
         assert!(open[output..]
             .iter()
-            .take_while(|row| !row.contains("run_code"))
+            .take_while(|row| !row.contains("◆ print(termorcharness.web_search"))
             .all(|row| text_width(row) <= MEASURE + 6));
         assert!(output > fetched && open.len() < 40, "{open:#?}");
         with(Lang::En, || {
