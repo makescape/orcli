@@ -344,7 +344,7 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     if let Some(reason) = sandbox_reason(&status["ok"]) {
         lines.push(row("", reason));
     }
-    let ours = termorcharness_rpc::PROTOCOL_VERSION;
+    let ours = termorch_rpc::PROTOCOL_VERSION;
     lines.push(row(
         tr!("protocol", "protocole"),
         said(status, |status| {
@@ -635,7 +635,7 @@ mod tests {
             params["instance"].as_str(),
         ) {
             ("server_version", ..) => Ok(json!("0.2.4+3d0eb48")),
-            ("harness_status", ..) => Ok(json!({ "sandbox": "appcontainer", "rpcProtocol": 2 })),
+            ("harness_status", ..) => Ok(json!({ "sandbox": "appcontainer", "rpcProtocol": 3 })),
             ("harness_engines", ..) => Ok(json!([
                 { "id": "codex", "name": "Codex", "accounts": true, "provider": "chatgpt" },
                 { "id": "claude", "name": "Claude Code", "accounts": true, "provider": "claude" },
@@ -799,7 +799,7 @@ mod tests {
         let french = render(&report, &head).join("\n");
         assert!(french.starts_with(&format!(
             "termorcli      {}\nharness        0.2.4+3d0eb48\ndonnées        /d\n\
-             sandbox        appcontainer\nprotocole      2 (termorcli : 2)\n",
+             sandbox        appcontainer\nprotocole      3 (termorcli : 3)\n",
             env!("CARGO_PKG_VERSION")
         )));
         assert!(french.contains(
@@ -848,7 +848,7 @@ mod tests {
     fn landlock_without_namespaces_is_said_partial_with_the_harness_s_reason() {
         let reason = "Linux : confinement partiel (Landlock et seccomp, sans espaces de noms). \
                       Cause : kernel.apparmor_restrict_unprivileged_userns=1";
-        let status = json!({ "sandbox": "landlock", "sandboxReason": reason, "rpcProtocol": 2 });
+        let status = json!({ "sandbox": "landlock", "sandboxReason": reason, "rpcProtocol": 3 });
         let report = json!({ "status": { "ok": status } });
         let french = render(&report, &[]);
         assert_eq!(french[2], "sandbox        landlock (confinement partiel)");

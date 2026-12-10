@@ -5,7 +5,7 @@
 #   curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
 #   bash install.sh [--version <tag>] [--home <dir>] [--no-link]
 #
-# Downloads termorcli-<target>.tar.gz, termorcharness-<target>.tar.gz and SHA256SUMS, checks both
+# Downloads termorcli-<target>.tar.gz, termorch-kernel-<target>.tar.gz and SHA256SUMS, checks both
 # archives against SHA256SUMS and every file of the harness against its harness.json, has the new
 # termorcli check the package's RPC protocol, then puts both in place. Any refusal keeps the
 # previous installation. Run it again to update.
@@ -56,19 +56,19 @@ staging=""
 trap 'rm -rf "$work" ${staging:+"$staging"} "$home/bin/termorcli.new.$$" "$home/harness/current.new.$$"' EXIT
 
 step "$(t "Downloading from $base" "Téléchargement depuis $base")"
-for file in SHA256SUMS "termorcli-$target.tar.gz" "termorcharness-$target.tar.gz"; do
+for file in SHA256SUMS "termorcli-$target.tar.gz" "termorch-kernel-$target.tar.gz"; do
     curl -fsSL --retry 2 -o "$work/$file" "$base/$file" || fail "$(t "cannot download $base/$file" "impossible de télécharger $base/$file")"
 done
 
 step "$(t "Checking the downloads" "Vérification des téléchargements")"
-for file in "termorcli-$target.tar.gz" "termorcharness-$target.tar.gz"; do
+for file in "termorcli-$target.tar.gz" "termorch-kernel-$target.tar.gz"; do
     expected="$(awk -v name="$file" '$2 == name || $2 == "*" name { print $1 }' "$work/SHA256SUMS")"
     [ -n "$expected" ] || fail "$(t "$file is not in SHA256SUMS" "$file n'est pas dans SHA256SUMS")"
     [ "$(sum "$work/$file")" = "$expected" ] || fail "$(t "$file does not match its SHA-256: nothing was changed" "$file ne correspond pas à son SHA-256 : rien n'a été changé")"
 done
 mkdir -p "$work/app" "$work/harness"
 tar -xzf "$work/termorcli-$target.tar.gz" -C "$work/app"
-tar -xzf "$work/termorcharness-$target.tar.gz" -C "$work/harness"
+tar -xzf "$work/termorch-kernel-$target.tar.gz" -C "$work/harness"
 cli="$(find "$work/app" -type f -name termorcli | head -n 1)"
 # The package's files sit at the archive's root (scripts-package.ts).
 package="$work/harness"

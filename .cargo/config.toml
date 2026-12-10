@@ -1,3 +1,3 @@
-# termorcharness is a private repository: fetch it with the machine's git and its credentials.
+# Fetch the git dependency on makescape/termorch with the machine's git and its credentials.
 [net]
 git-fetch-with-cli = true

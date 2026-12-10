@@ -1,4 +1,4 @@
-//! Where termorcli lives on the machine and which `termorcharnessd` it starts: a program given
+//! Where termorcli lives on the machine and which `termorch-kerneld` it starts: a program given
 //! on the command line, or the active package of `<home>/harness`.
 //!
 //! A package is checked against its manifest when it is installed (not written yet); here
@@ -83,7 +83,7 @@ fn stays_inside(path: &Path) -> bool {
 /// say, and why): both versions, and which side to update. The package manifest, the
 /// installer and the running daemon say it the same way.
 pub fn protocol_refused(harness: &str, theirs: Result<u64, String>) -> String {
-    let ours = termorcharness_rpc::PROTOCOL_VERSION;
+    let ours = termorch_rpc::PROTOCOL_VERSION;
     let cli = env!("CARGO_PKG_VERSION");
     match theirs {
         Ok(theirs) if theirs > u64::from(ours) => trf!(
@@ -131,8 +131,8 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
     let current = std::fs::read_to_string(root.join("current")).map_err(|_| {
         let root = root.display();
         trf!(
-            "no harness installed in {root}: give --harness <termorcharnessd>",
-            "aucun harness installé dans {root} : donne --harness <termorcharnessd>"
+            "no harness installed in {root}: give --harness <termorch-kerneld>",
+            "aucun harness installé dans {root} : donne --harness <termorch-kerneld>"
         )
     })?;
     let name = Path::new(current.trim());
@@ -160,7 +160,7 @@ pub fn package(package: &Path) -> Result<Harness, String> {
         launch,
     } = serde_json::from_slice(&text).map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
     let theirs = announced(&rpc_protocol, "harness.json");
-    if theirs != Ok(u64::from(termorcharness_rpc::PROTOCOL_VERSION)) {
+    if theirs != Ok(u64::from(termorch_rpc::PROTOCOL_VERSION)) {
         let harness = trf!(
             "the harness package {version}",
             "le paquet harness {version}"
@@ -214,8 +214,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            termorcharness_rpc::PROTOCOL_VERSION,
-            "bin/termorcharnessd",
+            termorch_rpc::PROTOCOL_VERSION,
+            "bin/termorch-kerneld",
         );
         assert_eq!(
             installed(home.path()),
@@ -223,7 +223,7 @@ mod tests {
                 program: home
                     .path()
                     .join("harness/0.2.3+abc1234-test")
-                    .join("bin/termorcharnessd"),
+                    .join("bin/termorch-kerneld"),
                 version: Some("0.2.3+abc1234".into()),
             })
         );
@@ -235,38 +235,38 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            termorcharness_rpc::PROTOCOL_VERSION,
-            "bin/termorcharnessd",
+            termorch_rpc::PROTOCOL_VERSION,
+            "bin/termorch-kerneld",
         );
         let folder = home.path().join("harness/0.2.3+abc1234-test");
         assert_eq!(
-            version_of(&folder.join("bin/termorcharnessd")),
+            version_of(&folder.join("bin/termorch-kerneld")),
             Some("0.2.3+abc1234".into())
         );
         assert_eq!(version_of(&folder.join("bin/other")), None);
-        assert_eq!(version_of(Path::new("/usr/bin/termorcharnessd")), None);
+        assert_eq!(version_of(Path::new("/usr/bin/termorch-kerneld")), None);
     }
 
     #[test]
-    fn a_package_of_protocol_2_is_accepted_and_one_of_protocol_1_refused() {
-        assert_eq!(termorcharness_rpc::PROTOCOL_VERSION, 2);
+    fn a_package_of_protocol_3_is_accepted_and_one_of_protocol_2_refused() {
+        assert_eq!(termorch_rpc::PROTOCOL_VERSION, 3);
         let home = tempfile::tempdir().unwrap();
-        package(home.path(), 2, "bin/termorcharnessd");
+        package(home.path(), 3, "bin/termorch-kerneld");
         assert!(installed(home.path()).is_ok());
-        package(home.path(), 1, "bin/termorcharnessd");
+        package(home.path(), 2, "bin/termorch-kerneld");
         let cli = env!("CARGO_PKG_VERSION");
         assert_eq!(
             installed(home.path()),
             Err(format!(
-                "le paquet harness 0.2.3+abc1234 parle le protocole RPC 1, ce termorcli ({cli}) \
-                 le 2 : installe un paquet harness du protocole 2"
+                "le paquet harness 0.2.3+abc1234 parle le protocole RPC 2, ce termorcli ({cli}) \
+                 le 3 : installe un paquet harness du protocole 3"
             ))
         );
         assert_eq!(
             i18n::with(Lang::En, || installed(home.path())),
             Err(format!(
-                "the harness package 0.2.3+abc1234 speaks RPC protocol 1, this termorcli ({cli}) \
-                 speaks 2: install a harness package of protocol 2"
+                "the harness package 0.2.3+abc1234 speaks RPC protocol 2, this termorcli ({cli}) \
+                 speaks 3: install a harness package of protocol 3"
             ))
         );
     }
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn a_package_without_rpc_protocol_is_refused_naming_the_expected_one() {
         let home = tempfile::tempdir().unwrap();
-        package(home.path(), 2, "bin/termorcharnessd");
+        package(home.path(), 3, "bin/termorch-kerneld");
         let manifest = home.path().join("harness/0.2.3+abc1234-test/harness.json");
         let mut text: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
@@ -285,14 +285,14 @@ mod tests {
             installed(home.path()),
             Err(format!(
                 "le paquet harness 0.2.3+abc1234 n’a pas dit quel protocole RPC il parle \
-                 (harness.json n’a pas de rpcProtocol), ce termorcli ({cli}) parle le 2 : \
-                 installe un paquet harness du protocole 2"
+                 (harness.json n’a pas de rpcProtocol), ce termorcli ({cli}) parle le 3 : \
+                 installe un paquet harness du protocole 3"
             ))
         );
         let english = i18n::with(Lang::En, || installed(home.path())).unwrap_err();
         assert!(
             english.contains("(harness.json has no rpcProtocol)")
-                && english.ends_with("install a harness package of protocol 2"),
+                && english.ends_with("install a harness package of protocol 3"),
             "{english}"
         );
     }
@@ -300,10 +300,10 @@ mod tests {
     #[test]
     fn a_package_of_a_newer_protocol_asks_to_update_termorcli() {
         let home = tempfile::tempdir().unwrap();
-        package(home.path(), 3, "bin/termorcharnessd");
+        package(home.path(), 4, "bin/termorch-kerneld");
         let error = i18n::with(Lang::En, || installed(home.path())).unwrap_err();
         assert!(
-            error.ends_with("speaks 2: update termorcli to a version of protocol 3"),
+            error.ends_with("speaks 3: update termorcli to a version of protocol 4"),
             "{error}"
         );
     }
@@ -313,7 +313,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            termorcharness_rpc::PROTOCOL_VERSION,
+            termorch_rpc::PROTOCOL_VERSION,
             "../../elsewhere",
         );
         assert!(installed(home.path())
@@ -326,8 +326,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         package(
             home.path(),
-            termorcharness_rpc::PROTOCOL_VERSION,
-            "bin/termorcharnessd",
+            termorch_rpc::PROTOCOL_VERSION,
+            "bin/termorch-kerneld",
         );
         std::fs::write(home.path().join("harness/current"), "../data").unwrap();
         assert!(installed(home.path()).unwrap_err().contains("invalide"));

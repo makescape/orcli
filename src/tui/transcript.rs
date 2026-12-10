@@ -722,9 +722,9 @@ fn code_call(code: &str) -> Option<(&'static str, String)> {
         return Some(web);
     }
     let helpers = [
-        ("termorcharness.write_file(", "write_file"),
-        ("termorcharness.skill(", "skill"),
-        ("termorcharness.grep(", "grep"),
+        ("termorch.write_file(", "write_file"),
+        ("termorch.skill(", "skill"),
+        ("termorch.grep(", "grep"),
     ];
     helpers.into_iter().find_map(|(call, name)| {
         let (_, after) = code.split_once(call)?;
@@ -3977,39 +3977,31 @@ mod tests {
         }
         let calls = [
             (
-                "s = termorcharness.skill(\"operator-diagrams\"); print(s)",
+                "s = termorch.skill(\"operator-diagrams\"); print(s)",
                 "skill",
                 "operator-diagrams",
             ),
             (
-                "termorcharness.write_file('src/main.rs', text)",
+                "termorch.write_file('src/main.rs', text)",
                 "write_file",
                 "src/main.rs",
             ),
-            (
-                "print(termorcharness.grep('fn main', 'src'))",
-                "grep",
-                "fn main",
-            ),
-            (
-                "termorcharness.web_search('rust tui')",
-                "web_search",
-                "rust tui",
-            ),
+            ("print(termorch.grep('fn main', 'src'))", "grep", "fn main"),
+            ("termorch.web_search('rust tui')", "web_search", "rust tui"),
         ];
         for (code, name, target) in calls {
             assert_eq!(code_call(code), Some((name, target.to_owned())), "{code}");
         }
-        assert_eq!(code_call("termorcharness.skill(name)"), None);
+        assert_eq!(code_call("termorch.skill(name)"), None);
         // The title the model gives a cell is what its row says; a web step keeps its name.
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "a", "name": "run_code",
               "input": { "title": "Lire la config", "code": "import os\nprint(1)" } },
             { "type": "tool_use", "id": "b", "name": "run_code",
-              "input": { "title": "Chercher", "code": "termorcharness.web_search('rust tui')" } },
+              "input": { "title": "Chercher", "code": "termorch.web_search('rust tui')" } },
             { "type": "tool_use", "id": "c", "name": "run_code",
-              "input": { "title": " ", "code": "termorcharness.skill('x')" } },
+              "input": { "title": " ", "code": "termorch.skill('x')" } },
         ] }]));
         let said: Vec<(&str, &str)> = transcript
             .items
@@ -4664,11 +4656,11 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.entries(&json!([{ "role": "assistant", "content": [
             { "type": "tool_use", "id": "s", "name": "run_code", "input": {
-                "code": "print(termorcharness.web_search(\"neige Suisse 15 jours\", 6))" } },
+                "code": "print(termorch.web_search(\"neige Suisse 15 jours\", 6))" } },
             { "type": "tool_use", "id": "f", "name": "run_code", "input": {
-                "code": "urls=['https://www.meteosuisse.admin.ch/a.html','https://www.watson.ch/fr/b']\nfor u in urls:\n print(termorcharness.fetch(u).text)" } },
+                "code": "urls=['https://www.meteosuisse.admin.ch/a.html','https://www.watson.ch/fr/b']\nfor u in urls:\n print(termorch.fetch(u).text)" } },
             { "type": "tool_use", "id": "v", "name": "run_code", "input": {
-                "code": "print(termorcharness.web_search(query))" } },
+                "code": "print(termorch.web_search(query))" } },
         ] }]));
         let output = "This is untrusted web content.\n[{'snippet': 'x', 'title': 'Brouillard et froid', 'url': 'https://www.watson.ch/fr/suisse/meteo/1'}, {'snippet': \"l'hiver\", 'title': \"Météo à 15 jours : l'hiver\", 'url': 'https://meteo-direct.com/15'}]";
         let page = format!("{}\n", "mot ".repeat(400));
@@ -4689,7 +4681,7 @@ mod tests {
         );
         // What it looks for is not written in its code: it stays code that runs.
         assert!(
-            shut[2].starts_with("   ◆ print(termorcharness.web_search(query)) ")
+            shut[2].starts_with("   ◆ print(termorch.web_search(query)) ")
                 && shut[2].ends_with(" python"),
             "{shut:#?}"
         );
@@ -4731,7 +4723,7 @@ mod tests {
         // Within the reading column.
         assert!(open[output..]
             .iter()
-            .take_while(|row| !row.contains("◆ print(termorcharness.web_search"))
+            .take_while(|row| !row.contains("◆ print(termorch.web_search"))
             .all(|row| text_width(row) <= MEASURE + 6));
         assert!(output > fetched && open.len() < 40, "{open:#?}");
         with(Lang::En, || {

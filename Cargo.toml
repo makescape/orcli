@@ -1,6 +1,6 @@
 [package]
 name = "termorcli"
-description = "Terminal client of the termorcharness daemon: installs a harness package, starts it and drives it over its RPC."
+description = "Terminal client of the termorch-kernel daemon: installs a harness package, starts it and drives it over its RPC."
 version = "0.1.0-beta.2"
 license = "Apache-2.0"
 edition = "2021"
@@ -8,8 +8,8 @@ publish = false
 
 [dependencies]
 # The wire contract only (serde and serde_json): the harness itself is never linked in, it is
-# the installed package this program starts. Pinned to an immutable revision of termorcharness.
-termorcharness-rpc = { git = "https://github.com/makescape/termorcharness.git", rev = "944e3ee5a9484260f17fe3b5ffe5adefeb672a74" }
+# the installed package this program starts. Pinned to an immutable revision of termorch.
+termorch-rpc = { git = "https://github.com/makescape/termorch.git", rev = "328c1928829493e212333892cdcd1954c2068403" }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

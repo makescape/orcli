@@ -48,7 +48,7 @@ The developer of termorcli and of the harness, and a user asked to send a diagno
 - **AC3** — Given one call of the diagnosis fails, then its row shows the error as received and
   the other rows are still printed; the exit code is 0 unless the daemon cannot be reached.
 - **AC4** — Given the data folder is held by another harness, when I run `termorcli doctor`, then
-  it says so, with the last line of `termorcharnessd.log`, and names `/doctor` in the open session.
+  it says so, with the last line of `termorch-kerneld.log`, and names `/doctor` in the open session.
 - **AC5** — Given `--debug` (or `TERMORCLI_DEBUG=1`) on any command, then every line sent to and
   received from the daemon is appended to `<termorcli folder>/debug.log` as one JSON line with its
   time, direction, and for an answer its duration; a line that is not JSON is kept as text.
@@ -84,7 +84,7 @@ flowchart TD
 
 ## Out of scope
 
-- Fixing why the harness reports no Claude account: that is `makescape/termorcharness`.
+- Fixing why the harness reports no Claude account: that is `makescape/termorch`.
 - Raising the log level of the daemon: it owns its log; termorcli only reads its last lines.
 - A live RPC panel inside the session: the trace file is read with `tail -f` beside it.
 - Sharing one data folder between two harnesses.

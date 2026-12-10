@@ -14,9 +14,9 @@ fn executable(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A termorcharness checkout as the script reads it: its version and its RPC protocol.
+/// A termorch checkout as the script reads it: its version and its RPC protocol.
 fn harness(dir: &Path, version: &str, protocol: u32) {
-    let rpc = dir.join("host/termorcharness-rpc/src");
+    let rpc = dir.join("rpc/src");
     std::fs::create_dir_all(&rpc).unwrap();
     std::fs::write(
         dir.join("Cargo.toml"),
@@ -78,12 +78,12 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A termorcli checkout with its script, an empty home and a termorcharness checkout, as
+/// A termorcli checkout with its script, an empty home and a termorch checkout, as
 /// `(root, home, checkout)` under `dir`, and the `cargo` the script will find.
 fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let root = dir.join("termorcli");
     let home = dir.join("home");
-    let checkout = dir.join("termorcharness");
+    let checkout = dir.join("termorch");
     std::fs::create_dir_all(root.join("scripts")).unwrap();
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"),
@@ -99,20 +99,20 @@ fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 case " $* " in *" --release "*) flavor=release ;; *) flavor=debug ;; esac
 mkdir -p target/$flavor
 case " $* " in
-  *" termorcharnessd "*)
-    protocol=$(sed -n 's/.*PROTOCOL_VERSION: u32 = \([0-9]*\);.*/\1/p' host/termorcharness-rpc/src/lib.rs)
+  *" termorch-kerneld "*)
+    protocol=$(sed -n 's/.*PROTOCOL_VERSION: u32 = \([0-9]*\);.*/\1/p' rpc/src/lib.rs)
     protocol=${FAKE_DAEMON_PROTOCOL:-$protocol}
     if [ "$protocol" = mute ]; then
       body='exec sleep 60'
     elif [ "$protocol" = 1 ]; then
-      body='echo "termorcharnessd : option inconnue : $1" >&2
+      body='echo "termorch-kerneld : option inconnue : $1" >&2
 exit 1'
     else
       body="[ \"\$1\" = --rpc-protocol ] && { echo $protocol; exit 0; }
 exit 3"
     fi
-    printf '#!/bin/sh\n%s\n' "$body" > target/$flavor/termorcharnessd
-    chmod 755 target/$flavor/termorcharnessd ;;
+    printf '#!/bin/sh\n%s\n' "$body" > target/$flavor/termorch-kerneld
+    chmod 755 target/$flavor/termorch-kerneld ;;
   *) cp "$FAKE_TERMORCLI" target/$flavor/termorcli ;;
 esac
 "#,
@@ -126,25 +126,25 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
     let (root, home, checkout) = fixture(dir.path());
 
     // A pair of the same protocol: installed.
-    harness(&checkout, "0.2.5", 2);
+    harness(&checkout, "0.2.5", 3);
     let first = install(&root, &home, &checkout, &[]);
     assert!(first.status.success(), "{first:?}");
     assert_eq!(read(&home.join("harness/current")), "0.2.5+inconnu-local\n");
     let manifest = read(&home.join("harness/0.2.5+inconnu-local/harness.json"));
-    assert!(manifest.contains("\"rpcProtocol\": 2"), "{manifest}");
+    assert!(manifest.contains("\"rpcProtocol\": 3"), "{manifest}");
     assert!(home
-        .join("harness/0.2.5+inconnu-local/bin/termorcharnessd")
+        .join("harness/0.2.5+inconnu-local/bin/termorch-kerneld")
         .is_file());
     // Stands for the termorcli installed before: a refusal must leave it.
     std::fs::write(home.join("bin/termorcli"), "previous termorcli").unwrap();
 
-    // A harness of protocol 1: refused, nothing installed changes, nothing left behind.
-    harness(&checkout, "0.2.6", 1);
+    // A harness of protocol 2: refused, nothing installed changes, nothing left behind.
+    harness(&checkout, "0.2.6", 2);
     let refused = install(&root, &home, &checkout, &[]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!refused.status.success());
     assert!(
-        stderr.contains("parle le protocole RPC 1, ce termorcli")
+        stderr.contains("parle le protocole RPC 2, ce termorcli")
             && stderr.contains("l'installation précédente reste en place"),
         "{stderr}"
     );
@@ -157,7 +157,7 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
 
     // A fresh manifest beside a stale daemon (protocol 1), then a daemon that never answers:
     // check-package starts the daemon, so both are refused, the installed pair kept.
-    harness(&checkout, "0.2.7", 2);
+    harness(&checkout, "0.2.7", 3);
     for (daemon, said) in [
         ("1", "il ne répond pas à --rpc-protocol"),
         ("mute", "il n’a pas répondu à --rpc-protocol"),
@@ -180,11 +180,11 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
         );
     }
 
-    // termorcli alone, while the installed harness speaks protocol 1: refused as well.
+    // termorcli alone, while the installed harness speaks protocol 2: refused as well.
     let active = home.join("harness/0.2.5+inconnu-local/harness.json");
     std::fs::write(
         &active,
-        manifest.replace("\"rpcProtocol\": 2", "\"rpcProtocol\": 1"),
+        manifest.replace("\"rpcProtocol\": 3", "\"rpcProtocol\": 2"),
     )
     .unwrap();
     let alone = install(&root, &home, &checkout, &["--skip-harness"]);
@@ -211,14 +211,14 @@ fn a_harness_of_another_protocol_is_refused_before_the_installed_pair_changes() 
 fn a_termorcli_that_cannot_be_copied_leaves_the_installed_pair() {
     let dir = tempfile::tempdir().unwrap();
     let (root, home, checkout) = fixture(dir.path());
-    harness(&checkout, "0.2.5", 2);
+    harness(&checkout, "0.2.5", 3);
     let first = install(&root, &home, &checkout, &[]);
     assert!(first.status.success(), "{first:?}");
     std::fs::write(home.join("bin/termorcli"), "previous termorcli").unwrap();
 
     let bin = home.join("bin");
     let mode = |mode| std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode));
-    harness(&checkout, "0.2.6", 2);
+    harness(&checkout, "0.2.6", 3);
     mode(0o555).unwrap();
     let failed = install(&root, &home, &checkout, &[]);
     mode(0o755).unwrap();

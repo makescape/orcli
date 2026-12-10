@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Builds termorcli and the termorcharness daemon from local checkouts and installs both, so that
+# Builds termorcli and the termorch-kernel daemon from local checkouts and installs both, so that
 # `termorcli` starts the app from any terminal. Linux and macOS; on Windows, scripts/install.cmd.
 #
 # Installs, under the termorcli folder (TERMORCLI_HOME, else ~/Library/Application Support/termorcli
 # on macOS, $XDG_DATA_HOME/termorcli or ~/.local/share/termorcli on Linux):
 #   bin/termorcli                           the app
-#   harness/<version>+<commit>-local/       a harness package: harness.json and bin/termorcharnessd
+#   harness/<version>+<commit>-local/       a harness package: harness.json and bin/termorch-kerneld
 #   harness/current                         the name of that package
 # and links ~/.local/bin/termorcli to the app. Run it again after a change to rebuild and replace.
 #
 #   scripts/install.sh [--harness <dir>] [--home <dir>] [--debug] [--skip-harness] [--no-link]
 #
-#   --harness <dir>   the termorcharness checkout to build the daemon from (default: ../termorcharness)
+#   --harness <dir>   the termorch checkout to build the daemon from (default: ../termorch)
 #   --home <dir>      the termorcli folder (default: see above)
 #   --debug           build both in the dev profile: faster to compile, slower to run
 #   --skip-harness    only rebuild and install termorcli; keep the installed harness (refused if its RPC protocol differs)
@@ -29,19 +29,19 @@ usage() {
         return
     fi
     cat <<'EOF'
-Compile termorcli et le daemon termorcharness depuis des dépôts locaux et installe les deux, pour que
+Compile termorcli et le daemon termorch depuis des dépôts locaux et installe les deux, pour que
 `termorcli` lance l'application depuis n'importe quel terminal. Linux et macOS ; sous Windows, scripts/install.cmd.
 
 Installe, sous le dossier de termorcli (TERMORCLI_HOME, sinon ~/Library/Application Support/termorcli
 sous macOS, $XDG_DATA_HOME/termorcli ou ~/.local/share/termorcli sous Linux) :
   bin/termorcli                           l'application
-  harness/<version>+<commit>-local/       un paquet du harness : harness.json et bin/termorcharnessd
+  harness/<version>+<commit>-local/       un paquet du harness : harness.json et bin/termorch-kerneld
   harness/current                         le nom de ce paquet
 et lie ~/.local/bin/termorcli à l'application. Relance-le après un changement pour recompiler et remplacer.
 
   scripts/install.sh [--harness <dossier>] [--home <dossier>] [--debug] [--skip-harness] [--no-link]
 
-  --harness <dossier>   le dépôt termorcharness d'où compiler le daemon (défaut : ../termorcharness)
+  --harness <dossier>   le dépôt termorch d'où compiler le daemon (défaut : ../termorch)
   --home <dossier>      le dossier de termorcli (défaut : voir plus haut)
   --debug               compile les deux en profil dev : plus rapide à compiler, plus lent à l'usage
   --skip-harness        recompile et installe termorcli seul ; garde le harness installé (refusé si son protocole RPC diffère)
@@ -111,47 +111,47 @@ cli="$root/target/$flavor/termorcli"
 [ -f "$cli" ] || fail "$(t "$cli not found after the build" "$cli introuvable après la compilation")"
 
 if [ "$skip_harness" = 0 ]; then
-    [ -n "$harness" ] || harness="$root/../termorcharness"
-    [ -f "$harness/Cargo.toml" ] || fail "$(t "termorcharness checkout not found in $harness: give --harness <folder>" "dépôt termorcharness introuvable dans $harness : donne --harness <dossier>")"
+    [ -n "$harness" ] || harness="$root/../termorch"
+    [ -f "$harness/Cargo.toml" ] || fail "$(t "termorch checkout not found in $harness: give --harness <folder>" "dépôt termorch introuvable dans $harness : donne --harness <dossier>")"
     harness="$(cd "$harness" && pwd)"
 
     # The package says what it is: the workspace version, the commit, and the RPC protocol of the source.
     version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$harness/Cargo.toml" | head -n 1)"
-    [ -n "$version" ] || fail "$(t "cannot read the termorcharness workspace version" "version du workspace termorcharness illisible")"
+    [ -n "$version" ] || fail "$(t "cannot read the termorch workspace version" "version du workspace termorch illisible")"
     protocol="$(sed -n 's/.*PROTOCOL_VERSION:[[:space:]]*u32[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
-        "$harness/host/termorcharness-rpc/src/lib.rs" | head -n 1)"
-    [ -n "$protocol" ] || fail "$(t "cannot read the RPC protocol of termorcharness" "protocole RPC de termorcharness illisible")"
+        "$harness/rpc/src/lib.rs" | head -n 1)"
+    [ -n "$protocol" ] || fail "$(t "cannot read the RPC protocol of termorch" "protocole RPC de termorch illisible")"
     commit="$(git -C "$harness" rev-parse --short=7 HEAD 2>/dev/null || true)"
     build="$version+${commit:-inconnu}"
     name="$build-local"
 
-    step "$(t "Building termorcharnessd ($flavor) from $harness" "Compilation de termorcharnessd ($flavor) depuis $harness")"
+    step "$(t "Building termorch-kerneld ($flavor) from $harness" "Compilation de termorch-kerneld ($flavor) depuis $harness")"
     # Baked into the daemon, so that it reports the build its manifest names.
-    (cd "$harness" && TERMORCHARNESS_BUILD_ID="$build" cargo "${build_args[@]}" -p termorcharness-host --bin termorcharnessd)
+    (cd "$harness" && TERMORCH_KERNEL_BUILD_ID="$build" cargo "${build_args[@]}" -p termorch-kernel-host --bin termorch-kerneld)
 
     # Staged beside the packages, checked by the new termorcli, then put in place.
     package="$home/harness/$name"
     staging="$home/harness/.staging.$$"
     rm -rf "$staging"
     trap 'rm -rf "$staging"' EXIT
-    put "$harness/target/$flavor/termorcharnessd" "$staging/bin/termorcharnessd" 755
+    put "$harness/target/$flavor/termorch-kerneld" "$staging/bin/termorch-kerneld" 755
 
     # The Claude engine needs its bridge beside the daemon; it is built apart, with Bun, per system.
-    sdk_manifest="$harness/claude-sdk/dist/manifest.json"
+    sdk_manifest="$harness/kernel/claude-sdk/dist/manifest.json"
     host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
     if [ -f "$sdk_manifest" ] && [ "$(json_text "$sdk_manifest" target)" = "$host" ]; then
-        put "$harness/claude-sdk/dist/$(json_text "$sdk_manifest" executable)" \
-            "$staging/bin/termorcharness-claude-sdk" 755
+        put "$harness/kernel/claude-sdk/dist/$(json_text "$sdk_manifest" executable)" \
+            "$staging/bin/termorch-kernel-claude-sdk" 755
         # The daemon takes a bridge only with its bridge.json beside it, naming it and its sha256.
-        put "$harness/claude-sdk/dist/bridge.json" "$staging/bin/bridge.json" 644
+        put "$harness/kernel/claude-sdk/dist/bridge.json" "$staging/bin/bridge.json" 644
         if command -v sha256sum >/dev/null 2>&1; then
-            digest="$(sha256sum "$staging/bin/termorcharness-claude-sdk" | cut -d' ' -f1)"
+            digest="$(sha256sum "$staging/bin/termorch-kernel-claude-sdk" | cut -d' ' -f1)"
         else
-            digest="$(shasum -a 256 "$staging/bin/termorcharness-claude-sdk" | cut -d' ' -f1)"
+            digest="$(shasum -a 256 "$staging/bin/termorch-kernel-claude-sdk" | cut -d' ' -f1)"
         fi
-        [ "$(json_text "$staging/bin/bridge.json" executable)" = termorcharness-claude-sdk ] \
+        [ "$(json_text "$staging/bin/bridge.json" executable)" = termorch-kernel-claude-sdk ] \
             && [ "$(json_text "$staging/bin/bridge.json" sha256)" = "$digest" ] \
-            || fail "$(t "the bridge.json of $harness/claude-sdk/dist does not match the bridge: run bun run build in claude-sdk again" "le bridge.json de $harness/claude-sdk/dist ne correspond pas au pont : relance bun run build dans claude-sdk")"
+            || fail "$(t "the bridge.json of $harness/kernel/claude-sdk/dist does not match the bridge: run bun run build in claude-sdk again" "le bridge.json de $harness/kernel/claude-sdk/dist ne correspond pas au pont : relance bun run build dans claude-sdk")"
     else
         printf "$(t '    no Claude SDK bridge for %s: the Claude engine will not start. To add it: cd %s/claude-sdk && bun install && bun run build, then run this script again' \
             '    pont Claude SDK absent pour %s : le moteur Claude ne démarrera pas. Pour l’ajouter : cd %s/claude-sdk && bun install && bun run build, puis relance ce script')\n" \
@@ -161,10 +161,10 @@ if [ "$skip_harness" = 0 ]; then
     cat > "$staging/harness.json" <<EOF
 {
   "format": 1,
-  "id": "termorcharness",
-  "name": "Termorcharness",
+  "id": "termorch",
+  "name": "Termorch",
   "version": "$build",
-  "launch": { "protocol": 1, "program": "bin/termorcharnessd", "args": ["--stdio"] },
+  "launch": { "protocol": 1, "program": "bin/termorch-kerneld", "args": ["--stdio"] },
   "rpcProtocol": $protocol
 }
 EOF
@@ -175,7 +175,7 @@ EOF
     step "$(t "Installing harness $build" "Installation du harness $build")"
     trap 'rm -rf "$staging" "$home/bin/termorcli.new.$$" "$home/harness/current.new.$$"' EXIT
     stage "$cli" "$home/bin/termorcli" 755
-    for file in bin/termorcharnessd bin/termorcharness-claude-sdk; do
+    for file in bin/termorch-kerneld bin/termorch-kernel-claude-sdk; do
         if [ -f "$staging/$file" ]; then put "$staging/$file" "$package/$file" 755; fi
     done
     if [ -f "$staging/bin/bridge.json" ]; then put "$staging/bin/bridge.json" "$package/bin/bridge.json" 644; fi

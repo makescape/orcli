@@ -105,8 +105,8 @@ impl Client {
         });
         let silent = || {
             tr!(
-                "the termorcharnessd daemon did not answer",
-                "le daemon termorcharnessd n’a pas répondu"
+                "the termorch-kerneld daemon did not answer",
+                "le daemon termorch-kerneld n’a pas répondu"
             )
             .to_owned()
         };
@@ -237,7 +237,7 @@ mod tests {
                 .expect("the call outlived its limit");
             assert_eq!(
                 answer.unwrap_err(),
-                "le daemon termorcharnessd n’a pas répondu"
+                "le daemon termorch-kerneld n’a pas répondu"
             );
         }
         assert!(lock(&client.pending).is_empty());
