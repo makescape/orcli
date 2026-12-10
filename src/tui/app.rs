@@ -686,6 +686,8 @@ pub struct App {
     quota_reads: u64,
     /// The account as its last quota read said it (`harness_account`), for the sidebar.
     pub quotas: Value,
+    /// The rate limit notice the last quota read was asked for.
+    quotas_for: Option<String>,
     review_reads: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
@@ -1055,6 +1057,7 @@ impl App {
             status_reports: 0,
             quota_reads: 0,
             quotas: Value::Null,
+            quotas_for: None,
             review_reads: 0,
             status: Value::Null,
             transcript: Transcript::default(),
@@ -3734,6 +3737,25 @@ impl App {
                 self.clipboard_read = None;
             }
         }
+        self.read_quotas();
+    }
+
+    /// Reads the account's quotas for the sidebar once per rate limit notice shown, live or
+    /// from a session's history (the same notice comes back after a restart). A session
+    /// without a notice forgets the read: the next notice is read again.
+    fn read_quotas(&mut self) {
+        if self.transcript.limit.is_none() {
+            self.quotas_for = None;
+            return;
+        }
+        if self.quotas_for == self.transcript.limit {
+            return;
+        }
+        if let Some(params) = self.account_params() {
+            self.quotas_for.clone_from(&self.transcript.limit);
+            self.quota_reads += 1;
+            self.call(Call::Quotas(self.quota_reads), "harness_account", params);
+        }
     }
 
     fn snapshot(&self) -> Draft {
@@ -4362,7 +4384,6 @@ impl App {
             }
             "entries" if self.mine(event) => {
                 let old = self.transcript.items.len();
-                let limit = self.transcript.limit.clone();
                 self.transcript.live_entries(
                     &event["entries"],
                     self.supports("steerProtocol"),
@@ -4377,13 +4398,6 @@ impl App {
                     .any(|item| matches!(item, Item::Compacted { .. }))
                 {
                     self.read_compactions();
-                }
-                // A new rate limit notice: the sidebar's quotas are read again, once.
-                if self.transcript.limit.is_some() && self.transcript.limit != limit {
-                    if let Some(params) = self.account_params() {
-                        self.quota_reads += 1;
-                        self.call(Call::Quotas(self.quota_reads), "harness_account", params);
-                    }
                 }
                 // The shell command sent goes to the top, its output under it.
                 let shell = (old..self.transcript.items.len()).find(|&at| {
@@ -13016,6 +13030,31 @@ mod tests {
             Ok(windows.clone()),
         ));
         assert_eq!(app.quotas, windows);
+    }
+
+    #[test]
+    fn a_limit_loaded_from_history_reads_the_quotas_and_the_same_live_notice_does_not_skip_it() {
+        let mut app = claude_app();
+        app.task = Some("desk-resumed".to_owned());
+        // The session's history already said the limit: the next update reads the quotas.
+        app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
+        let before = calls_of(&app, "harness_account").len();
+        pushed(
+            &mut app,
+            json!({ "type": "entries", "taskId": "desk-resumed", "entries": [
+                { "role": "system", "content": [
+                    { "type": "notice", "kind": "engine.claude.rate_limit",
+                      "text": "rate limit seven_day: allowed_warning" },
+                ] },
+            ] }),
+        );
+        assert_eq!(calls_of(&app, "harness_account").len(), before + 1);
+        // Another session without a limit forgets that read: its own limit is read again.
+        app.transcript.limit = None;
+        app.update(Msg::Tick);
+        app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
+        app.update(Msg::Tick);
+        assert_eq!(calls_of(&app, "harness_account").len(), before + 2);
     }
 
     #[test]

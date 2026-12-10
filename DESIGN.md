@@ -185,8 +185,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `ORANGE` otherwise, its path `TEXT`, its `+4` `GREEN` and `−1` `RED`. Under the context, once the engine reported a rate
   limit, a `Quotas` group: the notice in words (`seven_day: allowed_warning` is `Weekly limit almost
   used up`, `rejected` is `used up`; a text that does not parse is shown as received), `YELLOW`,
-  `RED` once refused, then the account's quota windows, read once per new notice
-  (`harness_account`), as the *Usage* tab of /status draws them, the noticed window named by the
+  `RED` once refused, then the account's quota windows, read once per notice shown,
+  from a session's history too (`harness_account`), as the *Usage* tab of /status draws them, the noticed window named by the
   notice in its colour. It never goes in the conversation. Without the sidebar (under 110
   columns), the status line says the notice in words in the same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
   is said in termorcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
