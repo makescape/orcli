@@ -1904,7 +1904,11 @@ fn doing_now(app: &App) -> (String, String, Option<std::time::Duration>) {
         match item {
             Item::User(_) => break,
             Item::Tool(tool) if tool.status.is_none() => {
-                let name = &tool.name;
+                // A cell says its language, not its tool's name (#193).
+                let name = match tool.name.as_str() {
+                    transcript::RUN_CODE => "python",
+                    name => name,
+                };
                 return (
                     trf!("Running {name}", "{name} en cours"),
                     tool.target.clone(),

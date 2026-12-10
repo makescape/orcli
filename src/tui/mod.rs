@@ -3685,7 +3685,7 @@ mod tests {
         let wide = screen(&mut app, 130, 30);
         assert!(has(&wide, " ajoute un test "), "{wide:#?}");
         assert!(has(&wide, "◆ ChatGPT"), "{wide:#?}");
-        assert!(has(&wide, "◆ run_code print(1)"));
+        assert!(has(&wide, "◆ print(1)"));
         assert!(has(&wide, "ChatGPT travaille"));
         // A blank row parts the status line from the composer.
         let at = wide
@@ -3782,7 +3782,7 @@ mod tests {
         // Too narrow for the sidebar: the conversation keeps the whole width, the context
         // stays on the first row.
         let narrow = screen(&mut app, 80, 30);
-        assert!(has(&narrow, "◆ run_code") && !has(&narrow, "Changements"));
+        assert!(has(&narrow, "◆ print(1)") && !has(&narrow, "Changements"));
         assert!(
             narrow[1].ends_with("12 k / 200 k │ [Panneau]"),
             "{}",
@@ -3818,7 +3818,7 @@ mod tests {
         let running = screen(&mut app, 100, 24);
         let at = running
             .iter()
-            .position(|row| row.contains("run_code en cours"))
+            .position(|row| row.contains("python en cours"))
             .unwrap_or_else(|| panic!("{running:#?}"));
         assert!(running[at].contains("cargo test 0,0 s"), "{}", running[at]);
         assert!(
@@ -3831,7 +3831,7 @@ mod tests {
             // The transcript names the step too; the status line is the one with `[stop]`.
             let row = english
                 .iter()
-                .find(|row| row.contains("Running run_code") && row.contains("[stop]"));
+                .find(|row| row.contains("Running python") && row.contains("[stop]"));
             assert!(
                 row.is_some_and(|row| row.ends_with("s ⇣2.86k [stop]")),
                 "{english:#?}"
@@ -4720,7 +4720,7 @@ mod tests {
             .unwrap();
         assert_eq!(app.focused, Some(transcript::Target::Item(step)));
         let buffer = frame(&mut app, 100, 30);
-        let (_, y) = locate(&buffer, "run_code").unwrap();
+        let (_, y) = locate(&buffer, "◆ print(40 + 2)").unwrap();
         assert!(frame_marks(&buffer, 1).contains(&(y, "│".to_owned())));
         press(&mut app, KeyCode::Char('k'));
         press(&mut app, KeyCode::Char('k'));
@@ -5306,7 +5306,7 @@ mod tests {
         let (x, y) = locate(&buffer, "◆ Codex").unwrap();
         assert_eq!(buffer[(x, y)].fg, theme::GREEN);
         assert!(has(&shown, "◆ Raisonnement : 0,0 s"), "{shown:#?}");
-        assert!(has(&shown, "◆ run_code print(40 + 2)"));
+        assert!(has(&shown, "◆ print(40 + 2)"));
         assert!(has(&shown, "C'est 42."));
         // The footer, quiet.
         let (x, y) = locate(&buffer, "A travaillé").unwrap();
@@ -5364,7 +5364,7 @@ mod tests {
         assert!(!has(&screen(&mut app, 100, 30), "│ Puis je teste."));
         // A click on the step opens its code and its output, behind its bar.
         let buffer = frame(&mut app, 100, 30);
-        let (x, y) = locate(&buffer, "run_code").unwrap();
+        let (x, y) = locate(&buffer, "◆ print(40 + 2)").unwrap();
         tap(&mut app, x, y);
         let step = screen(&mut app, 100, 30);
         assert!(has(&step, "┃    print(40 + 2)"), "{step:#?}");

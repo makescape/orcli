@@ -651,8 +651,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   footer says why.
 - **Status line** of a running turn, as Grok's, one row above the composer (the toast's row
   between): on the left, a column in, the spinner, then what the turn does now in `TEXT` with the seconds of
-  that activity in `HINT` (`Thinking… 1.1s`; Codex `Reasoning…`; `Running run_code` and what the
-  step acts on in `HINT`, cut first; `<engine> is writing`; `<engine> is working` without
+  that activity in `HINT` (`Thinking… 1.1s`; Codex `Reasoning…`; `Running python` for a cell,
+  `Running <tool>` for any other step, and what it acts on in `HINT`, cut first; `<engine> is writing`; `<engine> is working` without
   seconds when nothing dates it), then `· n queued`. On the right, in `HINT`: the turn's time
   (`4.0s`), `⇣2.86k` the tokens the model sent in this turn once its engine reported them
   (Codex's requests, Claude Code's turn; nothing while unknown), then `[↓]` while the conversation
@@ -851,8 +851,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `◆ Read calc.py`: its main argument, or for code the
   `title` the model gave the cell, else the line that says what the cell does: the comment it opens
   with, else its first statement past the imports and past the text of a long string, a command it
-  runs shown as `$ git log -3`; cut with `…`. Its duration at the right edge in `FAINT` (from the
-  call to its result, on the client's clock). While it runs, the same row, `◆` in `VIOLET`: a step
+  runs shown as `$ git log -3`; cut with `…`. A cell of the harness's Python kernel (`run_code`)
+  is named by that alone, bold `STRONG`, and says `python` before its duration: `◆ Lire la config
+  python · 0.1s` (termorcli #193), the tool's name being the harness's word, not the reader's;
+  one with no code yet says `◆ python`. Its duration at the right edge in `FAINT` (from the
+  call to its result, on the client's clock), a name alone cut before it. While it runs, the same row, `◆` in `VIOLET`: a step
   keeps one shape from its start to its end, as Claude Code's `● Bash(…)` and Codex's row in place
   (termorcli #167), so that a call that ends does not flash; nothing of a step moves, the status
   line spins and counts its time. Once done, `◆` is `GREEN` for a command that
