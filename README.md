@@ -52,7 +52,7 @@ termorcli is a client of the termorch-kernel daemon: it installs a termorch-kern
 long as both speak the same RPC protocol (`rpcProtocol` of the package manifest and of `harness_status`):
 termorcli refuses a package, or a daemon given with `--harness`, of another protocol, or one that does not say
 which, and names both versions and the side to update. Protocol 2 (December 2026, the OpenCode RPC methods
-removed) needs both updated together: a termorcli of protocol 2 with a harness of protocol 2.
+removed) and protocol 3 (10/12/2026, the harness renamed termorch-kernel) each needed both updated together.
 
 ## Layout on a machine
 
@@ -106,6 +106,9 @@ termorcli mcp logout <name>    Removes the OAuth credentials of an MCP server
 termorcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
 termorcli check-package <dir>  Whether this termorcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
+termorcli harness update       Installs the newest harness published on the releases of makescape/termorch
+                               that speaks this termorcli's RPC protocol, checked against its SHA256SUMS
+                               and harness.json; the previous package stays in harness/
 ```
 
 Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
@@ -271,20 +274,22 @@ Linux x86_64, without Rust or the sources:
 curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
 ```
 
-`install.sh` (`scripts/install-release.sh`) downloads `termorcli-<target>.tar.gz`, the harness package
-`termorch-kernel-<target>.tar.gz` and `SHA256SUMS` from the release, checks both archives against `SHA256SUMS`
-and every file of the harness against the SHA-256 its `harness.json` pins, has the new termorcli check the
-package's RPC protocol (`check-package`), then puts both in place under the layout above and links
-`~/.local/bin/termorcli`. Any refusal keeps the previous installation. Run the same command again to update;
-`--version <tag>` installs a given release, `--home <dir>` another folder. You need Claude Code or Codex
-signed in (or an API key) for an engine to answer: `termorcli doctor` says what is missing.
+`install.sh` (`scripts/install-release.sh`) downloads `termorcli-<target>.tar.gz` and `SHA256SUMS` from the
+termorcli release and checks the archive, then has the new termorcli install its harness (`termorcli harness
+update`: the newest `termorch-kernel-<target>.tar.gz` of its RPC protocol on the releases of `makescape/termorch`,
+checked against that release's `SHA256SUMS` and every file against its `harness.json`) before termorcli itself
+is put in place, and links `~/.local/bin/termorcli`. Any refusal keeps the previous installation. Run the same
+command again to update both; `termorcli harness update` alone updates the harness. `--version <tag>` installs a
+given termorcli release, `--home <dir>` another folder. You need Claude Code or Codex signed in (or an API key) for
+an engine to answer: `termorcli doctor` says what is missing.
 
 macOS and Windows have no published build yet: install from the sources below. A release is built by
 `scripts/package-release.sh` on each system it covers.
 
 ## Not there yet
 
-- A signed release catalog and a rollback to the previous version (the beta checks SHA-256 sums only).
+- A signed release and a command to return to the previous harness (it stays in `harness/`: write its name in
+  `harness/current`). The beta checks SHA-256 sums only.
 - Published builds for macOS and Windows.
 - Attachments other than pasted images.
 - A data compatibility floor that refuses a harness older than the data.
