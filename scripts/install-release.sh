@@ -2,7 +2,7 @@
 # Installs or updates termorcli and its harness from a published release, without Rust or the
 # sources. Linux x86_64 for the beta; other systems build from the sources (scripts/install.sh).
 #
-#   curl -fsSL https://github.com/makescape/termorcli-releases/releases/latest/download/install.sh | bash
+#   curl -fsSL https://github.com/makescape/termorcli/releases/latest/download/install.sh | bash
 #   bash install.sh [--version <tag>] [--home <dir>] [--no-link]
 #
 # Downloads termorcli-<target>.tar.gz, termorcharness-<target>.tar.gz and SHA256SUMS, checks both
@@ -19,7 +19,7 @@ t() { if [ "${TERMORCLI_LANG:-}" = fr ]; then printf '%s' "$2"; else printf '%s'
 step() { printf '\033[33m==> %s\033[0m\n' "$1"; }
 fail() { printf '%s%s\n' "$(t 'error: ' 'erreur : ')" "$1" >&2; exit 1; }
 
-repo="https://github.com/makescape/termorcli-releases/releases"
+repo="https://github.com/makescape/termorcli/releases"
 tag="" home="${TERMORCLI_HOME:-}" link=1
 while [ $# -gt 0 ]; do
     case "$1" in
