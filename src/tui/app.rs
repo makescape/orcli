@@ -536,6 +536,17 @@ pub enum Msg {
     Clipboard(u64, Option<paste::Clipboard>),
     /// Time passed: the spinner and the elapsed time move.
     Tick,
+    /// What the update check or an update said (`crate::upgrade::watch`, `/update`).
+    Update(crate::upgrade::Event),
+}
+
+/// The update the sidebar names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateNotice {
+    Available(String),
+    /// What is installed, when a check found it; None for a `/update` without one.
+    Installing(Option<String>),
+    Installed(String),
 }
 
 /// A file the task changed, as the sidebar lists it.
@@ -810,6 +821,9 @@ pub struct App {
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
+    /// The update the sidebar names: what is newer, being installed, or installed for the next
+    /// start, as OpenCode's update notice.
+    pub update: Option<UpdateNotice>,
     /// The footer's message is a confirmation (`copied`): drawn as a toast, `✓ copied`,
     /// right-aligned above the composer rather than in the footer.
     toast: bool,
@@ -1164,6 +1178,7 @@ impl App {
             tick: 0,
             flash: None,
             toast: false,
+            update: None,
             quit_armed: None,
             composer_idle: false,
             focused: None,
@@ -1844,6 +1859,61 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Reply(call, daemon.call(method, params)));
+        });
+    }
+
+    /// What the update check or an update said: the sidebar's notice, and a word in the footer
+    /// the first time, for a screen without the sidebar.
+    fn on_update(&mut self, event: crate::upgrade::Event) {
+        use crate::upgrade::Event;
+        match event {
+            Event::Available(what) => {
+                self.flash(trf!(
+                    "update available: {what} (/update)",
+                    "mise à jour disponible : {what} (/update)"
+                ));
+                self.update = Some(UpdateNotice::Available(what));
+            }
+            Event::Installing(what) => self.update = Some(UpdateNotice::Installing(Some(what))),
+            Event::Installed(Ok(lines)) => {
+                let said = lines.join(" · ");
+                match self.update.take() {
+                    Some(UpdateNotice::Installing(Some(_))) => {
+                        self.toast(trf!(
+                            "updated: restart termorcli to use it",
+                            "mis à jour : relance termorcli pour l’utiliser"
+                        ));
+                        self.update = Some(UpdateNotice::Installed(said));
+                    }
+                    // A `/update` with nothing known to install: what it did, nothing to restart.
+                    _ => self.toast(said),
+                }
+            }
+            Event::Installed(Err(why)) => {
+                self.flash(trf!(
+                    "update failed: {why}",
+                    "échec de la mise à jour : {why}"
+                ));
+                self.update = None;
+            }
+        }
+    }
+
+    /// `/update`: installs what is newer in the background, as OpenCode's command; one at a time.
+    fn start_update(&mut self) {
+        if matches!(self.update, Some(UpdateNotice::Installing(_))) {
+            return;
+        }
+        let what = match &self.update {
+            Some(UpdateNotice::Available(what)) => Some(what.clone()),
+            _ => None,
+        };
+        self.update = Some(UpdateNotice::Installing(what));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result =
+                crate::install::home().and_then(|home| crate::upgrade::upgrade(&home, None));
+            let _ = tx.send(Msg::Update(crate::upgrade::Event::Installed(result)));
         });
     }
 
@@ -3518,6 +3588,7 @@ impl App {
             self.typing_run = editing == Some(true);
         }
         match msg {
+            Msg::Update(event) => self.on_update(event),
             Msg::Tick => {
                 self.tick += 1;
                 // The page of a sign-in in the browser, asked each second until known; for
@@ -9896,6 +9967,7 @@ impl App {
             }
             "login" => self.open_login(),
             "doctor" => self.open_doctor(),
+            "update" => self.start_update(),
             "status" => self.open_status(),
             "mcp" | "mcps" => self.open_mcps(),
             "ps" => self.open_command_report(super::reports::Kind::Jobs),

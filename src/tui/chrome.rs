@@ -19,6 +19,8 @@ pub struct Settings {
     /// `false`: a message sent leaves the conversation where it is, at its end.
     pub snap_prompt_to_top: Option<bool>,
     pub keys: keymap::Overrides,
+    /// When termorcli looks for updates (`update`: notify, auto, disable).
+    pub update: Option<crate::upgrade::Policy>,
 }
 
 /// How the conversation shows a turn's steps (tool calls), as Grok's `/density` does.

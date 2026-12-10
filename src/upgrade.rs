@@ -57,14 +57,146 @@ struct Latest {
     tag_name: String,
 }
 
-/// `termorcli upgrade [<version>]`: what happened, one line each.
-pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Vec<String>, String> {
-    let own = Own {
+fn own() -> Result<Own<'static>, String> {
+    Ok(Own {
         version: env!("CARGO_PKG_VERSION"),
         release_build: option_env!("TERMORCLI_RELEASE_BUILD").is_some(),
         program: std::env::current_exe().map_err(|e| e.to_string())?,
-    };
-    upgrade_from(home, wanted, &Sources::from_env(), update::target()?, &own)
+    })
+}
+
+/// Checks and installs take turns, as OpenCode's: two installs never overlap in one termorcli.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `termorcli upgrade [<version>]`: what happened, one line each.
+pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Vec<String>, String> {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    upgrade_from(
+        home,
+        wanted,
+        &Sources::from_env(),
+        update::target()?,
+        &own()?,
+    )
+}
+
+/// When termorcli looks for updates: OpenCode's `update` setting, `notify` by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Policy {
+    /// Says an update is there; `/update` installs it.
+    #[default]
+    Notify,
+    /// Installs it in the background; the next start runs it.
+    Auto,
+    /// Never looks.
+    Disable,
+}
+
+impl Policy {
+    pub const NAMES: [&'static str; 3] = ["notify", "auto", "disable"];
+
+    pub fn of(name: &str) -> Option<Self> {
+        match name {
+            "notify" => Some(Policy::Notify),
+            "auto" => Some(Policy::Auto),
+            "disable" => Some(Policy::Disable),
+            _ => None,
+        }
+    }
+}
+
+/// What is newer than what runs, as `termorcli X · harness Y`; None when both are current. A
+/// termorcli built from the sources is never offered a release, as OpenCode's local build.
+pub(crate) fn check_from(
+    home: &Path,
+    sources: &Sources,
+    target: &str,
+    own: &Own,
+) -> Result<Option<String>, String> {
+    let mut newer = Vec::new();
+    if own.release_build {
+        std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+        let work = Staging(home.join(format!(".check.{}", std::process::id())));
+        let path = work.0.join("latest.json");
+        std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
+        update::fetch(&sources.latest, &path)?;
+        let text = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let latest: Latest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+        let version = latest.tag_name.trim_start_matches('v');
+        if version != own.version {
+            newer.push(format!("termorcli {version}"));
+        }
+    }
+    if let Some(build) = update::newer(home, &sources.harness, target)? {
+        newer.push(format!("harness {build}"));
+    }
+    Ok((!newer.is_empty()).then(|| newer.join(" · ")))
+}
+
+/// What the background check says to the interface.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// `notify`: what is newer, for `/update`.
+    Available(String),
+    /// `auto`: this is being installed.
+    Installing(String),
+    /// What an install said, or why it failed.
+    Installed(Result<Vec<String>, String>),
+}
+
+/// How often a running termorcli looks again, as OpenCode.
+const EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Looks for updates now and every 10 minutes, as OpenCode's TUI does, and installs them under
+/// `auto`. Stops when `send` says the interface is gone. A failed check says nothing: the next
+/// one tries again (OpenCode logs it). `TERMORCLI_DISABLE_AUTOUPDATE=1` turns it off, as
+/// `OPENCODE_DISABLE_AUTOUPDATE`.
+pub fn watch(policy: Policy, send: impl Fn(Event) -> bool) {
+    let disabled = std::env::var("TERMORCLI_DISABLE_AUTOUPDATE")
+        .is_ok_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true"));
+    if policy == Policy::Disable || disabled {
+        return;
+    }
+    // What was said or installed already: the program that runs keeps its version after an
+    // install, so the same finding comes back until the next start (OpenCode keeps it too).
+    let mut known = None;
+    loop {
+        let found = {
+            let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::install::home().and_then(|home| {
+                check_from(&home, &Sources::from_env(), update::target()?, &own()?)
+            })
+        };
+        if let Some(what) = found
+            .ok()
+            .flatten()
+            .filter(|what| known.as_ref() != Some(what))
+        {
+            let delivered = match policy {
+                Policy::Auto => {
+                    let installed = send(Event::Installing(what.clone()))
+                        .then(|| crate::install::home().and_then(|home| upgrade(&home, None)));
+                    match installed {
+                        Some(result) => {
+                            if result.is_ok() {
+                                known = Some(what);
+                            }
+                            send(Event::Installed(result))
+                        }
+                        None => false,
+                    }
+                }
+                _ => {
+                    known = Some(what.clone());
+                    send(Event::Available(what))
+                }
+            };
+            if !delivered {
+                return;
+            }
+        }
+        std::thread::sleep(EVERY);
+    }
 }
 
 pub(crate) fn upgrade_from(
@@ -397,6 +529,52 @@ mod tests {
             std::fs::read_to_string(&program).unwrap(),
             "source termorcli"
         );
+    }
+
+    #[test]
+    fn the_check_names_what_is_newer_and_a_source_build_only_its_harness() {
+        let ours = termorch_rpc::PROTOCOL_VERSION;
+        let dir = tempfile::tempdir().unwrap();
+        release(dir.path(), "0.2.0", Some("unused"));
+        let harness = list(
+            dir.path(),
+            &[publish(dir.path(), "v0.3.1", "0.3.1+0000004", ours)],
+        );
+        let (home, program) = home(dir.path(), "termorcli");
+        let sources = sources(dir.path(), harness);
+        let release_build = Own {
+            version: "0.1.0",
+            release_build: true,
+            program: program.clone(),
+        };
+        let found = check_from(&home, &sources, TARGET, &release_build).unwrap();
+        assert_eq!(
+            found.as_deref(),
+            Some("termorcli 0.2.0 · harness 0.3.1+0000004")
+        );
+        let source_build = Own {
+            version: "0.1.0",
+            release_build: false,
+            program: program.clone(),
+        };
+        let found = check_from(&home, &sources, TARGET, &source_build).unwrap();
+        assert_eq!(found.as_deref(), Some("harness 0.3.1+0000004"));
+        std::fs::create_dir_all(home.join("harness")).unwrap();
+        std::fs::write(home.join("harness/current"), "0.3.1+0000004\n").unwrap();
+        let current = Own {
+            version: "0.2.0",
+            release_build: true,
+            program,
+        };
+        assert_eq!(check_from(&home, &sources, TARGET, &current).unwrap(), None);
+        assert_eq!(leftovers(&home), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_disabled_policy_never_looks() {
+        watch(Policy::Disable, |_| {
+            panic!("a disabled watch said something")
+        });
     }
 
     #[test]

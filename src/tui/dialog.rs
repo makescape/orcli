@@ -542,6 +542,14 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Session status", "État de la session"),
             "/status",
         ),
+        (
+            "update",
+            tr!(
+                "Update the client and its harness",
+                "Mettre à jour le client et son harness"
+            ),
+            "/update",
+        ),
         ("mcp", tr!("MCP servers", "Serveurs MCP"), "/mcp"),
         (
             "mcps",
@@ -618,6 +626,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("density", &["density", "densite", "densité"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
     ("status", &["status", "etat", "état"]),
+    // `/update` as OpenCode names it, and `upgrade` as its command line.
+    ("update", &["update", "upgrade", "maj"]),
     ("mcp", &["mcp"]),
     ("mcps", &["mcps"]),
     ("rules", &["rules", "regles", "règles"]),
@@ -857,6 +867,9 @@ mod tests {
                     ("/diagnostic", "doctor"),
                     ("/status", "status"),
                     ("/etat", "status"),
+                    ("/update", "update"),
+                    ("/upgrade", "update"),
+                    ("/maj", "update"),
                     ("/état", "status"),
                     ("/langue", "lang"),
                     ("/plan", "plan"),
@@ -908,8 +921,8 @@ mod tests {
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
                 "model", "effort", "speed", "mode", "plan", "skills", "agents", "init", "review",
                 "apply", "details", "sidebar", "find", "copy", "export", "login", "lang", "theme",
-                "density", "doctor", "status", "mcp", "mcps", "rules", "ps", "editor", "help",
-                "quit"
+                "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps", "editor",
+                "help", "quit"
             ]
         );
         let hint = |lang, id| {

@@ -1,7 +1,7 @@
 //! The screen: the opening view or the session (conversation, status line, input or
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
-use super::app::{App, Area, Find, InputArea, LinkArea, Phase, BYPASS, PLAN};
+use super::app::{App, Area, Find, InputArea, LinkArea, Phase, UpdateNotice, BYPASS, PLAN};
 use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
 use super::files;
 use super::icon;
@@ -2777,10 +2777,37 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             theme::bold(STRONG),
         );
     }
-    let mut about = vec![truncate(
+    // The update notice, as OpenCode's, above the build it would replace.
+    let notice = app.update.as_ref().map(|notice| match notice {
+        UpdateNotice::Available(what) => (
+            trf!("update: {what} · /update", "mise à jour : {what} · /update"),
+            YELLOW,
+        ),
+        UpdateNotice::Installing(what) => (
+            match what {
+                Some(what) => trf!("updating {what}…", "mise à jour de {what}…"),
+                None => tr!("updating…", "mise à jour…").to_owned(),
+            },
+            CYAN,
+        ),
+        UpdateNotice::Installed(what) => (
+            trf!(
+                "{what} · restart termorcli to use it",
+                "{what} · relance termorcli pour l’utiliser"
+            ),
+            GREEN,
+        ),
+    });
+    let notice_rows: Vec<String> = notice
+        .as_ref()
+        .map(|(text, _)| wrap(text, room).into_iter().take(3).collect())
+        .unwrap_or_default();
+    let shown_notice = notice_rows.len();
+    let mut about = notice_rows;
+    about.push(truncate(
         &format!("harness {}", app.harness_version.as_deref().unwrap_or("…")),
         room,
-    )];
+    ));
     let sandbox = match app.status["sandbox"].is_string() {
         true => crate::doctor::sandbox_line(&app.status),
         false => "…".to_owned(),
@@ -2879,7 +2906,11 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     // Each row as wide as the panel: what the sections above left under it is covered.
     let about: Vec<Line> = about
         .into_iter()
-        .map(|row| Line::styled(pad(&row, room), theme::fg(FAINT)))
+        .enumerate()
+        .map(|(at, row)| match (&notice, at < shown_notice) {
+            (Some((_, color)), true) => Line::styled(pad(&row, room), theme::fg(*color)),
+            _ => Line::styled(pad(&row, room), theme::fg(FAINT)),
+        })
         .collect();
     frame.render_widget(Paragraph::new(about), foot);
 }

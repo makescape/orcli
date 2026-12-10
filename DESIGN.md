@@ -177,7 +177,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   columns, a 40-column sidebar on the canvas, the screen's whole height, behind a `BORDER_DIM`
   edge, its title on the first row's: the session's title in
   bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context, the
-  files it changed, and the harness build at the bottom in `FAINT`. Its headings are bold `TEXT`,
+  files it changed, and the harness build at the bottom in `FAINT`. Above that build, as OpenCode's
+  update notice, the update the background check found (`update: termorcli 0.2.0 · harness 0.3.1 ·
+  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart termorcli to use
+  it` in `GREEN`; the footer says a new finding once (`update available: … (/update)`), and a failed
+  install there (`update failed: …`), which drops the notice. Its headings are bold `TEXT`,
   its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
   colour, model and effort `BLUE`, mode `plan` `PLAN`, `auto` `AUTO_REVIEW` and bypass `RED`,
   place isolated worktree `GREEN` (`no project`, `sans projet`, for a folder of its own), state ready `GREEN`, running `CYAN`, waiting for an answer

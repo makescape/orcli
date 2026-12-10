@@ -74,6 +74,7 @@ pub fn load(path: &Path, profile: Option<&str>) -> Result<Defaults, String> {
                     .chrome
                     .snap_prompt_to_top
                     .or(defaults.chrome.snap_prompt_to_top),
+                update: layer.chrome.update.or(defaults.chrome.update),
                 keys: defaults
                     .chrome
                     .keys
@@ -212,6 +213,10 @@ fn read_layer(
                     defaults.chrome.keys.insert(action.to_owned(), binding);
                 }
             }
+            "update" => {
+                defaults.chrome.update =
+                    crate::upgrade::Policy::of(&choice(&crate::upgrade::Policy::NAMES)?);
+            }
             "lang" => {
                 defaults.lang = Some(i18n::parse(text()?).ok_or_else(|| {
                     invalid(
@@ -241,6 +246,23 @@ fn invalid(path: &Path, key: &str, why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_update_setting_takes_opencode_s_three_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, r#"{ "update": "auto" }"#).unwrap();
+        let policy = load(&path, None).unwrap().chrome.update;
+        assert_eq!(policy, Some(crate::upgrade::Policy::Auto));
+        std::fs::write(&path, r#"{ "update": "sometimes" }"#).unwrap();
+        let Err(error) = crate::i18n::with(crate::i18n::Lang::En, || load(&path, None)) else {
+            panic!("an unknown update policy was accepted");
+        };
+        assert!(
+            error.contains("update") && error.contains("notify, auto, disable"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn timestamps_are_a_switch_of_the_file_and_of_a_profile() {
