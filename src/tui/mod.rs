@@ -960,7 +960,7 @@ mod tests {
                 "Mode           ask · En sandbox · demande pour le code",
                 "██░░░░░░░░░░░░░░░░░░  12 % utilisé (12 k / 100 k)",
                 "cli (Pro)",
-                "seven_day: allowed_warning",
+                "Avis de quota  Limite de la semaine presque épuisée",
                 "Ce qui remplit le contexte",
                 "◆ System prompt  1,3 k jetons  (0,5 %)",
                 "◆ messages       0 jetons  (0,0 %)",
@@ -5652,7 +5652,7 @@ mod tests {
         }
         app.lost = true;
         assert_eq!(colour(&mut app, "arrêté"), theme::RED);
-        // A rate limit goes under the state, not in the conversation: a warning in yellow.
+        // A rate limit goes in the sidebar, not in the conversation.
         app.transcript
             .entries(&json!([{ "role": "system", "content": [
             { "type": "notice", "kind": "engine.claude.rate_limit",
@@ -5663,14 +5663,19 @@ mod tests {
             !shown.iter().any(|row| row.contains("rate limit")),
             "{shown:#?}"
         );
-        let buffer = frame(&mut app, 130, 30);
-        let (x, y) = locate(&buffer, "Limite   seven_day: allowed_warning").unwrap();
-        assert_eq!(buffer[(x + 9, y)].fg, theme::YELLOW);
+        // Under the context, a Quotas group: the notice in words, yellow, while the account's
+        // windows are not read.
+        let buffer = frame(&mut app, 130, 40);
+        let (x, y) = locate(&buffer, "Limite de la semaine presque épuisée").unwrap();
+        assert_eq!(buffer[(x, y)].fg, theme::YELLOW);
+        assert!(locate(&buffer, "Quotas").is_some_and(|(_, at)| at + 1 == y));
+        assert!(locate(&buffer, "Contexte").is_some_and(|(_, at)| at < y));
+        assert!(!has(&screen(&mut app, 130, 40), "seven_day"));
         // Without the side panel (under 110 columns), the status line says it.
         app.busy = false;
         let narrow = screen(&mut app, 100, 30);
         assert!(
-            has(&narrow, "limite seven_day: allowed_warning"),
+            has(&narrow, "Limite de la semaine presque épuisée"),
             "{narrow:#?}"
         );
         // Scrolled up in a long conversation, the line says both: the limit on its left,
@@ -5681,17 +5686,13 @@ mod tests {
         screen(&mut app, 100, 30);
         press(&mut app, KeyCode::PageUp);
         let narrow = screen(&mut app, 100, 30);
-        let status = narrow.iter().find(|row| row.contains("limite")).unwrap();
+        let status = narrow.iter().find(|row| row.contains("Limite de")).unwrap();
         assert!(status.ends_with("[↓]"), "{narrow:#?}");
         // Narrower, the limit stays.
         for columns in [60, 80] {
             let narrow = screen(&mut app, columns, 30);
-            assert!(
-                has(&narrow, "limite seven_day: allowed_warning"),
-                "{narrow:#?}"
-            );
+            assert!(has(&narrow, "Limite de la semaine"), "{narrow:#?}");
         }
-        assert!(locate(&buffer, "État").is_some_and(|(_, state)| state + 1 == y));
         // The engine's task list, kept in view under the context.
         app.transcript
             .entries(&json!([{ "role": "assistant", "content": [

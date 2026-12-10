@@ -182,10 +182,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   colour, model and effort `BLUE`, mode `plan` `PLAN`, `auto` `AUTO_REVIEW` and bypass `RED`,
   place isolated worktree `GREEN` (`no project`, `sans projet`, for a folder of its own), state ready `GREEN`, running `CYAN`, waiting for an answer
   `YELLOW`, stopped `RED`. A changed file's letter is `GREEN` when added, `RED` when deleted,
-  `ORANGE` otherwise, its path `TEXT`, its `+4` `GREEN` and `−1` `RED`. Under the state, the engine's last rate
-  limit (`Limit  seven_day: allowed_warning`), `YELLOW`, `RED` once refused; it never goes in the
-  conversation. Without the sidebar (under 110 columns), the status line says `limit …` in the
-  same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
+  `ORANGE` otherwise, its path `TEXT`, its `+4` `GREEN` and `−1` `RED`. Under the context, once the engine reported a rate
+  limit, a `Quotas` group: the notice in words (`seven_day: allowed_warning` is `Weekly limit almost
+  used up`, `rejected` is `used up`; a text that does not parse is shown as received), `YELLOW`,
+  `RED` once refused, then the account's quota windows, read once per new notice
+  (`harness_account`), as the *Usage* tab of /status draws them, the noticed window named by the
+  notice in its colour. It never goes in the conversation. Without the sidebar (under 110
+  columns), the status line says the notice in words in the same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
   is said in termorcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
   on screen; with `--debug` it also says why the kernel restarted (`mode yolo : le noyau Python a
   redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
@@ -409,7 +412,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     turn`, in `YELLOW` when it is not the family named above: Claude Code's `default` may run
     Sonnet while its list describes Opus), the mode with what it asks for, and the context as a gauge of twenty cells
     with the share used and the tokens over the capacity; then the account with its plan, the
-    organization and the latest rate-limit notice in `YELLOW`. Then, under `What fills the
+    organization and the latest rate-limit notice in words in `YELLOW`. Then, under `What fills the
     context`, the engine's own breakdown of its context when its journal has one
     (`engine.<id>.context`: Claude Code's `/context`, read between two turns), one row a category it
     names: `◆ Messages  1.3k tokens  (0.5%)`, the share of the window it reported. An engine that

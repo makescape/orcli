@@ -223,6 +223,8 @@ pub enum Call {
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
     StatusReport(u64, StatusRead),
+    /// The account's quota windows, read once a rate limit notice arrives, for the sidebar.
+    Quotas(u64),
     CommandReport(u64, super::reports::Read),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
@@ -680,6 +682,10 @@ pub struct App {
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
     status_reports: u64,
+    /// Reads of the account's quotas sent so far: only the answer to the last one is kept.
+    quota_reads: u64,
+    /// The account as its last quota read said it (`harness_account`), for the sidebar.
+    pub quotas: Value,
     review_reads: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
@@ -1047,6 +1053,8 @@ impl App {
             sent: RefCell::default(),
             models_asked: 0,
             status_reports: 0,
+            quota_reads: 0,
+            quotas: Value::Null,
             review_reads: 0,
             status: Value::Null,
             transcript: Transcript::default(),
@@ -2681,6 +2689,30 @@ impl App {
         });
     }
 
+    /// What `harness_account` is asked for the engine in use: its provider, and the instance
+    /// or the account the session runs on. `None` while the engine's destination is read.
+    fn account_params(&self) -> Option<Value> {
+        let engine = self.settings.engine.as_deref()?;
+        let instance = self.instance();
+        let provider = self
+            .engines
+            .iter()
+            .find(|row| row["id"] == engine)
+            .and_then(|row| row["provider"].as_str())
+            .filter(|_| {
+                self.task.is_some()
+                    || instance.is_some()
+                    || self.destination(engine) != Destination::Reading
+            })?;
+        let mut params = json!({ "provider": provider });
+        if let Some(instance) = instance {
+            params["instance"] = json!(instance);
+        } else if let Some(account) = self.past.as_ref().and_then(|past| past.account.as_ref()) {
+            params["account"] = json!(account);
+        }
+        Some(params)
+    }
+
     fn open_status(&mut self) {
         self.status_reports += 1;
         let report = self.status_reports;
@@ -2692,25 +2724,7 @@ impl App {
             json!({ "sinceMs": until - status::HISTORY_DAYS * status::DAY_MS, "untilMs": until }),
         )];
         if let Some(engine) = self.settings.engine.as_deref() {
-            let instance = self.instance();
-            let provider = self
-                .engines
-                .iter()
-                .find(|row| row["id"] == engine)
-                .and_then(|row| row["provider"].as_str());
-            if let Some(provider) = provider.filter(|_| {
-                self.task.is_some()
-                    || instance.is_some()
-                    || self.destination(engine) != Destination::Reading
-            }) {
-                let mut params = json!({ "provider": provider });
-                if let Some(instance) = instance {
-                    params["instance"] = json!(instance);
-                } else if let Some(account) =
-                    self.past.as_ref().and_then(|past| past.account.as_ref())
-                {
-                    params["account"] = json!(account);
-                }
+            if let Some(params) = self.account_params() {
                 reads.push((StatusRead::Account, "harness_account", params));
             }
             if let Some(task) = &self.task {
@@ -4348,6 +4362,7 @@ impl App {
             }
             "entries" if self.mine(event) => {
                 let old = self.transcript.items.len();
+                let limit = self.transcript.limit.clone();
                 self.transcript.live_entries(
                     &event["entries"],
                     self.supports("steerProtocol"),
@@ -4362,6 +4377,13 @@ impl App {
                     .any(|item| matches!(item, Item::Compacted { .. }))
                 {
                     self.read_compactions();
+                }
+                // A new rate limit notice: the sidebar's quotas are read again, once.
+                if self.transcript.limit.is_some() && self.transcript.limit != limit {
+                    if let Some(params) = self.account_params() {
+                        self.quota_reads += 1;
+                        self.call(Call::Quotas(self.quota_reads), "harness_account", params);
+                    }
                 }
                 // The shell command sent goes to the top, its output under it.
                 let shell = (old..self.transcript.items.len()).find(|&at| {
@@ -4878,6 +4900,7 @@ impl App {
                     report.answers = Some(answers);
                 }
             }
+            (Call::Quotas(id), Ok(account)) if id == self.quota_reads => self.quotas = account,
             (Call::StatusReport(id, read), result) => {
                 if let Some(status) = match &mut self.dialog {
                     Some(Dialog::Report(report)) => {
@@ -12959,6 +12982,42 @@ mod tests {
 
     /// The harness says a failed turn twice: its journal's `turn.failed` notice, then the
     /// status's error. One red line.
+    #[test]
+    fn a_new_rate_limit_notice_reads_the_quotas_once_and_keeps_the_last_answer() {
+        let mut app = claude_app();
+        app.task = Some("desk-quota".to_owned());
+        let notice = |status: &str| {
+            json!({ "type": "entries", "taskId": "desk-quota", "entries": [
+                { "role": "system", "content": [
+                    { "type": "notice", "kind": "engine.claude.rate_limit",
+                      "text": format!("rate limit seven_day: {status}") },
+                ] },
+            ] })
+        };
+        let before = calls_of(&app, "harness_account").len();
+        pushed(&mut app, notice("allowed_warning"));
+        let asked = calls_of(&app, "harness_account");
+        assert_eq!(asked.len(), before + 1);
+        assert_eq!(asked[before]["provider"], "claude");
+        // The same notice again asks nothing; a refusal after it asks again.
+        pushed(&mut app, notice("allowed_warning"));
+        assert_eq!(calls_of(&app, "harness_account").len(), before + 1);
+        pushed(&mut app, notice("rejected"));
+        assert_eq!(calls_of(&app, "harness_account").len(), before + 2);
+        // Only the last read's answer is kept.
+        let windows = json!({ "windows": [{ "limit": "seven_day", "used": 100 }] });
+        app.update(Msg::Reply(
+            Call::Quotas(app.quota_reads - 1),
+            Ok(json!({ "old": 1 })),
+        ));
+        assert!(app.quotas.is_null());
+        app.update(Msg::Reply(
+            Call::Quotas(app.quota_reads),
+            Ok(windows.clone()),
+        ));
+        assert_eq!(app.quotas, windows);
+    }
+
     #[test]
     fn a_failed_turn_shows_its_error_once() {
         let mut app = app();

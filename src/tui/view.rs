@@ -2045,7 +2045,7 @@ fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
             false => YELLOW,
         };
         spans.push(Span::styled(
-            truncate(&trf!(" limit {limit}", " limite {limit}"), room),
+            truncate(&format!(" {}", super::status::limit_words(limit)), room),
             theme::fg(color),
         ));
     }
@@ -2733,16 +2733,15 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         pair(tr!("Place", "Lieu"), place, room, place_color),
         pair(tr!("State", "État"), state, room, state_color),
     ]);
-    // The engine's last rate limit, under the state: a warning in yellow, a refusal in red.
-    if let Some(limit) = &app.transcript.limit {
-        let color = match limit.contains("rejected") {
-            true => RED,
-            false => YELLOW,
-        };
-        lines.push(pair(tr!("Limit", "Limite"), limit, room, color));
-    }
     lines.push(Line::default());
     lines.extend(context_lines(app));
+    // The engine's last rate limit, under the context: the account's quota windows, the one
+    // it named yellow on a warning, red once refused.
+    if let Some(limit) = &app.transcript.limit {
+        lines.push(Line::default());
+        let now = sessions::now_ms();
+        lines.extend(super::status::quota_lines(&app.quotas, limit, room, now));
+    }
     // The engine's own task list, as Claude Code keeps it in view: the last one it set.
     let todos = &app.transcript.todos;
     if !todos.is_empty() {

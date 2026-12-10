@@ -1,7 +1,7 @@
 //! The four tabs of /status: the session, the settings, the quotas and usage, and the
 //! history of the last weeks. Everything is read from the daemon; nothing is edited here.
 use super::theme::{self, BLUE, FAINT, GREEN, HINT, MUTED, RED, STRONG, TEXT, YELLOW};
-use super::wrap::{pad, width, wrap};
+use super::wrap::{pad, truncate, width, wrap};
 use super::{activity, app::App, chrome, dialog, sessions};
 use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
@@ -231,6 +231,94 @@ fn reset(at: i64, now: i64) -> String {
             "réinitialisation dans {days} j {hours} h"
         ),
     }
+}
+
+/// A quota window in three rows: its name, a gauge of `cells` cells with the share used, and
+/// when it resets. `named` replaces its name (the rate limit notice in words, in its colour).
+/// Nothing for a window with neither a share nor a reset time; no share once it reset.
+fn window_lines(
+    window: &Value,
+    named: Option<(String, Color)>,
+    cells: usize,
+    now: i64,
+) -> Vec<Line<'static>> {
+    let Some(name) = text(window, "limit").or_else(|| text(window, "id")) else {
+        return Vec::new();
+    };
+    let at = window["resetsAtMs"].as_i64();
+    let used = window["used"]
+        .as_f64()
+        .filter(|_| at.is_none_or(|at| at > now));
+    if used.is_none() && at.is_none() {
+        return Vec::new();
+    }
+    let mut lines = vec![match named {
+        Some((said, color)) => {
+            Line::styled(said, theme::on_canvas(color).add_modifier(Modifier::BOLD))
+        }
+        None => heading(&limit_name(name)),
+    }];
+    if let Some(used) = used {
+        let mut gauge = bar(used, cells);
+        let shown = used.clamp(0.0, 100.0);
+        gauge.extend(said(
+            trf!("  {shown:.0}% used", "  {shown:.0} % utilisé"),
+            TEXT,
+        ));
+        lines.push(Line::from(gauge));
+    }
+    if let Some(at) = at {
+        let mut text = reset(at, now);
+        if let Some(first) = text.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        lines.push(Line::from(said(text, MUTED)));
+    }
+    lines
+}
+
+/// The engine's last rate limit notice (`seven_day: allowed_warning`) in words: the window by
+/// its name, then how far it is used up. The raw text when it does not parse.
+pub fn limit_words(raw: &str) -> String {
+    let Some((window, state)) = raw.split_once(": ") else {
+        return raw.to_owned();
+    };
+    let state = match state {
+        "allowed_warning" => tr!("almost used up", "presque épuisée"),
+        "rejected" => tr!("used up", "épuisée"),
+        _ => return raw.to_owned(),
+    };
+    format!("{} {state}", limit_name(window))
+}
+
+/// The sidebar's Quotas group, `room` columns wide: the account's windows as read after the
+/// engine's last rate limit notice, the window it named in its words and colour (`YELLOW`,
+/// `RED` once refused). The notice alone while that read is missing or names no such window.
+pub fn quota_lines(account: &Value, limit: &str, room: usize, now: i64) -> Vec<Line<'static>> {
+    let color = match limit.contains("rejected") {
+        true => RED,
+        false => YELLOW,
+    };
+    let noticed = limit.split_once(": ").map(|(window, _)| window);
+    let cells = room.saturating_sub(16).clamp(6, 20);
+    let mut rows = Vec::new();
+    let mut matched = false;
+    for window in account["windows"].as_array().into_iter().flatten() {
+        let named = (noticed.is_some() && text(window, "limit") == noticed)
+            .then(|| (truncate(&limit_words(limit), room), color));
+        let lines = window_lines(window, named.clone(), cells, now);
+        matched |= named.is_some() && !lines.is_empty();
+        rows.extend(lines);
+    }
+    let mut lines = vec![heading(tr!("Quotas", "Quotas"))];
+    if !matched {
+        lines.push(Line::styled(
+            truncate(&limit_words(limit), room),
+            theme::on_canvas(color),
+        ));
+    }
+    lines.extend(rows);
+    lines
 }
 
 /// A quota window as the provider names it, said in words when termorcli knows it.
@@ -590,7 +678,7 @@ impl StatusReport {
         if let Some(limit) = app.transcript.limit.as_deref() {
             account.push((
                 tr!("Limit notice", "Avis de quota").to_owned(),
-                said(limit, YELLOW),
+                said(limit_words(limit), YELLOW),
             ));
         }
         let mut rows = Vec::new();
@@ -657,36 +745,11 @@ impl StatusReport {
         let cells = room.saturating_sub(18).clamp(10, 50);
         let mut limits = Vec::new();
         for window in self.account["windows"].as_array().into_iter().flatten() {
-            let Some(name) = text(window, "limit").or_else(|| text(window, "id")) else {
-                continue;
-            };
-            let at = window["resetsAtMs"].as_i64();
-            let used = window["used"]
-                .as_f64()
-                .filter(|_| at.is_none_or(|at| at > now));
-            if used.is_none() && at.is_none() {
-                continue;
-            }
-            if !limits.is_empty() {
+            let rows = window_lines(window, None, cells, now);
+            if !limits.is_empty() && !rows.is_empty() {
                 limits.push(Line::default());
             }
-            limits.push(heading(&limit_name(name)));
-            if let Some(used) = used {
-                let mut gauge = bar(used, cells);
-                let shown = used.clamp(0.0, 100.0);
-                gauge.extend(said(
-                    trf!("  {shown:.0}% used", "  {shown:.0} % utilisé"),
-                    TEXT,
-                ));
-                limits.push(Line::from(gauge));
-            }
-            if let Some(at) = at {
-                let mut text = reset(at, now);
-                if let Some(first) = text.get_mut(..1) {
-                    first.make_ascii_uppercase();
-                }
-                limits.push(Line::from(said(text, MUTED)));
-            }
+            limits.extend(rows);
         }
         if !limits.is_empty() && self.account["live"] == false {
             if let Some(observed) = self.account["observedAtMs"].as_i64() {
@@ -1055,6 +1118,67 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sidebar_quotas_name_the_noticed_window_in_its_colour() {
+        use serde_json::json;
+        let now = 1_000_000_000;
+        let rows = |account: &Value, limit: &str| -> Vec<(String, Option<Color>)> {
+            quota_lines(account, limit, 36, now)
+                .iter()
+                .map(|line| {
+                    let text = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    let colour = line
+                        .spans
+                        .first()
+                        .and_then(|span| span.style.fg)
+                        .or(line.style.fg);
+                    (text, colour)
+                })
+                .collect()
+        };
+        let account = json!({ "windows": [
+            { "limit": "five_hour", "used": 31, "resetsAtMs": now + 160 * 60_000 },
+            { "limit": "seven_day", "used": 100, "resetsAtMs": now + 2 * DAY_MS + 4 * 3_600_000 },
+        ] });
+        let said = rows(&account, "seven_day: rejected");
+        let texts: Vec<&str> = said.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(texts[0], "Quotas");
+        assert_eq!(texts[1], "Limite sur 5 heures");
+        assert!(texts[2].ends_with("  31 % utilisé"), "{texts:?}");
+        assert_eq!(texts[3], "Réinitialisation dans 2 h 40 min");
+        assert_eq!(
+            said[4],
+            (
+                "Limite de la semaine épuisée".to_owned(),
+                Some(theme::color(RED))
+            )
+        );
+        assert!(texts[5].ends_with("  100 % utilisé"), "{texts:?}");
+        assert_eq!(texts[6], "Réinitialisation dans 2 j 4 h");
+        // No window read yet: the notice alone, in words and in yellow for a warning.
+        let said = rows(&Value::Null, "seven_day: allowed_warning");
+        assert_eq!(
+            said[1],
+            (
+                "Limite de la semaine presque épuisée".to_owned(),
+                Some(theme::color(YELLOW))
+            )
+        );
+        assert_eq!(said.len(), 2);
+        // Text that does not parse is shown as received; English says it in English.
+        assert_eq!(rows(&Value::Null, "soudain")[1].0, "soudain");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            assert_eq!(
+                rows(&account, "five_hour: allowed_warning")[1].0,
+                "5-hour limit almost used up"
+            );
+        });
+    }
 
     #[test]
     fn a_gauge_is_grey_as_grok_s_until_it_warns() {
