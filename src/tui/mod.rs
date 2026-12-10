@@ -54,6 +54,7 @@ pub use app::Settings;
 pub use sessions::Resume;
 
 use crate::daemon::Daemon;
+use crate::install::Harness;
 use app::{App, Msg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{SetCursorStyle, Show};
@@ -78,8 +79,8 @@ use std::time::{Duration, Instant};
 /// The spinner's pace, and how often the elapsed time of a turn is redrawn.
 const TICK: Duration = Duration::from_millis(250);
 
-/// Opens the session on `program` and `data` and runs it until the user leaves.
-pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String> {
+/// Opens the session on `harness` and `data` and runs it until the user leaves.
+pub fn run(harness: &Harness, data: &Path, settings: Settings) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
             "orcli opens in an interactive terminal; for a script, see `orcli help`",
@@ -92,7 +93,7 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     // The interface opens once the daemon has said its protocol; until then, a line says why
     // nothing shows yet.
     let daemon = Arc::new(Daemon::start_waiting(
-        program,
+        harness,
         data,
         move |incoming| {
             let _ = events.send(Msg::Daemon(incoming));
@@ -109,6 +110,7 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         },
     )?);
     let mut app = App::new(Some(daemon), tx.clone(), settings);
+    app.bash_harness = harness.kind == crate::install::HarnessKind::Bash;
 
     // `init` also restores the terminal if orcli panics.
     let mut terminal = ratatui::init();
@@ -5800,19 +5802,24 @@ mod tests {
         assert!(has(&shown, "▸ Tests en cours"));
     }
 
+    fn real_harness() -> Harness {
+        let program = std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS");
+        crate::install::selected(program.into()).unwrap()
+    }
+
     /// A real turn through the real daemon, on the screen of a test: run by hand with
     /// `ORCLI_HARNESS=<orcharness-kerneld> ORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
     /// It spends one small turn of the default engine's account.
     #[test]
     #[ignore]
     fn a_real_turn_reaches_the_screen() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -5876,7 +5883,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_real_turn_undoes_and_redoes_its_files_and_conversation() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
         // A plain folder matches the in-place placement and gets private checkpoints.
@@ -5884,7 +5891,7 @@ mod tests {
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6018,14 +6025,14 @@ mod tests {
 
     impl RealApprovals {
         fn start(mode: &str) -> Self {
-            let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+            let harness = real_harness();
             let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
             let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
             let folder = tempfile::tempdir().unwrap();
             let (tx, rx) = channel();
             let events = tx.clone();
             let daemon = Arc::new(
-                Daemon::start(&program, &data, move |incoming| {
+                Daemon::start(&harness, &data, move |incoming| {
                     let _ = events.send(Msg::Daemon(incoming));
                 })
                 .unwrap(),
@@ -6263,14 +6270,14 @@ mod tests {
     #[test]
     #[ignore]
     fn a_real_plan_turn_asks_a_question_and_proposes_a_plan() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("main.py"), "print('bonjour')\n").unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6352,7 +6359,7 @@ mod tests {
             64, 32, 16, 8, 4, 130, 47, 193, 2, 50, 195, 252, 46, 112, 253, 35, 61, 0, 0, 0, 0, 73,
             69, 78, 68, 174, 66, 96, 130,
         ];
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let pictures = tempfile::tempdir().unwrap();
@@ -6361,7 +6368,7 @@ mod tests {
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6420,13 +6427,13 @@ mod tests {
     #[test]
     #[ignore]
     fn a_closed_session_is_resumed_with_its_memory() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),

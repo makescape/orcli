@@ -592,6 +592,7 @@ struct ModelOrder {
 const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct App {
+    pub bash_harness: bool,
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
     pub settings: Settings,
@@ -1036,6 +1037,7 @@ impl App {
             own_start: None,
             started: None,
             settings,
+            bash_harness: false,
             keys,
             engines: Vec::new(),
             logins: HashMap::new(),
@@ -6652,6 +6654,13 @@ impl App {
     /// Shift+tab: `plan`, or back to the mode used before it (`ask` at first). The next
     /// turn runs with it.
     fn toggle_plan(&mut self) {
+        if self.bash_harness {
+            self.toast(tr!(
+                "Bash commands run in Bubblewrap",
+                "Les commandes Bash s’exécutent dans Bubblewrap"
+            ));
+            return;
+        }
         if self.settings.mode == PLAN {
             self.settings.mode = self.build_mode.clone();
             // The daemon's `full` is `yolo` on screen, as in the list of modes.
@@ -8023,6 +8032,11 @@ impl App {
                 .iter()
                 .map(|effort| Choice::new(effort, effort, ""))
                 .collect(),
+            PickerKind::Mode if self.bash_harness => vec![Choice::new(
+                BYPASS,
+                "Bash",
+                tr!("Bubblewrap sandbox", "Sandbox Bubblewrap"),
+            )],
             PickerKind::Mode => dialog::modes()
                 .into_iter()
                 .map(|(id, label, hint)| Choice::new(id, label, hint))
@@ -10297,6 +10311,9 @@ impl App {
                 self.remember_choice();
             }
             PickerKind::Mode => {
+                if self.bash_harness && choice.id != BYPASS {
+                    return;
+                }
                 if choice.id != PLAN {
                     self.build_mode = choice.id.clone();
                 }

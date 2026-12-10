@@ -4,13 +4,119 @@
 //! A package is checked against its manifest when it is installed (not written yet); here
 //! the manifest is only read, and a package of another RPC protocol is refused.
 use serde::Deserialize;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-/// The harness to start, and the build its package announces.
-#[derive(Debug, PartialEq)]
+/// The harness to start and the build its package announces.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Harness {
     pub program: PathBuf,
     pub version: Option<String>,
+    pub kind: HarnessKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HarnessKind {
+    Kernel,
+    Bash,
+}
+
+pub(crate) const BASH_PROGRAM: &str = "orcharness-bash";
+
+impl HarnessKind {
+    pub fn data_folder(self) -> &'static str {
+        match self {
+            Self::Kernel => "data",
+            Self::Bash => "bash-data",
+        }
+    }
+}
+
+/// Resolve the CLI override without changing how arbitrary RPC binary paths are launched.
+pub fn selected(program: PathBuf) -> Result<Harness, String> {
+    let alias = program == Path::new("bash") || program == Path::new(BASH_PROGRAM);
+    let named_bash = |path: &Path| path.file_name() == Some(OsStr::new(BASH_PROGRAM));
+    let has_bash_name =
+        alias || named_bash(&program) || program.canonicalize().is_ok_and(|path| named_bash(&path));
+    // An explicit binary can be copied under another name. Probe it without
+    // a usable data directory before picking that directory for the session.
+    #[cfg(target_os = "linux")]
+    let has_bash_name = has_bash_name
+        || crate::daemon::check_bash_program(&program, crate::daemon::PROTOCOL_WAIT).is_ok();
+    let kind = if has_bash_name {
+        HarnessKind::Bash
+    } else {
+        HarnessKind::Kernel
+    };
+    let program = match (kind, alias) {
+        (HarnessKind::Bash, _) if !cfg!(target_os = "linux") => {
+            return Err(tr!(
+                "the Bash harness requires Linux and Bubblewrap",
+                "le harness Bash nécessite Linux et Bubblewrap"
+            )
+            .to_owned());
+        }
+        (HarnessKind::Bash, true) => bash_program(
+            std::env::var_os("ORCLI_BASH_HARNESS").as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )?,
+        (HarnessKind::Bash, false) => {
+            let absolute = std::path::absolute(&program).map_err(|error| {
+                trf!(
+                    "Bash harness path: {error}",
+                    "chemin du harness Bash : {error}"
+                )
+            })?;
+            executable_bash(absolute, "--harness")?
+        }
+        (HarnessKind::Kernel, _) => program,
+    };
+    Ok(Harness {
+        program,
+        version: None,
+        kind,
+    })
+}
+
+fn bash_program(explicit: Option<&OsStr>, path: Option<&OsStr>) -> Result<PathBuf, String> {
+    if let Some(explicit) = explicit.filter(|path| !path.is_empty()) {
+        return executable_bash(explicit.into(), "ORCLI_BASH_HARNESS");
+    }
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .filter_map(|directory| std::path::absolute(directory.join(BASH_PROGRAM)).ok())
+        .find(|candidate| is_executable(candidate))
+        .ok_or_else(|| {
+            tr!(
+                "orcharness-bash is missing from PATH. Set ORCLI_BASH_HARNESS to its absolute path",
+                "orcharness-bash est absent du PATH. Donne son chemin absolu dans ORCLI_BASH_HARNESS"
+            )
+            .to_owned()
+        })
+}
+
+fn executable_bash(program: PathBuf, option: &str) -> Result<PathBuf, String> {
+    if program.is_absolute() && is_executable(&program) {
+        return Ok(program);
+    }
+    let shown = program.display();
+    Err(trf!(
+        "{option} expects the absolute path to an executable Bash harness ({shown})",
+        "{option} attend le chemin absolu d’un harness Bash exécutable ({shown})"
+    ))
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 #[derive(Deserialize)]
@@ -177,6 +283,7 @@ pub fn package(package: &Path) -> Result<Harness, String> {
     Ok(Harness {
         program: package.join(program),
         version: Some(version),
+        kind: HarnessKind::Kernel,
     })
 }
 
@@ -195,6 +302,33 @@ pub fn version_of(program: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use crate::i18n::{self, Lang};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_uses_an_absolute_executable_and_a_separate_data_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let local = tempfile::tempdir().unwrap();
+        let path = local.path().as_os_str();
+        let program = local.path().join(BASH_PROGRAM);
+        std::fs::write(&program, "").unwrap();
+        assert!(bash_program(None, Some(path)).is_err());
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(bash_program(None, Some(path)), Ok(program.clone()));
+        assert_eq!(
+            bash_program(Some(program.as_os_str()), None),
+            Ok(program.clone())
+        );
+        assert!(bash_program(Some(OsStr::new(BASH_PROGRAM)), Some(path)).is_err());
+        let link = local.path().join("linked-daemon");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        assert_eq!(selected(link).unwrap().kind, HarnessKind::Bash);
+        let bash = selected(program).unwrap();
+        assert_eq!(bash.kind, HarnessKind::Bash);
+        assert_eq!(bash.kind.data_folder(), "bash-data");
+        let legacy = selected("custom-rpc-daemon".into()).unwrap();
+        assert_eq!(legacy.program, Path::new("custom-rpc-daemon"));
+        assert_eq!(legacy.kind.data_folder(), "data");
+    }
 
     fn package(home: &Path, protocol: u32, program: &str) {
         let folder = home.join("harness/0.2.3+abc1234-test");
@@ -225,6 +359,7 @@ mod tests {
                     .join("harness/0.2.3+abc1234-test")
                     .join("bin/orcharness-kerneld"),
                 version: Some("0.2.3+abc1234".into()),
+                kind: HarnessKind::Kernel,
             })
         );
     }

@@ -19,6 +19,8 @@ its own icon, its sidebar and its two languages. This file is the reference for 
   `/status` is only bold, as Grok's: see *Session status*.)
 - **Red means risk or failure, nothing else.** An error, a refused folder, a failed tool, and the
   `⏵⏵ bypass permissions on` line of `--yolo`.
+- **Bash sessions identify Bubblewrap.** The composer and the sidebar name the sandbox. The mode
+  picker offers only the sandboxed Bash mode, and the plan shortcut keeps that mode selected.
 - **Nothing moves without a reason.** The screen is redrawn when something changes. Time alone redraws
   it only while a turn runs (spinner, seconds) or while a footer message waits, at 250 ms, and while
   text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn.

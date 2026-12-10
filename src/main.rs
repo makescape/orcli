@@ -56,15 +56,17 @@ Session
   --model <id>           Model (default: last choice for the engine, else its own default)
   --effort <level>       Reasoning effort: minimal, low, medium, high, xhigh, max
   --mode <mode>          Permissions: ask, auto (default), plan or full
-  --yolo                 Full mode: kernel outside the sandbox, with your rights: at your own risk
+  --yolo                 Alias for full mode. The Kernel harness runs its kernel outside the sandbox
   -c, --continue         Continue the latest session in this folder
   -s, --session <id>     Continue the session with this ID
   --all                  resume: the sessions of every folder
   --placement <place>    worktree or folder (default: folder, in place)
 
 Options
-  --harness <path>       orcharness-kerneld to run instead of the installed package (also ORCLI_HARNESS)
-  --data <folder>        Data folder (default: <orcli folder>/data)
+  --harness <bash|path>  Bash or an RPC executable to run instead of the installed package (also ORCLI_HARNESS)
+                         Bash needs Linux and Bubblewrap. Set ORCLI_BASH_HARNESS to an absolute path
+                         or install orcharness-bash on PATH. Sessions require --mode full and run in Bubblewrap
+  --data <folder>        Data folder (defaults under the orcli folder: data for Kernel, bash-data for Bash)
   --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
@@ -100,15 +102,17 @@ Session
   --model <id>           Modèle (défaut : dernier choix pour le moteur, sinon son modèle par défaut)
   --effort <niveau>      Effort de raisonnement : minimal, low, medium, high, xhigh, max
   --mode <mode>          Permissions : ask, auto (défaut), plan ou full
-  --yolo                 Mode full : noyau hors sandbox, avec tes droits : à tes risques
+  --yolo                 Alias du mode full. Le harness Kernel exécute son noyau hors sandbox
   -c, --continue         Reprendre la dernière session de ce dossier
   -s, --session <id>     Reprendre la session avec cet identifiant
   --all                  resume : les sessions de tous les dossiers
   --placement <lieu>     worktree ou folder (défaut : folder, sur place)
 
 Options
-  --harness <chemin>     orcharness-kerneld à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
-  --data <dossier>       Dossier de données (défaut : <dossier de orcli>/data)
+  --harness <bash|prog>  Bash ou un exécutable RPC à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
+                         Bash nécessite Linux et Bubblewrap. Donne un chemin absolu dans ORCLI_BASH_HARNESS
+                         ou installe orcharness-bash dans le PATH. Les sessions exigent --mode full et tournent dans Bubblewrap
+  --data <dossier>       Données (par défaut dans le dossier de orcli : data pour Kernel, bash-data pour Bash)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
@@ -146,6 +150,7 @@ struct Options {
     model: Option<String>,
     effort: Option<String>,
     mode: Option<String>,
+    mode_from_profile: bool,
     placement: Option<String>,
     lang: Option<i18n::Lang>,
     chrome: tui::chrome::Settings,
@@ -315,32 +320,59 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 }
 
 /// The harness of this command: `--harness`, `ORCLI_HARNESS`, else the installed package.
-fn harness(options: &Options) -> Result<install::Harness, String> {
+fn harness(options: &Options) -> Result<(install::Harness, PathBuf), String> {
     let given = options.harness.clone().or_else(|| {
         std::env::var_os("ORCLI_HARNESS")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
     });
-    match given {
-        Some(program) => Ok(install::Harness {
-            program,
-            version: None,
-        }),
+    let harness = match given {
+        Some(program) => install::selected(program),
         None => install::installed(&install::home()?),
-    }
+    }?;
+    let data = match &options.data {
+        Some(data) => data.clone(),
+        None => install::home()?.join(harness.kind.data_folder()),
+    };
+    let data = if harness.kind == install::HarnessKind::Bash {
+        std::path::absolute(data).map_err(|error| {
+            trf!(
+                "Bash data path: {error}",
+                "chemin des données Bash : {error}"
+            )
+        })?
+    } else {
+        data
+    };
+    Ok((harness, data))
 }
 
-fn data_dir(options: &Options) -> Result<PathBuf, String> {
-    match &options.data {
-        Some(data) => Ok(data.clone()),
-        None => Ok(install::home()?.join("data")),
+fn session_mode(options: &Options, kind: install::HarnessKind) -> Result<String, String> {
+    let mode = if options.yolo {
+        "full"
+    } else {
+        options.mode.as_deref().unwrap_or(DEFAULT_MODE)
+    };
+    if kind == install::HarnessKind::Bash
+        && (mode != "full" || options.mode_from_profile && !options.yolo)
+    {
+        return Err(tr!(
+            "Bash harness sessions require --mode full. Commands still run in Bubblewrap",
+            "les sessions du harness Bash exigent --mode full. Les commandes restent dans Bubblewrap"
+        )
+        .to_owned());
     }
+    Ok(mode.to_owned())
+}
+
+fn start_daemon(options: &Options) -> Result<daemon::Daemon, String> {
+    let (harness, data) = harness(options)?;
+    daemon::Daemon::start(&harness, &data, |_| {})
 }
 
 fn status(options: &Options) -> Result<(), String> {
-    let harness = harness(options)?;
-    let data = data_dir(options)?;
-    let daemon = daemon::Daemon::start(&harness.program, &data, |_| {})?;
+    let (harness, data) = harness(options)?;
+    let daemon = daemon::Daemon::start(&harness, &data, |_| {})?;
     let version = daemon.call("server_version", Value::Null)?;
     let status = daemon.call("harness_status", Value::Null)?;
     if options.json {
@@ -451,10 +483,9 @@ fn keyboard_enhancement() -> Option<bool> {
 /// while a session holds the data folder that one stops at once, its log says why, and
 /// `/doctor` there gives the report).
 fn doctor(options: &Options) -> Result<(), String> {
-    let harness = harness(options)?;
-    let data = data_dir(options)?;
-    let mut daemon = daemon::Daemon::open(&harness.program, &data, |_| {})?;
-    // The protocol first, within its 5 s: nothing is asked of a daemon orcli refuses.
+    let (harness, data) = harness(options)?;
+    let mut daemon = daemon::Daemon::open(&harness, &data, |_| {})?;
+    // The protocol must be confirmed before collecting the diagnostic report.
     if let Err(refusal) = daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {}) {
         // A shared daemon that stops is said by `Daemon::open`; only Windows' own one is
         // explained here.
@@ -529,7 +560,7 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
         }
         None => Value::Null,
     };
-    let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
+    let daemon = start_daemon(options)?;
     say(daemon.call(method, params)?);
     Ok(())
 }
@@ -538,7 +569,7 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
 fn mcp_list(options: &Options) -> Result<(), String> {
     let folder = std::env::current_dir()
         .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
-    let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
+    let daemon = start_daemon(options)?;
     let listing = daemon.call(
         "harness_mcp_servers",
         serde_json::json!({ "folders": [folder] }),
@@ -572,7 +603,7 @@ fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), Stri
         &options.headers,
         &options.env,
     )?;
-    let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
+    let daemon = start_daemon(options)?;
     let params = serde_json::json!({ "name": name, "config": config });
     daemon.call("harness_mcp_add", params)?;
     let listing = daemon.call("harness_mcp_servers", serde_json::json!({}))?;
@@ -586,7 +617,7 @@ fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), Stri
 
 /// `orcli mcp auth <name>`, `orcli mcp logout <name>`.
 fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
-    let daemon = daemon::Daemon::start(&harness(options)?.program, &data_dir(options)?, |_| {})?;
+    let daemon = start_daemon(options)?;
     if !logout {
         return mcp::auth(&daemon, name, options.source.as_deref());
     }
@@ -597,24 +628,20 @@ fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
 }
 
 fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
+    let (harness, data) = harness(options)?;
+    let mode = session_mode(options, harness.kind)?;
     let folder = std::env::current_dir()
         .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
     tui::run(
-        &harness(options)?.program,
-        &data_dir(options)?,
+        &harness,
+        &data,
         tui::Settings {
             placement: options.placement.clone(),
             folder,
             engine: options.engine.clone(),
             model: options.model.clone(),
             effort: options.effort.clone(),
-            mode: match options.yolo {
-                true => "full".to_owned(),
-                false => options
-                    .mode
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_MODE.to_owned()),
-            },
+            mode,
             resume,
             // Kept in orcli's own folder, as Codex keeps `~/.codex/history.jsonl`.
             history: install::home().ok().map(|home| home.join("history.jsonl")),
@@ -651,22 +678,18 @@ fn print_turn(options: &Options) -> Result<u8, String> {
     }
     let folder = std::env::current_dir()
         .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
+    let (harness, data) = harness(options)?;
+    let mode = session_mode(options, harness.kind)?;
     print::run(
-        &harness(options)?.program,
-        &data_dir(options)?,
+        &harness,
+        &data,
         print::Request {
             prompt,
             folder,
             engine: options.engine.clone(),
             model: options.model.clone(),
             effort: options.effort.clone(),
-            mode: match options.yolo {
-                true => "full".to_owned(),
-                false => options
-                    .mode
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_MODE.to_owned()),
-            },
+            mode,
             placement: options.placement.clone(),
             format: match (options.json, options.json_stream) {
                 (_, true) => print::Format::JsonStream,
@@ -774,7 +797,10 @@ fn main() -> ExitCode {
     options.engine = options.engine.or(defaults.engine);
     options.model = options.model.or(defaults.model);
     options.effort = options.effort.or(defaults.effort);
-    options.mode = options.mode.or(defaults.mode);
+    if options.mode.is_none() {
+        options.mode_from_profile = defaults.mode.is_some();
+        options.mode = defaults.mode;
+    }
     options.chrome = defaults.chrome;
     if debug_asked(&options, std::env::var("ORCLI_DEBUG").ok().as_deref()) {
         start_trace(&options);
@@ -866,15 +892,17 @@ mod tests {
         assert_eq!(traced_command(&options), ["resume", "desk-1"]);
     }
 
-    /// `doctor` checks the protocol first: a daemon without one is refused before any
-    /// diagnostic call reaches it. Unix: a fake shared daemon answers on the data folder.
+    /// `doctor` checks identity and protocol before any diagnostic call reaches the daemon.
     #[cfg(unix)]
     #[test]
     fn the_doctor_asks_nothing_of_a_daemon_it_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let asked =
-            crate::daemon::tests::socket_daemon(&data, serde_json::json!({ "sandbox": "x" }));
+        let asked = crate::daemon::tests::socket_daemon(
+            &data,
+            serde_json::json!("0.2.14+kernel"),
+            serde_json::json!({ "sandbox": "x" }),
+        );
         let options = Options {
             harness: Some(dir.path().join("missing-orcharness-kerneld")),
             data: Some(data),
@@ -885,7 +913,32 @@ mod tests {
             error.contains("harness_status n’a pas de rpcProtocol"),
             "{error}"
         );
-        assert_eq!(asked.try_iter().collect::<Vec<_>>(), ["harness_status"]);
+        assert_eq!(
+            asked.try_iter().collect::<Vec<_>>(),
+            ["server_version", "harness_status"]
+        );
+    }
+
+    #[test]
+    fn bash_requires_an_explicit_full_mode_for_sessions() {
+        use install::HarnessKind::{Bash, Kernel};
+        let options = Options::default();
+        assert_eq!(session_mode(&options, Kernel), Ok("auto".to_owned()));
+        assert!(session_mode(&options, Bash)
+            .unwrap_err()
+            .contains("--mode full"));
+        let options = parse(["--mode", "ask"].map(String::from)).unwrap();
+        assert!(session_mode(&options, Bash).is_err());
+        let options = parse(["--mode", "full"].map(String::from)).unwrap();
+        assert_eq!(session_mode(&options, Bash), Ok("full".to_owned()));
+        let options = Options {
+            mode_from_profile: true,
+            ..options
+        };
+        assert!(session_mode(&options, Bash).is_err());
+        assert_eq!(session_mode(&options, Kernel), Ok("full".to_owned()));
+        let options = parse(["--yolo"].map(String::from)).unwrap();
+        assert_eq!(session_mode(&options, Bash), Ok("full".to_owned()));
     }
 
     /// `mcp add`: the words after `--` are the command, its own options included; the

@@ -382,7 +382,14 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     // Idle while the focus is on the conversation or the reader is open over it.
     let idle = app.composer_idle || matches!(app.dialog, Some(Dialog::Reader(_)));
-    let (word, tint) = mode_look(&app.settings.mode);
+    let (word, tint) = if app.bash_harness {
+        (
+            Some(("Bash · Bubblewrap".to_owned(), theme::fg(MUTED))),
+            BORDER,
+        )
+    } else {
+        mode_look(&app.settings.mode)
+    };
     let border = if idle { theme::BORDER_IDLE } else { tint };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -2754,6 +2761,9 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             BLUE,
         ),
         match app.settings.mode.as_str() {
+            BYPASS if app.bash_harness => {
+                pair("Mode", "Bash · Bubblewrap", room, theme::AUTO_REVIEW)
+            }
             BYPASS => Line::from(vec![
                 Span::styled(pad("Mode", 9), theme::fg(HINT)),
                 Span::styled(
