@@ -69,7 +69,7 @@ fn own() -> Result<Own<'static>, String> {
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `termorcli upgrade [<version>]`: what happened, one line each.
-pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Vec<String>, String> {
+pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Upgraded, String> {
     let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     upgrade_from(
         home,
@@ -105,8 +105,7 @@ impl Policy {
     }
 }
 
-/// What is newer than what runs, as `termorcli X · harness Y`; None when both are current. A
-/// termorcli built from the sources is never offered a release, as OpenCode's local build.
+/// What is newer than what runs, as `termorcli X · harness Y`; None when both are current.
 pub(crate) fn check_from(
     home: &Path,
     sources: &Sources,
@@ -114,23 +113,67 @@ pub(crate) fn check_from(
     own: &Own,
 ) -> Result<Option<String>, String> {
     let mut newer = Vec::new();
-    if own.release_build {
-        std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
-        let work = Staging(home.join(format!(".check.{}", std::process::id())));
-        let path = work.0.join("latest.json");
-        std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
-        update::fetch(&sources.latest, &path)?;
-        let text = std::fs::read(&path).map_err(|e| e.to_string())?;
-        let latest: Latest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
-        let version = latest.tag_name.trim_start_matches('v');
-        if version != own.version {
-            newer.push(format!("termorcli {version}"));
+    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let work = Staging(home.join(format!(".check.{}", std::process::id())));
+    let path = work.0.join("latest.json");
+    std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
+    update::fetch(&sources.latest, &path)?;
+    let text = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let latest: Latest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    let version = latest.tag_name.trim_start_matches('v');
+    match own.release_build {
+        // A release is replaced by any other latest release, as OpenCode does.
+        true if version != own.version => newer.push(format!("termorcli {version}")),
+        // A source build is never replaced, but hears of a newer release (one built from a
+        // `main` ahead of the latest release hears nothing), and how to get it.
+        false if later(version, own.version) => {
+            newer.push(format!("termorcli {version} (scripts/install.sh)"))
         }
+        _ => {}
     }
     if let Some(build) = update::newer(home, &sources.harness, target)? {
         newer.push(format!("harness {build}"));
     }
     Ok((!newer.is_empty()).then(|| newer.join(" · ")))
+}
+
+/// Whether version `a` comes after `b` by SemVer: `0.1.0-beta.10` after `0.1.0-beta.9`, a release
+/// after its prereleases. A version that does not parse is never later.
+fn later(a: &str, b: &str) -> bool {
+    type Parsed<'a> = ((u64, u64, u64), Option<Vec<&'a str>>);
+    fn parse(version: &str) -> Option<Parsed<'_>> {
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre.split('.').collect())),
+            None => (version, None),
+        };
+        let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+        let core = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some((core, pre))
+    }
+    let (Some((a_core, a_pre)), Some((b_core, b_pre))) = (parse(a), parse(b)) else {
+        return false;
+    };
+    if a_core != b_core {
+        return a_core > b_core;
+    }
+    match (a_pre, b_pre) {
+        (None, Some(_)) => true,
+        (_, None) => false,
+        (Some(a), Some(b)) => {
+            for (x, y) in a.iter().zip(&b) {
+                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if order != std::cmp::Ordering::Equal {
+                    return order == std::cmp::Ordering::Greater;
+                }
+            }
+            a.len() > b.len()
+        }
+    }
 }
 
 /// What the background check says to the interface.
@@ -140,8 +183,8 @@ pub enum Event {
     Available(String),
     /// `auto`: this is being installed.
     Installing(String),
-    /// What an install said, or why it failed.
-    Installed(Result<Vec<String>, String>),
+    /// What an install said and installed, or why it failed.
+    Installed(Result<Upgraded, String>),
 }
 
 /// How often a running termorcli looks again, as OpenCode.
@@ -199,13 +242,46 @@ pub fn watch(policy: Policy, send: impl Fn(Event) -> bool) {
     }
 }
 
+/// What an upgrade said, one line each, and the short names of what it installed (`termorcli
+/// 0.2.0`, `harness 0.3.1+abc`): what a restart picks up. Empty when nothing changed.
+#[derive(Debug, PartialEq)]
+pub struct Upgraded {
+    pub lines: Vec<String>,
+    pub installed: Vec<String>,
+}
+
 pub(crate) fn upgrade_from(
     home: &Path,
     wanted: Option<&str>,
     sources: &Sources,
     target: &str,
     own: &Own,
-) -> Result<Vec<String>, String> {
+) -> Result<Upgraded, String> {
+    let active = || {
+        let current = std::fs::read_to_string(home.join("harness/current")).unwrap_or_default();
+        current.trim().to_owned()
+    };
+    let before = active();
+    let (lines, replaced) = steps(home, wanted, sources, target, own)?;
+    let mut installed: Vec<String> = replaced
+        .map(|version| format!("termorcli {version}"))
+        .into_iter()
+        .collect();
+    let after = active();
+    if after != before && !after.is_empty() {
+        installed.push(format!("harness {after}"));
+    }
+    Ok(Upgraded { lines, installed })
+}
+
+/// The steps of [`upgrade_from`]: what they said, and the termorcli version put in place.
+fn steps(
+    home: &Path,
+    wanted: Option<&str>,
+    sources: &Sources,
+    target: &str,
+    own: &Own,
+) -> Result<(Vec<String>, Option<String>), String> {
     std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
     let work = Staging(home.join(format!(".upgrade.{}", std::process::id())));
     std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
@@ -225,25 +301,31 @@ pub(crate) fn upgrade_from(
     let current = own.version;
     if version == current {
         let harness = update::update_from(home, &sources.harness, target)?;
-        return Ok(vec![
-            trf!(
-                "termorcli {current} is already installed",
-                "termorcli {current} est déjà installé"
-            ),
-            harness,
-        ]);
+        return Ok((
+            vec![
+                trf!(
+                    "termorcli {current} is already installed",
+                    "termorcli {current} est déjà installé"
+                ),
+                harness,
+            ],
+            None,
+        ));
     }
     if !own.release_build {
         let harness = update::update_from(home, &sources.harness, target)?;
-        return Ok(vec![
-            trf!(
+        return Ok((
+            vec![
+                trf!(
                 "termorcli {current} is built from the sources: update it with scripts/install.sh \
                  of its repository ({version} is published)",
                 "termorcli {current} est compilé depuis les sources : mets-le à jour avec \
                  scripts/install.sh de son dépôt ({version} est publiée)"
             ),
-            harness,
-        ]);
+                harness,
+            ],
+            None,
+        ));
     }
     let installed = home.join("bin").join(program_name());
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
@@ -340,13 +422,16 @@ pub(crate) fn upgrade_from(
         let _ = std::fs::rename(&old, &installed);
         return Err(error.to_string());
     }
-    Ok(vec![
-        trf!(
-            "termorcli {current} → {version}",
-            "termorcli {current} → {version}"
-        ),
-        said(&harness.stdout),
-    ])
+    Ok((
+        vec![
+            trf!(
+                "termorcli {current} → {version}",
+                "termorcli {current} → {version}"
+            ),
+            said(&harness.stdout),
+        ],
+        Some(version),
+    ))
 }
 
 fn program_name() -> &'static str {
@@ -445,7 +530,11 @@ mod tests {
             )
         })
         .unwrap();
-        assert_eq!(said, ["termorcli 0.1.0 → 0.2.0", "harness 9.9.9 installed"]);
+        assert_eq!(
+            said.lines,
+            ["termorcli 0.1.0 → 0.2.0", "harness 9.9.9 installed"]
+        );
+        assert_eq!(said.installed, ["termorcli 0.2.0"]);
         assert!(std::fs::read_to_string(&program)
             .unwrap()
             .contains("harness update"));
@@ -510,10 +599,13 @@ mod tests {
         })
         .unwrap();
         assert!(
-            said[0].contains("built from the sources") && said[0].contains("0.2.0 is published"),
+            said.lines[0].contains("built from the sources")
+                && said.lines[0].contains("0.2.0 is published"),
             "{said:?}"
         );
-        assert!(said[1].contains("0.3.0+0000003"), "{said:?}");
+        assert!(said.lines[1].contains("0.3.0+0000003"), "{said:?}");
+        // Only the harness was installed: a source build's termorcli is rebuilt by hand.
+        assert_eq!(said.installed, ["harness 0.3.0+0000003"]);
         let same = Own {
             version: "0.2.0",
             release_build: true,
@@ -523,8 +615,9 @@ mod tests {
             upgrade_from(&home, Some("v0.2.0"), &sources, TARGET, &same)
         })
         .unwrap();
-        assert_eq!(said[0], "termorcli 0.2.0 is already installed");
-        assert!(said[1].contains("already the active one"), "{said:?}");
+        assert_eq!(said.lines[0], "termorcli 0.2.0 is already installed");
+        assert!(said.lines[1].contains("already the active one"), "{said:?}");
+        assert!(said.installed.is_empty(), "{said:?}");
         assert_eq!(
             std::fs::read_to_string(&program).unwrap(),
             "source termorcli"
@@ -532,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn the_check_names_what_is_newer_and_a_source_build_only_its_harness() {
+    fn the_check_names_what_is_newer_and_tells_a_source_build_how_to_get_it() {
         let ours = termorch_rpc::PROTOCOL_VERSION;
         let dir = tempfile::tempdir().unwrap();
         release(dir.path(), "0.2.0", Some("unused"));
@@ -558,6 +651,17 @@ mod tests {
             program: program.clone(),
         };
         let found = check_from(&home, &sources, TARGET, &source_build).unwrap();
+        assert_eq!(
+            found.as_deref(),
+            Some("termorcli 0.2.0 (scripts/install.sh) · harness 0.3.1+0000004")
+        );
+        // A source build ahead of the latest release hears only of its harness.
+        let ahead = Own {
+            version: "0.3.0-beta.1",
+            release_build: false,
+            program: program.clone(),
+        };
+        let found = check_from(&home, &sources, TARGET, &ahead).unwrap();
         assert_eq!(found.as_deref(), Some("harness 0.3.1+0000004"));
         std::fs::create_dir_all(home.join("harness")).unwrap();
         std::fs::write(home.join("harness/current"), "0.3.1+0000004\n").unwrap();
@@ -568,6 +672,16 @@ mod tests {
         };
         assert_eq!(check_from(&home, &sources, TARGET, &current).unwrap(), None);
         assert_eq!(leftovers(&home), Vec::<String>::new());
+    }
+
+    #[test]
+    fn later_follows_semver_prereleases() {
+        assert!(later("0.1.0-beta.10", "0.1.0-beta.9"));
+        assert!(later("0.1.0", "0.1.0-beta.9"));
+        assert!(later("0.2.0-beta.1", "0.1.9"));
+        assert!(!later("0.1.0-beta.5", "0.1.0-beta.5"));
+        assert!(!later("0.1.0-beta.5", "0.1.0"));
+        assert!(!later("next", "0.1.0"));
     }
 
     #[test]

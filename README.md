@@ -245,8 +245,8 @@ keeps its engine and account. Invalid settings and unknown profiles report the f
 ### Updates
 
 As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer termorcli
-release (for a release build; a build from the sources is never offered one) and a newer harness of its
-RPC protocol. `update` in `config.json` (or a profile) says what it does then:
+release and a newer harness of its RPC protocol. A build from the sources is never replaced: it hears of a
+newer release only (`termorcli 0.1.0-beta.6 (scripts/install.sh)`), to rebuild it. `update` in `config.json` (or a profile) says what it does then:
 
 | `update` | What happens |
 | --- | --- |

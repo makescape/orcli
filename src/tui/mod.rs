@@ -2958,9 +2958,12 @@ mod tests {
                 "{shown:#?}"
             );
             app.update(Msg::Update(Event::Installing("harness 0.3.1+abc".into())));
-            app.update(Msg::Update(Event::Installed(Ok(vec![
-                "harness 0.3.1+abc installed".into(),
-            ]))));
+            app.update(Msg::Update(Event::Installed(Ok(
+                crate::upgrade::Upgraded {
+                    lines: vec!["harness 0.3.1+abc (v0.3.1) installed".into()],
+                    installed: vec!["harness 0.3.1+abc".into()],
+                },
+            ))));
             for _ in 0..30 {
                 app.update(Msg::Tick);
             }
@@ -2992,9 +2995,12 @@ mod tests {
             );
             app.update(Msg::Update(Event::Installing("termorcli 0.2.0".into())));
             assert!(has(&screen(&mut app, 140, 40), "updating termorcli 0.2.0…"));
-            app.update(Msg::Update(Event::Installed(Ok(vec![
-                "termorcli 0.1.0 → 0.2.0".into(),
-            ]))));
+            app.update(Msg::Update(Event::Installed(Ok(
+                crate::upgrade::Upgraded {
+                    lines: vec!["termorcli 0.1.0 → 0.2.0".into()],
+                    installed: vec!["termorcli 0.2.0".into()],
+                },
+            ))));
             let shown = screen(&mut app, 140, 40);
             // In the sidebar's 40 columns, over two rows; the toast says what the install did.
             assert!(
@@ -3003,6 +3009,20 @@ mod tests {
             );
             assert!(has(&shown, "termorcli to use it"), "{shown:#?}");
             assert!(has(&shown, "✓ termorcli 0.1.0 → 0.2.0"), "{shown:#?}");
+            // An update that installed nothing (a source build told to rebuild) keeps no
+            // restart reminder.
+            app.update(Msg::Update(Event::Installed(Ok(
+                crate::upgrade::Upgraded {
+                    lines: vec!["termorcli 0.1.0 is built from the sources".into()],
+                    installed: Vec::new(),
+                },
+            ))));
+            let shown = screen(&mut app, 140, 40);
+            assert!(!has(&shown, "installed · restart"), "{shown:#?}");
+            assert!(
+                has(&shown, "✓ termorcli 0.1.0 is built from the sources"),
+                "{shown:#?}"
+            );
             // A failed install says why and drops the notice.
             app.update(Msg::Update(Event::Installed(Err("offline".into()))));
             let shown = screen(&mut app, 140, 40);
