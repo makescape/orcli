@@ -15,7 +15,8 @@ use std::process::Command;
 
 /// The release list of the harness repository; `TERMORCLI_HARNESS_RELEASES` replaces it (tests,
 /// mirrors). Any address `curl` reads, `file://` included.
-const RELEASES: &str = "https://api.github.com/repos/makescape/termorch/releases?per_page=30";
+pub(crate) const RELEASES: &str =
+    "https://api.github.com/repos/makescape/termorch/releases?per_page=30";
 
 #[derive(Deserialize)]
 struct Release {
@@ -49,7 +50,7 @@ struct Pinned {
 }
 
 /// The target triple of the packages this build of termorcli runs.
-fn target() -> Result<&'static str, String> {
+pub(crate) fn target() -> Result<&'static str, String> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
@@ -65,12 +66,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn sha256(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(hex(&Sha256::digest(&bytes)))
 }
 
-fn fetch(url: &str, to: &Path) -> Result<(), String> {
+pub(crate) fn fetch(url: &str, to: &Path) -> Result<(), String> {
     let status = Command::new("curl")
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(to)
@@ -95,7 +96,7 @@ fn stable(tag: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// What `SHA256SUMS` says of `name`.
-fn listed(sums: &str, name: &str) -> Option<String> {
+pub(crate) fn listed(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|line| {
         let (digest, file) = line.split_once(' ')?;
         (file.trim_start_matches([' ', '*']) == name).then(|| digest.to_owned())
@@ -109,7 +110,7 @@ pub fn update(home: &Path) -> Result<String, String> {
 }
 
 /// [`update`] from the release list at `source`, for the packages of `target`.
-fn update_from(home: &Path, source: &str, target: &str) -> Result<String, String> {
+pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<String, String> {
     let ours = u64::from(termorch_rpc::PROTOCOL_VERSION);
     let root = home.join("harness");
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
@@ -279,7 +280,7 @@ fn update_from(home: &Path, source: &str, target: &str) -> Result<String, String
 }
 
 /// A folder removed when the update stops before it becomes the package's own.
-struct Staging(PathBuf);
+pub(crate) struct Staging(pub(crate) PathBuf);
 
 impl Drop for Staging {
     fn drop(&mut self) {
@@ -288,16 +289,16 @@ impl Drop for Staging {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
-    const TARGET: &str = "x86_64-unknown-linux-gnu";
+    pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
 
     /// A published package of `build` speaking `protocol`, in `dir/<tag>/`: archive, manifest,
     /// SHA256SUMS, as `scripts-release.ts` uploads them. Returns the release's list entry.
-    fn publish(dir: &Path, tag: &str, build: &str, protocol: u32) -> serde_json::Value {
+    pub(crate) fn publish(dir: &Path, tag: &str, build: &str, protocol: u32) -> serde_json::Value {
         let package = dir.join(format!("{tag}-package"));
         std::fs::create_dir_all(package.join("bin")).unwrap();
         let program = package.join("bin/termorch-kerneld");
@@ -346,7 +347,7 @@ mod tests {
         })
     }
 
-    fn list(dir: &Path, releases: &[serde_json::Value]) -> String {
+    pub(crate) fn list(dir: &Path, releases: &[serde_json::Value]) -> String {
         let path = dir.join("releases.json");
         std::fs::write(
             &path,

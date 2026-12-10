@@ -28,6 +28,8 @@ sums() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shas
 # Published binaries name no folder of the machine that built them (the builder's home, in the
 # paths of the sources and of Cargo's registry, would name its user).
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
+# A release build: `termorcli upgrade` may replace it (a source build is never replaced).
+export TERMORCLI_RELEASE_BUILD=1
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

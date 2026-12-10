@@ -20,6 +20,7 @@ mod print;
 mod trace;
 mod tui;
 mod update;
+mod upgrade;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,7 @@ termorcli <command> [options]
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <folder> Whether this termorcli can run the harness package in that folder (installers)
   harness update         Install the newest published harness of this termorcli's RPC protocol
+  upgrade [<version>]    Update termorcli and its harness from their releases (alias: update)
   help, --help, -h       This help
 
 Session
@@ -90,6 +92,7 @@ termorcli <commande> [options]
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Si ce termorcli peut lancer le paquet harness de ce dossier (installeurs)
   harness update         Installe le dernier harness publié du protocole RPC de ce termorcli
+  upgrade [<version>]    Met à jour termorcli et son harness depuis leurs releases (alias : update)
   help, --help, -h       Cette aide
 
 Session
@@ -513,6 +516,14 @@ fn check_package(folder: &Path) -> Result<(), String> {
     daemon::check_program(&harness.program, daemon::PROTOCOL_WAIT)
 }
 
+/// `termorcli upgrade [<version>]`, each step on its own line.
+fn upgrade(version: Option<&str>) -> Result<(), String> {
+    for line in upgrade::upgrade(&install::home()?, version)? {
+        say(line);
+    }
+    Ok(())
+}
+
 /// One raw call, for a script or to look at what the harness answers.
 fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), String> {
     let params = match params {
@@ -810,6 +821,8 @@ fn main() -> ExitCode {
         ["mcp", "logout", name] => mcp_auth(&options, name, true),
         ["completions", shell] => completions::script(shell).map(say),
         ["check-package", folder] => check_package(Path::new(folder)),
+        ["upgrade" | "update"] => upgrade(None),
+        ["upgrade" | "update", version] => upgrade(Some(version)),
         ["harness", "update"] => install::home()
             .and_then(|home| update::update(&home))
             .map(say),

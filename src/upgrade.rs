@@ -1,0 +1,433 @@
+//! `termorcli upgrade [<version>]` (alias `update`), as `opencode upgrade`: updates termorcli from
+//! its own releases, then its harness (`harness update`), so that the two still speak one RPC
+//! protocol.
+//!
+//! Without a version it takes the release GitHub calls latest; a version (`0.1.0-beta.4` or
+//! `v…`) installs that release, older included. A termorcli already at that version only updates
+//! its harness. A termorcli built from the sources (`scripts/install.sh`; only
+//! `scripts/package-release.sh` sets `TERMORCLI_RELEASE_BUILD`) is never replaced, as OpenCode
+//! never updates a local build: its harness is updated and it says how to update it. A release
+//! build replaces only `<home>/bin/termorcli`, the program the installer put there.
+//!
+//! The new termorcli is checked against the release's `SHA256SUMS`, then installs its harness
+//! itself (`harness update`: the harness of its own protocol) before it replaces this one by a
+//! rename. Any refusal before that rename leaves both as they were.
+use crate::update::{self, Staging};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const LATEST: &str = "https://api.github.com/repos/makescape/termorcli/releases/latest";
+const DOWNLOAD: &str = "https://github.com/makescape/termorcli/releases/download";
+
+/// Where releases are read: GitHub, or what the environment names (tests, mirrors).
+pub(crate) struct Sources {
+    /// The latest release, as GitHub's API answers it (`tag_name`).
+    pub latest: String,
+    /// The folder of a release's assets; `{tag}` is replaced by its tag.
+    pub assets: String,
+    /// The harness release list (`harness update`).
+    pub harness: String,
+}
+
+impl Sources {
+    fn from_env() -> Self {
+        let var =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+        Sources {
+            latest: var("TERMORCLI_RELEASES_LATEST", LATEST),
+            // The same variable install.sh reads: one folder holds the release's files.
+            assets: var("TERMORCLI_RELEASE_URL", &format!("{DOWNLOAD}/{{tag}}")),
+            harness: var("TERMORCLI_HARNESS_RELEASES", update::RELEASES),
+        }
+    }
+}
+
+/// This termorcli as the upgrade sees it.
+pub(crate) struct Own<'a> {
+    pub version: &'a str,
+    /// Built by `scripts/package-release.sh`: a release, which may be replaced.
+    pub release_build: bool,
+    /// Its own program, which must be `<home>/bin/termorcli` to be replaced.
+    pub program: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Latest {
+    tag_name: String,
+}
+
+/// `termorcli upgrade [<version>]`: what happened, one line each.
+pub fn upgrade(home: &Path, wanted: Option<&str>) -> Result<Vec<String>, String> {
+    let own = Own {
+        version: env!("CARGO_PKG_VERSION"),
+        release_build: option_env!("TERMORCLI_RELEASE_BUILD").is_some(),
+        program: std::env::current_exe().map_err(|e| e.to_string())?,
+    };
+    upgrade_from(home, wanted, &Sources::from_env(), update::target()?, &own)
+}
+
+pub(crate) fn upgrade_from(
+    home: &Path,
+    wanted: Option<&str>,
+    sources: &Sources,
+    target: &str,
+    own: &Own,
+) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let work = Staging(home.join(format!(".upgrade.{}", std::process::id())));
+    std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
+    let version = match wanted {
+        Some(version) => version.trim().trim_start_matches('v').to_owned(),
+        None => {
+            let path = work.0.join("latest.json");
+            update::fetch(&sources.latest, &path)?;
+            let text = std::fs::read(&path).map_err(|e| e.to_string())?;
+            let latest: Latest = serde_json::from_slice(&text).map_err(|e| {
+                let source = &sources.latest;
+                trf!("{source}: unreadable ({e})", "{source} : illisible ({e})")
+            })?;
+            latest.tag_name.trim_start_matches('v').to_owned()
+        }
+    };
+    let current = own.version;
+    if version == current {
+        let harness = update::update_from(home, &sources.harness, target)?;
+        return Ok(vec![
+            trf!(
+                "termorcli {current} is already installed",
+                "termorcli {current} est déjà installé"
+            ),
+            harness,
+        ]);
+    }
+    if !own.release_build {
+        let harness = update::update_from(home, &sources.harness, target)?;
+        return Ok(vec![
+            trf!(
+                "termorcli {current} is built from the sources: update it with scripts/install.sh \
+                 of its repository ({version} is published)",
+                "termorcli {current} est compilé depuis les sources : mets-le à jour avec \
+                 scripts/install.sh de son dépôt ({version} est publiée)"
+            ),
+            harness,
+        ]);
+    }
+    let installed = home.join("bin").join(program_name());
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same(&own.program, &installed) {
+        let shown = own.program.display();
+        let expected = installed.display();
+        return Err(trf!(
+            "{shown} is not the termorcli the installer put in {expected}: update it the way it was \
+             installed",
+            "{shown} n’est pas le termorcli que l’installeur a mis dans {expected} : mets-le à jour \
+             comme il a été installé"
+        ));
+    }
+
+    let tag = format!("v{version}");
+    let base = sources.assets.replace("{tag}", &tag);
+    let archive_name = format!("termorcli-{target}.tar.gz");
+    let sums = work.0.join("SHA256SUMS");
+    let archive = work.0.join(&archive_name);
+    update::fetch(&format!("{base}/SHA256SUMS"), &sums)?;
+    update::fetch(&format!("{base}/{archive_name}"), &archive)?;
+    let listed = update::listed(
+        &std::fs::read_to_string(&sums).map_err(|e| e.to_string())?,
+        &archive_name,
+    );
+    if listed.as_deref() != Some(update::sha256(&archive)?.as_str()) {
+        return Err(trf!(
+            "{archive_name} does not match SHA256SUMS: nothing was changed",
+            "{archive_name} ne correspond pas à SHA256SUMS : rien n’a été changé"
+        ));
+    }
+    let unpacked = work.0.join("app");
+    std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&unpacked)
+        .status()
+        .map_err(|e| trf!("tar not found ({e})", "tar introuvable ({e})"))?;
+    // The archive holds one folder, `termorcli-<version>-<target>/`, with the program in it.
+    let new = std::fs::read_dir(&unpacked)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|entry| entry.path().join(program_name()))
+        .find(|path| path.is_file());
+    let Some(new) = new.filter(|_| status.success()) else {
+        return Err(trf!(
+            "{archive_name}: unexpected content",
+            "{archive_name} : contenu inattendu"
+        ));
+    };
+
+    // The new termorcli installs the harness of its own protocol, before it is put in place.
+    let harness = Command::new(&new)
+        .args(["harness", "update"])
+        .env("TERMORCLI_HOME", home)
+        .env("TERMORCLI_HARNESS_RELEASES", &sources.harness)
+        .output()
+        .map_err(|e| format!("{}: {e}", new.display()))?;
+    let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
+    // termorcli answers an unknown command with its usage and code 2: one older than `harness
+    // update` cannot install its harness this way.
+    if harness.status.code() == Some(2) {
+        return Err(trf!(
+            "termorcli {version} predates `termorcli upgrade`, nothing was changed: install it with \
+             the install.sh of its release",
+            "termorcli {version} est antérieur à `termorcli upgrade`, rien n’a été changé : \
+             installe-le avec le install.sh de sa release"
+        ));
+    }
+    if !harness.status.success() {
+        // Its last lines, as OpenCode shortens a failed install's output: an older termorcli
+        // answers an unknown command with its whole usage.
+        let text = said(&harness.stderr);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let why = lines[lines.len().saturating_sub(3)..].join("\n");
+        return Err(trf!(
+            "termorcli {version} could not install its harness, nothing was changed: {why}",
+            "termorcli {version} n’a pas pu installer son harness, rien n’a été changé : {why}"
+        ));
+    }
+
+    // A rename keeps the running program's file whole; the old one goes once the new one is in.
+    let old = work.0.join("termorcli.old");
+    std::fs::rename(&installed, &old).map_err(|e| e.to_string())?;
+    if let Err(error) = std::fs::rename(&new, &installed) {
+        let _ = std::fs::rename(&old, &installed);
+        return Err(error.to_string());
+    }
+    Ok(vec![
+        trf!(
+            "termorcli {current} → {version}",
+            "termorcli {current} → {version}"
+        ),
+        said(&harness.stdout),
+    ])
+}
+
+fn program_name() -> &'static str {
+    if cfg!(windows) {
+        "termorcli.exe"
+    } else {
+        "termorcli"
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::i18n;
+    use crate::update::tests::{list, publish, TARGET};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A termorcli release `version` in `dir/v<version>/`, whose program answers `harness update`
+    /// with `said`, or fails when `said` is None.
+    fn release(dir: &Path, version: &str, said: Option<&str>) -> PathBuf {
+        let folder = dir.join(format!("v{version}"));
+        let app = folder.join(format!("app/termorcli-{version}-{TARGET}"));
+        std::fs::create_dir_all(&app).unwrap();
+        let program = app.join("termorcli");
+        let body = match said {
+            Some(said) => format!(
+                "[ \"$1 $2\" = \"harness update\" ] && {{ echo '{said}'; exit 0; }}\nexit 9\n"
+            ),
+            None => "echo 'no harness' >&2\nexit 1\n".into(),
+        };
+        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = format!("termorcli-{TARGET}.tar.gz");
+        let made = Command::new("tar")
+            .arg("-czf")
+            .arg(folder.join(&archive))
+            .arg("-C")
+            .arg(folder.join("app"))
+            .arg(format!("termorcli-{version}-{TARGET}"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let digest = update::sha256(&folder.join(&archive)).unwrap();
+        std::fs::write(folder.join("SHA256SUMS"), format!("{digest}  {archive}\n")).unwrap();
+        std::fs::write(
+            dir.join("latest.json"),
+            format!(r#"{{"tag_name":"v{version}"}}"#),
+        )
+        .unwrap();
+        folder
+    }
+
+    fn sources(dir: &Path, harness: String) -> Sources {
+        Sources {
+            latest: format!("file://{}", dir.join("latest.json").display()),
+            assets: format!("file://{}/{{tag}}", dir.display()),
+            harness,
+        }
+    }
+
+    /// A home whose `bin/termorcli` holds `text`, and that program as the running one.
+    fn home(dir: &Path, text: &str) -> (PathBuf, PathBuf) {
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let program = home.join("bin/termorcli");
+        std::fs::write(&program, text).unwrap();
+        (home, program)
+    }
+
+    fn leftovers(home: &Path) -> Vec<String> {
+        std::fs::read_dir(home)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect()
+    }
+
+    #[test]
+    fn a_newer_release_replaces_termorcli_after_it_installed_its_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        release(dir.path(), "0.2.0", Some("harness 9.9.9 installed"));
+        let (home, program) = home(dir.path(), "old termorcli");
+        let own = Own {
+            version: "0.1.0",
+            release_build: true,
+            program: program.clone(),
+        };
+        let said = i18n::with(i18n::Lang::En, || {
+            upgrade_from(
+                &home,
+                None,
+                &sources(dir.path(), "unused".into()),
+                TARGET,
+                &own,
+            )
+        })
+        .unwrap();
+        assert_eq!(said, ["termorcli 0.1.0 → 0.2.0", "harness 9.9.9 installed"]);
+        assert!(std::fs::read_to_string(&program)
+            .unwrap()
+            .contains("harness update"));
+        assert_eq!(leftovers(&home), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_release_that_cannot_install_its_harness_or_does_not_match_its_sums_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = release(dir.path(), "0.2.0", None);
+        let (home, program) = home(dir.path(), "old termorcli");
+        let own = Own {
+            version: "0.1.0",
+            release_build: true,
+            program: program.clone(),
+        };
+        let run = || {
+            i18n::with(i18n::Lang::En, || {
+                upgrade_from(
+                    &home,
+                    None,
+                    &sources(dir.path(), "unused".into()),
+                    TARGET,
+                    &own,
+                )
+            })
+        };
+        let error = run().unwrap_err();
+        assert!(
+            error.contains("could not install its harness") && error.contains("no harness"),
+            "{error}"
+        );
+        std::fs::write(
+            folder.join("SHA256SUMS"),
+            format!("{}  termorcli-{TARGET}.tar.gz\n", "0".repeat(64)),
+        )
+        .unwrap();
+        let error = run().unwrap_err();
+        assert!(error.contains("does not match SHA256SUMS"), "{error}");
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "old termorcli");
+        assert_eq!(leftovers(&home), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_source_build_or_the_same_version_only_updates_the_harness() {
+        let ours = termorch_rpc::PROTOCOL_VERSION;
+        let dir = tempfile::tempdir().unwrap();
+        release(dir.path(), "0.2.0", Some("unused"));
+        let harness = list(
+            dir.path(),
+            &[publish(dir.path(), "v0.3.0", "0.3.0+0000003", ours)],
+        );
+        let (home, program) = home(dir.path(), "source termorcli");
+        let sources = sources(dir.path(), harness);
+        let source_build = Own {
+            version: "0.1.0",
+            release_build: false,
+            program: program.clone(),
+        };
+        let said = i18n::with(i18n::Lang::En, || {
+            upgrade_from(&home, None, &sources, TARGET, &source_build)
+        })
+        .unwrap();
+        assert!(
+            said[0].contains("built from the sources") && said[0].contains("0.2.0 is published"),
+            "{said:?}"
+        );
+        assert!(said[1].contains("0.3.0+0000003"), "{said:?}");
+        let same = Own {
+            version: "0.2.0",
+            release_build: true,
+            program: program.clone(),
+        };
+        let said = i18n::with(i18n::Lang::En, || {
+            upgrade_from(&home, Some("v0.2.0"), &sources, TARGET, &same)
+        })
+        .unwrap();
+        assert_eq!(said[0], "termorcli 0.2.0 is already installed");
+        assert!(said[1].contains("already the active one"), "{said:?}");
+        assert_eq!(
+            std::fs::read_to_string(&program).unwrap(),
+            "source termorcli"
+        );
+    }
+
+    #[test]
+    fn a_termorcli_outside_its_home_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        release(dir.path(), "0.2.0", Some("unused"));
+        let (home, _) = home(dir.path(), "installed termorcli");
+        let elsewhere = dir.path().join("termorcli");
+        std::fs::write(&elsewhere, "cargo-installed").unwrap();
+        let own = Own {
+            version: "0.1.0",
+            release_build: true,
+            program: elsewhere.clone(),
+        };
+        let error = i18n::with(i18n::Lang::En, || {
+            upgrade_from(
+                &home,
+                None,
+                &sources(dir.path(), "unused".into()),
+                TARGET,
+                &own,
+            )
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("is not the termorcli the installer put"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "cargo-installed"
+        );
+    }
+}

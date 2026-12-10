@@ -20,6 +20,8 @@ const WORDS: &[(&str, Kind)] = &[
     ("completions", Command),
     ("check-package", Command),
     ("harness", Command),
+    ("upgrade", Command),
+    ("update", Command),
     ("help", Command),
     ("--engine", Value),
     ("--model", Value),
