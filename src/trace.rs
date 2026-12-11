@@ -18,8 +18,9 @@ const MASKED: &str = "***";
 /// every text of theirs is masked, the names below aside. An MCP server added holds its
 /// headers, environment and command arguments, any of which may be a key; a return address
 /// pasted after an OAuth sign-in holds its `code` and `state`.
-const SECRET_METHODS: [&str; 4] = [
+const SECRET_METHODS: [&str; 5] = [
     "harness_provider_instance_add",
+    "harness_provider_endpoint_add",
     "harness_login_code",
     "harness_mcp_add",
     "harness_mcp_login_paste",
@@ -72,6 +73,7 @@ fn secret_name(name: &str) -> bool {
         .collect();
     [
         "apikey",
+        "baseurl",
         "token",
         "secret",
         "password",
@@ -342,6 +344,29 @@ mod tests {
         Trace::open(&path, json!({})).unwrap();
         assert_eq!(mode(&folder.path().join("debug.log.1")), 0o600);
         assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn custom_provider_credentials_are_masked_in_requests_and_results() {
+        let mut add = json!({ "id": 3, "method": "harness_provider_endpoint_add", "params": {
+            "label": "Fixture", "baseUrl": "https://provider.example/opaque", "apiKey": "fixture-key",
+            "models": [{ "id": "vendor/model" }],
+        } });
+        mask(&mut add);
+        assert_eq!(
+            add["params"],
+            json!({
+                "label": "Fixture", "baseUrl": "***", "apiKey": "***", "models": [{ "id": "***" }],
+            })
+        );
+        let mut instance = json!({ "id": 3, "result": {
+            "id": "fixture", "baseUrl": "https://provider.example/opaque"
+        } });
+        mask(&mut instance);
+        assert_eq!(
+            instance["result"],
+            json!({ "id": "fixture", "baseUrl": "***" })
+        );
     }
 
     #[test]

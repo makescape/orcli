@@ -3,7 +3,8 @@
 use super::activity;
 use super::app::{App, Area, Find, InputArea, LinkArea, Phase, UpdateNotice, BYPASS, PLAN};
 use super::dialog::{
-    self, Dialog, OpenRouterConnect, Picker, PickerKind, Report, SignIn, SignInKind,
+    self, Dialog, EndpointForm, EndpointStep, OpenRouterConnect, Picker, PickerKind, Report,
+    SignIn, SignInKind,
 };
 use super::files;
 use super::icon;
@@ -3902,13 +3903,51 @@ fn sign_in_box(
             ));
             Some(tr!("Key:", "Clé :"))
         }
+        SignInKind::Endpoint(_) if sign_in.ended => None,
+        SignInKind::Endpoint(form) => match &form.step {
+            EndpointStep::Label => Some(tr!("Endpoint name", "Nom de l’endpoint")),
+            EndpointStep::Url => {
+                lines.extend(say(
+                    tr!(
+                        "For example, https://provider.example/v1",
+                        "Par exemple, https://fournisseur.example/v1"
+                    ),
+                    MUTED,
+                ));
+                Some(tr!("HTTPS API base URL", "URL de base HTTPS de l’API"))
+            }
+            EndpointStep::Model => Some(tr!(
+                "Model ID (leave blank to discover models)",
+                "Identifiant du modèle (vide pour découvrir les modèles)"
+            )),
+            EndpointStep::Key => {
+                lines.extend(say(
+                    tr!(
+                        "The harness keeps the key in its vault.",
+                        "Le harness garde la clé dans son coffre."
+                    ),
+                    TEXT,
+                ));
+                Some(tr!("API key", "Clé d’API"))
+            }
+            EndpointStep::Catalog(_) => None,
+        },
     };
     let mut cursor = None;
     if let Some(prompt) = prompt {
         lines.push(Line::default());
         lines.extend(say(prompt, MUTED));
-        let shown = match sign_in.kind {
-            SignInKind::ApiKey { .. } => "•".repeat(sign_in.input.chars().count()),
+        let shown = match &sign_in.kind {
+            SignInKind::ApiKey { .. }
+            | SignInKind::Endpoint(EndpointForm {
+                step: EndpointStep::Key,
+                ..
+            }) => "•".repeat(sign_in.input.chars().count()),
+            SignInKind::Endpoint(_) => sign_in
+                .input
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect(),
             SignInKind::Browser { .. } | SignInKind::Mcp => sign_in.input.clone(),
         };
         let shown = truncate(&shown, room.saturating_sub(3));
@@ -3918,8 +3957,23 @@ fn sign_in_box(
             Span::styled(shown, theme::on_canvas(TEXT)),
         ]));
     }
+    let endpoint_catalog = matches!(
+        &sign_in.kind,
+        SignInKind::Endpoint(EndpointForm {
+            step: EndpointStep::Catalog(_),
+            ..
+        })
+    );
     if sign_in.saving {
-        lines.extend(say(tr!("saving…", "enregistrement…"), FAINT));
+        let status = if endpoint_catalog {
+            tr!(
+                "Loading endpoint models…",
+                "Chargement des modèles de l’endpoint…"
+            )
+        } else {
+            tr!("saving…", "enregistrement…")
+        };
+        lines.extend(say(status, FAINT));
     }
     if let Some(error) = &sign_in.error {
         lines.extend(say(error, RED));
@@ -3927,7 +3981,9 @@ fn sign_in_box(
     lines.push(Line::default());
     // Wrapped at its spaces: `/login` is never cut on a narrow terminal.
     let mut hints = Vec::new();
-    if prompt.is_some() && !sign_in.ended {
+    if endpoint_catalog && !sign_in.saving {
+        hints.push((KeyAction::Submit, tr!("retry", "réessayer")));
+    } else if prompt.is_some() && !sign_in.ended {
         hints.push((KeyAction::Submit, tr!("to send", "pour envoyer")));
     }
     let cancel = if sign_in.ended {
@@ -3937,10 +3993,13 @@ fn sign_in_box(
     };
     hints.push((KeyAction::Cancel, cancel));
     let keys = key_hints(keys, &hints);
-    let retry = sign_in.ended.then(|| match sign_in.kind {
-        SignInKind::Mcp => tr!("/mcps to try again", "/mcps pour réessayer").to_owned(),
-        _ => tr!("/login to try again", "/login pour réessayer").to_owned(),
-    });
+    let retry =
+        (sign_in.ended && !matches!(sign_in.kind, SignInKind::Endpoint(_))).then(|| match sign_in
+            .kind
+        {
+            SignInKind::Mcp => tr!("/mcps to try again", "/mcps pour réessayer").to_owned(),
+            _ => tr!("/login to try again", "/login pour réessayer").to_owned(),
+        });
     let hint = (!keys.is_empty())
         .then_some(keys)
         .into_iter()
@@ -3948,7 +4007,11 @@ fn sign_in_box(
         .collect::<Vec<_>>()
         .join(" · ");
     lines.extend(say(&hint, FAINT));
-    let title = trf!("Sign in to {}", "Connexion à {}", sign_in.name);
+    let title = if matches!(sign_in.kind, SignInKind::Endpoint(_)) {
+        tr!("OpenAI-compatible endpoint", "Endpoint compatible OpenAI").to_owned()
+    } else {
+        trf!("Sign in to {}", "Connexion à {}", sign_in.name)
+    };
     let inner = overlay(frame, area, 70, lines.len() as u16 + 2, &title);
     frame.render_widget(Paragraph::new(lines), inner);
     // The link is one link over every row it takes: the terminal, which sees rows, would

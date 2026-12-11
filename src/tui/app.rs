@@ -5,8 +5,8 @@ use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
 use super::chrome::{self, Alert};
 use super::dialog::{
-    self, Choice, Confirmation, DeviceCode, Dialog, OpenRouterConnect, OpenRouterSelection, Picker,
-    PickerKind, Report, SignIn, SignInKind,
+    self, Choice, Confirmation, DeviceCode, Dialog, EndpointForm, EndpointModels, EndpointStep,
+    OpenRouterConnect, OpenRouterSelection, Picker, PickerKind, Report, SignIn, SignInKind,
 };
 use super::editor::Editor;
 use super::files;
@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const OPENROUTER: &str = "openrouter";
+const OPENAI_COMPATIBLE: &str = "openai-compatible";
 
 /// OpenRouter's public Intelligence Index ranking. It is optional enrichment of
 /// the harness catalog and does not receive a key or any session information.
@@ -297,6 +298,8 @@ pub enum Call {
     /// Public preview and instance-scoped catalog for the OpenRouter modal.
     OpenRouterCatalog(u32),
     OpenRouterModels(u32),
+    EndpointAdd(u32),
+    EndpointModels(u32),
     Start,
     /// The first message's start in the folder of its own made for this task.
     StartOwn(String),
@@ -718,8 +721,10 @@ pub struct App {
     models_answered: bool,
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
-    /// The credential chosen through /connect for new OpenRouter tasks in this process.
+    /// The credential chosen for new OpenRouter tasks in this process.
     openrouter_instance: Option<String>,
+    /// Chosen explicitly so another endpoint of the same driver never gets the prompt.
+    custom_instance: Option<String>,
     pub models: Vec<Value>,
     model_order: HashMap<String, ModelOrder>,
     /// The name of the model last shown for this engine, kept from the session before:
@@ -1126,6 +1131,7 @@ impl App {
             models_error: None,
             instances: Vec::new(),
             openrouter_instance: None,
+            custom_instance: None,
             models: Vec::new(),
             model_order,
             model_kept: None,
@@ -1789,6 +1795,9 @@ impl App {
         self.turns = past.turns as u32;
         self.settings.folder = past.repo.clone();
         self.settings.engine = Some(self.engine_of(&past));
+        if self.settings.engine.as_deref() == Some(OPENAI_COMPATIBLE) {
+            self.custom_instance = past.instance.clone();
+        }
         self.settings.model = None;
         self.settings.effort = None;
         self.speed_fast = None;
@@ -2119,6 +2128,18 @@ impl App {
     /// `ChatGPT`), not the program behind it (`Claude Code`, `Codex`), else its name.
     pub fn engine_name(&self) -> String {
         let id = self.settings.engine.as_deref().unwrap_or_default();
+        if id == OPENAI_COMPATIBLE {
+            if let Some(instance) = self.instance() {
+                if let Some(label) = self
+                    .instances
+                    .iter()
+                    .find(|listed| listed["id"] == instance.as_str())
+                    .and_then(|listed| listed["label"].as_str())
+                {
+                    return label.to_owned();
+                }
+            }
+        }
         self.engines
             .iter()
             .find(|engine| engine["id"] == id)
@@ -2200,6 +2221,9 @@ impl App {
     fn instance_for(&self, engine: &str) -> Option<String> {
         let described = self.engines.iter().find(|one| one["id"] == engine)?;
         if described["api"] == true {
+            if engine == OPENAI_COMPATIBLE {
+                return self.custom_instance.clone();
+            }
             if engine == OPENROUTER && self.openrouter_instance.is_some() {
                 return self.openrouter_instance.clone();
             }
@@ -2252,9 +2276,11 @@ impl App {
         {
             return;
         }
-        let driver = self.driver_of(&id).map(str::to_owned);
-        if driver.is_some() {
-            self.settings.engine = driver;
+        if let Some(driver) = self.driver_of(&id).map(str::to_owned) {
+            if driver == OPENAI_COMPATIBLE {
+                self.custom_instance = Some(id);
+            }
+            self.settings.engine = Some(driver);
         }
     }
 
@@ -2366,6 +2392,15 @@ impl App {
                 _ if self.keys_reading => Destination::Reading,
                 None => Destination::Reading,
                 Some(Err(error)) => Destination::Failed(error.clone()),
+                Some(Ok(())) if engine == OPENAI_COMPATIBLE && self.custom_instance.is_none() => {
+                    Destination::Failed(
+                        tr!(
+                            "Choose an endpoint with /engine openai-compatible",
+                            "Choisis un endpoint avec /moteur openai-compatible"
+                        )
+                        .to_owned(),
+                    )
+                }
                 Some(Ok(())) => Destination::Own,
             };
         }
@@ -2447,6 +2482,10 @@ impl App {
                 .any(|one| one["id"] == engine && one["api"] == true)
         };
         self.models_stale |= self.settings.engine.as_deref().is_some_and(api);
+        self.read_keys();
+    }
+
+    fn read_keys(&mut self) {
         self.keys_reading = true;
         self.listing_generation += 1;
         let call = Call::Instances(self.listing_generation);
@@ -3447,6 +3486,192 @@ impl App {
         }
     }
 
+    fn open_endpoints(&mut self) {
+        let mut picker = Picker::new(
+            PickerKind::Endpoints,
+            tr!(
+                "OpenAI-compatible endpoints",
+                "Endpoints compatibles OpenAI"
+            ),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!(
+            "Reading saved endpoints…",
+            "Lecture des endpoints enregistrés…"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.read_keys();
+    }
+
+    fn endpoints_listed(&mut self) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        if picker.kind != PickerKind::Endpoints {
+            return;
+        }
+        if let Some(Err(error)) = &self.listing {
+            let error = error.clone();
+            self.dialog = None;
+            self.flash(error);
+            return;
+        }
+        picker.choices = self
+            .instances
+            .iter()
+            .filter_map(|instance| {
+                let id = instance["id"].as_str()?;
+                Self::ready_key(instance, OPENAI_COMPATIBLE)
+                    .then(|| Choice::new(id, instance["label"].as_str().unwrap_or(id), id))
+            })
+            .collect();
+        picker.empty = Some(tr!(
+            "No endpoint is ready. Add one with /login.",
+            "Aucun endpoint n’est prêt. Ajoutes-en un avec /connexion."
+        ));
+    }
+
+    fn endpoint_catalog(&self, attempt: u32, instance: &str) {
+        self.call(
+            Call::EndpointModels(attempt),
+            "harness_models",
+            json!({ "engine": OPENAI_COMPATIBLE, "instance": instance }),
+        );
+    }
+
+    fn endpoint_added(&mut self, attempt: u32, result: Result<Value, String>) {
+        // The write may have finished even if its box is gone.
+        if result.is_ok() {
+            self.read_keys();
+        }
+        let Some(Dialog::SignIn(sign_in)) = &mut self.dialog else {
+            return;
+        };
+        let SignInKind::Endpoint(form) = &mut sign_in.kind else {
+            return;
+        };
+        if sign_in.attempt != attempt || form.step != EndpointStep::Key {
+            return;
+        }
+        match result {
+            Ok(saved) => {
+                if let Some(id) = saved["id"].as_str().filter(|id| !id.is_empty()) {
+                    form.step = EndpointStep::Catalog(id.to_owned());
+                    self.endpoint_catalog(attempt, id);
+                } else {
+                    sign_in.saving = false;
+                    sign_in.ended = true;
+                    sign_in.error = Some(tr!(
+                        "The harness returned no endpoint ID. Check saved endpoints with /engine openai-compatible.",
+                        "Le harness n’a renvoyé aucun identifiant. Vérifie les endpoints enregistrés avec /moteur openai-compatible."
+                    ).to_owned());
+                }
+            }
+            Err(error) => {
+                sign_in.saving = false;
+                let guidance = if error.starts_with("invalid instance name") {
+                    form.step = EndpointStep::Label;
+                    tr!(
+                        "Enter a shorter name on one line.",
+                        "Saisis un nom plus court sur une seule ligne."
+                    )
+                } else if error.contains("baseUrl") {
+                    form.step = EndpointStep::Url;
+                    tr!("Enter the HTTPS API base URL without credentials, query or fragment.", "Saisis l’URL de base HTTPS de l’API sans identifiants, paramètres ni fragment.")
+                } else if error.starts_with("declarative instance: invalid model identifier") {
+                    form.step = EndpointStep::Model;
+                    tr!("Check the model ID, or leave it blank for discovery.", "Vérifie l’identifiant du modèle ou laisse-le vide pour lancer la découverte.")
+                } else if error.contains("API key") {
+                    tr!("Paste the API key again.", "Colle de nouveau la clé d’API.")
+                } else {
+                    sign_in.ended = true;
+                    tr!("Check saved endpoints with /engine openai-compatible before trying again.", "Vérifie les endpoints enregistrés avec /moteur openai-compatible avant de réessayer.")
+                };
+                sign_in.error = Some(format!("{error}\n{guidance}"));
+            }
+        }
+    }
+
+    fn endpoint_catalog_ready(&mut self, attempt: u32, result: Result<Value, String>) {
+        let Some(Dialog::SignIn(sign_in)) = &mut self.dialog else {
+            return;
+        };
+        let SignInKind::Endpoint(EndpointForm {
+            step: EndpointStep::Catalog(instance),
+            ..
+        }) = &sign_in.kind
+        else {
+            return;
+        };
+        if sign_in.attempt != attempt {
+            return;
+        }
+        let response = result.and_then(|models| {
+            let models = models.as_array().cloned().unwrap_or_default();
+            let choices = models
+                .iter()
+                .filter_map(|model| {
+                    let id = model["id"].as_str().filter(|id| !id.is_empty())?;
+                    Some(Choice::new(id, model["name"].as_str().unwrap_or(id), id))
+                })
+                .collect::<Vec<_>>();
+            if choices.is_empty() {
+                return Err(tr!(
+                    "The endpoint returned no models.",
+                    "L’endpoint n’a renvoyé aucun modèle."
+                )
+                .to_owned());
+            }
+            Ok((models, choices))
+        });
+        match response {
+            Ok((models, choices)) => {
+                let mut picker = Picker::new(
+                    PickerKind::EndpointModels,
+                    tr!("Endpoint models", "Modèles de l’endpoint"),
+                    choices,
+                );
+                picker.endpoint_models = Some(EndpointModels {
+                    instance: instance.clone(),
+                    models,
+                });
+                self.dialog = Some(Dialog::Picker(picker));
+            }
+            Err(error) => {
+                sign_in.saving = false;
+                let guidance = if error.starts_with("key refused by ") {
+                    tr!("Check the key and its permissions, then use /login to save a corrected connection.", "Vérifie la clé et ses droits, puis utilise /connexion pour enregistrer une connexion corrigée.")
+                } else {
+                    tr!("Check the endpoint’s /models route or use /login with a model ID.", "Vérifie la route /models de l’endpoint ou utilise /connexion avec un identifiant de modèle.")
+                };
+                sign_in.error = Some(format!("{error}\n{guidance}"));
+            }
+        }
+    }
+
+    fn select_endpoint_model(&mut self, catalog: EndpointModels, model: String) {
+        if self.task.is_some() && !self.can_switch_engine() {
+            return self.flash(busy());
+        }
+        let changed = self.settings.engine.as_deref() != Some(OPENAI_COMPATIBLE)
+            || self.instance().as_deref() != Some(catalog.instance.as_str());
+        self.custom_instance = Some(catalog.instance.clone());
+        if changed {
+            // A draft waiting for the former destination needs a new Enter here.
+            self.pending_send = None;
+            self.retry = None;
+            self.set_engine(OPENAI_COMPATIBLE.to_owned());
+            self.load_catalog();
+        }
+        self.models_asked += 1;
+        self.models_key = Some((OPENAI_COMPATIBLE.to_owned(), Some(catalog.instance)));
+        self.models = catalog.models;
+        self.models_answered = true;
+        self.models_stale = false;
+        self.models_error = None;
+        self.set_model(model);
+    }
+
     /// Signs in to the provider of engine `id` the way it signs in: its page in the
     /// browser, an API key typed here, or its own terminal.
     fn sign_in(&mut self, id: &str, model: Option<Choice>) {
@@ -3459,7 +3684,20 @@ impl App {
             return;
         };
         let name = engine["name"].as_str().unwrap_or(id).to_owned();
-        if engine["api"] == true {
+        if id == OPENAI_COMPATIBLE && engine["enabled"] != false {
+            self.sign_ins += 1;
+            let mut sign_in = SignIn::new(
+                id,
+                &name,
+                SignInKind::Endpoint(EndpointForm {
+                    step: EndpointStep::Label,
+                    base_url: String::new(),
+                    model: String::new(),
+                }),
+            );
+            sign_in.attempt = self.sign_ins;
+            self.dialog = Some(Dialog::SignIn(sign_in));
+        } else if engine["api"] == true {
             let endpoint = &engine["apiEndpoints"][0];
             let (Some(endpoint), Some(endpoint_name)) =
                 (endpoint["id"].as_str(), endpoint["name"].as_str())
@@ -3561,7 +3799,7 @@ impl App {
                 }
             }
             // A sign-in that ended takes nothing more: its error is its last word.
-            KeyCode::Char(ch) if !ctrl && !sign_in.saving && !sign_in.ended => {
+            KeyCode::Char(ch) if !ctrl && sign_in.accepts_input() => {
                 sign_in.input.push(ch);
                 sign_in.error = None;
             }
@@ -3570,17 +3808,25 @@ impl App {
             }
             // A sign-in that ended takes no code: a new attempt is a new box.
             KeyCode::Enter
-                if !sign_in.saving && !sign_in.ended && !sign_in.input.trim().is_empty() =>
+                if !sign_in.saving
+                    && !sign_in.ended
+                    && (!sign_in.input.trim().is_empty()
+                        || matches!(
+                            &sign_in.kind,
+                            SignInKind::Endpoint(EndpointForm {
+                                step: EndpointStep::Model | EndpointStep::Catalog(_),
+                                ..
+                            })
+                        )) =>
             {
                 let typed = std::mem::take(&mut sign_in.input).trim().to_owned();
                 sign_in.error = None;
                 let code = Call::LoginCode(sign_in.attempt);
-                match sign_in.kind.clone() {
-                    SignInKind::Browser { provider } => self.call(
-                        code,
-                        "harness_login_code",
-                        json!({ "provider": provider, "code": typed }),
-                    ),
+                match &mut sign_in.kind {
+                    SignInKind::Browser { provider } => {
+                        let params = json!({ "provider": provider, "code": typed });
+                        self.call(code, "harness_login_code", params);
+                    }
                     // The address the browser landed on, for a browser that could not come
                     // back to the harness's machine.
                     SignInKind::Mcp => {
@@ -3601,6 +3847,43 @@ impl App {
                         });
                         let call = Call::KeyAdd(sign_in.attempt);
                         self.call(call, "harness_provider_instance_add", params);
+                    }
+                    SignInKind::Endpoint(form) => {
+                        let attempt = sign_in.attempt;
+                        match &form.step {
+                            EndpointStep::Label => {
+                                sign_in.name = typed;
+                                form.step = EndpointStep::Url;
+                            }
+                            EndpointStep::Url => {
+                                form.base_url = typed;
+                                form.step = EndpointStep::Model;
+                                sign_in.input.clone_from(&form.model);
+                            }
+                            EndpointStep::Model => {
+                                form.model = typed;
+                                form.step = EndpointStep::Key;
+                            }
+                            EndpointStep::Key => {
+                                sign_in.saving = true;
+                                let models =
+                                    (!form.model.is_empty()).then(|| json!([{ "id": form.model }]));
+                                let params = json!({
+                                    "label": sign_in.name, "baseUrl": form.base_url,
+                                    "models": models, "apiKey": typed,
+                                });
+                                self.call(
+                                    Call::EndpointAdd(attempt),
+                                    "harness_provider_endpoint_add",
+                                    params,
+                                );
+                            }
+                            EndpointStep::Catalog(instance) => {
+                                sign_in.saving = true;
+                                let instance = instance.clone();
+                                self.endpoint_catalog(attempt, &instance);
+                            }
+                        }
                     }
                 }
             }
@@ -3883,7 +4166,9 @@ impl App {
         }
         choices.extend(self.models.iter().filter_map(|model| {
             let id = model["id"].as_str().unwrap_or_default();
-            if (modal && id == "default")
+            if (modal
+                && id == "default"
+                && self.settings.engine.as_deref() != Some(OPENAI_COMPATIBLE))
                 || (self.settings.engine.as_deref() == Some(OPENROUTER) && id.ends_with(":batch"))
             {
                 return None;
@@ -4193,7 +4478,7 @@ impl App {
             // A code or a key pasted in a sign-in: one line, its spaces around dropped.
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::SignIn(_))) => {
                 if let Some(Dialog::SignIn(sign_in)) = &mut self.dialog {
-                    if !sign_in.saving && !sign_in.ended {
+                    if sign_in.accepts_input() {
                         sign_in.input.push_str(text.trim());
                         sign_in.error = None;
                     }
@@ -4246,7 +4531,7 @@ impl App {
             }
             Msg::Term(Event::Paste(text))
                 if matches!(&self.dialog, Some(Dialog::Picker(picker))
-                if picker.kind == PickerKind::OpenRouterModels) =>
+                if matches!(picker.kind, PickerKind::OpenRouterModels | PickerKind::Endpoints | PickerKind::EndpointModels)) =>
             {
                 if let Some(Dialog::Picker(picker)) = &mut self.dialog {
                     picker.filter.push_str(text.trim());
@@ -4812,6 +5097,11 @@ impl App {
 
     /// Keeps `engine` as the one the next orcli opens on.
     fn remember_engine(&self, engine: &str) {
+        // A custom engine needs its exact instance selected. The shared last-engine
+        // preference only names a driver, and is also read by non-interactive orcli.
+        if engine == OPENAI_COMPATIBLE {
+            return;
+        }
         self.keep(|kept| kept["engine"] = json!(engine));
     }
 
@@ -4820,6 +5110,9 @@ impl App {
         let Some(engine) = self.settings.engine.clone() else {
             return;
         };
+        if engine == OPENAI_COMPATIBLE {
+            return;
+        }
         let choice = json!({
             "model": self.settings.model,
             "effort": self.settings.effort,
@@ -5086,6 +5379,15 @@ impl App {
             }
             "status" if self.mine(event) => {
                 if let Some(error) = event["error"].as_str() {
+                    if self.settings.engine.as_deref() == Some(OPENAI_COMPATIBLE)
+                        && (error.contains(" answered HTTP 401 (")
+                            || error.contains(" answered HTTP 403 ("))
+                    {
+                        self.flash(tr!(
+                            "Check the endpoint’s key and permissions, then reconnect with /login.",
+                            "Vérifie la clé et les droits de l’endpoint, puis reconnecte-le avec /connexion."
+                        ));
+                    }
                     // The turn's `turn.failed` notice already said it: one line per failure.
                     let error = Item::Error(error.to_owned());
                     if !self.transcript.turn_shows(&error) {
@@ -5651,6 +5953,7 @@ impl App {
                 }
                 self.settle_engine();
                 self.openrouter_listed();
+                self.endpoints_listed();
                 self.login_checked();
             }
             (
@@ -5664,6 +5967,8 @@ impl App {
             ) => self.signed(call, result),
             (Call::OpenRouterCatalog(request), result) => self.openrouter_preview(request, result),
             (Call::OpenRouterModels(request), result) => self.openrouter_catalog(request, result),
+            (Call::EndpointAdd(attempt), result) => self.endpoint_added(attempt, result),
+            (Call::EndpointModels(attempt), result) => self.endpoint_catalog_ready(attempt, result),
             // An answer to an older request: the engine or its instance changed since.
             (Call::Models(asked), _) if asked != self.models_asked => {}
             (Call::Models(_), Ok(models)) => {
@@ -6187,6 +6492,9 @@ impl App {
                         self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                     }
                     Err(error) => {
+                        if previous.id == OPENAI_COMPATIBLE {
+                            self.custom_instance = previous.instance.clone().flatten();
+                        }
                         self.settings.engine = Some(previous.id.clone());
                         self.task_instance = previous.instance;
                         self.settings.model = previous.model;
@@ -11147,10 +11455,20 @@ impl App {
                     }
                     return;
                 }
+                if kind == PickerKind::EndpointModels {
+                    if let (Some(choice), Some(catalog)) = (chosen, picker.endpoint_models.take()) {
+                        self.dialog = None;
+                        self.select_endpoint_model(catalog, choice.id);
+                    }
+                    return;
+                }
                 if chosen.is_none()
                     && matches!(
                         kind,
-                        PickerKind::Model | PickerKind::ReviewBase | PickerKind::ReviewCommit
+                        PickerKind::Model
+                            | PickerKind::Endpoints
+                            | PickerKind::ReviewBase
+                            | PickerKind::ReviewCommit
                     )
                 {
                     return;
@@ -11236,6 +11554,24 @@ impl App {
                 self.choose_login(&choice.id);
             }
             PickerKind::OpenRouterModels => self.pick_openrouter_model(choice),
+            PickerKind::EndpointModels => {}
+            PickerKind::Endpoints => {
+                self.sign_ins += 1;
+                let attempt = self.sign_ins;
+                let mut sign_in = SignIn::new(
+                    OPENAI_COMPATIBLE,
+                    &choice.label,
+                    SignInKind::Endpoint(EndpointForm {
+                        step: EndpointStep::Catalog(choice.id.clone()),
+                        base_url: String::new(),
+                        model: String::new(),
+                    }),
+                );
+                sign_in.attempt = attempt;
+                sign_in.saving = true;
+                self.dialog = Some(Dialog::SignIn(sign_in));
+                self.endpoint_catalog(attempt, &choice.id);
+            }
             // The session may have started since the list opened.
             PickerKind::Engine if self.task.is_some() && !self.can_switch_engine() => {
                 self.flash(busy())
@@ -11253,6 +11589,9 @@ impl App {
                 } else {
                     self.open_openrouter();
                 }
+            }
+            PickerKind::Engine if choice.id == OPENAI_COMPATIBLE && !self.bash_harness => {
+                self.open_endpoints();
             }
             PickerKind::Engine if self.settings.engine.as_deref() == Some(choice.id.as_str()) => {
                 if self.bash_engine_to_check.take().is_some() {
@@ -14073,6 +14412,172 @@ mod tests {
             "OpenRouter · clé enregistrée"
         );
         assert_eq!(app.key_instance(OPENROUTER), Some("openrouter-perso"));
+    }
+
+    fn with_custom_provider(app: &mut App) {
+        app.engines.push(json!({
+            "id": OPENAI_COMPATIBLE, "name": "OpenAI-compatible",
+            "api": true, "apiEndpoints": [], "accounts": false
+        }));
+    }
+
+    fn custom_endpoint_instance(id: &str, label: &str) -> Value {
+        json!({
+            "id": id, "label": label, "driver": OPENAI_COMPATIBLE, "auth": "api-key",
+            "availability": { "state": "ready" }
+        })
+    }
+
+    #[test]
+    fn custom_provider_opens_from_the_login_picker() {
+        let mut app = app();
+        with_custom_provider(&mut app);
+        app.editor
+            .set("A draft for the configured model".to_owned());
+        app.command("login");
+        type_text(&mut app, "openai-compatible");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let attempt = sign_in(&app).attempt;
+        for field in [
+            "Test endpoint",
+            "https://provider.example/v1",
+            "vendor/model",
+            "fixture-key",
+        ] {
+            app.update(Msg::Term(Event::Paste(field.into())));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(sign_in(&app).saving && sign_in(&app).input.is_empty());
+        assert!(calls_of(&app, "harness_provider_instance_add").is_empty());
+        assert_eq!(
+            calls_of(&app, "harness_provider_endpoint_add"),
+            [json!({
+                "label": "Test endpoint", "baseUrl": "https://provider.example/v1",
+                "models": [{ "id": "vendor/model" }], "apiKey": "fixture-key",
+            })]
+        );
+        let saved = custom_endpoint_instance("saved", "Test endpoint");
+        app.update(Msg::Reply(Call::EndpointAdd(attempt), Ok(saved.clone())));
+        assert_eq!(
+            calls_of(&app, "harness_models").last(),
+            Some(&json!({
+                "engine": OPENAI_COMPATIBLE, "instance": "saved"
+            }))
+        );
+        listing(
+            &mut app,
+            Ok(json!([custom_endpoint_instance("other", "Other"), saved])),
+        );
+        app.update(Msg::Reply(
+            Call::EndpointModels(attempt),
+            Ok(json!([
+                { "id": "vendor/model", "name": "Configured model", "efforts": [] }
+            ])),
+        ));
+        assert_eq!(picker_of(&app).kind, PickerKind::EndpointModels);
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        app.pending_send = Some(app.pending_input());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.release_pending();
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.instance().as_deref(), Some("saved"));
+        assert_eq!(app.settings.model.as_deref(), Some("vendor/model"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let start = calls_of(&app, "harness_start");
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0]["engine"], OPENAI_COMPATIBLE);
+        assert_eq!(start[0]["instance"], "saved");
+        assert_eq!(start[0]["model"], "vendor/model");
+        assert_eq!(start[0]["consigne"], "A draft for the configured model");
+        let task = app.task.clone().unwrap();
+        pushed(
+            &mut app,
+            json!({ "type": "status", "taskId": task, "state": "failed",
+            "error": "Test endpoint answered HTTP 401 (authentication refused)" }),
+        );
+        assert!(app.flash_text().unwrap().contains("/connexion"));
+    }
+
+    #[test]
+    fn custom_provider_recovers_from_validation_and_discovery_errors() {
+        let mut app = app();
+        with_custom_provider(&mut app);
+        app.command("login");
+        type_text(&mut app, OPENAI_COMPATIBLE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let attempt = sign_in(&app).attempt;
+        for field in ["Discovery", "http://provider.example/v1", "", "fixture-key"] {
+            app.update(Msg::Term(Event::Paste(field.into())));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        assert!(calls_of(&app, "harness_provider_endpoint_add")[0]["models"].is_null());
+        app.update(Msg::Reply(Call::EndpointAdd(attempt), Err(
+            "declarative instance: baseUrl in http:// refused, orcharness only sends a key over https://".into()
+        )));
+        assert!(matches!(
+            &sign_in(&app).kind,
+            SignInKind::Endpoint(EndpointForm {
+                step: EndpointStep::Url,
+                ..
+            })
+        ));
+        assert!(sign_in(&app)
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("URL de base HTTPS"));
+        for field in ["https://provider.example/v1", "", "fixture-key"] {
+            app.update(Msg::Term(Event::Paste(field.into())));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        let saved = custom_endpoint_instance("saved", "Discovery");
+        app.update(Msg::Reply(Call::EndpointAdd(attempt), Ok(saved.clone())));
+        for (error, guidance) in [
+            ("key refused by Discovery (HTTP 403)", "Vérifie la clé"),
+            ("model list of Discovery without data", "route /models"),
+        ] {
+            app.update(Msg::Reply(Call::EndpointModels(attempt), Err(error.into())));
+            assert!(sign_in(&app).error.as_deref().unwrap().contains(guidance));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(sign_in(&app).saving);
+        }
+        assert_eq!(calls_of(&app, "harness_provider_endpoint_add").len(), 2);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.run_value("engine", OPENAI_COMPATIBLE);
+        assert_eq!(picker_of(&app).kind, PickerKind::Endpoints);
+        listing(
+            &mut app,
+            Ok(json!([
+                saved,
+                custom_endpoint_instance("other", "Other endpoint")
+            ])),
+        );
+        type_text(&mut app, "Other endpoint");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let reopened = sign_in(&app).attempt;
+        assert_ne!(attempt, reopened);
+        assert_eq!(
+            calls_of(&app, "harness_models").last(),
+            Some(&json!({
+                "engine": OPENAI_COMPATIBLE, "instance": "other"
+            }))
+        );
+        app.update(Msg::Reply(
+            Call::EndpointModels(attempt),
+            Ok(json!([{ "id": "stale" }])),
+        ));
+        assert!(sign_in(&app).saving);
+        app.update(Msg::Reply(
+            Call::EndpointModels(reopened),
+            Ok(json!([
+                { "id": "one" }, { "id": "two" }
+            ])),
+        ));
+        type_text(&mut app, "two");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.instance().as_deref(), Some("other"));
+        assert_eq!(app.settings.model.as_deref(), Some("two"));
     }
 
     fn openrouter_key(id: &str) -> Value {
