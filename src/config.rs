@@ -4,9 +4,81 @@ use crate::{
     tui::{chrome, keymap, theme},
     EFFORTS, MODES,
 };
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+const PROJECT_SYSTEM_FILE: &str = ".orcli/system.json";
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectSystem {
+    id: String,
+    digest: String,
+}
+
+impl ProjectSystem {
+    pub fn require_support(status: &Value) -> Result<(), String> {
+        if status["systemDigestProtocol"].as_u64() == Some(1) {
+            return Ok(());
+        }
+        Err(trf!(
+            "{PROJECT_SYSTEM_FILE} requires a harness that supports exact system digests",
+            "{PROJECT_SYSTEM_FILE} exige un harness qui prend en charge les empreintes exactes des systèmes"
+        ))
+    }
+
+    pub fn put(&self, params: &mut Value) {
+        params["system"] = Value::String(self.id.clone());
+        params["systemDigest"] = Value::String(self.digest.clone());
+    }
+}
+
+/// Read from the current Git worktree, or from the working folder outside Git.
+pub fn project_system(folder: &Path) -> Result<Option<ProjectSystem>, String> {
+    let root = crate::review::worktree_root(folder).unwrap_or_else(|_| folder.to_owned());
+    let path = root.join(PROJECT_SYSTEM_FILE);
+    let failed = |error: std::io::Error| invalid(&path, "$", &error.to_string());
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(invalid(
+                &path,
+                "$",
+                tr!("expected a regular file", "fichier ordinaire attendu"),
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    }
+    let text = std::fs::read_to_string(&path).map_err(failed)?;
+    let system: ProjectSystem =
+        serde_json::from_str(&text).map_err(|error| invalid(&path, "$", &error.to_string()))?;
+    if system.id.trim().is_empty() {
+        return Err(invalid(
+            &path,
+            "id",
+            tr!("expected a package ID", "identifiant de paquet attendu"),
+        ));
+    }
+    if system.digest.len() != 64
+        || !system
+            .digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid(
+            &path,
+            "digest",
+            tr!(
+                "expected the full SHA-256 digest in lowercase hexadecimal",
+                "empreinte SHA-256 complète en hexadécimal minuscule attendue"
+            ),
+        ));
+    }
+    Ok(Some(system))
+}
 
 #[derive(Default)]
 pub struct Defaults {
@@ -247,6 +319,23 @@ fn invalid(path: &Path, key: &str, why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_system_requires_both_fields_when_the_declaration_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(project_system(dir.path()), Ok(None));
+        let path = dir.path().join(PROJECT_SYSTEM_FILE);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        for invalid in [
+            r#"{"id":"example"}"#,
+            r#"{"id":"","digest":"abc"}"#,
+            r#"{"id":"example","digest":"abc"}"#,
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let error = project_system(dir.path()).unwrap_err();
+            assert!(error.contains("system.json"), "{error}");
+        }
+    }
 
     #[test]
     fn the_update_setting_takes_opencode_s_three_values() {

@@ -14,7 +14,7 @@ use crate::choices;
 use crate::daemon::{Daemon, Endpoint, Incoming};
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
-use crate::{install::HarnessKind, review};
+use crate::{config, install::HarnessKind, review};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -99,26 +99,34 @@ fn turn(
         "permissionMode": request.mode,
     });
     let call = |method: &str, params: Value| daemon.call(method, params);
-    let structured = if let Some(schema) = request.output_schema {
-        let status = call("harness_status", Value::Null)?;
-        if status["outputSchemaProtocol"].as_u64() != Some(1) {
-            return Err(tr!(
-                "--output-schema requires a Kernel harness with outputSchemaProtocol 1. Update the harness or select a compatible package with --harness.",
-                "--output-schema exige un harness Kernel avec outputSchemaProtocol 1. Mets le harness à jour ou sélectionne un paquet compatible avec --harness."
-            )
-            .to_owned());
-        }
-        params["outputSchema"] = schema;
-        true
+    let structured = request.output_schema.is_some();
+    let system = if request.resume.is_none() {
+        config::project_system(&request.folder)?
     } else {
-        false
+        None
     };
-    if request.workers {
+    if request.workers || system.is_some() || structured {
         let status = call("harness_status", Value::Null)?;
-        if status["workersProtocol"].as_u64() != Some(1) {
-            return Err(crate::workers_unavailable().to_owned());
+        if let Some(schema) = request.output_schema {
+            if status["outputSchemaProtocol"].as_u64() != Some(1) {
+                return Err(tr!(
+                    "--output-schema requires a Kernel harness with outputSchemaProtocol 1. Update the harness or select a compatible package with --harness.",
+                    "--output-schema exige un harness Kernel avec outputSchemaProtocol 1. Mets le harness à jour ou sélectionne un paquet compatible avec --harness."
+                )
+                .to_owned());
+            }
+            params["outputSchema"] = schema;
         }
-        params["workers"] = json!(true);
+        if let Some(system) = system {
+            config::ProjectSystem::require_support(&status)?;
+            system.put(&mut params);
+        }
+        if request.workers {
+            if status["workersProtocol"].as_u64() != Some(1) {
+                return Err(crate::workers_unavailable().to_owned());
+            }
+            params["workers"] = json!(true);
+        }
     }
     let (method, task, engine) = match &request.resume {
         Some(resume) => {
@@ -1047,6 +1055,113 @@ done
         std::fs::write(journal, failed.to_string()).unwrap();
         assert_eq!(turn(&daemon, &rx, request(), false), Ok(1));
         assert_eq!(std::fs::read_to_string(answer).unwrap(), text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_system_on_print_start_is_exact_and_is_never_sent_on_resume() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("harness");
+        let calls = dir.path().join("calls.jsonl");
+        let capability = dir.path().join("supports-pin");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$3/calls.jsonl"
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    case "$line" in
+        *'"method":"subscribe"'*) reply='"result":{}' ;;
+        *'"method":"harness_status"'*)
+            if [ -f "$3/supports-pin" ]; then
+                reply='"result":{"systemDigestProtocol":1}'
+            else
+                reply='"result":{}'
+            fi ;;
+        *'"method":"harness_provider_instances"'*|*'"kind":"task.engine_changed"'*) reply='"result":[]' ;;
+        *'"kind":"task.created"'*) reply='"result":[{"kind":"task.created","taskId":"saved","payload":{"repo":"/saved","engine":"codex","system":{"id":"shared","digest":"saved-digest"}}}]' ;;
+        *'"method":"harness_start"'*|*'"method":"harness_resume"'*) reply='"error":"fixture admission refusal"' ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,%s}\n' "$id" "$reply"
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        let (_tx, rx) = channel();
+        let invoke = |folder, resume| {
+            fs::write(&calls, "").unwrap();
+            let request = Request {
+                prompt: "hello".into(),
+                folder,
+                engine: Some("codex".into()),
+                model: None,
+                effort: None,
+                mode: "auto".into(),
+                placement: None,
+                workers: false,
+                format: Format::Text,
+                resume,
+                output: None,
+                output_schema: None,
+                review_scope: None,
+            };
+            let result = turn(&daemon, &rx, request, false);
+            let calls = fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            (result, calls)
+        };
+        fs::write(&capability, "").unwrap();
+        for (name, digit) in [("older", "a"), ("newer", "b")] {
+            let project = dir.path().join(name);
+            let nested = project.join("src");
+            fs::create_dir_all(&nested).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&project)
+                .status()
+                .unwrap()
+                .success());
+            fs::create_dir(project.join(".orcli")).unwrap();
+            let digest = digit.repeat(64);
+            fs::write(
+                project.join(".orcli/system.json"),
+                json!({ "id": "shared", "digest": digest }).to_string(),
+            )
+            .unwrap();
+
+            let (result, calls) = invoke(nested.clone(), None);
+            assert_eq!(result, Err("fixture admission refusal".into()));
+            let start = calls.last().unwrap();
+            assert_eq!(start["method"], "harness_start");
+            assert_eq!(start["params"]["system"], "shared");
+            assert_eq!(start["params"]["systemDigest"], digest);
+            assert_eq!(start["params"]["repo"], json!(nested));
+            assert_eq!(start["params"]["permissionMode"], "auto");
+        }
+
+        fs::remove_file(capability).unwrap();
+        let project = dir.path().join("older/src");
+        let (result, calls) = invoke(project.clone(), None);
+        assert!(result.unwrap_err().contains(".orcli/system.json"));
+        assert_eq!(calls.last().unwrap()["method"], "harness_status");
+
+        let (result, calls) = invoke(project, Some(Resume::Id("saved".into())));
+        assert_eq!(result, Err("fixture admission refusal".into()));
+        assert!(calls.iter().all(|call| call["method"] != "harness_status"));
+        let resume = calls.last().unwrap();
+        assert_eq!(resume["method"], "harness_resume");
+        assert_eq!(resume["params"]["taskId"], "saved");
+        assert!(resume["params"].get("system").is_none());
+        assert!(resume["params"].get("systemDigest").is_none());
     }
 
     #[test]

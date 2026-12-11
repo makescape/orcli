@@ -21,6 +21,7 @@ use super::shrink;
 use super::status::{self, StatusRead, StatusReport};
 use super::theme::{self, Family};
 use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Target, Transcript};
+use crate::config::{self, ProjectSystem};
 use crate::daemon::{Daemon, Incoming};
 use crate::i18n::{self, Lang};
 use ratatui::crossterm::event::{
@@ -742,6 +743,8 @@ pub struct App {
     pub status: Value,
     /// The harness prepares sessions ahead (`prepareProtocol` in `harness_status`).
     can_prepare: bool,
+    /// Read once per fresh conversation so prepare and start select the same revision.
+    project_system: Option<Result<Option<ProjectSystem>, String>>,
     /// The instance the task of this session runs on, fixed when it starts or is opened
     /// (`None` inside: none named); `None` without a task.
     task_instance: Option<Option<String>>,
@@ -1093,6 +1096,7 @@ impl App {
             tx,
             placement_given: settings.placement.is_some(),
             folder_error: None,
+            project_system: None,
             deleting: HashSet::new(),
             own_folder: None,
             own_start: None,
@@ -1917,7 +1921,12 @@ impl App {
     /// Whether the harness refused the launch folder as the first task opened there, worked
     /// in place or in a worktree of a repository moved or removed since.
     fn refused_here(&self, error: &str) -> bool {
-        self.own_folder.is_none() && self.started.is_some() && self.names_folder(error)
+        self.own_folder.is_none()
+            && self
+                .started
+                .as_ref()
+                .is_some_and(|params| params["system"].is_null())
+            && self.names_folder(error)
     }
 
     /// The first task was refused in the launch folder as it opened: the same start goes
@@ -5003,12 +5012,28 @@ impl App {
         }
     }
 
+    fn project_system(&mut self) -> Result<Option<&ProjectSystem>, String> {
+        if self.ssh_host().is_some() {
+            return Ok(None);
+        }
+        let system = self
+            .project_system
+            .get_or_insert_with(|| config::project_system(&self.settings.folder))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        if system.is_some() {
+            ProjectSystem::require_support(&self.status)?;
+            if let Some(own) = &self.own_folder {
+                return Err(own.reason.clone());
+            }
+        }
+        Ok(system.as_ref())
+    }
+
     /// Keeps one task prepared for the first message of this session, on the engine, the
     /// instance and the placement it would start with: asked as soon as they are known and
     /// again when one of them changes, the previous one removed. Nothing is prepared for
     /// a session that has its task, resumes a past one, or on a harness that cannot.
-    /// What the harness refuses (an engine it does not prepare, one not signed in) is
-    /// left to the first message, which then starts as it always did.
     pub fn prepare_ahead(&mut self) {
         // Worker opt-in is checked with the actual first turn and its placement.
         if self.settings.workers || self.ssh_host().is_some() {
@@ -5045,6 +5070,17 @@ impl App {
             }
             Some((engine, self.instance()))
         })();
+        let system = if wanted.is_some() {
+            match self.project_system() {
+                Ok(system) => system.cloned(),
+                Err(_) => {
+                    self.drop_prepared();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // Without a project, preparing is what makes the folder: asked, then prepared there.
         let place = match &self.own_folder {
             Some(own) => own.path.as_ref().map(|_| "folder".to_owned()),
@@ -5094,6 +5130,9 @@ impl App {
         }
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
+        }
+        if let Some(system) = system {
+            system.put(&mut params);
         }
         self.call(Call::Prepare(task.clone()), "harness_prepare", params);
         self.prepared = Some(Prepared {
@@ -5591,12 +5630,14 @@ impl App {
                     }
                     Err(error) => {
                         self.states.insert(task.clone(), "failed".into());
-                        if self
+                        let waiting = self
                             .range_send
                             .as_ref()
-                            .is_some_and(|pending| pending.task == task)
-                        {
+                            .is_some_and(|pending| pending.task == task);
+                        if waiting {
                             self.cancel_range_send();
+                        }
+                        if waiting || matches!(self.project_system, Some(Ok(Some(_)))) {
                             self.flash(error);
                         }
                     }
@@ -8502,6 +8543,7 @@ impl App {
             return self.send(message).map(|()| true);
         }
         if self.task.is_none() {
+            self.project_system()?;
             if self.prepared.as_ref().is_some_and(|prepared| {
                 self.states
                     .get(&prepared.task)
@@ -8712,6 +8754,11 @@ impl App {
             )
             .to_owned());
         }
+        let system = if self.task.is_none() {
+            self.project_system()?.cloned()
+        } else {
+            None
+        };
         self.check_conversation_update()?;
         if self.task.is_none() && self.ssh_host().is_some() {
             return Err(tr!(
@@ -8775,6 +8822,9 @@ impl App {
             }
         }
         let mut params = self.message(&message)?;
+        if let Some(system) = system {
+            system.put(&mut params);
+        }
         if self.settings.workers
             && (self.task.is_none()
                 || self.closed
@@ -11123,6 +11173,13 @@ impl App {
             "new" if self.busy => self.flash(busy()),
             "new" => {
                 self.cancel_range_send();
+                if let Some(previous) = self.project_system.take() {
+                    let current = config::project_system(&self.settings.folder);
+                    if previous != current {
+                        self.drop_prepared();
+                    }
+                    self.project_system = Some(current);
+                }
                 self.engine_switch = None;
                 self.previous_engine = None;
                 if let Some(task) = self.task.take() {
@@ -12427,6 +12484,66 @@ mod tests {
         assert_ne!(third.task, second.task);
         app.update(Msg::Reply(Call::Folder, Err("trop gros".into())));
         assert_eq!(app.prepared, None);
+    }
+
+    #[test]
+    fn project_system_on_interactive_prepare_and_start_cannot_fall_back() {
+        let project = tempfile::tempdir().unwrap();
+        let config = project.path().join(".orcli/system.json");
+        std::fs::create_dir(config.parent().unwrap()).unwrap();
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let write_system = |digest: &str| {
+            std::fs::write(
+                &config,
+                json!({ "id": "shared", "digest": digest }).to_string(),
+            )
+            .unwrap();
+        };
+        write_system(&old);
+        let mut app = app();
+        app.settings.folder = project.path().to_owned();
+        let hello = || Outgoing {
+            text: "hello".into(),
+            ..Outgoing::default()
+        };
+
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "prepareProtocol": 1 })),
+        ));
+        assert!(calls_of(&app, "harness_prepare").is_empty());
+        assert!(app.send(hello()).unwrap_err().contains("system.json"));
+        assert!(calls_of(&app, "harness_start").is_empty());
+
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "prepareProtocol": 1, "systemDigestProtocol": 1 })),
+        ));
+        let prepared = calls_of(&app, "harness_prepare").pop().unwrap();
+        assert_eq!(prepared["system"], "shared");
+        assert_eq!(prepared["systemDigest"], old);
+
+        write_system(&new);
+        app.send(hello()).unwrap();
+        let start = calls_of(&app, "harness_start").pop().unwrap();
+        for field in ["taskId", "repo", "system", "systemDigest", "permissionMode"] {
+            assert_eq!(start[field], prepared[field], "{field}");
+        }
+        let refused = format!("{}: system digest is not trusted", project.path().display());
+        app.update(Msg::Reply(Call::Start, Err(refused.clone())));
+        assert!(app.own_folder.is_none());
+        assert!(calls_of(&app, "harness_session_folder").is_empty());
+        assert!(app
+            .transcript
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Error(error) if error == &refused)));
+
+        app.command("new");
+        app.update(Msg::Reply(Call::Models(app.models_asked), Ok(json!([]))));
+        let prepared = calls_of(&app, "harness_prepare").pop().unwrap();
+        assert_eq!(prepared["systemDigest"], new);
     }
 
     /// The model and the effort chosen come back with the engine at the next session, and
