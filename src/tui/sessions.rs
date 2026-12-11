@@ -26,7 +26,7 @@ pub struct Past {
     /// The coordinating task when this is a writing worker.
     pub coordinator: Option<String>,
     pub repo: PathBuf,
-    /// `task.created` names the instance; its engine when it names one.
+    /// The last engine change, or the engine or instance named at creation.
     pub engine: String,
     /// The journal names the engine itself; otherwise `engine` is the instance's id,
     /// whatever it is (`claude-cli`, or `claude` for a default instance).
@@ -45,6 +45,18 @@ pub struct Past {
 pub struct Page {
     pub sessions: Vec<Past>,
     pub before: Option<i64>,
+}
+
+impl Past {
+    pub(crate) fn apply_engine_change(&mut self, event: &Value) {
+        let payload = &event["payload"];
+        if let Some(engine) = text(payload, "to") {
+            self.engine = engine.to_owned();
+            self.engine_named = true;
+            self.account = text(payload, "toAccount").map(str::to_owned);
+            self.instance = text(payload, "toInstance").map(str::to_owned);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -118,7 +130,7 @@ pub fn task(
 ) -> Result<Option<Past>, String> {
     const LIMIT: usize = 2000;
     let rows = journal(json!({
-        "taskId": id, "limit": LIMIT, "kinds": ["task.created", "turn.started"]
+        "taskId": id, "limit": LIMIT, "kinds": ["task.created", "turn.started", "task.engine_changed"]
     }))?;
     let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut created = rows
@@ -126,9 +138,9 @@ pub fn task(
         .filter(|row| row["kind"] == "task.created")
         .cloned()
         .collect::<Vec<_>>();
-    let mut turns = rows
+    let mut activity = rows
         .iter()
-        .filter(|row| row["kind"] == "turn.started")
+        .filter(|row| row["kind"] != "task.created")
         .cloned()
         .collect::<Vec<_>>();
     if rows.len() == LIMIT {
@@ -137,6 +149,14 @@ pub fn task(
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+        }
+        if !activity
+            .iter()
+            .any(|row| row["kind"] == "task.engine_changed")
+        {
+            let change =
+                journal(json!({ "taskId": id, "limit": 1, "kind": "task.engine_changed" }))?;
+            activity.extend(change.as_array().into_iter().flatten().cloned());
         }
         let mut cursor = rows.last().and_then(|row| row["seq"].as_i64());
         while let Some(before) = cursor {
@@ -148,10 +168,10 @@ pub fn task(
                 .last()
                 .and_then(|row| row["seq"].as_i64())
                 .filter(|seq| *seq < before);
-            turns.extend(batch.iter().cloned());
+            activity.extend(batch.iter().cloned());
         }
     }
-    Ok(read_with_workers(&Value::Array(created), &Value::Array(turns)).pop())
+    Ok(read_with_workers(&Value::Array(created), &Value::Array(activity)).pop())
 }
 
 pub fn titles(path: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -332,17 +352,17 @@ pub fn fill_fork_prompts(points: &mut [ForkPoint], entries: &Value) {
 }
 
 /// The sessions of the journal, the most recent first. `created`: the `task.created`
-/// events; `turns`: the `turn.started` ones. A worker's task is its coordinator's, not
+/// events; `activity`: `turn.started` and `task.engine_changed`. A worker's task is its coordinator's, not
 /// a session of its own.
-pub fn read(created: &Value, turns: &Value) -> Vec<Past> {
-    read_with_workers(created, turns)
+pub fn read(created: &Value, activity: &Value) -> Vec<Past> {
+    read_with_workers(created, activity)
         .into_iter()
         .filter(|past| past.coordinator.is_none())
         .collect()
 }
 
-pub(crate) fn read_with_workers(created: &Value, turns: &Value) -> Vec<Past> {
-    let turns = turns.as_array().map(Vec::as_slice).unwrap_or_default();
+pub(crate) fn read_with_workers(created: &Value, activity: &Value) -> Vec<Past> {
+    let activity = activity.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut sessions: Vec<Past> = Vec::new();
     for event in created.as_array().into_iter().flatten() {
         let payload = &event["payload"];
@@ -359,7 +379,10 @@ pub(crate) fn read_with_workers(created: &Value, turns: &Value) -> Vec<Past> {
         let Some(engine) = text(payload, "engine").or(instance) else {
             continue;
         };
-        let mine: Vec<&Value> = turns.iter().filter(|turn| turn["taskId"] == id).collect();
+        let mine: Vec<&Value> = activity
+            .iter()
+            .filter(|event| event["taskId"] == id && event["kind"] == "turn.started")
+            .collect();
         // The journal answers the newest first: the task's first message is its last here.
         let title = mine
             .iter()
@@ -368,7 +391,7 @@ pub(crate) fn read_with_workers(created: &Value, turns: &Value) -> Vec<Past> {
             .map(first_line)
             .unwrap_or_default();
         let last_turn = mine.first().and_then(|turn| turn["tsMs"].as_i64());
-        sessions.push(Past {
+        let mut past = Past {
             id: id.to_owned(),
             coordinator,
             repo: PathBuf::from(repo),
@@ -385,7 +408,14 @@ pub(crate) fn read_with_workers(created: &Value, turns: &Value) -> Vec<Past> {
             created_ms: event["tsMs"].as_i64().unwrap_or(0),
             title,
             turns: mine.len(),
-        });
+        };
+        if let Some(change) = activity
+            .iter()
+            .find(|event| event["taskId"] == id && event["kind"] == "task.engine_changed")
+        {
+            past.apply_engine_change(change);
+        }
+        sessions.push(past);
     }
     sessions.sort_by_key(|past| std::cmp::Reverse(past.at_ms));
     sessions
@@ -513,6 +543,32 @@ mod tests {
         assert_eq!(page.before, Some(500));
         assert_eq!(page.sessions[0].title, "début");
         assert_eq!(page.sessions[0].at_ms, 600);
+    }
+
+    #[test]
+    fn a_past_session_uses_the_last_engine_change_and_keeps_its_turns() {
+        let past = task("old", |params| {
+            assert!(params["kinds"].as_array().unwrap().contains(&json!("task.engine_changed")));
+            Ok(json!([
+                { "kind": "task.engine_changed", "taskId": "old", "payload": {
+                    "to": "codex", "toAccount": "personal", "toInstance": "codex-2", "reverted": true
+                } },
+                { "kind": "task.engine_changed", "taskId": "old", "payload": { "to": "claude" } },
+                turn("old", 60, "second"),
+                turn("old", 21, "first"),
+                created("old", "/a", 20),
+            ]))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(past.engine_named);
+        assert_eq!(past.engine, "codex");
+        assert_eq!(past.instance.as_deref(), Some("codex-2"));
+        assert_eq!(past.account.as_deref(), Some("personal"));
+        assert_eq!(
+            (past.title.as_str(), past.turns, past.at_ms),
+            ("first", 2, 60)
+        );
     }
 
     #[test]

@@ -5851,7 +5851,9 @@ impl App {
                 if asked != self.sessions_asked.get() => {}
             (Call::Created(asked), Ok(created)) => {
                 self.created = Some(created);
-                let params = json!({ "limit": sessions::JOURNAL_LIMIT, "kind": "turn.started" });
+                let params = json!({
+                    "limit": sessions::JOURNAL_LIMIT, "kinds": ["turn.started", "task.engine_changed"]
+                });
                 self.call(Call::Turns(asked), "harness_journal", params);
             }
             (Call::Turns(_), Ok(turns)) => {

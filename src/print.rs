@@ -642,6 +642,16 @@ fn past_session(
     resume: &Resume,
     folder: &Path,
 ) -> Result<Past, String> {
+    let with_current_engine = |mut past: Past| {
+        let changes = call(
+            "harness_journal",
+            json!({ "limit": 1, "taskId": past.id, "kind": "task.engine_changed" }),
+        )?;
+        if let Some(change) = changes.as_array().and_then(|events| events.first()) {
+            past.apply_engine_change(change);
+        }
+        Ok(past)
+    };
     let by_id = |id: &str| {
         let created = call(
             "harness_journal",
@@ -650,12 +660,12 @@ fn past_session(
         Ok::<_, String>(sessions::read_with_workers(&created, &Value::Null).pop())
     };
     if let Resume::Id(id) = resume {
-        return by_id(id)?.ok_or_else(|| {
+        return with_current_engine(by_id(id)?.ok_or_else(|| {
             trf!(
                 "no session {id} in the journal",
                 "aucune session {id} dans le journal"
             )
-        });
+        })?);
     }
 
     let mut before = None;
@@ -682,7 +692,7 @@ fn past_session(
             if let Some(past) = past.filter(|past| {
                 past.coordinator.is_none() && sessions::same_folder(&past.repo, folder)
             }) {
-                return Ok(past);
+                return with_current_engine(past);
             }
         }
         before = Some(last["seq"].as_i64().ok_or_else(|| {
@@ -818,6 +828,13 @@ mod tests {
         };
         let call = |method: &str, params: Value| {
             assert_eq!(method, "harness_journal");
+            if params["kind"] == "task.engine_changed" {
+                return Ok(if params["taskId"] == "old" {
+                    json!([{ "kind": "task.engine_changed", "payload": { "to": "grok" } }])
+                } else {
+                    json!([])
+                });
+            }
             Ok(match params["taskId"].as_str() {
                 Some("old") => json!([created("old", "here")]),
                 Some("new") => json!([created("new", "elsewhere")]),
@@ -835,11 +852,16 @@ mod tests {
         };
         let last = past_session(&call, &Resume::Last, here).unwrap();
         assert_eq!(last.id, "old");
-        assert_eq!(last.engine, "claude");
-        assert_eq!(last.instance.as_deref(), Some("claude-cli"));
-        assert_eq!(last.account.as_deref(), Some("default"));
+        assert_eq!(last.engine, "grok");
+        assert_eq!(last.instance, None);
+        assert_eq!(last.account, None);
+        let switched = past_session(&call, &Resume::Id("old".into()), here).unwrap();
+        assert_eq!(switched, last);
         let named = past_session(&call, &Resume::Id("new".into()), here).unwrap();
         assert_eq!(named.id, "new");
+        assert_eq!(named.engine, "claude");
+        assert_eq!(named.instance.as_deref(), Some("claude-cli"));
+        assert_eq!(named.account.as_deref(), Some("default"));
         let error = past_session(&call, &Resume::Id("unknown".into()), here).unwrap_err();
         assert_eq!(error, "aucune session unknown dans le journal");
     }
