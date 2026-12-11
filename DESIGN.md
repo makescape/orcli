@@ -558,6 +558,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   in live updates only, so an already idle Bash session has the snapshot's `idle` status.
   Connection and RPC errors go to standard error with exit code 1. The waiter never starts
   a daemon or sends a command that changes the task.
+- **SSH sessions** (`orcli --ssh <host> [resume]`): opens the session picker for every
+  project on the selected OpenSSH host. Use `--session <id>` to open a known session
+  directly or `--continue` for the latest session on the host. The remote login must
+  provide `orcharness-kernel-server` on its command path. orcli runs its `attach`
+  command over OpenSSH with noninteractive authentication and a known host key.
+  `status`, `doctor`, `call`, `sessions list`, `sessions export` and `-p --session <id>`
+  can use the same connection. The bridge checks the RPC protocol before any session
+  call. Quitting the interface closes the SSH connection and leaves the turn running.
+  Open the same host and session ID to load its transcript and current state.
+  File completion and Git review use local project files and are unavailable in SSH
+  sessions. Transcript exports are written locally.
 - **Print** (`-p`): one turn outside the screen. `--continue` sends the prompt to the latest
   session of the current folder. `--session <id>` sends it to the named session of any folder.
   The session keeps its engine and account. A missing session is an error on standard error.

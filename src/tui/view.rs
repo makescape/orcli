@@ -2276,7 +2276,9 @@ fn top_row(
         false => (theme::fg(FAINT), theme::fg(TEXT)),
     };
     let mut left = Vec::new();
-    if let Some(branch) = branch(&app.settings.folder) {
+    if let Some(host) = app.ssh_host() {
+        left.push(Span::styled(format!("SSH {host} "), branch_style));
+    } else if let Some(branch) = branch(&app.settings.folder) {
         left.push(Span::styled(format!("{branch} "), branch_style));
     }
     left.push(Span::styled(

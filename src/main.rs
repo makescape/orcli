@@ -78,6 +78,7 @@ Options
                          Bash is included in the Linux package and needs Bubblewrap. Override its path
                          with ORCLI_BASH_HARNESS. Bash supports Plan, Auto and YOLO in Bubblewrap
   --data <folder>        Data folder (defaults under the orcli folder: data for Kernel, bash-data for Bash)
+  --ssh <host>           Resume sessions on an OpenSSH host with orcharness-kernel-server on its PATH
   --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
@@ -134,6 +135,7 @@ Options
                          Bash est inclus dans le paquet Linux et nécessite Bubblewrap. Change son chemin
                          avec ORCLI_BASH_HARNESS. Bash propose Plan, Auto et YOLO dans Bubblewrap
   --data <dossier>       Données (par défaut dans le dossier de orcli : data pour Kernel, bash-data pour Bash)
+  --ssh <hôte>           Reprend les sessions sur un hôte OpenSSH avec orcharness-kernel-server dans son PATH
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
@@ -168,6 +170,7 @@ const DEFAULT_MODE: &str = "auto";
 struct Options {
     harness: Option<PathBuf>,
     data: Option<PathBuf>,
+    ssh: Option<String>,
     engine: Option<String>,
     model: Option<String>,
     effort: Option<String>,
@@ -267,6 +270,23 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         match arg.as_str() {
             "--harness" => options.harness = Some(value()?.into()),
             "--data" => options.data = Some(value()?.into()),
+            "--ssh" => {
+                let host = value()?;
+                if host.is_empty()
+                    || host.starts_with('-')
+                    || !host.bytes().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, b'.' | b'-' | b'_' | b'@' | b':' | b'[' | b']')
+                    })
+                {
+                    return Err(tr!(
+                        "--ssh expects an OpenSSH host name or alias",
+                        "--ssh attend un nom d’hôte ou un alias OpenSSH"
+                    )
+                    .to_owned());
+                }
+                options.ssh = Some(host);
+            }
             "--engine" => options.engine = Some(value()?),
             "--model" => options.model = Some(value()?),
             "--effort" => options.effort = one_of(&arg, value()?, &EFFORTS)?,
@@ -455,6 +475,48 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         }
         options.placement = Some("worktree".into());
     }
+    if options.ssh.is_some() {
+        if matches!(
+            (
+                options.positional.first().map(String::as_str),
+                options.positional.get(1).map(String::as_str)
+            ),
+            (Some("sessions" | "task"), Some("wait"))
+        ) {
+            return Err(tr!(
+                "sessions wait requires a local shared daemon",
+                "sessions wait exige un daemon partagé local"
+            )
+            .to_owned());
+        }
+        if options.data.is_some() || options.harness.is_some() {
+            return Err(tr!(
+                "--ssh cannot be combined with --data or --harness",
+                "--ssh ne se combine pas avec --data ni --harness"
+            )
+            .to_owned());
+        }
+        if options.print {
+            if options.resume_id.is_none() {
+                return Err(tr!(
+                    "-p over SSH requires --session <id>",
+                    "-p via SSH exige --session <id>"
+                )
+                .to_owned());
+            }
+        } else if options.positional.first().is_some_and(|command| {
+            !matches!(
+                command.as_str(),
+                "resume" | "status" | "doctor" | "call" | "sessions"
+            )
+        }) {
+            return Err(tr!(
+                "--ssh is available for resume, status, doctor, call and sessions",
+                "--ssh est disponible pour resume, status, doctor, call et sessions"
+            )
+            .to_owned());
+        }
+    }
     Ok(options)
 }
 
@@ -491,6 +553,14 @@ fn harness(options: &Options) -> Result<(install::Harness, PathBuf), String> {
         data
     };
     Ok((harness, data))
+}
+
+fn endpoint(options: &Options) -> Result<daemon::Endpoint, String> {
+    if let Some(host) = &options.ssh {
+        return Ok(daemon::Endpoint::Ssh(host.clone()));
+    }
+    let (harness, data) = harness(options)?;
+    Ok(daemon::Endpoint::Local { harness, data })
 }
 
 fn session_mode(options: &Options, kind: install::HarnessKind) -> Result<String, String> {
@@ -536,13 +606,12 @@ pub(crate) fn workers_unavailable() -> &'static str {
 }
 
 fn start_daemon(options: &Options) -> Result<daemon::Daemon, String> {
-    let (harness, data) = harness(options)?;
-    daemon::Daemon::start(&harness, &data, |_| {})
+    endpoint(options)?.start(|_| {})
 }
 
 fn status(options: &Options) -> Result<(), String> {
-    let (harness, data) = harness(options)?;
-    let daemon = daemon::Daemon::start(&harness, &data, |_| {})?;
+    let endpoint = endpoint(options)?;
+    let daemon = endpoint.start(|_| {})?;
     let version = daemon.call("server_version", Value::Null)?;
     let status = daemon.call("harness_status", Value::Null)?;
     if options.json {
@@ -559,20 +628,25 @@ fn status(options: &Options) -> Result<(), String> {
     let row = |label: &str, value: &dyn std::fmt::Display| say(format_args!("{label:<13}{value}"));
     row("orcli", &env!("CARGO_PKG_VERSION"));
     row("harness", &text(&version));
-    if let Some(announced) = harness
-        .version
-        .filter(|v| Some(v.as_str()) != version.as_str())
-    {
-        row(
-            "",
-            &trf!(
-                "the package announces {announced}",
-                "le paquet annonce {announced}"
-            ),
-        );
+    match endpoint {
+        daemon::Endpoint::Local { harness, data } => {
+            if let Some(announced) = harness
+                .version
+                .filter(|v| Some(v.as_str()) != version.as_str())
+            {
+                row(
+                    "",
+                    &trf!(
+                        "the package announces {announced}",
+                        "le paquet annonce {announced}"
+                    ),
+                );
+            }
+            row(tr!("program", "programme"), &harness.program.display());
+            row(tr!("data", "données"), &data.display());
+        }
+        daemon::Endpoint::Ssh(host) => row("SSH", &host),
     }
-    row(tr!("program", "programme"), &harness.program.display());
-    row(tr!("data", "données"), &data.display());
     row("sandbox", &doctor::sandbox_line(&status));
     // Why it confines partially, or not at all, as the harness said it.
     if let Some(reason) = doctor::sandbox_reason(&status) {
@@ -653,25 +727,26 @@ fn keyboard_enhancement() -> Option<bool> {
 /// while a session holds the data folder that one stops at once, its log says why, and
 /// `/doctor` there gives the report).
 fn doctor(options: &Options) -> Result<(), String> {
-    let (harness, data) = harness(options)?;
-    let mut daemon = daemon::Daemon::open(&harness, &data, |_| {})?;
-    // The protocol must be confirmed before collecting the diagnostic report.
-    if let Err(refusal) = daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {}) {
-        // A shared daemon that stops is said by `Daemon::open`; only Windows' own one is
-        // explained here.
-        if cfg!(unix) || !client::says_lost(&refusal) {
-            return Err(refusal);
-        }
-        let last = daemon::log_tail(&data, 1).pop().unwrap_or_default();
-        return Err(trf!(
-            "{refusal}\nthe daemon stopped as it started; its log ends with:\n  {last}\nIf a \
-             orcli session is open on this data folder, type /doctor in it: one harness \
-             per data folder.",
-            "{refusal}\nle daemon s’est arrêté en démarrant ; son journal finit par :\n  {last}\nSi \
-             une session orcli est ouverte sur ce dossier de données, tape /diagnostic \
-             dedans : un seul harness par dossier de données."
-        ));
-    }
+    let endpoint = endpoint(options)?;
+    let (daemon, mut head) = match &endpoint {
+        daemon::Endpoint::Local { harness, data } => (
+            open_for_doctor(harness, data)?,
+            vec![
+                (
+                    tr!("program", "programme").to_owned(),
+                    harness.program.display().to_string(),
+                ),
+                (
+                    tr!("data", "données").to_owned(),
+                    data.display().to_string(),
+                ),
+            ],
+        ),
+        daemon::Endpoint::Ssh(host) => (
+            endpoint.start(|_| {})?,
+            vec![("SSH".to_owned(), host.clone())],
+        ),
+    };
     let mut report =
         doctor::collect(&|method, params| daemon.call_within(method, params, DOCTOR_CALL_LIMIT));
     report["terminal"] = doctor::terminal(keyboard_enhancement());
@@ -679,16 +754,6 @@ fn doctor(options: &Options) -> Result<(), String> {
         say(report);
         return Ok(());
     }
-    let mut head = vec![
-        (
-            tr!("program", "programme").to_owned(),
-            harness.program.display().to_string(),
-        ),
-        (
-            tr!("data", "données").to_owned(),
-            data.display().to_string(),
-        ),
-    ];
     if let Some(path) = trace::path() {
         head.push(("trace".to_owned(), path.display().to_string()));
     }
@@ -702,6 +767,28 @@ fn doctor(options: &Options) -> Result<(), String> {
         say(line);
     }
     Ok(())
+}
+
+fn open_for_doctor(harness: &install::Harness, data: &Path) -> Result<daemon::Daemon, String> {
+    let mut daemon = daemon::Daemon::open(harness, data, |_| {})?;
+    // The protocol must be confirmed before collecting the diagnostic report.
+    if let Err(refusal) = daemon.check(&harness.program, daemon::PROTOCOL_WAIT, || {}) {
+        // A shared daemon that stops is said by `Daemon::open`; only Windows' own one is
+        // explained here.
+        if cfg!(unix) || !client::says_lost(&refusal) {
+            return Err(refusal);
+        }
+        let last = daemon::log_tail(data, 1).pop().unwrap_or_default();
+        return Err(trf!(
+            "{refusal}\nthe daemon stopped as it started; its log ends with:\n  {last}\nIf a \
+             orcli session is open on this data folder, type /doctor in it: one harness \
+             per data folder.",
+            "{refusal}\nle daemon s’est arrêté en démarrant ; son journal finit par :\n  {last}\nSi \
+             une session orcli est ouverte sur ce dossier de données, tape /diagnostic \
+             dedans : un seul harness par dossier de données."
+        ));
+    }
+    Ok(daemon)
 }
 
 /// `orcli check-package <folder>`, which the installers run before a package becomes
@@ -811,18 +898,27 @@ fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
 }
 
 fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
-    let (harness, data) = harness(options)?;
-    let mode = session_mode(options, harness.kind)?;
-    let engine = match (harness.kind, options.engine.as_deref()) {
+    let endpoint = endpoint(options)?;
+    let mode = session_mode(options, endpoint.kind())?;
+    let engine = match (endpoint.kind(), options.engine.as_deref()) {
         (install::HarnessKind::Bash, Some("claude")) => Some("claude-bash".into()),
         (install::HarnessKind::Bash, Some("chatgpt")) => Some("codex".into()),
         _ => options.engine.clone(),
     };
-    let folder = std::env::current_dir()
-        .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
+    let (folder, resume) = if options.ssh.is_some() {
+        let resume = match resume {
+            Some(id @ tui::Resume::Id(_)) => id,
+            Some(tui::Resume::Last { .. }) => tui::Resume::Last { all: true },
+            Some(tui::Resume::Pick { .. }) | None => tui::Resume::Pick { all: true },
+        };
+        (PathBuf::new(), Some(resume))
+    } else {
+        let folder = std::env::current_dir()
+            .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
+        (folder, resume)
+    };
     tui::run(
-        &harness,
-        &data,
+        &endpoint,
         tui::Settings {
             placement: options.placement.clone(),
             workers: options.workers,
@@ -865,8 +961,11 @@ fn print_turn(options: &Options) -> Result<u8, String> {
         )
         .to_owned());
     }
-    let folder = std::env::current_dir()
-        .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
+    let folder = if options.ssh.is_some() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?
+    };
     run_turn(options, prompt, folder, None)
 }
 
@@ -876,15 +975,14 @@ fn run_turn(
     folder: PathBuf,
     review_scope: Option<&review::Scope>,
 ) -> Result<u8, String> {
-    let (harness, data) = harness(options)?;
+    let endpoint = endpoint(options)?;
     let mode = if review_scope.is_some() {
         "plan".to_owned()
     } else {
-        session_mode(options, harness.kind)?
+        session_mode(options, endpoint.kind())?
     };
     print::run(
-        &harness,
-        &data,
+        &endpoint,
         print::Request {
             prompt,
             folder,

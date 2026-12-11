@@ -41,6 +41,7 @@ const WORDS: &[(&str, Kind)] = &[
     ("--workers", Flag),
     ("--harness", Path),
     ("--data", Path),
+    ("--ssh", Value),
     ("--lang", Value),
     ("--profile", Value),
     ("-p", Flag),

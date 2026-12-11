@@ -1286,7 +1286,13 @@ impl App {
         self.call(Call::Version, "server_version", Value::Null);
         self.call(Call::Status, "harness_status", Value::Null);
         self.call(Call::Engines, "harness_engines", Value::Null);
-        self.check_folder();
+        if self.ssh_host().is_none() {
+            self.check_folder();
+        }
+    }
+
+    pub fn ssh_host(&self) -> Option<&str> {
+        self.daemon.as_deref().and_then(Daemon::ssh_host)
     }
 
     pub fn supports(&self, protocol: &str) -> bool {
@@ -1360,6 +1366,9 @@ impl App {
     /// Asks for the skills and agents of the folder: from the harness, or from the task's
     /// journal on a harness without `harness_catalog`.
     fn load_catalog(&mut self) {
+        if self.settings.folder.as_os_str().is_empty() {
+            return;
+        }
         self.catalog_asked += 1;
         let asked = self.catalog_asked;
         match (&self.task, self.catalog_from_journal) {
@@ -1596,7 +1605,13 @@ impl App {
                     .is_some_and(|metadata| metadata.archived)
                     == self.sessions_archived
             })
-            .filter(|past| all || sessions::same_folder(&past.repo, folder))
+            .filter(|past| {
+                all || if self.ssh_host().is_some() {
+                    past.repo == *folder
+                } else {
+                    sessions::same_folder(&past.repo, folder)
+                }
+            })
             .filter(|past| !self.deleting.contains(&past.id))
             .cloned()
             .collect();
@@ -1652,7 +1667,11 @@ impl App {
             _ => return false,
         };
         match action {
-            Some(KeyAction::SessionFolders) => self.sessions_all = !self.sessions_all,
+            Some(KeyAction::SessionFolders) => {
+                if !self.settings.folder.as_os_str().is_empty() {
+                    self.sessions_all = !self.sessions_all;
+                }
+            }
             Some(KeyAction::SessionSort) => self.sessions_by_created = !self.sessions_by_created,
             Some(KeyAction::SessionArchiveFilter | KeyAction::SessionArchiveToggle)
                 if !self.daemon_session_metadata() =>
@@ -1816,7 +1835,7 @@ impl App {
         self.own_start = None;
         let state = self.states.get(&past.id).map(String::as_str);
         self.closed = !matches!(state, Some("starting" | "running" | "idle"));
-        if related || past.coordinator.is_some() {
+        if related || past.coordinator.is_some() || self.ssh_host().is_some() {
             self.busy = matches!(state, Some("starting" | "running"));
             self.ran = state == Some("running");
             self.in_flight = None;
@@ -4586,13 +4605,18 @@ impl App {
                     true => self.close_turn(Outcome::Failed),
                     false => self.transcript.settle(),
                 }
-                self.transcript.push(Item::Error(
-                    tr!(
-                        "the orcharness-kerneld daemon stopped; restart orcli",
-                        "le daemon orcharness-kerneld s’est arrêté ; relance orcli"
-                    )
-                    .to_owned(),
-                ));
+                let error = self
+                    .daemon
+                    .as_deref()
+                    .and_then(Daemon::ssh_lost)
+                    .unwrap_or_else(|| {
+                        tr!(
+                            "the orcharness-kerneld daemon stopped; restart orcli",
+                            "le daemon orcharness-kerneld s’est arrêté ; relance orcli"
+                        )
+                        .to_owned()
+                    });
+                self.transcript.push(Item::Error(error));
             }
             Msg::Reply(Call::Files(folder, prefix), result) => {
                 self.listed_files(folder, prefix, result);
@@ -4987,7 +5011,7 @@ impl App {
     /// left to the first message, which then starts as it always did.
     pub fn prepare_ahead(&mut self) {
         // Worker opt-in is checked with the actual first turn and its placement.
-        if self.settings.workers {
+        if self.settings.workers || self.ssh_host().is_some() {
             self.drop_prepared();
             return;
         }
@@ -7518,7 +7542,7 @@ impl App {
                 self.editor.insert('$');
                 self.open_skills(true);
             }
-            '@' if self.word_starts() => {
+            '@' if self.ssh_host().is_none() && self.word_starts() => {
                 self.editor.insert('@');
                 self.open_files();
             }
@@ -8689,6 +8713,13 @@ impl App {
             .to_owned());
         }
         self.check_conversation_update()?;
+        if self.task.is_none() && self.ssh_host().is_some() {
+            return Err(tr!(
+                "Choose a remote session with /resume first",
+                "Choisis d’abord une session distante avec /reprendre"
+            )
+            .to_owned());
+        }
         let Some(engine) = self.settings.engine.clone() else {
             if self.bash_harness && self.engines_listed {
                 return Err(tr!(
@@ -8968,7 +8999,11 @@ impl App {
     }
 
     fn custom_commands(&self) -> std::collections::BTreeMap<String, super::custom::Custom> {
-        super::custom::commands(self.settings.user.as_deref(), &self.settings.folder)
+        let project = self
+            .ssh_host()
+            .is_none()
+            .then_some(self.settings.folder.as_path());
+        super::custom::commands(self.settings.user.as_deref(), project)
     }
 
     fn run_custom(&mut self, name: &str, args: &str) -> bool {
@@ -10792,7 +10827,20 @@ impl App {
             self.flash(tr!("no session to export", "aucune session à exporter"));
             return false;
         };
-        match super::export::Export::parse(args, task, &self.settings.folder) {
+        let local;
+        let folder = if self.ssh_host().is_some() {
+            local = match std::env::current_dir() {
+                Ok(folder) => folder,
+                Err(error) => {
+                    self.flash(trf!("current folder: {error}", "dossier courant : {error}"));
+                    return false;
+                }
+            };
+            &local
+        } else {
+            &self.settings.folder
+        };
+        match super::export::Export::parse(args, task, folder) {
             Ok(export) => {
                 self.call(
                     Call::Export(export),
@@ -11060,6 +11108,10 @@ impl App {
     fn command(&mut self, id: &str) {
         self.dialog = None;
         match id {
+            "new" | "review" if self.ssh_host().is_some() => self.flash(tr!(
+                "Use /resume to choose an existing SSH session",
+                "Utilise /reprendre pour choisir une session SSH existante"
+            )),
             "new" | "resume" | "fork" if self.shell_pending.is_some() => self.flash(tr!(
                 "Waiting for the shell command…",
                 "En attente de la commande shell…"
@@ -11183,7 +11235,9 @@ impl App {
             },
             "resume" if self.busy => self.flash(busy()),
             "resume" => {
-                self.settings.resume = Some(Resume::Pick { all: false });
+                self.settings.resume = Some(Resume::Pick {
+                    all: self.ssh_host().is_some(),
+                });
                 self.list_sessions();
             }
             "details" => self.expanded = !self.expanded,
