@@ -136,13 +136,16 @@ fn reach(harness: &Harness, data: &Path) -> Result<(std::os::unix::net::UnixStre
     if let Ok(probe) = UnixStream::connect(&socket) {
         let version = match harness.kind {
             HarnessKind::Kernel => crate::install::version_of(&harness.program),
-            HarnessKind::Bash => None,
+            HarnessKind::Bash => bash_version(&harness.program, PROTOCOL_WAIT).filter(|_| {
+                check_bash_program(&harness.program, PROTOCOL_WAIT).is_ok()
+                    && check_program(&harness.program, PROTOCOL_WAIT).is_ok()
+            }),
         };
         let Some(version) = version else {
             return Ok((probe, false));
         };
         // The probe read its own connection: the caller gets a fresh one.
-        if !replaced(probe, &socket, &version) {
+        if !replaced(probe, &socket, &version, harness.kind) {
             if let Ok(stream) = UnixStream::connect(&socket) {
                 return Ok((stream, false));
             }
@@ -154,9 +157,14 @@ fn reach(harness: &Harness, data: &Path) -> Result<(std::os::unix::net::UnixStre
     start_shared(&harness.program, data).map(|stream| (stream, true))
 }
 
-/// Whether the daemon on `probe` has stopped so that another Kernel package can use the data.
+/// Whether the daemon on `probe` has stopped so that another build can use the data.
 #[cfg(unix)]
-fn replaced(probe: std::os::unix::net::UnixStream, socket: &Path, ours: &str) -> bool {
+fn replaced(
+    probe: std::os::unix::net::UnixStream,
+    socket: &Path,
+    ours: &str,
+    kind: HarnessKind,
+) -> bool {
     let (Ok(input), Ok(output)) = (probe.try_clone(), probe.try_clone()) else {
         return false;
     };
@@ -164,7 +172,7 @@ fn replaced(probe: std::os::unix::net::UnixStream, socket: &Path, ours: &str) ->
     let reader = Arc::clone(&client);
     std::thread::spawn(move || reader.read(output, |_| {}));
     let call = |method: &str| client.call(method, Value::Null, PROTOCOL_WAIT);
-    let stopped = replacement(call, ours);
+    let stopped = replacement(call, ours, kind);
     let _ = probe.shutdown(std::net::Shutdown::Both);
     if !stopped {
         return false;
@@ -180,11 +188,16 @@ fn replaced(probe: std::os::unix::net::UnixStream, socket: &Path, ours: &str) ->
 /// Asks a daemon whose build is not `ours` to stop for the update: whether it agreed. One
 /// that does not say its build, or is busy, is kept.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn replacement(mut call: impl FnMut(&str) -> Result<Value, String>, ours: &str) -> bool {
+fn replacement(
+    mut call: impl FnMut(&str) -> Result<Value, String>,
+    ours: &str,
+    kind: HarnessKind,
+) -> bool {
     let version = call("server_version").ok();
     let version = version.as_ref().and_then(Value::as_str);
-    version.is_some_and(|version| version != ours && !version.starts_with(BASH_VERSION_PREFIX))
-        && call("server_shutdown_for_update").is_ok()
+    version.is_some_and(|version| {
+        version != ours && version.starts_with(BASH_VERSION_PREFIX) == (kind == HarnessKind::Bash)
+    }) && call("server_shutdown_for_update").is_ok()
 }
 
 /// Starts `program` as the shared daemon of `data`, out of orcli's process group (a
@@ -604,18 +617,36 @@ pub(crate) fn check_bash_program(program: &Path, limit: Duration) -> Result<(), 
     })
 }
 
+/// Older Bash executables have no version flag. Keep the answering daemon in that case.
+#[cfg(unix)]
+fn bash_version(program: &Path, limit: Duration) -> Option<String> {
+    check_program_flag(program, "--version", limit, |answer| match answer {
+        FlagAnswer::Output(output)
+            if output
+                .strip_prefix(BASH_VERSION_PREFIX)
+                .is_some_and(|version| {
+                    !version.is_empty() && !version.contains(char::is_whitespace)
+                }) =>
+        {
+            Ok(output.to_owned())
+        }
+        _ => Err("unavailable Bash version".into()),
+    })
+    .ok()
+}
+
 enum FlagAnswer<'a> {
     Output(&'a str),
     Failed,
     Timeout,
 }
 
-fn check_program_flag(
+fn check_program_flag<T>(
     program: &Path,
     flag: &str,
     limit: Duration,
-    check: impl FnOnce(FlagAnswer<'_>) -> Result<(), String>,
-) -> Result<(), String> {
+    check: impl FnOnce(FlagAnswer<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let shown = program.display();
     let mut command = Command::new(program);
     command
@@ -854,7 +885,7 @@ pub(crate) mod tests {
     /// does not say its build, and one at work (it refuses) are kept.
     #[test]
     fn only_a_shared_daemon_of_another_build_is_asked_to_stop() {
-        let asked = |version: Result<Value, String>, stops: bool| {
+        let asked = |kind, ours, version: Result<Value, String>, stops: bool| {
             let mut methods = Vec::new();
             let replaced = replacement(
                 |method| {
@@ -865,25 +896,45 @@ pub(crate) mod tests {
                         _ => Err("busy".into()),
                     }
                 },
-                "0.2.14+new",
+                ours,
+                kind,
             );
             (replaced, methods)
         };
         let both = ["server_version", "server_shutdown_for_update"];
-        assert_eq!(
-            asked(Ok(json!("0.2.13+old")), true),
-            (true, both.map(String::from).to_vec())
-        );
-        assert!(!asked(Ok(json!("0.2.13+old")), false).0);
-        assert_eq!(
-            asked(Ok(json!("0.2.14+new")), true),
-            (false, vec!["server_version".into()])
-        );
-        assert_eq!(
-            asked(Ok(json!("orcharness-bash 0.1.0")), true),
-            (false, vec!["server_version".into()])
-        );
-        assert!(!asked(Err("lost".into()), true).0);
+        for (kind, ours, outdated, other_harness) in [
+            (
+                HarnessKind::Kernel,
+                "0.2.14+new",
+                "0.2.13+old",
+                "orcharness-bash 0.1.0",
+            ),
+            (
+                HarnessKind::Bash,
+                "orcharness-bash 0.1.1",
+                "orcharness-bash 0.1.0",
+                "0.2.14+new",
+            ),
+        ] {
+            assert_eq!(
+                asked(kind, ours, Ok(json!(outdated)), true),
+                (true, both.map(String::from).to_vec())
+            );
+            assert_eq!(
+                asked(kind, ours, Ok(json!(outdated)), false),
+                (false, both.map(String::from).to_vec())
+            );
+            for version in [
+                Ok(json!(ours)),
+                Ok(json!(other_harness)),
+                Err("lost".into()),
+            ] {
+                assert_eq!(
+                    asked(kind, ours, version, true),
+                    (false, vec!["server_version".into()])
+                );
+            }
+        }
     }
 
     /// A fake shared daemon on `data`'s socket: each method is sent on the receiver, then

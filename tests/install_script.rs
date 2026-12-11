@@ -133,9 +133,21 @@ esac
 fn the_bash_option_installs_both_binaries_in_a_clean_home() {
     let dir = tempfile::tempdir().unwrap();
     let (root, home, checkout) = fixture(dir.path());
+    let home = home.with_file_name("home with spaces");
     harness(&checkout, "0.4.0", 4);
     let result = install(&root, &home, &checkout, &["--bash"]);
     assert!(result.status.success(), "{result:?}");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let bash = home.join("bin/orcharness-bash");
+    let quoted = bash.to_string_lossy().replace(' ', "\\ ");
+    assert!(
+        stdout
+            .lines()
+            .last()
+            .unwrap()
+            .ends_with(&format!(" --harness {quoted} doctor")),
+        "{stdout}"
+    );
     assert!(home.join("bin/orcli").is_file());
     assert!(home.join("bin/orcharness-bash").is_file());
     assert!(!home.join("harness/current").exists());

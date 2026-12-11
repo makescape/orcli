@@ -123,12 +123,11 @@ pub fn selected(program: PathBuf) -> Result<Harness, String> {
 
 fn installed_bash(home: &Path) -> Option<PathBuf> {
     let executable = |path: &PathBuf| path.is_absolute() && is_executable(path);
-    let standalone = home.join("bin").join(BASH_PROGRAM);
-    Some(standalone).filter(executable).or_else(|| {
-        let package = installed(home).ok()?;
+    let packaged = installed(home).ok().and_then(|package| {
         let binary = package.program.parent()?.join(BASH_PROGRAM);
         Some(binary).filter(executable)
-    })
+    });
+    packaged.or_else(|| Some(home.join("bin").join(BASH_PROGRAM)).filter(executable))
 }
 
 fn bash_program(explicit: Option<&OsStr>, path: Option<&OsStr>) -> Result<PathBuf, String> {
@@ -419,7 +418,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bash_can_run_from_the_active_linux_package() {
+    fn bash_prefers_the_active_linux_package_to_a_standalone_binary() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let kernel = "bin/orcharness-kerneld";
@@ -430,9 +429,17 @@ mod tests {
         std::fs::create_dir(bash.parent().unwrap()).unwrap();
         std::fs::write(&bash, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(installed_bash(home.path()), Some(bash));
+        assert_eq!(installed_bash(home.path()), Some(bash.clone()));
         package(home.path(), orcharness_rpc::PROTOCOL_VERSION - 1, kernel);
         assert_eq!(installed_bash(home.path()), None);
+
+        let standalone = home.path().join("bin/orcharness-bash");
+        std::fs::create_dir(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&standalone, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&standalone, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(installed_bash(home.path()), Some(standalone));
+        package(home.path(), orcharness_rpc::PROTOCOL_VERSION, kernel);
+        assert_eq!(installed_bash(home.path()), Some(bash));
     }
 
     /// The shared daemon is compared with the package of the program orcli would start.
