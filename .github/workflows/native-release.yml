@@ -1,0 +1,137 @@
+name: Native release packages
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, converted_to_draft]
+    paths:
+      - .github/workflows/native-release.yml
+      - .github/scripts/native-release*.ts
+      - scripts/**
+  workflow_dispatch:
+    inputs:
+      orcli_sha:
+        description: Full orcli commit SHA on the selected branch
+        required: true
+        type: string
+      orcharness_sha:
+        description: Full Orcharness commit SHA on a makescape/orcharness branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: >-
+      github.repository == 'makescape/orcli' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+        (github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == 'makescape/orcli'))
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: macos-15
+            arch: ARM64
+            target: aarch64-apple-darwin
+          - image: windows-2025
+            arch: X64
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      NATIVE_TARGET: ${{ matrix.target }}
+      NATIVE_IMAGE: ${{ matrix.image }}
+    steps:
+      - name: Check out orcli
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: orcli
+
+      - name: Check out public Orcharness branches
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: makescape/orcharness
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+          path: orcharness
+
+      - name: Verify source revisions
+        env:
+          ORCLI_SHA: ${{ inputs.orcli_sha || github.event.pull_request.head.sha }}
+          ORCHARNESS_SHA: ${{ inputs.orcharness_sha || '5c7b04a2158790b344b1b29d73f3fcb6810fd7be' }}
+        run: |
+          for sha in "$ORCLI_SHA" "$ORCHARNESS_SHA"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full lowercase commit SHA' >&2; exit 1; }
+          done
+          git -C orcli merge-base --is-ancestor "$ORCLI_SHA" HEAD || {
+            echo 'orcli SHA must be on the selected branch' >&2
+            exit 1
+          }
+          if [[ -z "$(git -C orcharness for-each-ref --contains "$ORCHARNESS_SHA" --format='%(refname)' refs/remotes/origin/)" ]]; then
+            echo 'Orcharness SHA must be on a public makescape/orcharness branch' >&2
+            exit 1
+          fi
+          git -C orcli checkout --detach "$ORCLI_SHA"
+          git -C orcharness checkout --detach "$ORCHARNESS_SHA"
+          test "$(git -C orcli rev-parse HEAD)" = "$ORCLI_SHA"
+          test "$(git -C orcharness rev-parse HEAD)" = "$ORCHARNESS_SHA"
+          git -C orcli log -1 --format='orcli %H'
+          git -C orcharness log -1 --format='orcharness %H'
+
+      - name: Verify native Rust host
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          rustc -vV
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$NATIVE_TARGET"
+
+      - name: Parse the Windows release installer
+        if: runner.os == 'Windows'
+        working-directory: orcli
+        shell: powershell
+        run: |
+          $installer = (Resolve-Path scripts/install-release.ps1).Path
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors) { throw ($errors -join "`n") }
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+          no-cache: true
+
+      - name: Build the official bridge and the native harness package
+        working-directory: orcharness
+        run: |
+          bun run --cwd kernel/claude-sdk build
+          archive=$(bun scripts-package.ts --archive --out ../native-build)
+          echo "ORCHARNESS_ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Build the native CLI package
+        working-directory: orcli
+        run: bash scripts/package-release.sh --out ../native-build/orcli
+
+      - name: Install and exercise the staged packages
+        run: bun orcli/.github/scripts/native-release.ts
+
+      - name: Stage verified packages and results
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: native-release-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          path: native-artifacts/
+          if-no-files-found: error
+          compression-level: 0
