@@ -136,6 +136,15 @@ session reports an error on stderr and exits nonzero. A `-p` run closes its sess
 ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
 the turn, and the commands it runs, before orcli exits with code 130.
 
+Use `orcli -p --ephemeral "summarize the changes"` for a fresh one-shot run on a local Kernel
+harness that advertises `ephemeralSessionProtocol: 1`. The prompt and transcript stay in the
+daemon's memory. The session is absent from session lists and cannot be resumed, including after
+failure or cancellation. `--continue`, `--session`, and `--workers` are incompatible with this
+option. Standard output, `--output`, and workspace writes follow their usual behavior.
+
+Engine and provider retention is separate from the Orcharness session store. Engine history,
+provider logs, daemon diagnostics, and orcli RPC debug logs follow their own settings.
+
 With `--placement worktree`, the turn works in a detached worktree of the data folder and nothing
 brings its changes back: `-p` names that worktree and its base commit on stderr, and `--json` gives
 them as `worktree` (`path`, `base`; null for a turn in the folder).

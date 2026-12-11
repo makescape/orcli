@@ -572,6 +572,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Print** (`-p`): one turn outside the screen. `--continue` sends the prompt to the latest
   session of the current folder. `--session <id>` sends it to the named session of any folder.
   The session keeps its engine and account. A missing session is an error on standard error.
+- **Ephemeral print** (`-p --ephemeral`): starts a fresh local Kernel session with an in-memory
+  journal. Requires `ephemeralSessionProtocol: 1` before sending the prompt. Resume and writing
+  workers are unavailable. Read the result and worktree details before closing the session.
+  Standard output and the requested answer file work as in an ordinary print turn.
 - **Print output**: `--json` writes one object at the end. `--json-stream` writes one JSON
   object per line to standard output: `text` as it arrives, `tool` when a step starts and
   ends, `question` when the harness accepts a skip, and a final `result` with the fields of

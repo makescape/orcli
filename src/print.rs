@@ -7,14 +7,15 @@
 //! The daemon keeps its guarantees: a permission card is refused (no one is there to
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
 //!
-//! The task is closed once its turn ends, so its kernel stops and `-c` or `-s` can reopen it
-//! (the daemon refuses to reopen a task still open). Ctrl+C stops the turn before orcli
-//! ends, never leaving it to run in the daemon with no one to see it.
+//! The task is closed once its turn ends. Ordinary tasks can then be reopened with `-c`
+//! or `-s`. With `--ephemeral`, the daemon discards the in-memory session on close.
+//! Ctrl+C stops the turn before orcli ends.
 use crate::choices;
 use crate::daemon::{Daemon, Endpoint, Incoming};
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
 use crate::{config, install::HarnessKind, review};
+use orcharness_rpc::session::SessionRetentionCapabilities;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -43,6 +44,7 @@ pub struct Request<'a> {
     pub mode: String,
     pub placement: Option<String>,
     pub workers: bool,
+    pub ephemeral: bool,
     pub format: Format,
     pub resume: Option<Resume>,
     pub output: Option<PathBuf>,
@@ -76,7 +78,13 @@ pub fn run(endpoint: &Endpoint, request: Request<'_>) -> Result<u8, String> {
     let daemon = endpoint.start(move |incoming| {
         let _ = tx.send(incoming);
     })?;
-    let ended = turn(&daemon, &rx, request, endpoint.kind() == HarnessKind::Bash);
+    let ended = turn(
+        &daemon,
+        &rx,
+        request,
+        endpoint.kind() == HarnessKind::Bash,
+        crate::interrupt::caught,
+    );
     // A daemon started for a run that failed (an unknown engine, a model the engine
     // refuses, a data folder mistyped) is not left behind. A working daemon refuses.
     if daemon.started() && ended != Ok(0) {
@@ -90,7 +98,24 @@ fn turn(
     rx: &Receiver<Incoming>,
     request: Request<'_>,
     bash: bool,
+    is_interrupted: impl Fn() -> bool,
 ) -> Result<u8, String> {
+    let call = |method: &str, params: Value| daemon.call(method, params);
+    let retention_status = if request.ephemeral {
+        let status = call("harness_status", Value::Null)?;
+        let retention: SessionRetentionCapabilities =
+            serde::Deserialize::deserialize(&status).unwrap_or_default();
+        if retention.ephemeral_session_protocol != Some(1) {
+            return Err(tr!(
+                "this harness does not support --ephemeral (requires ephemeralSessionProtocol: 1)",
+                "ce harness ne prend pas en charge --ephemeral (ephemeralSessionProtocol: 1 requis)"
+            )
+            .to_owned());
+        }
+        Some(status)
+    } else {
+        None
+    };
     daemon.call("subscribe", Value::Null)?;
     let kept = choices::read(choices::path().as_deref());
     let mut params = json!({
@@ -98,7 +123,6 @@ fn turn(
         "attachments": [],
         "permissionMode": request.mode,
     });
-    let call = |method: &str, params: Value| daemon.call(method, params);
     let structured = request.output_schema.is_some();
     let system = if request.resume.is_none() {
         config::project_system(&request.folder)?
@@ -106,7 +130,10 @@ fn turn(
         None
     };
     if request.workers || system.is_some() || structured {
-        let status = call("harness_status", Value::Null)?;
+        let status = match retention_status {
+            Some(status) => status,
+            None => call("harness_status", Value::Null)?,
+        };
         if let Some(schema) = request.output_schema {
             if status["outputSchemaProtocol"].as_u64() != Some(1) {
                 return Err(tr!(
@@ -153,6 +180,9 @@ fn turn(
             ("harness_resume", past.id, engine)
         }
         None => {
+            if request.ephemeral {
+                params["ephemeral"] = json!(true);
+            }
             // Listed only when needed: to pick the engine, or a CLI's login below.
             let engines = match &request.engine {
                 Some(_) => None,
@@ -221,7 +251,7 @@ fn turn(
     }
     params["taskId"] = json!(task);
     params["engine"] = json!(engine);
-    if crate::interrupt::caught() {
+    if is_interrupted() {
         let error = stopped();
         if let (Format::Json, Some(scope)) = (request.format, request.review_scope) {
             review::write_status("failed", Some(scope), None, Some(&error));
@@ -251,7 +281,7 @@ fn turn(
     // Whether the daemon takes a note with a refusal, asked at the first card.
     let mut notes = None;
     loop {
-        if crate::interrupt::caught() {
+        if is_interrupted() {
             let _ = daemon.call("harness_stop", json!({ "taskId": task }));
             outcome.error = Some(stopped());
             interrupted = true;
@@ -490,8 +520,18 @@ fn turn(
         .unwrap_or_default();
     let spent = Activity::read(&events);
     let (model, usage) = turn_usage(&events);
-    close(daemon, rx, &task);
-    let worktree = worktree(&call, &task);
+    let worktree = if request.ephemeral {
+        // The close reply confirms cleanup. No closed status follows it, and the
+        // in-memory journal must be read before the daemon discards it.
+        let details = worktree(&call, &task);
+        if let Err(error) = call("harness_close", json!({ "taskId": task })) {
+            outcome.error.get_or_insert(error);
+        }
+        details
+    } else {
+        close(daemon, rx, &task);
+        worktree(&call, &task)
+    };
     let saved = request
         .output
         .filter(|_| !structured || structured_reply.is_some())
@@ -1036,6 +1076,7 @@ done
             mode: "auto".into(),
             placement: None,
             workers: false,
+            ephemeral: false,
             format: Format::Text,
             resume: None,
             output: Some(answer.clone()),
@@ -1045,7 +1086,7 @@ done
             })),
             review_scope: None,
         };
-        assert_eq!(turn(&daemon, &rx, request(), false), Ok(0));
+        assert_eq!(turn(&daemon, &rx, request(), false, || false), Ok(0));
         assert_eq!(std::fs::read_to_string(&answer).unwrap(), text);
 
         let failed = json!([
@@ -1053,7 +1094,7 @@ done
             events[1].clone(),
         ]);
         std::fs::write(journal, failed.to_string()).unwrap();
-        assert_eq!(turn(&daemon, &rx, request(), false), Ok(1));
+        assert_eq!(turn(&daemon, &rx, request(), false, || false), Ok(1));
         assert_eq!(std::fs::read_to_string(answer).unwrap(), text);
     }
 
@@ -1105,13 +1146,14 @@ done
                 mode: "auto".into(),
                 placement: None,
                 workers: false,
+                ephemeral: false,
                 format: Format::Text,
                 resume,
                 output: None,
                 output_schema: None,
                 review_scope: None,
             };
-            let result = turn(&daemon, &rx, request, false);
+            let result = turn(&daemon, &rx, request, false, || false);
             let calls = fs::read_to_string(&calls)
                 .unwrap()
                 .lines()
@@ -1162,6 +1204,161 @@ done
         assert_eq!(resume["params"]["taskId"], "saved");
         assert!(resume["params"].get("system").is_none());
         assert!(resume["params"].get("systemDigest").is_none());
+    }
+
+    #[cfg(unix)]
+    mod ephemeral {
+        use super::*;
+        use crate::daemon::tests::stdio_daemon;
+        use std::{cell::Cell, fs};
+
+        const DAEMON: &str = r#"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$1/calls"
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    method=${line#*'"method":"'}
+    method=${method%%'"'*}
+    case "$method" in
+        harness_status) result=$(cat "$1/status") ;;
+        subscribe) result='{}' ;;
+        harness_provider_instances|harness_journal) result='[]' ;;
+        harness_start)
+            task=${line#*'"taskId":"'}
+            task=${task%%'"'*}
+            printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+            case $(cat "$1/ending") in
+                success)
+                    printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"fixture answer"}]}]}}\n' "$task"
+                    printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+                    ;;
+                failure)
+                    printf '{"event":{"type":"status","taskId":"%s","state":"idle","error":"fixture engine failed"}}\n' "$task"
+                    ;;
+            esac
+            case "$line" in
+                *'"ephemeral":true'*) ephemeral=yes ;;
+            esac
+            result='{}'
+            ;;
+        harness_stop) result=true ;;
+        harness_close)
+            if [ "$ephemeral" != yes ]; then
+                printf '{"event":{"type":"status","taskId":"%s","state":"closed"}}\n' "$task"
+            fi
+            result=null
+            ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+        fn run(dir: &Path, status: Value, ending: &str, ephemeral: bool) -> Result<u8, String> {
+            fs::write(dir.join("status"), status.to_string()).unwrap();
+            fs::write(dir.join("ending"), ending).unwrap();
+            let (send, events) = channel();
+            let daemon = stdio_daemon(dir, DAEMON, move |event| {
+                let _ = send.send(Incoming::Event(event));
+            });
+            let checked = Cell::new(false);
+            turn(
+                &daemon,
+                &events,
+                Request {
+                    prompt: "fixture prompt".to_owned(),
+                    folder: dir.to_owned(),
+                    engine: Some("fixture".to_owned()),
+                    model: None,
+                    effort: None,
+                    mode: "auto".to_owned(),
+                    placement: Some("worktree".to_owned()),
+                    workers: false,
+                    ephemeral,
+                    format: Format::Json,
+                    resume: None,
+                    output: Some(dir.join("answer.txt")),
+                    output_schema: None,
+                    review_scope: None,
+                },
+                false,
+                || ending == "cancel" && checked.replace(true),
+            )
+        }
+
+        fn calls(dir: &Path) -> Vec<Value> {
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn ephemeral_print_refuses_unsupported_daemons_before_sending_a_prompt() {
+            for status in [json!({}), json!({ "ephemeralSessionProtocol": 2 })] {
+                let dir = tempfile::tempdir().unwrap();
+                let error = run(dir.path(), status, "success", true).unwrap_err();
+                assert!(error.contains("ephemeralSessionProtocol: 1"), "{error}");
+                let calls = calls(dir.path());
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["method"], "harness_status");
+                assert_eq!(calls[0]["params"], Value::Null);
+            }
+        }
+
+        #[test]
+        fn ephemeral_print_reads_live_details_and_closes_after_each_outcome() {
+            for (ending, code) in [("success", 0), ("failure", 1), ("cancel", INTERRUPTED)] {
+                let dir = tempfile::tempdir().unwrap();
+                assert_eq!(
+                    run(
+                        dir.path(),
+                        json!({ "ephemeralSessionProtocol": 1 }),
+                        ending,
+                        true
+                    ),
+                    Ok(code)
+                );
+                let calls = calls(dir.path());
+                assert_eq!(calls[0]["method"], "harness_status");
+                let start = &calls[3];
+                assert_eq!(start["method"], "harness_start");
+                assert_eq!(start["params"]["ephemeral"], true);
+                for call in &calls[4..] {
+                    assert_eq!(call["params"]["taskId"], start["params"]["taskId"]);
+                }
+                let rest = &calls[4..];
+                if ending == "cancel" {
+                    assert_eq!(rest[0]["method"], "harness_stop");
+                }
+                let [usage, details, close] = &rest[usize::from(ending == "cancel")..] else {
+                    panic!("unexpected requests after start: {rest:?}");
+                };
+                assert_eq!(usage["method"], "harness_journal");
+                assert_eq!(details["method"], "harness_journal");
+                assert_eq!(details["params"]["kind"], "task.created");
+                assert_eq!(close["method"], "harness_close");
+                if ending == "success" {
+                    assert_eq!(
+                        fs::read_to_string(dir.path().join("answer.txt")).unwrap(),
+                        "fixture answer"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn ordinary_print_uses_the_same_start_without_requesting_ephemeral_retention() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(run(dir.path(), json!({}), "success", false), Ok(0));
+            let calls = calls(dir.path());
+            assert_eq!(calls[0]["method"], "subscribe");
+            assert_eq!(calls[2]["method"], "harness_start");
+            assert!(calls[2]["params"].get("ephemeral").is_none());
+            assert_eq!(calls[4]["method"], "harness_close");
+            assert_eq!(calls[5]["params"]["kind"], "task.created");
+        }
     }
 
     #[test]
