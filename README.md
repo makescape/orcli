@@ -31,7 +31,7 @@ sandboxed Python kernel and asks you before anything risky.
 
 - **Interactive sessions** with a sidebar: session, context used, cost, the account's quotas, changed files.
 - **Permission cards** before a command or a write: allow once, for the turn, or deny with a note.
-- **Modes**: `ask`, `auto` (default), `plan`, and `full` (`--yolo`, outside the sandbox, at your own risk).
+- **Modes**: `plan`, `auto` (default), and `full` (`--yolo`, outside the sandbox, at your own risk).
 - **One-shot mode** for scripts: `orcli -p "<prompt>"`, with `--json` or `--json-stream` output.
 - **Sessions** to resume, in this folder (`-c`) or any (`resume --all`).
 - **MCP servers** from your own configuration (`orcli mcp list`, `mcp add`, `mcp auth`).
@@ -191,7 +191,7 @@ prepares another task; one never used is removed (on `/new`, on leaving, or by t
 after 15 minutes). A harness without `harness_prepare`, or an engine it does not prepare,
 starts with the first message as before.
 
-Options: `--engine`, `--model`, `--mode ask|auto|plan|full`, `--placement worktree|folder`;
+Options: `--engine`, `--model`, `--mode plan|auto|full`, `--placement worktree|folder`;
 `--yolo` (as in Codex, also `--dangerously-bypass-approvals-and-sandbox`) is the `full` mode: the
 kernel (the code the model runs) leaves the sandbox and runs with the user's own rights, said in red in
 the composer; the usual permission cards are lifted, the harness's own decisions still ask (see
@@ -237,7 +237,7 @@ opens in mode `auto`. Help and
 ```json
 {
   "engine": "codex",
-  "mode": "ask",
+  "mode": "auto",
   "profiles": {
     "planning": { "mode": "plan", "effort": "high", "lang": "fr" }
   }

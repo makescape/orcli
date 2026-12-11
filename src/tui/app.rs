@@ -55,7 +55,7 @@ pub struct Settings {
     pub user: Option<PathBuf>,
 }
 
-/// The permission mode without cards nor sandbox (`--yolo`).
+/// The permission mode with explicit full access within the harness's limits (`--yolo`).
 pub const BYPASS: &str = "full";
 /// The permission mode that reads and plans, and changes nothing (shift+tab).
 pub const PLAN: &str = "plan";
@@ -592,6 +592,7 @@ struct ModelOrder {
 const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct App {
+    pub bash_harness: bool,
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
     pub settings: Settings,
@@ -717,6 +718,8 @@ pub struct App {
     typing_run: bool,
     killed: Option<Draft>,
     pub external_editor: Option<std::ffi::OsString>,
+    pub external_login: Option<String>,
+    bash_engine_to_check: Option<String>,
     /// The message sent last, with its images, until the model shows output or the turn
     /// ends well: a refusal (of an image, a budget) puts it back in the input.
     in_flight: Option<Outgoing>,
@@ -1036,6 +1039,7 @@ impl App {
             own_start: None,
             started: None,
             settings,
+            bash_harness: false,
             keys,
             engines: Vec::new(),
             logins: HashMap::new(),
@@ -1093,6 +1097,8 @@ impl App {
             typing_run: false,
             killed: None,
             external_editor: None,
+            external_login: None,
+            bash_engine_to_check: None,
             in_flight: None,
             drawn: RefCell::default(),
             screen_selection: None,
@@ -2045,12 +2051,22 @@ impl App {
         let id = engine["id"].as_str().unwrap_or_default();
         let key = (engine["api"] == true).then(|| self.key_instance(id).is_some());
         let state = match (engine["enabled"] == false, self.signed_in(id)) {
+            (true, _) if self.bash_harness => Some(tr!("CLI missing", "CLI manquant")),
             (true, _) => Some(tr!("off", "désactivé")),
             (false, _) if key == Some(true) => Some(tr!("key saved", "clé enregistrée")),
             (false, _) if key == Some(false) => Some(tr!("no API key", "pas de clé d’API")),
             (false, _) if self.via_cli(id) => Some(crate::doctor::via_cli(id)),
             (false, Some(true)) => Some(tr!("signed in", "connecté")),
             (false, Some(false)) => Some(tr!("not signed in", "non connecté")),
+            (false, None)
+                if self.bash_harness
+                    && self
+                        .logins
+                        .get(id)
+                        .is_some_and(|login| matches!(login.own, Some(Err(_)))) =>
+            {
+                Some(tr!("could not verify sign-in", "connexion non vérifiable"))
+            }
             (false, None) => None,
         };
         let provider = engine["providerName"]
@@ -2268,6 +2284,9 @@ impl App {
             Some(Ok(own)) if own.connected => return Destination::Own,
             Some(Ok(_)) => {}
         }
+        if self.bash_harness {
+            return Destination::Failed(tr!("Engine signed out. Use /login or choose a connected engine with /engine.", "Moteur non connecté. Utilise /connexion ou choisis un moteur connecté avec /moteur.").to_owned());
+        }
         match &self.listing {
             None => return Destination::Reading,
             Some(Err(error)) => return Destination::Failed(error.clone()),
@@ -2396,6 +2415,10 @@ impl App {
     /// `/login` on `id`: an engine that signs in reads its sign-in again first, since it
     /// may have changed elsewhere (Claude Code signed out); the sign-in goes on once read.
     fn choose_login(&mut self, id: &str) {
+        if self.bash_harness {
+            self.external_login = Some(id.to_owned());
+            return;
+        }
         let Some(engine) = self.engines.iter().find(|engine| engine["id"] == id) else {
             return;
         };
@@ -2422,11 +2445,44 @@ impl App {
         self.sign_in(id);
     }
 
+    pub fn finished_external_login(&mut self, engine: &str, result: Result<(), String>) {
+        self.remembered.remove(engine);
+        self.call(Call::Engines, "harness_engines", Value::Null);
+        self.refresh_login(engine);
+        self.flash(match result {
+            Ok(()) => tr!("Sign-in verified", "Connexion vérifiée").to_owned(),
+            Err(error) => error,
+        });
+    }
+
     /// A read of a sign-in or of a list answered: what waited for it goes on (`/login`),
     /// a message refused meanwhile is said ready to send, and the model list follows
     /// where the next message goes.
     fn login_checked(&mut self) {
         self.keep_sign_ins();
+        if let Some(engine) = self.bash_engine_to_check.clone() {
+            match self.read_destination(&engine) {
+                Destination::Reading => {}
+                Destination::Failed(error) => {
+                    self.bash_engine_to_check = None;
+                    self.pending_send = None;
+                    self.flash(error);
+                }
+                Destination::Own | Destination::Cli(_) => {
+                    self.bash_engine_to_check = None;
+                    if self.task.is_none() || self.can_switch_engine() {
+                        self.select_engine(engine);
+                        if !self.busy {
+                            let name = self.engine_name();
+                            self.flash(trf!("{name} is selected", "{name} est sélectionné"));
+                        }
+                    } else {
+                        self.pending_send = None;
+                        self.flash(busy());
+                    }
+                }
+            }
+        }
         if let Some(id) = self.login_after_check.clone() {
             // Another dialog opened since (another provider's form): the older choice
             // never replaces it.
@@ -2526,6 +2582,9 @@ impl App {
     /// engine the harness announced, needs nothing more (`Own`); a new task, or a past
     /// one whose journal named only an instance, its engine's `destination`.
     fn send_destination(&self) -> Destination {
+        if self.bash_engine_to_check.is_some() {
+            return Destination::Reading;
+        }
         let Some(engine) = self.settings.engine.as_deref() else {
             return Destination::Reading;
         };
@@ -2533,6 +2592,9 @@ impl App {
         // is for it, never for a new task nor for the session still open.
         if self.settings.resume.is_some() {
             return Destination::Reading;
+        }
+        if self.bash_harness {
+            return self.read_destination(engine);
         }
         if self.task.is_some() && !self.closed {
             return Destination::Own;
@@ -4585,6 +4647,9 @@ impl App {
             // A card of this task or of one of its workers: only the human answers it.
             "card" => {
                 let card = &event["card"];
+                if self.bash_harness && self.task.as_deref() != card["taskId"].as_str() {
+                    return;
+                }
                 if !self.cards.iter().any(|known| known["id"] == card["id"]) {
                     self.cards.push_back(card.clone());
                     self.close_inline_menu();
@@ -4929,8 +4994,11 @@ impl App {
                 if self.settings.engine.is_none() {
                     // The engine of last time, when it is still there: its session is
                     // prepared from the start, not from the moment it is picked again.
-                    self.settings.engine =
-                        crate::choices::engine(&self.engines, self.kept()["engine"].as_str());
+                    self.settings.engine = crate::choices::engine(
+                        &self.engines,
+                        self.kept()["engine"].as_str(),
+                        self.bash_harness,
+                    );
                 }
                 self.settle_engine();
                 if self.models.is_empty() {
@@ -6431,7 +6499,7 @@ impl App {
             return self.preview_match(None);
         }
         if let Some(selected) = self.plan_offer {
-            let rows = dialog::plan_choices();
+            let rows = dialog::plan_choices(self.bash_harness);
             match action {
                 Some(Up) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
@@ -6649,7 +6717,7 @@ impl App {
         before.is_none_or(char::is_whitespace)
     }
 
-    /// Shift+tab: `plan`, or back to the mode used before it (`ask` at first). The next
+    /// Shift+tab: `plan`, or back to the mode used before it (`auto` at first). The next
     /// turn runs with it.
     fn toggle_plan(&mut self) {
         if self.settings.mode == PLAN {
@@ -6680,7 +6748,7 @@ impl App {
             return;
         }
         // The mode used before the plan comes first to hand.
-        let at = dialog::plan_choices()
+        let at = dialog::plan_choices(self.bash_harness)
             .iter()
             .position(|(id, _, _)| *id == self.build_mode);
         self.plan_offer = Some(at.unwrap_or(0));
@@ -7281,6 +7349,21 @@ impl App {
 
     /// The session's task goes on another engine, already chosen: closed now if it is
     /// open, reopened on that engine by the next message (`send_turn`).
+    fn select_engine(&mut self, engine: String) {
+        let from = self.task.is_some().then(|| self.engine_name());
+        self.remember_engine(&engine);
+        self.settings.engine = Some(engine);
+        if let Some(from) = from {
+            self.switch_engine(&from);
+        }
+        self.settings.model = None;
+        self.settings.effort = None;
+        self.recall_choice();
+        self.sync_models();
+        self.load_catalog();
+        self.release_pending();
+    }
+
     fn switch_engine(&mut self, from: &str) {
         let Some(task) = self.task.clone() else {
             return;
@@ -7639,6 +7722,13 @@ impl App {
         }
         self.check_conversation_update()?;
         let Some(engine) = self.settings.engine.clone() else {
+            if self.bash_harness && self.engines_listed {
+                return Err(tr!(
+                    "No Bash engine is available. Check /doctor.",
+                    "Aucun moteur Bash disponible. Consulte /diagnostic."
+                )
+                .to_owned());
+            }
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
                 "le harness démarre encore, réessaie dans un instant"
@@ -8023,7 +8113,7 @@ impl App {
                 .iter()
                 .map(|effort| Choice::new(effort, effort, ""))
                 .collect(),
-            PickerKind::Mode => dialog::modes()
+            PickerKind::Mode => dialog::modes(self.bash_harness)
                 .into_iter()
                 .map(|(id, label, hint)| Choice::new(id, label, hint))
                 .collect(),
@@ -10238,14 +10328,39 @@ impl App {
             PickerKind::Engine if self.task.is_some() && !self.can_switch_engine() => {
                 self.flash(busy())
             }
-            PickerKind::Engine if self.settings.engine.as_deref() == Some(choice.id.as_str()) => {}
+            PickerKind::Engine if self.settings.engine.as_deref() == Some(choice.id.as_str()) => {
+                if self.bash_engine_to_check.take().is_some() {
+                    self.pending_send = None;
+                }
+            }
             PickerKind::Engine => {
+                if self.bash_engine_to_check.take().is_some() {
+                    self.pending_send = None;
+                }
                 let engine = self.engines.iter().find(|engine| engine["id"] == choice.id);
                 if engine.is_some_and(|engine| engine["enabled"] == false) {
-                    self.flash(trf!(
-                        "{} is off on this machine",
-                        "{} est désactivé sur cette machine",
-                        choice.label
+                    let message = if self.bash_harness {
+                        trf!(
+                            "{}: install its CLI, then use /login",
+                            "{} : installe son CLI, puis utilise /connexion",
+                            choice.label
+                        )
+                    } else {
+                        trf!(
+                            "{} is off on this machine",
+                            "{} est désactivé sur cette machine",
+                            choice.label
+                        )
+                    };
+                    self.flash(message);
+                    return;
+                }
+                if self.bash_harness {
+                    self.refresh_login(&choice.id);
+                    self.bash_engine_to_check = Some(choice.id);
+                    self.flash(tr!(
+                        "Checking the engine's sign-in…",
+                        "Vérification de la connexion du moteur…"
                     ));
                     return;
                 }
@@ -10260,18 +10375,7 @@ impl App {
                         choice.label
                     ));
                 }
-                let from = self.task.is_some().then(|| self.engine_name());
-                self.remember_engine(&choice.id);
-                self.settings.engine = Some(choice.id);
-                if let Some(from) = from {
-                    self.switch_engine(&from);
-                }
-                self.settings.model = None;
-                self.settings.effort = None;
-                self.recall_choice();
-                self.sync_models();
-                self.load_catalog();
-                self.release_pending();
+                self.select_engine(choice.id);
             }
             // The effort of the model follows, as Codex asks it.
             PickerKind::Model => {
@@ -10795,7 +10899,7 @@ mod tests {
                 folder: PathBuf::from("/projets/demo"),
                 engine: None,
                 model: None,
-                mode: "ask".into(),
+                mode: "auto".into(),
                 placement: Some("worktree".into()),
                 resume: None,
                 effort: None,
@@ -15167,7 +15271,7 @@ mod tests {
         assert_eq!(app.editor.text(), "/ai");
         app.editor.take();
         type_text(&mut app, "/mode ");
-        assert_eq!(shown(&app), ["ask", "auto", "plan", "yolo"]);
+        assert_eq!(shown(&app), ["plan", "auto", "yolo"]);
         assert_eq!(app.editor.text(), "/mode ");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
@@ -16846,7 +16950,7 @@ mod tests {
         type_text(&mut app, "/mode missing");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "/mode missing");
-        assert!(app.flash_text().unwrap().contains("ask, auto, plan, yolo"));
+        assert!(app.flash_text().unwrap().contains("plan, auto, yolo"));
 
         i18n::with(Lang::En, || {
             app.editor.set("/lang fr".into());
@@ -17045,7 +17149,7 @@ mod tests {
         send_text(&mut app, "propose");
         plan(&mut app);
         idle(&mut app);
-        assert_eq!(app.plan_offer, Some(1));
+        assert_eq!(app.plan_offer, Some(0));
         assert!(app.dialog.is_none());
         type_text(&mut app, "plus court");
         assert_eq!(app.plan_offer, None);
@@ -17055,7 +17159,7 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         plan(&mut app);
         idle(&mut app);
-        assert_eq!(app.plan_offer, Some(1));
+        assert_eq!(app.plan_offer, Some(0));
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.mode, BYPASS);
@@ -17081,6 +17185,88 @@ mod tests {
         app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
         app.event(&json!({ "type": "status", "taskId": task, "state": "idle", "error": "failed after plan" }));
         assert!(app.plan_offer.is_none());
+    }
+
+    #[test]
+    fn bash_sign_in_checks_the_selected_account_and_preserves_the_mode() {
+        let mut app = claude_app();
+        app.bash_harness = true;
+        app.settings.mode = PLAN.to_owned();
+        account(&mut app, 1, Ok(json!({"connected": false})));
+        account(
+            &mut app,
+            2,
+            Ok(json!({"connected": true, "borrowed": true})),
+        );
+        assert!(matches!(
+            app.read_destination("codex"),
+            Destination::Failed(_)
+        ));
+
+        app.choose_login("codex");
+        assert_eq!(app.external_login.take().as_deref(), Some("codex"));
+        app.finished_external_login("codex", Ok(()));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        assert_eq!(app.settings.mode, PLAN);
+        account(
+            &mut app,
+            1,
+            Ok(json!({"connected": true, "borrowed": true})),
+        );
+
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        assert_eq!(app.read_destination("codex"), Destination::Reading);
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        send_text(&mut app, "Keep this in the draft");
+        account(&mut app, 1, Ok(json!({"connected": false})));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.editor.text(), "Keep this in the draft");
+
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        account(
+            &mut app,
+            1,
+            Ok(json!({"connected": true, "borrowed": true})),
+        );
+        assert_eq!(app.read_destination("codex"), Destination::Own);
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert_eq!(app.settings.mode, PLAN);
+    }
+
+    #[test]
+    fn bash_keeps_the_three_mode_choices_and_routes_approval_to_its_task() {
+        let mut app = app();
+        app.bash_harness = true;
+        app.settings.mode = "auto".into();
+        let modes: Vec<_> = app
+            .value_choices(PickerKind::Mode)
+            .into_iter()
+            .map(|choice| choice.id)
+            .collect();
+        assert_eq!(modes, ["plan", "auto", "full"]);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.settings.mode, PLAN);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.settings.mode, "auto");
+
+        send_text(&mut app, "Connect to the public test host");
+        let task = app.task.clone().unwrap();
+        let approval = |task: &str| {
+            json!({"type": "card", "card": {
+                "id": "test-https", "taskId": task, "name": "bash.https", "groupable": false
+            }})
+        };
+        app.event(&approval("another-task"));
+        assert!(app.cards.is_empty());
+        app.event(&approval(&task));
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_answer"),
+            [json!({
+                "cardId": "test-https", "decision": "allow", "scope": "once"
+            })]
+        );
     }
 
     #[test]
@@ -17200,16 +17386,16 @@ mod tests {
     fn shift_tab_switches_plan_and_back_to_the_last_other_mode() {
         let back_tab = |app: &mut App| press(app, KeyCode::BackTab, KeyModifiers::SHIFT);
         let mut app = app();
-        assert_eq!(app.settings.mode, "ask");
+        assert_eq!(app.settings.mode, "auto");
         back_tab(&mut app);
         assert_eq!(app.settings.mode, PLAN);
         assert!(app.flash_text().unwrap().starts_with("mode plan"));
         back_tab(&mut app);
-        assert_eq!(app.settings.mode, "ask");
+        assert_eq!(app.settings.mode, "auto");
         assert!(app
             .flash_text()
             .unwrap()
-            .starts_with("mode construction (ask)"));
+            .starts_with("mode construction (auto)"));
         // A mode chosen in the list is the one shift+tab comes back to; `--yolo`'s too.
         app.pick(PickerKind::Mode, Choice::new(BYPASS, BYPASS, ""));
         back_tab(&mut app);

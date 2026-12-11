@@ -11,6 +11,7 @@
 //! ends, never leaving it to run in the daemon with no one to see it.
 use crate::choices;
 use crate::daemon::{Daemon, Incoming};
+use crate::install::Harness;
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
 use serde_json::{json, Value};
@@ -65,13 +66,18 @@ struct Outcome {
 }
 
 /// The exit code: 0 for a turn that ended well, 1 for one that failed, [`INTERRUPTED`].
-pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> {
+pub fn run(harness: &Harness, data: &Path, request: Request) -> Result<u8, String> {
     crate::interrupt::catch();
     let (tx, rx) = channel();
-    let daemon = Daemon::start(program, data, move |incoming| {
+    let daemon = Daemon::start(harness, data, move |incoming| {
         let _ = tx.send(incoming);
     })?;
-    let ended = turn(&daemon, &rx, request);
+    let ended = turn(
+        &daemon,
+        &rx,
+        request,
+        harness.kind == crate::install::HarnessKind::Bash,
+    );
     // A daemon started for a run that failed (an unknown engine, a model the engine
     // refuses, a data folder mistyped) is not left behind. A working daemon refuses.
     if daemon.started() && ended != Ok(0) {
@@ -80,7 +86,12 @@ pub fn run(program: &Path, data: &Path, request: Request) -> Result<u8, String> 
     ended
 }
 
-fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8, String> {
+fn turn(
+    daemon: &Daemon,
+    rx: &Receiver<Incoming>,
+    request: Request,
+    bash: bool,
+) -> Result<u8, String> {
     daemon.call("subscribe", Value::Null)?;
     let kept = choices::read(choices::path().as_deref());
     let mut params = json!({
@@ -126,6 +137,7 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
                     choices::engine(
                         listed.map(Vec::as_slice).unwrap_or_default(),
                         kept["engine"].as_str(),
+                        bash,
                     )
                 })
                 .ok_or_else(|| {
@@ -146,6 +158,18 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
             ("harness_start", crate::tui::new_task_id(), engine)
         }
     };
+    if bash {
+        let account = call("harness_account", json!({"provider": engine}))?;
+        if account["connected"] != true {
+            if let Some(error) = account["error"].as_str() {
+                return Err(error.to_owned());
+            }
+            return Err(trf!(
+                "{engine} is signed out. Run orcli --harness bash login {engine}, or select a connected engine.",
+                "{engine} est déconnecté. Lance orcli --harness bash login {engine}, ou sélectionne un moteur connecté."
+            ));
+        }
+    }
     let previous = &kept["engines"][&engine];
     if let Some(model) = request
         .model
@@ -222,7 +246,12 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
             let card = &event["card"];
             let name = card["name"].as_str().unwrap_or_default().to_owned();
             // A host command asks a human each time, whatever the mode.
-            let hint = if name == "command.once" {
+            let hint = if name == "bash.https" {
+                tr!(
+                    "HTTPS access in Bash Auto needs an interactive orcli",
+                    "l’accès HTTPS en Bash Auto demande un orcli interactif"
+                )
+            } else if name == "command.once" {
                 tr!(
                     "a host command needs an interactive orcli",
                     "une commande sur la machine demande un orcli interactif"
@@ -316,8 +345,12 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
         }
     }
     let took = started.elapsed();
+    let mut usage_params = activity::params(&task);
+    if let Some(kinds) = usage_params["kinds"].as_array_mut() {
+        kinds.push(json!("turn.started"));
+    }
     let events = daemon
-        .call("harness_journal", activity::params(&task))
+        .call("harness_journal", usage_params)
         .unwrap_or_default();
     let spent = Activity::read(&events);
     let (model, usage) = turn_usage(&events);
@@ -488,25 +521,27 @@ fn emit_text(stdout: &mut impl Write, outcome: &mut Outcome, format: Format, tex
 /// `budget.usage` events: the counts the cost comes from, whatever the engine. `null` when
 /// the journal has none.
 fn turn_usage(events: &Value) -> (Option<String>, Value) {
-    let counted: Vec<&Value> = events
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|event| event["kind"] == "budget.usage")
-        .collect();
-    let Some(turn) = counted
-        .iter()
-        .filter_map(|event| event["turn"].as_u64())
-        .max()
-    else {
+    let rows = events.as_array().map(Vec::as_slice).unwrap_or_default();
+    let latest = |kind: &str| {
+        rows.iter()
+            .filter(|event| event["kind"] == kind)
+            .filter_map(|event| event["turn"].as_u64())
+            .max()
+    };
+    let Some(turn) = latest("turn.started").or_else(|| latest("budget.usage")) else {
         return (None, Value::Null);
     };
+    let mut counted = rows
+        .iter()
+        .filter(|event| event["kind"] == "budget.usage" && event["turn"].as_u64() == Some(turn))
+        .peekable();
+    if counted.peek().is_none() {
+        return (None, Value::Null);
+    }
     let (mut input, mut output, mut read, mut written) = (0, 0, 0, 0);
     let mut wrote: HashMap<&str, u64> = HashMap::new();
-    for model in counted
-        .iter()
-        .filter(|event| event["turn"].as_u64() == Some(turn))
-        .flat_map(|event| event["payload"]["models"].as_array().into_iter().flatten())
+    for model in
+        counted.flat_map(|event| event["payload"]["models"].as_array().into_iter().flatten())
     {
         let count = |key: &str| model[key].as_u64().unwrap_or(0);
         input += count("input");
@@ -870,6 +905,12 @@ mod tests {
                     "cacheReadTokens": 19506, "cacheWriteTokens": 253 })
         );
         assert_eq!(turn_usage(&json!([])), (None, Value::Null));
+        let mut failed_turn = events;
+        failed_turn.as_array_mut().unwrap().push(json!({
+            "kind": "turn.started",
+            "turn": 3,
+        }));
+        assert_eq!(turn_usage(&failed_turn), (None, Value::Null));
     }
 
     #[test]
@@ -879,10 +920,14 @@ mod tests {
             json!({ "id": "codex" }),
         ];
         assert_eq!(
-            choices::engine(&engines, Some("opencode")),
+            choices::engine(&engines, Some("opencode"), false),
             Some("codex".into())
         );
-        assert_eq!(choices::engine(&[], None), None);
+        assert_eq!(
+            choices::engine(&engines, Some("opencode"), true),
+            Some("opencode".to_owned())
+        );
+        assert_eq!(choices::engine(&[], None, false), None);
     }
 
     /// A harness with Claude's CLI listed ready: its own account and its CLI's as given.

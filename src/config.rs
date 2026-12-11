@@ -173,6 +173,7 @@ fn read_layer(
             "engine" => defaults.engine = Some(text()?.to_owned()),
             "model" => defaults.model = Some(text()?.to_owned()),
             "effort" => defaults.effort = Some(choice(&EFFORTS)?),
+            "mode" if value.as_str() == Some("ask") => defaults.mode = Some("auto".into()),
             "mode" => defaults.mode = Some(choice(&MODES)?),
             "alerts" => {
                 defaults.chrome.alerts = match choice(&["desktop", "bell", "off"])?.as_str() {

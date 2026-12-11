@@ -186,7 +186,7 @@ fn profile_defaults_are_layered_before_the_turn_and_choose_the_language() {
     let params = turn(&[], None, "done in");
     assert_eq!(params["engine"], "file-engine");
     assert_eq!(params["model"], "file-model");
-    assert_eq!(params["permissionMode"], "ask");
+    assert_eq!(params["permissionMode"], "auto");
 
     std::fs::remove_file(config).unwrap();
     let params = turn(&[], None, "done in");
@@ -240,7 +240,7 @@ fn configuration_errors_name_the_path_and_key_shown_by_help_and_doctor() {
         (
             r#"{"mode":"invalid"}"#,
             "planning",
-            "mode: expected one of ask, auto, plan, full",
+            "mode: expected one of plan, auto, full",
         ),
         (
             r#"{"profiles":{}}"#,

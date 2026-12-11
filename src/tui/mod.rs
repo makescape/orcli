@@ -54,6 +54,7 @@ pub use app::Settings;
 pub use sessions::Resume;
 
 use crate::daemon::Daemon;
+use crate::install::Harness;
 use app::{App, Msg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{SetCursorStyle, Show};
@@ -78,8 +79,8 @@ use std::time::{Duration, Instant};
 /// The spinner's pace, and how often the elapsed time of a turn is redrawn.
 const TICK: Duration = Duration::from_millis(250);
 
-/// Opens the session on `program` and `data` and runs it until the user leaves.
-pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String> {
+/// Opens the session on `harness` and `data` and runs it until the user leaves.
+pub fn run(harness: &Harness, data: &Path, settings: Settings) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
             "orcli opens in an interactive terminal; for a script, see `orcli help`",
@@ -92,7 +93,7 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
     // The interface opens once the daemon has said its protocol; until then, a line says why
     // nothing shows yet.
     let daemon = Arc::new(Daemon::start_waiting(
-        program,
+        harness,
         data,
         move |incoming| {
             let _ = events.send(Msg::Daemon(incoming));
@@ -109,6 +110,7 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         },
     )?);
     let mut app = App::new(Some(daemon), tx.clone(), settings);
+    app.bash_harness = harness.kind == crate::install::HarnessKind::Bash;
 
     // `init` also restores the terminal if orcli panics.
     let mut terminal = ratatui::init();
@@ -182,7 +184,15 @@ pub fn run(program: &Path, data: &Path, settings: Settings) -> Result<(), String
         }
     });
 
-    let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced, mouse);
+    let outcome = pump(
+        &mut terminal,
+        &mut app,
+        &rx,
+        &pause,
+        &mut enhanced,
+        mouse,
+        harness,
+    );
     drop(pause);
     // The terminal is given back first: the cleanup below never holds it.
     disable_input(enhanced, mouse);
@@ -229,14 +239,13 @@ struct PauseInput {
     resume: Receiver<()>,
 }
 
-fn edit_draft(
+fn in_terminal<T>(
     terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
-    command: &std::ffi::OsStr,
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
     mouse: bool,
-) -> Result<(), String> {
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<Result<T, String>, String> {
     let (ready, paused) = channel();
     let (resume, wait) = channel();
     if pause
@@ -247,19 +256,18 @@ fn edit_draft(
         .is_err()
         || paused.recv().is_err()
     {
-        app.edited_externally(Err(tr!(
-            "cannot give the terminal to the editor",
-            "impossible de donner le terminal à l’éditeur"
+        return Ok(Err(tr!(
+            "terminal input is unavailable",
+            "l’entrée du terminal est indisponible"
         )
         .to_owned()));
-        return Ok(());
     }
     let terminal_error = |error| trf!("terminal: {error}", "terminal : {error}");
     let had_enhancement = std::mem::take(enhanced);
     disable_input(had_enhancement, mouse);
     let result = ratatui::try_restore()
         .map_err(terminal_error)
-        .and_then(|()| editor::edit_externally(command, &app.editor.expanded()));
+        .and_then(|()| run());
     enable_raw_mode().map_err(terminal_error)?;
     execute!(
         std::io::stdout(),
@@ -274,8 +282,7 @@ fn edit_draft(
     *terminal =
         ratatui::Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(terminal_error)?;
     let _ = resume.send(());
-    app.edited_externally(result);
-    Ok(())
+    Ok(result)
 }
 
 /// What stays in the terminal once orcli closes on a session, as OpenCode and Codex
@@ -350,7 +357,7 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
             true => app.hover != hover,
             false => moves,
         };
-        if app.external_editor.is_some() {
+        if app.external_editor.is_some() || app.external_login.is_some() {
             break;
         }
     }
@@ -387,6 +394,7 @@ fn pump(
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
     mouse: bool,
+    harness: &Harness,
 ) -> Result<(), String> {
     let mut redraw = true;
     let mut drawn_at = Instant::now();
@@ -394,7 +402,18 @@ fn pump(
     while !app.quit {
         if let Some(command) = app.external_editor.take() {
             tab.restore();
-            edit_draft(terminal, app, &command, pause, enhanced, mouse)?;
+            let result = in_terminal(terminal, pause, enhanced, mouse, || {
+                editor::edit_externally(&command, &app.editor.expanded())
+            })?;
+            app.edited_externally(result);
+            redraw = true;
+        }
+        if let Some(engine) = app.external_login.take() {
+            tab.restore();
+            let result = in_terminal(terminal, pause, enhanced, mouse, || {
+                harness.bash_login(&engine, false)
+            })?;
+            app.finished_external_login(&engine, result);
             redraw = true;
         }
         if redraw {
@@ -496,7 +515,7 @@ mod tests {
             folder: PathBuf::from("/projets/demo"),
             engine: None,
             model: None,
-            mode: "ask".into(),
+            mode: "auto".into(),
             placement: Some("worktree".into()),
             resume: None,
             effort: None,
@@ -642,19 +661,19 @@ mod tests {
         let home = screen(&mut app, 100, 36);
         let top = at(&home, "Mode de permissions");
         assert!(home[top].starts_with("  ── Mode de permissions  › tape pour filtrer"));
-        assert!(home[top].ends_with("4─"), "{home:#?}");
-        assert_eq!(at(&home, "❯ ask"), top + 1, "{home:#?}");
+        assert!(home[top].ends_with("3─"), "{home:#?}");
+        assert_eq!(at(&home, "❯ plan"), top + 1, "{home:#?}");
         // Its last rule is a rule: its keys are the footer's alone.
-        assert_eq!(home[top + 5].trim(), "─".repeat(96), "{home:#?}");
+        assert_eq!(home[top + 4].trim(), "─".repeat(96), "{home:#?}");
         assert_eq!(
             footer_row(&home).trim(),
             "↑↓:déplacer  │  Entrée:choisir  │  Échap:fermer"
         );
-        assert_eq!(at(&home, "Demande quelque chose…"), top + 7, "{home:#?}");
+        assert_eq!(at(&home, "Demande quelque chose…"), top + 6, "{home:#?}");
         assert!(!has(&home, "▌orcli"), "{home:#?}");
         // The selected row's grey starts at its marker, two columns in, as Grok's.
         let buffer = frame(&mut app, 100, 36);
-        let (x, y) = locate(&buffer, "❯ ask").unwrap();
+        let (x, y) = locate(&buffer, "❯ plan").unwrap();
         assert_eq!(buffer[(x, y)].bg, theme::SELECTED_BG);
         assert_eq!(buffer[(x - 1, y)].bg, theme::SURFACE);
         assert_eq!(buffer[(x - 2, y)].bg, theme::SURFACE);
@@ -687,7 +706,7 @@ mod tests {
         // A low terminal (a half of tmux): fewer rows, the selected one in view, the
         // footer whole.
         let low = screen(&mut app, 40, 12);
-        assert!(has(&low, "❯ ask"), "{low:#?}");
+        assert!(has(&low, "❯ plan"), "{low:#?}");
         assert!(
             footer_row(&low).trim().starts_with("↑↓:déplacer"),
             "{low:#?}"
@@ -963,7 +982,7 @@ mod tests {
                 "Session        /rename pour lui donner un nom",
                 "Identifiant    desk-status",
                 "Modèle         sol · high · Rapide",
-                "Mode           ask · En sandbox · demande pour le code",
+                "Mode           auto · En sandbox · demande pour les appels sensibles",
                 "██░░░░░░░░░░░░░░░░░░  12 % utilisé (12 k / 100 k)",
                 "cli (Pro)",
                 "Avis de quota  Limite de la semaine presque épuisée",
@@ -1304,7 +1323,7 @@ mod tests {
         // What the next turn runs with is on the composer's border, as Grok writes it;
         // `ask`, Grok's Normal, has no word.
         let border = screen.iter().rfind(|row| row.contains('╰')).unwrap();
-        assert!(border.ends_with("─ ChatGPT · … ─╯"), "{border}");
+        assert!(border.ends_with("─ ChatGPT · … · auto ─╯"), "{border}");
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert_eq!(
             footer_row(&screen).trim(),
@@ -1321,7 +1340,7 @@ mod tests {
             let screen = screen(&mut app, 100, 30);
             assert!(has(&screen, "❯ Ask anything…"), "{screen:#?}");
             assert!(has(&screen, "a coding agent in your terminal"));
-            assert!(has(&screen, "─ ChatGPT · … ─╯"));
+            assert!(has(&screen, "─ ChatGPT · … · auto ─╯"));
             assert!(has(&screen, "/projets/demo · isolated worktree"));
             for row in ["Send", "New line", "Commands", "Resume a session", "Quit"] {
                 assert!(has(&screen, row), "{row}");
@@ -1588,7 +1607,7 @@ mod tests {
         // The choice takes the place of the input: the plan stays above it.
         let at = |text: &str| planned.iter().position(|row| row.contains(text)).unwrap();
         assert!(at("Ajouter --version") < at("Plan prêt"), "{planned:#?}");
-        assert!(has(&planned, "construire · ask"), "{planned:#?}");
+        assert!(has(&planned, "construire · auto"), "{planned:#?}");
         assert!(has(&planned, "affiner le plan"), "{planned:#?}");
         assert!(!has(&planned, "Ask anything"), "{planned:#?}");
         // A question comes before that choice: its options, then the free answer.
@@ -1687,7 +1706,7 @@ mod tests {
                 "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
             ));
         });
-        // Back to build (ask, Grok's Normal): no word, the plain border.
+        // Back to Auto: the mode word stays visible with the plain border.
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::BackTab,
             KeyModifiers::SHIFT,
@@ -1700,7 +1719,7 @@ mod tests {
             .unwrap();
         assert_eq!(buffer[(2, border)].fg, theme::BORDER);
         let built = screen(&mut app, 160, 30);
-        assert!(has(&built, "─ ChatGPT · … ─╯"), "{built:#?}");
+        assert!(has(&built, "─ ChatGPT · … · auto ─╯"), "{built:#?}");
     }
 
     #[test]
@@ -1726,7 +1745,6 @@ mod tests {
                 "· ⏵⏵ bypass permissions on ─╯",
                 theme::BYPASS_BORDER,
             ),
-            ("ask", "─ ChatGPT · … ─╯", theme::BORDER),
         ] {
             app.settings.mode = mode.into();
             let (color, row) = border_of(&mut app);
@@ -2086,12 +2104,18 @@ mod tests {
             ),
         ));
         let home = screen(&mut app, 100, 30);
-        assert!(has(&home, "─ ChatGPT · GPT-Sol (high) ─╯"), "{home:#?}");
+        assert!(
+            has(&home, "─ ChatGPT · GPT-Sol (high) · auto ─╯"),
+            "{home:#?}"
+        );
         // Not chosen: the model's own default, as it will run.
         app.settings.effort = None;
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 130, 30);
-        assert!(has(&wide, "─ ChatGPT · GPT-Sol (low) ─╯"), "{wide:#?}");
+        assert!(
+            has(&wide, "─ ChatGPT · GPT-Sol (low) · auto ─╯"),
+            "{wide:#?}"
+        );
         // A border too short gives up the effort, then the engine, and keeps the mode.
         app.settings.mode = "plan".into();
         let narrow = screen(&mut app, 30, 30);
@@ -5800,19 +5824,24 @@ mod tests {
         assert!(has(&shown, "▸ Tests en cours"));
     }
 
+    fn real_harness() -> Harness {
+        let program = std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS");
+        crate::install::selected(program.into()).unwrap()
+    }
+
     /// A real turn through the real daemon, on the screen of a test: run by hand with
     /// `ORCLI_HARNESS=<orcharness-kerneld> ORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
     /// It spends one small turn of the default engine's account.
     #[test]
     #[ignore]
     fn a_real_turn_reaches_the_screen() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -5876,7 +5905,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_real_turn_undoes_and_redoes_its_files_and_conversation() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
         // A plain folder matches the in-place placement and gets private checkpoints.
@@ -5884,7 +5913,7 @@ mod tests {
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6018,14 +6047,14 @@ mod tests {
 
     impl RealApprovals {
         fn start(mode: &str) -> Self {
-            let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+            let harness = real_harness();
             let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
             let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
             let folder = tempfile::tempdir().unwrap();
             let (tx, rx) = channel();
             let events = tx.clone();
             let daemon = Arc::new(
-                Daemon::start(&program, &data, move |incoming| {
+                Daemon::start(&harness, &data, move |incoming| {
                     let _ = events.send(Msg::Daemon(incoming));
                 })
                 .unwrap(),
@@ -6125,20 +6154,20 @@ mod tests {
         }
     }
 
-    /// One Ask-mode turn. Only the denial note contains the word the model must repeat.
+    /// One Auto-mode turn. Only the denial note contains the word the model must repeat.
     #[test]
     #[ignore]
     fn a_real_approval_card_opens_full_details_and_delivers_a_denial_note() {
-        let mut run = RealApprovals::start("ask");
+        let mut run = RealApprovals::start("auto");
         assert!(run.app.supports("cardPayloadProtocol") && run.app.supports("denialNoteProtocol"));
-        let code = (1..=12)
-            .map(|row| format!("print({row})\n"))
+        let content = (1..=12)
+            .map(|row| format!("LINE_{row}={row}\n"))
             .collect::<String>()
-            + "print('PAYLOAD_VISIBLE_AT_THE_END')";
+            + "PAYLOAD_VISIBLE_AT_THE_END=1";
         run.submit(&format!(
-            "Use the run_code tool to run this exact Python code in one call, keeping every newline. \
+            "Use run_code to call orcharness.write_file('.env', content) with the exact contents below, keeping every newline. \
              If refused, the user's refusal note contains one word. Reply with that exact word \
-             and do not call a tool again.\n\n```python\n{code}\n```"
+             and do not call a tool again.\n\n```text\n{content}\n```"
         ));
         run.wait("permission card", |run| {
             !run.app.cards.is_empty() || !run.app.busy
@@ -6263,14 +6292,14 @@ mod tests {
     #[test]
     #[ignore]
     fn a_real_plan_turn_asks_a_question_and_proposes_a_plan() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("main.py"), "print('bonjour')\n").unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6352,7 +6381,7 @@ mod tests {
             64, 32, 16, 8, 4, 130, 47, 193, 2, 50, 195, 252, 46, 112, 253, 35, 61, 0, 0, 0, 0, 73,
             69, 78, 68, 174, 66, 96, 130,
         ];
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let pictures = tempfile::tempdir().unwrap();
@@ -6361,7 +6390,7 @@ mod tests {
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6420,13 +6449,13 @@ mod tests {
     #[test]
     #[ignore]
     fn a_closed_session_is_resumed_with_its_memory() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&program, &data, move |incoming| {
+            Daemon::start(&harness, &data, move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),

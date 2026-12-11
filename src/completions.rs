@@ -83,6 +83,7 @@ pub fn script(shell: &str) -> Result<String, String> {
     COMPREPLY=()
     case "$prev" in
         completions) COMPREPLY=( $(compgen -W '{shells}' -- "$cur") ) ;;
+        --harness) COMPREPLY=( $(compgen -W 'bash' -- "$cur") ); compopt -o default ;;
         {paths}) compopt -o default ;;
         {values}) ;;
         *) COMPREPLY=( $(compgen -W '{candidates}' -- "$cur") ) ;;
@@ -96,6 +97,7 @@ complete -F _orcli orcli
 _orcli() {{
     case "${{words[CURRENT-1]}}" in
         completions) compadd -- {shells} ;;
+        --harness) compadd -- bash; _files ;;
         {paths}) _files ;;
         {values}) ;;
         *) compadd -- {candidates} ;;
@@ -122,6 +124,7 @@ fi
                 let argument = match kind {
                     Flag => "",
                     Value => " -r -f",
+                    Path if *word == "--harness" => " -r -F -a bash",
                     Path => " -r -F",
                     Command => unreachable!(),
                 };
@@ -148,6 +151,8 @@ fi
         Select-Object -Last 1
     $candidates = if ($previous.Extent.Text -eq 'completions') {{
         {shells}
+    }} elseif ($previous.Extent.Text -eq '--harness') {{
+        'bash'
     }} else {{
         {candidates}
     }}

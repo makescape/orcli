@@ -99,6 +99,14 @@ fn fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 case " $* " in *" --release "*) flavor=release ;; *) flavor=debug ;; esac
 mkdir -p target/$flavor
 case " $* " in
+  *" orcharness-bash "*)
+    cat > target/$flavor/orcharness-bash <<'EOF'
+#!/bin/sh
+[ "$1" = --harness-id ] && { echo orcharness-bash; exit 0; }
+[ "$1" = --rpc-protocol ] && { echo "${FAKE_DAEMON_PROTOCOL:-4}"; exit 0; }
+exit 3
+EOF
+    chmod 755 target/$flavor/orcharness-bash ;;
   *" orcharness-kerneld "*)
     protocol=$(sed -n 's/.*PROTOCOL_VERSION: u32 = \([0-9]*\);.*/\1/p' rpc/src/lib.rs)
     protocol=${FAKE_DAEMON_PROTOCOL:-$protocol}
@@ -118,6 +126,40 @@ esac
 "#,
     );
     (root, home, checkout)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_bash_option_installs_both_binaries_in_a_clean_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, home, checkout) = fixture(dir.path());
+    harness(&checkout, "0.4.0", 4);
+    let result = install(&root, &home, &checkout, &["--bash"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(home.join("bin/orcli").is_file());
+    assert!(home.join("bin/orcharness-bash").is_file());
+    assert!(!home.join("harness/current").exists());
+    let login = Command::new(home.join("bin/orcli"))
+        .args(["--harness", "bash", "login", "grok"])
+        .env("ORCLI_HOME", &home)
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_BASH_HARNESS")
+        .output()
+        .unwrap();
+    // The test binary rejects login. orcli reached it through its own installation.
+    assert!(!login.status.success());
+    assert!(String::from_utf8_lossy(&login.stderr).contains("Sign-in did not finish"));
+
+    std::fs::write(home.join("bin/orcli"), "previous orcli").unwrap();
+    let refused = install_with(
+        &root,
+        &home,
+        &checkout,
+        &["--bash"],
+        &[("FAKE_DAEMON_PROTOCOL", "2")],
+    );
+    assert!(!refused.status.success());
+    assert_eq!(read(&home.join("bin/orcli")), "previous orcli");
 }
 
 #[test]

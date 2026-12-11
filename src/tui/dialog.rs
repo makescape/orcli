@@ -639,60 +639,62 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
 
 /// The permission modes, as `(id, name shown, what it does)`. The daemon's `full` is
 /// shown as `yolo`, the name of the flag that asks for it.
-pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
-    vec![
+pub fn modes(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let (plan, auto, yolo) = if bash {
         (
-            "ask",
-            "ask",
+            tr!("Project read-only", "Projet en lecture seule"),
+            tr!("Asks before HTTPS access", "Demande avant un accès HTTPS"),
             tr!(
-                "Sandboxed · asks for code",
-                "En sandbox · demande pour le code"
+                "Bubblewrap · no approval cards",
+                "Bubblewrap · sans carte d’autorisation"
             ),
-        ),
+        )
+    } else {
         (
-            "auto",
-            "auto",
-            tr!(
-                "Sandboxed · asks for sensitive calls",
-                "En sandbox · demande pour les appels sensibles"
-            ),
-        ),
-        (
-            "plan",
-            "plan",
             tr!(
                 "Read-only sandbox · code runs without asking",
                 "Sandbox en lecture seule · code sans demande"
             ),
-        ),
-        (
-            "full",
-            "yolo",
+            tr!(
+                "Sandboxed · asks for sensitive calls",
+                "En sandbox · demande pour les appels sensibles"
+            ),
             tr!(
                 "Kernel outside sandbox · asks for secrets",
                 "Noyau hors sandbox · demande pour les secrets"
             ),
-        ),
+        )
+    };
+    vec![
+        ("plan", "plan", plan),
+        ("auto", "auto", auto),
+        ("full", "yolo", yolo),
     ]
 }
 
 /// What follows a plan, as `(id, label, hint)`: the mode that builds it, or `plan` to keep
 /// planning.
-pub fn plan_choices() -> Vec<(&'static str, &'static str, &'static str)> {
-    let modes = modes();
-    vec![
-        ("ask", tr!("build · ask", "construire · ask"), modes[0].2),
-        ("auto", tr!("build · auto", "construire · auto"), modes[1].2),
-        ("full", tr!("build · yolo", "construire · yolo"), modes[3].2),
-        (
-            "plan",
-            tr!("keep planning", "affiner le plan"),
-            tr!(
-                "Stay in plan mode and type what to change",
-                "Reste en mode plan et écris ce qu’il faut changer"
-            ),
+pub fn plan_choices(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut choices: Vec<_> = modes(bash)
+        .into_iter()
+        .filter_map(|(id, _, hint)| {
+            let label = match id {
+                "auto" => tr!("build · auto", "construire · auto"),
+                "full" => tr!("build · yolo", "construire · yolo"),
+                _ => return None,
+            };
+            Some((id, label, hint))
+        })
+        .collect();
+    choices.push((
+        "plan",
+        tr!("keep planning", "affiner le plan"),
+        tr!(
+            "Stay in plan mode and type what to change",
+            "Reste en mode plan et écris ce qu’il faut changer"
         ),
-    ]
+    ));
+    choices
 }
 
 /// The command a line typed with a slash names, by its id or one of its slash names, in

@@ -6,6 +6,7 @@
 //! with it. Windows has no such socket: there each command starts its own `--stdio` daemon,
 //! ended when orcli closes its stdin, so one command at a time per data folder.
 use crate::client::{Client, CALL_LIMIT};
+use crate::install::{Harness, HarnessKind};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -55,6 +56,39 @@ pub struct Daemon {
 /// waits up to 15 s for it, longer than [`PROTOCOL_WAIT`], before it gives up.
 // Shared with the previous daemon to detect a data folder that is already open.
 const DATA_LOCK: &str = "termorch-kerneld.lock";
+const BASH_DATA_MARKER: &str = "orcharness-bash.data";
+const BASH_VERSION_PREFIX: &str = "orcharness-bash ";
+const KERNEL_DATA_FILES: &[&str] = &[
+    "journal.sqlite3",
+    "journal.sqlite3-wal",
+    "journal.sqlite3-shm",
+    "journal.sqlite3-journal",
+];
+
+fn check_data_kind(data: &Path, kind: HarnessKind) -> Result<(), String> {
+    let names = match kind {
+        HarnessKind::Kernel => &[BASH_DATA_MARKER],
+        HarnessKind::Bash => KERNEL_DATA_FILES,
+    };
+    for name in names {
+        let entry = data.join(name);
+        match std::fs::symlink_metadata(&entry) {
+            Ok(_) => {
+                let data = data.display();
+                return Err(trf!(
+                    "the data folder {data} belongs to another harness ({name}). Choose a separate folder with --data",
+                    "le dossier de données {data} appartient à un autre harness ({name}). Choisis un dossier séparé avec --data"
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let entry = entry.display();
+                return Err(trf!("{entry}: {error}", "{entry} : {error}"));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Whether another process holds `data`'s daemon lock: another orcli session, or a
 /// harness, is running on that folder. Asked only once a start failed, so a lock held a
@@ -96,25 +130,33 @@ fn in_use(data: &Path) -> String {
 /// for the update, then replaced; one still at work refuses and is kept. With whether it
 /// was started here.
 #[cfg(unix)]
-fn reach(program: &Path, data: &Path) -> Result<(std::os::unix::net::UnixStream, bool), String> {
+fn reach(harness: &Harness, data: &Path) -> Result<(std::os::unix::net::UnixStream, bool), String> {
     use std::os::unix::net::UnixStream;
     let socket = data.join(SOCKET);
-    if UnixStream::connect(&socket).is_ok_and(|probe| !replaced(program, probe, &socket)) {
+    if let Ok(probe) = UnixStream::connect(&socket) {
+        let version = match harness.kind {
+            HarnessKind::Kernel => crate::install::version_of(&harness.program),
+            HarnessKind::Bash => None,
+        };
+        let Some(version) = version else {
+            return Ok((probe, false));
+        };
         // The probe read its own connection: the caller gets a fresh one.
-        if let Ok(stream) = UnixStream::connect(&socket) {
-            return Ok((stream, false));
+        if !replaced(probe, &socket, &version) {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                return Ok((stream, false));
+            }
         }
     }
-    start_shared(program, data).map(|stream| (stream, true))
+    if harness.kind == HarnessKind::Bash {
+        check_bash_program(&harness.program, PROTOCOL_WAIT)?;
+    }
+    start_shared(&harness.program, data).map(|stream| (stream, true))
 }
 
-/// Whether the daemon on `probe` was of another package than `program`'s and has stopped
-/// for the update. A program given by hand names no package: its daemon is kept.
+/// Whether the daemon on `probe` has stopped so that another Kernel package can use the data.
 #[cfg(unix)]
-fn replaced(program: &Path, probe: std::os::unix::net::UnixStream, socket: &Path) -> bool {
-    let Some(ours) = crate::install::version_of(program) else {
-        return false;
-    };
+fn replaced(probe: std::os::unix::net::UnixStream, socket: &Path, ours: &str) -> bool {
     let (Ok(input), Ok(output)) = (probe.try_clone(), probe.try_clone()) else {
         return false;
     };
@@ -122,7 +164,7 @@ fn replaced(program: &Path, probe: std::os::unix::net::UnixStream, socket: &Path
     let reader = Arc::clone(&client);
     std::thread::spawn(move || reader.read(output, |_| {}));
     let call = |method: &str| client.call(method, Value::Null, PROTOCOL_WAIT);
-    let stopped = replacement(call, &ours);
+    let stopped = replacement(call, ours);
     let _ = probe.shutdown(std::net::Shutdown::Both);
     if !stopped {
         return false;
@@ -139,10 +181,10 @@ fn replaced(program: &Path, probe: std::os::unix::net::UnixStream, socket: &Path
 /// that does not say its build, or is busy, is kept.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn replacement(mut call: impl FnMut(&str) -> Result<Value, String>, ours: &str) -> bool {
-    match call("server_version") {
-        Ok(theirs) if theirs.as_str() != Some(ours) => call("server_shutdown_for_update").is_ok(),
-        _ => false,
-    }
+    let version = call("server_version").ok();
+    let version = version.as_ref().and_then(Value::as_str);
+    version.is_some_and(|version| version != ours && !version.starts_with(BASH_VERSION_PREFIX))
+        && call("server_shutdown_for_update").is_ok()
 }
 
 /// Starts `program` as the shared daemon of `data`, out of orcli's process group (a
@@ -221,18 +263,18 @@ fn stopped(data: &Path) -> String {
 }
 
 impl Daemon {
-    /// Starts `program` on `data` and checks its RPC protocol (`check`).
+    /// Opens `harness` on `data` and checks the daemon's identity and RPC protocol.
     pub fn start(
-        program: &Path,
+        harness: &Harness,
         data: &Path,
         on_incoming: impl FnMut(Incoming) + Send + 'static,
     ) -> Result<Self, String> {
-        Self::start_waiting(program, data, on_incoming, PROTOCOL_WAIT, || {})
+        Self::start_waiting(harness, data, on_incoming, PROTOCOL_WAIT, || {})
     }
 
     /// `start`, with `on_wait` called when the daemon is slow to say its protocol.
     pub fn start_waiting(
-        program: &Path,
+        harness: &Harness,
         data: &Path,
         on_incoming: impl FnMut(Incoming) + Send + 'static,
         limit: Duration,
@@ -246,33 +288,67 @@ impl Daemon {
                 on_wait()
             }
         };
-        let mut daemon = Self::open_waiting(program, data, on_incoming, &mut said)?;
-        daemon.check(program, limit, said)?;
+        let mut daemon = Self::open_waiting(harness, data, on_incoming, &mut said)?;
+        daemon.check(&harness.program, limit, said)?;
         Ok(daemon)
     }
 
-    /// The daemon of `data`, unchecked: on Linux and macOS the shared one, reached or started
-    /// (`reach`); on Windows one of its own (`spawn`). The doctor calls it directly: it
-    /// explains a daemon that stops at start before it checks the protocol.
+    /// Opens the daemon of `data` with its identity checked. The doctor checks the RPC protocol
+    /// separately so it can include a startup failure in its diagnosis.
     pub fn open(
-        program: &Path,
+        harness: &Harness,
         data: &Path,
         on_incoming: impl FnMut(Incoming) + Send + 'static,
     ) -> Result<Self, String> {
-        Self::open_waiting(program, data, on_incoming, || {})
+        Self::open_waiting(harness, data, on_incoming, || {})
+    }
+
+    fn open_waiting(
+        harness: &Harness,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+        mut on_wait: impl FnMut(),
+    ) -> Result<Self, String> {
+        check_data_kind(data, harness.kind)?;
+        let daemon = Self::connect(harness, data, on_incoming, &mut on_wait)?;
+        let answer = daemon.call_detached("server_version", Value::Null, PROTOCOL_WAIT);
+        let version = answer
+            .recv_timeout(WAIT_NOTICE)
+            .or_else(|_| {
+                on_wait();
+                answer.recv()
+            })
+            .ok()
+            .and_then(Result::ok);
+        let version = version.as_ref().and_then(Value::as_str);
+        let bash = version.is_some_and(|version| version.starts_with(BASH_VERSION_PREFIX));
+        if bash != (harness.kind == HarnessKind::Bash) {
+            let data = data.display();
+            return Err(match harness.kind {
+                HarnessKind::Bash => trf!(
+                    "the daemon for {data} did not identify itself as the Bash harness",
+                    "le daemon de {data} ne s’est pas identifié comme le harness Bash"
+                ),
+                HarnessKind::Kernel => trf!(
+                    "the Bash harness is serving {data}. Select it with --harness bash or choose a separate folder with --data",
+                    "le harness Bash utilise {data}. Sélectionne-le avec --harness bash ou choisis un dossier séparé avec --data"
+                ),
+            });
+        }
+        Ok(daemon)
     }
 
     #[cfg(unix)]
-    fn open_waiting(
-        program: &Path,
+    fn connect(
+        harness: &Harness,
         data: &Path,
         mut on_incoming: impl FnMut(Incoming) + Send + 'static,
         on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
-        let (program, folder) = (program.to_owned(), data.to_owned());
+        let (harness, folder) = (harness.clone(), data.to_owned());
         std::thread::spawn(move || {
-            let _ = tx.send(reach(&program, &folder));
+            let _ = tx.send(reach(&harness, &folder));
         });
         let stream = rx.recv_timeout(WAIT_NOTICE).or_else(|_| {
             on_wait();
@@ -299,13 +375,13 @@ impl Daemon {
     }
 
     #[cfg(not(unix))]
-    fn open_waiting(
-        program: &Path,
+    fn connect(
+        harness: &Harness,
         data: &Path,
         on_incoming: impl FnMut(Incoming) + Send + 'static,
         _on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
-        Self::spawn(program, data, on_incoming)
+        Self::spawn(&harness.program, data, on_incoming)
     }
 
     /// Starts `program` on `data` as a daemon of its own on its standard streams, unchecked;
@@ -465,11 +541,12 @@ fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
 
 /// The flag that makes `orcharness-kerneld` print its RPC protocol and exit, touching nothing.
 const RPC_PROTOCOL_ARG: &str = "--rpc-protocol";
+#[cfg(unix)]
+const HARNESS_ID_ARG: &str = "--harness-id";
 
 /// The data folder given to a candidate daemon: a path no folder can be created at (under
-/// a device, not a folder). A daemon that knows `--rpc-protocol` never looks at it; one
-/// older than the flag, which would start instead, fails to create it and exits, instead
-/// of opening the user's real data.
+/// a device, not a folder). A daemon that knows the check's flag never looks at it. If an
+/// older daemon tries to start, it fails to create it instead of opening the user's real data.
 ///
 /// On Windows, `\\.\NUL\orcli-check`: absolute, in the Win32 device namespace (`\\.\`),
 /// under the NUL device, which is no folder (Microsoft, "Naming Files, Paths, and
@@ -485,9 +562,64 @@ const NO_DATA: &str = "/dev/null/orcli-check";
 /// output that is no number, or no end in time (killed then) are refused alike.
 pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
     let shown = program.display();
+    check_program_flag(program, RPC_PROTOCOL_ARG, limit, |answer| {
+        let unsupported = || {
+            trf!(
+                "it does not answer {RPC_PROTOCOL_ARG}: update the harness package to a \
+                 build that supports it",
+                "il ne répond pas à {RPC_PROTOCOL_ARG} : mets le paquet harness à jour \
+                 vers une version qui le prend en charge"
+            )
+        };
+        let theirs = match answer {
+            FlagAnswer::Output(output) => output.parse::<u64>().map_err(|_| unsupported()),
+            FlagAnswer::Failed => Err(unsupported()),
+            FlagAnswer::Timeout => {
+                let seconds = limit.as_secs_f32();
+                Err(trf!(
+                    "it did not answer {RPC_PROTOCOL_ARG} within {seconds} s",
+                    "il n’a pas répondu à {RPC_PROTOCOL_ARG} en {seconds} s"
+                ))
+            }
+        };
+        if theirs == Ok(u64::from(orcharness_rpc::PROTOCOL_VERSION)) {
+            return Ok(());
+        }
+        let harness = trf!("the harness {shown}", "le harness {shown}");
+        Err(crate::install::protocol_refused(&harness, theirs))
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn check_bash_program(program: &Path, limit: Duration) -> Result<(), String> {
+    check_program_flag(program, HARNESS_ID_ARG, limit, |answer| match answer {
+        FlagAnswer::Output(crate::install::BASH_PROGRAM) => Ok(()),
+        _ => {
+            let shown = program.display();
+            Err(trf!(
+                "{shown} did not identify itself as the Bash harness with {HARNESS_ID_ARG}",
+                "{shown} ne s’est pas identifié comme le harness Bash avec {HARNESS_ID_ARG}"
+            ))
+        }
+    })
+}
+
+enum FlagAnswer<'a> {
+    Output(&'a str),
+    Failed,
+    Timeout,
+}
+
+fn check_program_flag(
+    program: &Path,
+    flag: &str,
+    limit: Duration,
+    check: impl FnOnce(FlagAnswer<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let shown = program.display();
     let mut command = Command::new(program);
     command
-        .arg(RPC_PROTOCOL_ARG)
+        .arg(flag)
         .arg("--data")
         .arg(NO_DATA)
         .env("ORCHARNESS_KERNEL_DATA", NO_DATA)
@@ -501,19 +633,19 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
     let mut child = command
         .spawn()
         .map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
-    // Its output read apart, at most PROTOCOL_OUTPUT bytes, to its end.
+    // Its output read apart, at most FLAG_OUTPUT bytes, to its end.
     let (sender, read) = mpsc::channel();
     let stdout = child.stdout.take().expect("stdout is piped");
     std::thread::spawn(move || {
         let mut out = Vec::new();
         let ended = std::io::Read::read_to_end(
-            &mut std::io::Read::take(stdout, PROTOCOL_OUTPUT as u64 + 1),
+            &mut std::io::Read::take(stdout, FLAG_OUTPUT as u64 + 1),
             &mut out,
         )
         .is_ok();
         // When its output ended (or was cut), to compare with the deadline.
         let _ = sender.send((
-            (ended && out.len() <= PROTOCOL_OUTPUT).then_some(out),
+            (ended && out.len() <= FLAG_OUTPUT).then_some(out),
             Instant::now(),
         ));
     });
@@ -538,39 +670,23 @@ pub fn check_program(program: &Path, limit: Duration) -> Result<(), String> {
         })
         .filter(|(_, at)| *at <= deadline)
         .map(|(out, _)| out);
-    let theirs = match (status, out) {
-        (Some(status), Some(out)) => {
-            let out = String::from_utf8_lossy(out.as_deref().unwrap_or_default()).into_owned();
-            match (status.success(), out.trim().parse::<u64>()) {
-                (true, Ok(theirs)) => Ok(theirs),
-                _ => Err(trf!(
-                    "it does not answer {RPC_PROTOCOL_ARG}: update the harness package to a \
-                     build that supports it",
-                    "il ne répond pas à {RPC_PROTOCOL_ARG} : mets le paquet harness à jour \
-                     vers une version qui le prend en charge"
-                )),
-            }
+    let outcome = match (status, &out) {
+        (Some(status), Some(Some(out))) if status.success() => {
+            let text = String::from_utf8_lossy(out);
+            check(FlagAnswer::Output(text.trim()))
         }
-        _ => {
-            let seconds = limit.as_secs_f32();
-            Err(trf!(
-                "it did not answer {RPC_PROTOCOL_ARG} within {seconds} s",
-                "il n’a pas répondu à {RPC_PROTOCOL_ARG} en {seconds} s"
-            ))
-        }
+        (Some(_), Some(_)) => check(FlagAnswer::Failed),
+        _ => check(FlagAnswer::Timeout),
     };
-    if theirs == Ok(u64::from(orcharness_rpc::PROTOCOL_VERSION)) {
-        return Ok(());
+    // Nothing remains from a refused candidate, including its helper processes on Unix.
+    if outcome.is_err() {
+        kill_group(&mut child);
     }
-    // Any refusal (another number, an output cut or wrong, no answer in time): nothing it
-    // started is left running.
-    kill_group(&mut child);
-    let harness = trf!("the harness {shown}", "le harness {shown}");
-    Err(crate::install::protocol_refused(&harness, theirs))
+    outcome
 }
 
-/// The most a candidate may print for `--rpc-protocol`: a number and its line end.
-const PROTOCOL_OUTPUT: usize = 64;
+/// The most a candidate check may print: a number or an identity and its line end.
+const FLAG_OUTPUT: usize = 64;
 
 /// Kills `child` and, on Unix, the group it leads: a helper it left holding its output
 /// goes too. On Windows only the process itself (no job object here).
@@ -763,25 +879,40 @@ pub(crate) mod tests {
             asked(Ok(json!("0.2.14+new")), true),
             (false, vec!["server_version".into()])
         );
+        assert_eq!(
+            asked(Ok(json!("orcharness-bash 0.1.0")), true),
+            (false, vec!["server_version".into()])
+        );
         assert!(!asked(Err("lost".into()), true).0);
     }
 
-    /// A fake shared daemon on `data`'s socket: each call is sent on the receiver by its
-    /// method, then answered with `result`, on as many connections as come.
+    /// A fake shared daemon on `data`'s socket: each method is sent on the receiver, then
+    /// answered with `version` or `result`, on as many connections as come.
     #[cfg(unix)]
-    pub(crate) fn socket_daemon(data: &Path, result: Value) -> mpsc::Receiver<String> {
+    pub(crate) fn socket_daemon(
+        data: &Path,
+        version: Value,
+        result: Value,
+    ) -> mpsc::Receiver<String> {
         use std::io::{BufRead, BufReader, Write};
         std::fs::create_dir_all(data).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(data.join(SOCKET)).unwrap();
         let (calls, asked) = mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let (mut stream, calls, result) = (stream.unwrap(), calls.clone(), result.clone());
+                let (mut stream, calls) = (stream.unwrap(), calls.clone());
+                let (version, result) = (version.clone(), result.clone());
                 std::thread::spawn(move || {
                     let reader = BufReader::new(stream.try_clone().unwrap());
                     for line in reader.lines() {
                         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                        let _ = calls.send(request["method"].as_str().unwrap_or("").to_owned());
+                        let method = request["method"].as_str().unwrap_or("");
+                        let _ = calls.send(method.to_owned());
+                        let result = if method == "server_version" {
+                            &version
+                        } else {
+                            &result
+                        };
                         let answer = json!({ "id": request["id"], "result": result });
                         writeln!(stream, "{answer}").unwrap();
                     }
@@ -789,6 +920,80 @@ pub(crate) mod tests {
             }
         });
         asked
+    }
+
+    #[test]
+    fn a_data_folder_with_another_harness_marker_is_refused_before_starting() {
+        for (marker, kind, program) in [
+            (BASH_DATA_MARKER, HarnessKind::Kernel, "orcharness-kerneld"),
+            ("journal.sqlite3", HarnessKind::Bash, "orcharness-bash"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path();
+            std::fs::write(data.join(marker), "").unwrap();
+            let harness = Harness {
+                program: data.join(program),
+                version: None,
+                kind,
+            };
+            let error = Daemon::start(&harness, data, |_| {}).err().unwrap();
+            assert!(error.contains(marker), "{error}");
+            assert!(!data.join("orcharness-kerneld.log").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_daemon_identity_is_checked_before_protocol_and_update_shutdown() {
+        for (kind, version) in [
+            (HarnessKind::Kernel, "orcharness-bash 0.1.0"),
+            (HarnessKind::Bash, "0.2.14+kernel"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let asked = socket_daemon(&data, json!(version), json!({ "rpcProtocol": 4 }));
+            let package = dir.path().join("package");
+            std::fs::create_dir(&package).unwrap();
+            std::fs::write(
+                package.join("harness.json"),
+                json!({ "version": "0.2.15", "rpcProtocol": 4, "launch": { "program": "daemon" } })
+                    .to_string(),
+            )
+            .unwrap();
+            let mut harness = crate::install::package(&package).unwrap();
+            harness.kind = kind;
+            let error = Daemon::start(&harness, &data, |_| {}).err().unwrap();
+            assert!(error.contains("harness Bash"), "{error}");
+            let expected: &[_] = match kind {
+                HarnessKind::Kernel => &["server_version", "server_version"],
+                HarnessKind::Bash => &["server_version"],
+            };
+            assert_eq!(asked.try_iter().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_bash_harness_passes_identity_and_protocol_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let asked = socket_daemon(
+            data,
+            json!("orcharness-bash 0.1.0"),
+            json!({ "rpcProtocol": 4 }),
+        );
+        std::fs::write(data.join(BASH_DATA_MARKER), "").unwrap();
+        let harness = Harness {
+            program: data.join("orcharness-bash"),
+            version: None,
+            kind: HarnessKind::Bash,
+        };
+        let daemon = Daemon::start(&harness, data, |_| {}).unwrap();
+        assert!(!daemon.started());
+        assert_eq!(
+            asked.try_iter().collect::<Vec<_>>(),
+            ["server_version", "harness_status"]
+        );
     }
 
     /// Issue #48: a second orcli on the same data folder was refused. Two commands now
@@ -799,10 +1004,11 @@ pub(crate) mod tests {
     fn two_commands_share_the_daemon_on_the_data_folder_socket() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let _asked = socket_daemon(&data, json!({ "rpcProtocol": 4 }));
-        let program = dir.path().join("missing-orcharness-kerneld");
-        let first = Daemon::start(&program, &data, |_| {}).unwrap();
-        let second = Daemon::start(&program, &data, |_| {}).unwrap();
+        let _asked = socket_daemon(&data, Value::Null, json!({ "rpcProtocol": 4 }));
+        let harness =
+            crate::install::selected(dir.path().join("missing-orcharness-kerneld")).unwrap();
+        let first = Daemon::start(&harness, &data, |_| {}).unwrap();
+        let second = Daemon::start(&harness, &data, |_| {}).unwrap();
         assert!(!first.started() && !second.started());
         first.shutdown();
         assert!(first.call("harness_status", Value::Null).is_err());
@@ -818,11 +1024,16 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn two_commands_start_and_share_one_real_daemon() {
-        let program = PathBuf::from(std::env::var_os("ORCLI_HARNESS").expect("ORCLI_HARNESS"));
+        let harness = crate::install::selected(
+            std::env::var_os("ORCLI_HARNESS")
+                .expect("ORCLI_HARNESS")
+                .into(),
+        )
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let first = Daemon::start(&program, &data, |_| {}).unwrap();
-        let second = Daemon::start(&program, &data, |_| {}).unwrap();
+        let first = Daemon::start(&harness, &data, |_| {}).unwrap();
+        let second = Daemon::start(&harness, &data, |_| {}).unwrap();
         assert!(first.started() && !second.started());
         let version = first.call("server_version", Value::Null).unwrap();
         first.shutdown();
@@ -942,6 +1153,35 @@ pub(crate) mod tests {
             }
         }
         panic!("{} stays busy", program.display())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_bash_daemon_must_identify_its_binary_without_opening_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("bash-data");
+        let program = script(
+            dir.path(),
+            "while [ $# -gt 0 ]; do [ \"$1\" = --data ] && data=\"$2\"; shift; done\n\
+             mkdir -p \"$data\" && touch \"$data/legacy-journal\"\n\
+             exit 1\n",
+        );
+        let harness = Harness {
+            program,
+            version: None,
+            kind: HarnessKind::Bash,
+        };
+        let refusal = Daemon::start(&harness, &data, |_| {}).err().unwrap();
+        assert!(refusal.contains(HARNESS_ID_ARG), "{refusal}");
+        assert!(!data.exists());
+
+        let bash = script(
+            dir.path(),
+            "[ \"$1\" = --harness-id ] && [ \"$2\" = --data ] && [ \"$3\" = /dev/null/orcli-check ] || exit 2\n\
+             printf 'orcharness-bash\\n'\n",
+        );
+        assert_eq!(check_bash_program(&bash, PROTOCOL_WAIT), Ok(()));
+        assert!(!data.exists());
     }
 
     #[cfg(unix)]
