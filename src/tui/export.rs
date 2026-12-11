@@ -39,12 +39,25 @@ impl Export {
                 }
             }
         }
-        let suffix = if json { "json" } else { "md" };
-        Ok(Self {
-            path: folder.join(path.unwrap_or_else(|| format!("{task}.{suffix}"))),
+        Ok(Self::new(
+            task,
+            folder,
+            path.as_deref().map(Path::new),
             json,
             force,
-        })
+        ))
+    }
+
+    pub fn new(task: &str, folder: &Path, path: Option<&Path>, json: bool, force: bool) -> Self {
+        let suffix = if json { "json" } else { "md" };
+        Self {
+            path: path.map_or_else(
+                || folder.join(format!("{task}.{suffix}")),
+                |path| folder.join(path),
+            ),
+            json,
+            force,
+        }
     }
 
     pub fn write(&self, entries: &Value) -> io::Result<()> {

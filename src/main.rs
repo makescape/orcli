@@ -17,6 +17,7 @@ mod install;
 mod interrupt;
 mod mcp;
 mod print;
+mod sessions;
 mod trace;
 mod tui;
 mod update;
@@ -39,6 +40,9 @@ orcli <command> [options]
   doctor                 What the harness says of itself and of each engine, and why one cannot run
   login <engine>         Sign in to a Bash engine (add device to use a code)
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
+  sessions list          List the current folder's sessions (every folder with --all)
+  sessions export <id>   Write a transcript as Markdown or JSON. Choose [path] or --output
+                         Use --force to overwrite an existing file
   mcp list               The MCP servers of your file and of this folder, with their status (--json: raw)
   mcp add <name> [opts]  Add an MCP server to the harness's mcp.json. [opts]: --url URL
                          [--header name=value]... (remote), or [--env name=value]... -- command... (local)
@@ -60,7 +64,7 @@ Session
   --yolo                 Alias for full mode. The Kernel harness runs its kernel outside the sandbox
   -c, --continue         Continue the latest session in this folder
   -s, --session <id>     Continue the session with this ID
-  --all                  resume: the sessions of every folder
+  --all                  Show every folder's sessions in resume or sessions list
   --placement <place>    worktree or folder (default: folder, in place)
   --workers              Enable writing workers in a Kernel worktree session
 
@@ -73,8 +77,9 @@ Options
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
   --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
+                         A JSON array for sessions list. A JSON file for sessions export
   --json-stream          -p: live JSON events, one object per line, then the result
-  -o, --output <file>    -p: also write the last answer to a file
+  -o, --output <file>    Destination file for sessions export or the last answer of -p
   --debug                Keep every RPC line in <orcli folder>/debug.log (also ORCLI_DEBUG=1)
   --version              Version of orcli",
         "\
@@ -87,6 +92,9 @@ orcli <commande> [options]
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
   login <moteur>         Connecte un moteur Bash (ajoute device pour utiliser un code)
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
+  sessions list          Liste les sessions du dossier courant (tous les dossiers avec --all)
+  sessions export <id>   Écrit une transcription en Markdown ou JSON. Indique [chemin] ou --output
+                         Utilise --force pour remplacer un fichier existant
   mcp list               Les serveurs MCP de ton fichier et de ce dossier, avec leur état (--json : brut)
   mcp add <nom> [opts]   Ajoute un serveur MCP au mcp.json du harness. [opts] : --url URL
                          [--header nom=valeur]... (distant), ou [--env nom=valeur]... -- commande... (local)
@@ -108,7 +116,7 @@ Session
   --yolo                 Alias du mode full. Le harness Kernel exécute son noyau hors sandbox
   -c, --continue         Reprendre la dernière session de ce dossier
   -s, --session <id>     Reprendre la session avec cet identifiant
-  --all                  resume : les sessions de tous les dossiers
+  --all                  Affiche les sessions de tous les dossiers avec resume ou sessions list
   --placement <lieu>     worktree ou folder (défaut : folder, sur place)
   --workers              Active les travailleurs sur un worktree Kernel
 
@@ -121,8 +129,9 @@ Options
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
   --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
+                         Un tableau JSON pour sessions list. Un fichier JSON pour sessions export
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
-  -o, --output <fichier> -p : écrit aussi la dernière réponse dans un fichier
+  -o, --output <fichier> Destination de sessions export ou de la dernière réponse de -p
   --debug                Garde chaque ligne RPC dans <dossier de orcli>/debug.log (aussi ORCLI_DEBUG=1)
   --version              Version de orcli"
     );
@@ -166,6 +175,7 @@ struct Options {
     json: bool,
     json_stream: bool,
     output: Option<PathBuf>,
+    force: bool,
     print: bool,
     debug: bool,
     /// `mcp add`: a remote server's address, and its `--header` and `--env` pairs in order.
@@ -262,6 +272,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--json" => options.json = true,
             "--json-stream" => options.json_stream = true,
             "-o" | "--output" => options.output = Some(value()?.into()),
+            "--force" => options.force = true,
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
             "--url" => options.url = Some(value()?),
@@ -299,8 +310,31 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         )
         .to_owned());
     }
-    if options.output.is_some() && !options.print {
-        return Err(tr!("--output needs -p", "--output demande -p").to_owned());
+    let session_action = match options.positional.as_slice() {
+        [command, action, ..] if command == "sessions" => Some(action.as_str()),
+        _ => None,
+    };
+    let session_export = session_action == Some("export");
+    if options.print && matches!(session_action, Some("list" | "export")) {
+        return Err(tr!(
+            "sessions cannot be combined with -p",
+            "sessions ne se combine pas avec -p"
+        )
+        .to_owned());
+    }
+    if options.output.is_some() && !(options.print || session_export) {
+        return Err(tr!(
+            "--output needs -p or sessions export",
+            "--output demande -p ou sessions export"
+        )
+        .to_owned());
+    }
+    if options.force && !session_export {
+        return Err(tr!(
+            "--force needs sessions export",
+            "--force demande sessions export"
+        )
+        .to_owned());
     }
     let mcp_add = options.positional.len() >= 2 && options.positional[..2] == ["mcp", "add"];
     if (options.url.is_some() || !options.headers.is_empty() || !options.env.is_empty())
@@ -901,6 +935,10 @@ fn main() -> ExitCode {
         }
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),
+        ["sessions", "list"] => sessions::list(&options),
+        ["sessions", "export", id, path @ ..] if path.len() <= 1 => {
+            sessions::export(&options, id, path.first().copied().map(Path::new))
+        }
         ["mcp", "list"] => mcp_list(&options),
         ["mcp", "add", name, command @ ..] => {
             let command: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();
