@@ -10,12 +10,11 @@ use super::wrap::{truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Columns of a row of prose at most: a line read from one edge of a wide terminal to the
-/// other is lost on the way back. Code keeps the width of the conversation.
+/// Reading width for user messages and web excerpts, and the default width of a code panel.
 pub const MEASURE: usize = 100;
 /// Columns before an answer's rows.
 const INDENT: usize = 3;
-/// Columns a table's column keeps when the table is too wide for the reading column.
+/// Columns a table's column keeps when the table is too wide for the conversation.
 const NARROWEST: usize = 6;
 
 /// A part of a row that leads to a page: a click on it with ctrl held opens `url`.
@@ -657,8 +656,8 @@ pub fn fenced_blocks(markdown: &str) -> Vec<(&str, String)> {
     blocks
 }
 
-/// The model's answer `width` columns wide: its prose within the reading column, its code
-/// on panels, then the addresses of its links. What leads to a page is returned, its rows
+/// The model's answer within `width` columns: prose, code on panels, then the addresses of
+/// its links. What leads to a page is returned, its rows
 /// counted from the first line added.
 #[cfg(test)]
 pub fn answer(text: &str, width: usize, lines: &mut Vec<Line<'static>>) -> Vec<Link> {
@@ -676,7 +675,6 @@ pub fn answer_with_find(
 ) -> Vec<Link> {
     let first_click = clicks.len();
     let start = lines.len();
-    let room = width.min(MEASURE + INDENT);
     let indent = || vec![Span::raw(" ".repeat(INDENT))];
     let mut links = Links::default();
     let rows: Vec<&str> = text.trim_end().split('\n').collect();
@@ -718,7 +716,7 @@ pub fn answer_with_find(
             }
             table(
                 &rows[start..at],
-                room,
+                width,
                 &mut links,
                 lines,
                 search.as_deref_mut(),
@@ -735,7 +733,7 @@ pub fn answer_with_find(
                 format!(
                     "{}{}",
                     " ".repeat(INDENT),
-                    "─".repeat(room - INDENT.min(room))
+                    "─".repeat(width.saturating_sub(INDENT))
                 ),
                 theme::fg(FAINT),
             ));
@@ -749,7 +747,7 @@ pub fn answer_with_find(
                 &spans,
                 indent(),
                 indent(),
-                room,
+                width,
                 lines,
                 search.as_deref_mut(),
             );
@@ -764,7 +762,14 @@ pub fn answer_with_find(
                 Span::raw(" ".repeat(INDENT)),
                 Span::styled("│ ", theme::fg(FAINT)),
             ];
-            prose(&spans, bar.clone(), bar, room, lines, search.as_deref_mut());
+            prose(
+                &spans,
+                bar.clone(),
+                bar,
+                width,
+                lines,
+                search.as_deref_mut(),
+            );
         } else if let Some((mark, rest)) = list_item(trimmed) {
             // A nested item keeps its depth; what wraps hangs under the item's text.
             let depth = INDENT + text_width(raw) - text_width(trimmed);
@@ -775,14 +780,14 @@ pub fn answer_with_find(
                 Span::styled(format!("{mark} "), theme::fg(HINT)),
             ];
             let rest = vec![Span::raw(" ".repeat(depth + text_width(&mark) + 1))];
-            prose(&spans, first, rest, room, lines, search.as_deref_mut());
+            prose(&spans, first, rest, width, lines, search.as_deref_mut());
         } else {
             inline(raw, theme::fg(TEXT), &mut links, &mut spans);
             prose(
                 &spans,
                 indent(),
                 indent(),
-                room,
+                width,
                 lines,
                 search.as_deref_mut(),
             );
@@ -941,11 +946,14 @@ mod tests {
     }
 
     #[test]
-    fn prose_stays_within_the_reading_column_and_code_keeps_the_width() {
+    fn prose_uses_the_available_width_as_code_does() {
         let long = "mot ".repeat(80);
-        let lines = rows(&long, 300);
-        assert!(lines.len() > 2);
-        assert!(lines.iter().all(|row| text_width(row) <= MEASURE + INDENT));
+        let narrow = rows(&long, 80);
+        assert!(narrow.len() > 4);
+        assert!(narrow.iter().all(|row| text_width(row) <= 80));
+        let wide = rows(&long, 300);
+        assert_eq!(wide.len(), 2);
+        assert!(text_width(&wide[0]) > 200 && text_width(&wide[0]) <= 300);
         let code = format!("```\n{}\n```", "x".repeat(200));
         assert!(drawn(&code, 300).iter().any(|line| line.width() > 200));
     }

@@ -30,8 +30,8 @@ its own icon, its sidebar and its two languages. This file is the reference for 
 - **A background is never set without its foreground**, so either palette stays readable.
 - **Both languages fit.** Every label exists in English (default) and French; layouts leave room for
   the longer of the two and truncate with `…` rather than wrap a label.
-- **Prose stays readable**: at most 100 columns of it, however wide the terminal (see *Reading
-  column*), where Grok spreads it over the whole width.
+- **Prose follows the layout**: answers and plans wrap at the width of the conversation, with
+  room for its margins and the sidebar when it is open (see *Reading column*).
 - **Same on Windows, Linux and macOS.** Only Unicode that the default fonts of the three systems draw:
   box drawing (rounded corners `╭╮╰╯`, the heavy `┃` and the dashed `┆` too), block elements
   (`▌ ▀ ▄ ━`), braille for the spinner, `◆ ◇ ◈ ✓ ✗ ■ ● ○ · • › ❯ ▸ ▾ ⏵ ❚ ⏎ ⇧ ⇥ ⇣`. The steps no
@@ -972,7 +972,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Reader**, as Grok's message reader: a modal with rounded corners and no title, only `[✗]`,
   from under the first row down to the composer's middle row, three columns in from the screen's
   edges, with the message alone in it, two columns from its frame: an answer or a plan drawn as
-  the conversation draws it (its prose within the reading column), a message in `STRONG`. Behind
+  the conversation draws it, wrapped to the reader's width, a message in `STRONG`. Behind
   it, as Grok's: the first row in `FAINT`, the composer idle (*Composer*) with its sides and its
   bottom border showing under the reader, and the conversation through its margins (not the focus
   frame). Its keys are in the footer, as Grok's: the arrows,
@@ -980,7 +980,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   ignored, on a last row `/ query   2 of 5` under a rule (`no match`, `aucun résultat`), the
   matches on `SELECTION` and the current one in the selected style, `Enter` the next one,
   `Esc` ends the search; `w` (`reader_wrap`) stops wrapping long lines, cut at the edge, `←`
-  `→` scrolling them (prose keeps its reading column), and back; `r` (`reader_raw`) shows the
+  `→` scrolling them, and back; `r` (`reader_raw`) shows the
   Markdown as written, and back; `Enter` quotes the whole message in the draft (as `Ctrl+l`)
   and gives the focus back to the composer; `Esc` or `[✗]` close it, the focus back on the
   item. Grok's filter (`f`) and selection (`v`) are left out: the mouse selects text.
@@ -992,11 +992,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   l’utilisateur en 5,0 s.`); a failed one: `Turn failed after 4s.` in `RED` (`Échec du tour
   après 4 s.`). It shows once the answer above it is revealed whole, never under text still
   being written (orcli #175).
-- **Reading column**: prose (an answer, a user's message, a page a web step read) is at most 100
-  columns wide, however wide the terminal: a line read from one edge of a wide screen to the other is
-  lost on the way back. Steps, their output and the turn's footer keep the conversation's width; a
-  user's block spans it too, its text within the column; a code block spans the reading column, or
-  more when a row of code is longer.
+- **Reading column**: answers and plans use the conversation's width, with space for the time
+  when the journal has it. A user's message and a page a web step read keep their text within
+  100 columns. Steps, their output and the turn's footer keep the conversation's width;
+  a user's block spans it too.
 - **Answer**: read as Markdown (`src/tui/markdown.rs`), its marks never shown. Its body in
   `TEXT`, the time it was written at the right of its first row (*Message times*). `**bold**`
   bold, `*italic*` italic, `~~struck~~` crossed out, a heading bold `HEADING` without its `#`. A
@@ -1005,7 +1004,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   table as Grok's: a full grid in dim `HINT` (`┌┬┐`, `├┼┤` under the header and between two
   rows, `└┴┘`, a `│` between two columns), the header bold `TEXT`, each column as wide as its
   widest cell; the alignment of the rule row (`:-:`, `--:`) kept, a column of numbers on the right;
-  too wide for the reading column, its widest columns narrow and their cells wrap. Under it, its
+  too wide for the conversation, its widest columns narrow and their cells wrap. Under it, its
   footer: `◇ table   [Copy TSV]   [Copy CSV]   [Copy Markdown]` (French `◇ tableau   [Copier
   TSV]   [Copier CSV]   [Copier Markdown]`), `◇ table` in `FAINT`, the buttons in `HINT`, the last
   ones left out when the row is too narrow (Grok's `[Copy HTML]` is not offered). A click on a
@@ -1036,8 +1035,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   <address>`. Only `http` and `https` addresses open. The mouse moving redraws the screen only when
   it comes over a link or leaves one.
 - **Code block** of an answer, as Grok's: its code on `PANEL` without a frame, a label or a
-  margin row, from the indent across the reading column (further when a row of code is longer,
-  never past the conversation), highlighted by its fence's language (syntect, the grammars `bat`
+  margin row, from the indent across 100 columns when space permits, wider to fit longer code
+  within the conversation, highlighted by its fence's language (syntect, the grammars `bat`
   uses, orcli's Tokyo Night theme of *Colours*; TypeScript and JSX read as JavaScript). An
   unknown language is plain `TEXT`. A row too long goes on under its indentation, not at the
   left edge (Grok wraps at column 0 and loses it). Under it, its footer: `◇ python   [Copy]`

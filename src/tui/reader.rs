@@ -96,9 +96,8 @@ impl Reader {
         }
     }
 
-    /// The text drawn `room` columns wide: Markdown read as the conversation reads it,
-    /// within the reading column, or the text as written; each line cut at the edge rather
-    /// than wrapped once wrapping is off.
+    /// The text drawn `room` columns wide: Markdown read as the conversation reads it or the
+    /// text as written. With wrapping off, each line is cut at the edge.
     pub fn lines(&self, room: usize) -> Vec<Line<'static>> {
         let room = match self.wrap {
             true => room.max(8),
@@ -117,12 +116,11 @@ impl Reader {
             }
             return lines;
         }
-        let style = match self.kind {
-            Kind::User => theme::fg(STRONG),
-            _ => theme::fg(TEXT),
+        let column = room.saturating_sub(MARGIN).max(1);
+        let (style, column) = match self.kind {
+            Kind::User => (theme::fg(STRONG), column.min(MEASURE)),
+            _ => (theme::fg(TEXT), column),
         };
-        // Two columns in, as an answer.
-        let column = room.saturating_sub(MARGIN).clamp(1, MEASURE);
         self.text
             .trim_end()
             .split('\n')
