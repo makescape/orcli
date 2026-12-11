@@ -106,6 +106,9 @@ orcli -c                   Opens the latest session of this folder
 orcli -s <id>              Opens a specific session
 orcli -c -p <prompt>        Continues the latest session for one turn
 orcli -s <id> -p <prompt>   Continues a specific session for one turn
+orcli review --base main --json
+orcli review --commit <ref>
+orcli review --uncommitted
 orcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 orcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 orcli call <method> [JSON] One raw RPC call, its answer on stdout
@@ -154,6 +157,35 @@ A write error goes to stderr and exits nonzero after the turn.
 
 With `git diff | orcli -p "review this"`, the diff follows the prompt in a `<stdin>`
 block. With `orcli -p` and no prompt argument, stdin provides the whole prompt.
+
+### Git review
+
+Run `orcli review` from inside a Git worktree with one of these scopes.
+
+- `--base <ref>` reviews the committed diff from the unique merge base with the local ref
+  to the current HEAD. orcli resolves both endpoints and the merge base to commit IDs first.
+- `--commit <ref>` reviews one resolved commit. For a merge commit the comparison is
+  against its first parent.
+- `--uncommitted` reviews staged, unstaged and untracked changes. The turn reads the live
+  worktree and index, so keep both stable while it runs. A clean worktree needs no model turn.
+
+A review starts a new read-only Plan session at the root of the current worktree. The
+model's findings are text on stdout, or in the `result` field with `--json`. Use the exit
+code and `status` to see how the command ended.
+
+| Exit code | JSON `status` | Meaning |
+| --- | --- | --- |
+| 0 | `completed` | The turn finished. `result` may contain findings. |
+| 0 | `no_changes` | The worktree was clean for `--uncommitted`. |
+| 1 | `failed` | Daemon startup, review execution or a permission request failed. |
+| 2 | `invalid_scope` | The Git scope could not be resolved. |
+| 130 | `failed` | The review was interrupted. |
+
+With `--json`, these outcomes include `scope`, `result`, `isError` and `error`.
+`scope.kind` is `base` (with `base`, `mergeBase` and `head` commit IDs), `commit` (with
+the `commit` ID) or `uncommitted`. An unresolved scope has `scope: null`. Turns that ran
+include the usual print-mode metadata. CLI argument or configuration errors, including
+conflicting scopes, exit with code 2 and a diagnostic on stderr.
 
 Enable completions with the command for your shell.
 

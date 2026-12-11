@@ -543,6 +543,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   object per line to standard output: `text` as it arrives, `tool` when a step starts and
   ends, `question` when the harness accepts a skip, and a final `result` with the fields of
   the `--json` object.
+- **Git review** (`orcli review --base <ref>|--commit <ref>|--uncommitted [--json]`):
+  checks the local scope before opening a daemon connection, then uses the same review
+  prompt as `/review` in a fresh read-only Plan turn using the print runner. A base
+  comparison pins the unique merge base and HEAD. A commit review pins its commit ID.
+  An uncommitted review reads the live index and worktree, and skips the turn if clean.
+  JSON adds the resolved `scope` and the execution `status`. Findings stay in `result`.
 - **Answer file** (`-o <file>`, `--output <file>`): after a print turn, writes its last answer
   as plain text to the file as well. A write error goes to standard error and fails the command.
 - **Piped input**: with a print prompt on the command line, text read from a pipe follows it

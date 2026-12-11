@@ -108,10 +108,6 @@ important boundaries, verified setup, lint and test commands (including running 
 test where supported), and conventions that are hard to infer from the code. Fold in
 applicable rules from existing project guidance and avoid generic advice. Edit only AGENTS.md.";
 
-const REVIEW_PROMPT: &str = "Review only the scope below. Inspect the changes and relevant
-surrounding code without modifying files. Report actionable findings from most to least
-severe, with the file and line, what can go wrong, and when. If you find no issues, say so.";
-
 /// The images one message may join, and the size of each, as the harness takes them
 /// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `orcharness-kernel-core`: 5 MB in base64).
 const MAX_IMAGES: usize = 10;
@@ -10579,7 +10575,7 @@ impl App {
     }
 
     fn run_review(&mut self, scope: &str) {
-        self.send_command_prompt(format!("{REVIEW_PROMPT}\n\nScope: {scope}"), Some(PLAN));
+        self.send_command_prompt(crate::review::prompt(scope), Some(PLAN));
     }
 
     fn toggle_session_preview(&mut self) {

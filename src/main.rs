@@ -17,6 +17,7 @@ mod install;
 mod interrupt;
 mod mcp;
 mod print;
+mod review;
 mod sessions;
 mod trace;
 mod tui;
@@ -38,6 +39,8 @@ orcli <command> [options]
 
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
+  review                 Review a Git scope in read-only Plan mode without the interface
+                         Choose exactly one of --base <ref>, --commit <ref>, or --uncommitted
   login <engine>         Sign in to a Bash engine (add device to use a code)
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
   sessions list          List the current folder's sessions (every folder with --all)
@@ -76,7 +79,7 @@ Options
   --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
-  --json                 status: the raw answer of harness_status; doctor: every raw answer; -p: one JSON object
+  --json                 status: raw harness_status; doctor: every raw answer; -p or review: one JSON object
                          A JSON array for sessions list. A JSON file for sessions export
   --json-stream          -p: live JSON events, one object per line, then the result
   -o, --output <file>    Destination file for sessions export or the last answer of -p
@@ -90,6 +93,8 @@ orcli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
+  review                 Relit un périmètre Git en mode Plan, en lecture seule et sans interface
+                         Choisis une seule option parmi --base <réf>, --commit <réf> et --uncommitted
   login <moteur>         Connecte un moteur Bash (ajoute device pour utiliser un code)
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
   sessions list          Liste les sessions du dossier courant (tous les dossiers avec --all)
@@ -128,7 +133,7 @@ Options
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
-  --json                 status : réponse brute de harness_status ; doctor : toutes les réponses brutes ; -p : un objet JSON
+  --json                 status : réponse brute de harness_status ; doctor : réponses brutes ; -p ou review : un objet JSON
                          Un tableau JSON pour sessions list. Un fichier JSON pour sessions export
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
   -o, --output <fichier> Destination de sessions export ou de la dernière réponse de -p
@@ -177,6 +182,7 @@ struct Options {
     output: Option<PathBuf>,
     force: bool,
     print: bool,
+    review: Option<review::Target>,
     debug: bool,
     /// `mcp add`: a remote server's address, and its `--header` and `--env` pairs in order.
     url: Option<String>,
@@ -275,6 +281,28 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--force" => options.force = true,
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
+            "--base" | "--commit" | "--uncommitted" => {
+                if options.review.is_some() {
+                    return Err(review_scope_usage().to_owned());
+                }
+                options.review = Some(match arg.as_str() {
+                    "--uncommitted" => review::Target::Uncommitted,
+                    flag => {
+                        let reference = value()?;
+                        if reference.is_empty() || reference.starts_with('-') {
+                            return Err(trf!(
+                                "{arg} expects a Git reference",
+                                "{arg} attend une référence Git"
+                            ));
+                        }
+                        if flag == "--base" {
+                            review::Target::Base(reference)
+                        } else {
+                            review::Target::Commit(reference)
+                        }
+                    }
+                });
+            }
             "--url" => options.url = Some(value()?),
             "--header" => options.headers.push(mcp::pair(&arg, &value()?)?),
             "--env" => options.env.push(mcp::pair(&arg, &value()?)?),
@@ -356,6 +384,35 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         )
         .to_owned());
     }
+    if options.review.is_some() {
+        if options.print || options.positional != ["review"] {
+            return Err(tr!(
+                "Git review options require orcli review",
+                "Les options de revue Git demandent orcli review"
+            )
+            .to_owned());
+        }
+        if options.yolo
+            || options.mode.as_deref().is_some_and(|mode| mode != "plan")
+            || options.placement.as_deref() == Some("worktree")
+            || options.workers
+            || options.last
+            || options.all
+        {
+            return Err(tr!(
+                "Review starts a new read-only Plan session in the current Git worktree",
+                "La revue ouvre une nouvelle session Plan en lecture seule dans le worktree Git courant"
+            )
+            .to_owned());
+        }
+    } else if !options.print
+        && options
+            .positional
+            .first()
+            .is_some_and(|word| word == "review")
+    {
+        return Err(review_scope_usage().to_owned());
+    }
     if options.workers {
         if options.placement.as_deref() == Some("folder") {
             return Err(tr!(
@@ -367,6 +424,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         options.placement = Some("worktree".into());
     }
     Ok(options)
+}
+
+fn review_scope_usage() -> &'static str {
+    tr!(
+        "Review requires exactly one of --base <ref>, --commit <ref>, or --uncommitted",
+        "La revue exige une seule option parmi --base <réf>, --commit <réf> et --uncommitted"
+    )
 }
 
 /// The harness of this command: `--harness`, `ORCLI_HARNESS`, else the installed package.
@@ -771,8 +835,21 @@ fn print_turn(options: &Options) -> Result<u8, String> {
     }
     let folder = std::env::current_dir()
         .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
+    run_turn(options, prompt, folder, None)
+}
+
+fn run_turn(
+    options: &Options,
+    prompt: String,
+    folder: PathBuf,
+    review_scope: Option<&review::Scope>,
+) -> Result<u8, String> {
     let (harness, data) = harness(options)?;
-    let mode = session_mode(options, harness.kind)?;
+    let mode = if review_scope.is_some() {
+        "plan".to_owned()
+    } else {
+        session_mode(options, harness.kind)?
+    };
     print::run(
         &harness,
         &data,
@@ -796,6 +873,7 @@ fn print_turn(options: &Options) -> Result<u8, String> {
                 .map(print::Resume::Id)
                 .or(options.last.then_some(print::Resume::Last)),
             output: options.output.clone(),
+            review_scope,
         },
     )
 }
@@ -899,6 +977,9 @@ fn main() -> ExitCode {
     if debug_asked(&options, std::env::var("ORCLI_DEBUG").ok().as_deref()) {
         start_trace(&options);
     }
+    if let Some(target) = &options.review {
+        return ExitCode::from(review::run(&options, target));
+    }
     if options.print {
         return match print_turn(&options) {
             Ok(code) => ExitCode::from(code),
@@ -974,6 +1055,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_is_still_literal_prompt_text_in_print_mode() {
+        let options = parse(["-p", "review"].map(String::from)).unwrap();
+        assert!(options.print);
+        assert!(options.review.is_none());
+        assert_eq!(options.positional, ["review"]);
+    }
 
     /// `orcli --debug call <method> '{"apiKey":…}'`: the header of the trace names the
     /// method, never its parameters, which are written unmasked there.
