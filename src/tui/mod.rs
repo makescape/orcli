@@ -53,8 +53,9 @@ mod wrap;
 pub use app::Settings;
 pub use sessions::Resume;
 
+#[cfg(test)]
 use crate::daemon::Daemon;
-use crate::install::Harness;
+use crate::{daemon::Endpoint, install::Harness};
 use app::{App, Msg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{SetCursorStyle, Show};
@@ -71,7 +72,6 @@ use ratatui::crossterm::terminal::{
     EndSynchronizedUpdate, EnterAlternateScreen,
 };
 use std::io::IsTerminal;
-use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -79,8 +79,8 @@ use std::time::{Duration, Instant};
 /// The spinner's pace, and how often the elapsed time of a turn is redrawn.
 const TICK: Duration = Duration::from_millis(250);
 
-/// Opens the session on `harness` and `data` and runs it until the user leaves.
-pub fn run(harness: &Harness, data: &Path, settings: Settings) -> Result<(), String> {
+/// Opens the session on the chosen endpoint and runs it until the user leaves.
+pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
             "orcli opens in an interactive terminal; for a script, see `orcli help`",
@@ -92,13 +92,10 @@ pub fn run(harness: &Harness, data: &Path, settings: Settings) -> Result<(), Str
     let events = tx.clone();
     // The interface opens once the daemon has said its protocol; until then, a line says why
     // nothing shows yet.
-    let daemon = Arc::new(Daemon::start_waiting(
-        harness,
-        data,
+    let daemon = Arc::new(endpoint.start_waiting(
         move |incoming| {
             let _ = events.send(Msg::Daemon(incoming));
         },
-        crate::daemon::PROTOCOL_WAIT,
         || {
             eprintln!(
                 "{}",
@@ -110,7 +107,7 @@ pub fn run(harness: &Harness, data: &Path, settings: Settings) -> Result<(), Str
         },
     )?);
     let mut app = App::new(Some(daemon), tx.clone(), settings);
-    app.bash_harness = harness.kind == crate::install::HarnessKind::Bash;
+    app.bash_harness = endpoint.kind() == crate::install::HarnessKind::Bash;
 
     // `init` also restores the terminal if orcli panics.
     let mut terminal = ratatui::init();
@@ -191,7 +188,10 @@ pub fn run(harness: &Harness, data: &Path, settings: Settings) -> Result<(), Str
         &pause,
         &mut enhanced,
         mouse,
-        harness,
+        match endpoint {
+            Endpoint::Local { harness, .. } => Some(harness),
+            Endpoint::Ssh(_) => None,
+        },
     );
     drop(pause);
     // The terminal is given back first: the cleanup below never holds it.
@@ -312,10 +312,11 @@ fn epilogue(app: &App) -> Option<String> {
     if let Some(title) = title.filter(|title| !title.is_empty()) {
         lines.push(row("Session", &title));
     }
-    lines.push(row(
-        tr!("Continue", "Reprendre"),
-        &format!("orcli -s {task}"),
-    ));
+    let resume = match app.ssh_host() {
+        Some(host) => format!("orcli --ssh {host} -s {task}"),
+        None => format!("orcli -s {task}"),
+    };
+    lines.push(row(tr!("Continue", "Reprendre"), &resume));
     if let Some(tokens) = app.activity.tokens.filter(|tokens| *tokens > 0) {
         let tokens = activity::count(tokens);
         lines.push(row(
@@ -394,7 +395,7 @@ fn pump(
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
     mouse: bool,
-    harness: &Harness,
+    harness: Option<&Harness>,
 ) -> Result<(), String> {
     let mut redraw = true;
     let mut drawn_at = Instant::now();
@@ -408,7 +409,7 @@ fn pump(
             app.edited_externally(result);
             redraw = true;
         }
-        if let Some(engine) = app.external_login.take() {
+        if let (Some(engine), Some(harness)) = (app.external_login.take(), harness) {
             tab.restore();
             let result = in_terminal(terminal, pause, enhanced, mouse, || {
                 harness.bash_login(&engine, false)
