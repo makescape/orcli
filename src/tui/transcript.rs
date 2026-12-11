@@ -3361,9 +3361,12 @@ fn item_lines(
             if *live || shown.is_some_and(|shown| shown < text.len()) {
                 shown_text.truncate(closed_end(&shown_text));
             }
+            let body_width = look.time.as_deref().map_or(width, |time| {
+                width.saturating_sub(text_width(time) + 4).max(8)
+            });
             links.extend(markdown::answer_with_find(
                 &shown_text,
-                width,
+                body_width,
                 lines,
                 search,
                 buttons,
@@ -4740,17 +4743,30 @@ mod tests {
     }
 
     #[test]
-    fn a_message_and_an_answer_stay_within_the_reading_column() {
+    fn an_answer_reflows_on_resize_while_the_user_message_keeps_its_reading_width() {
         let mut transcript = Transcript::default();
         transcript.push(Item::User("mot ".repeat(100)));
         transcript.push(Item::Assistant {
-            text: "**mot** ".repeat(100),
+            text: "**réponse** ".repeat(60),
             live: false,
         });
+        let stamp = 1_800_000_000_000;
+        transcript.stamps.insert(1, stamp);
+        let time = clock(stamp).unwrap();
+        let narrow = rows(&transcript, 80, false);
+        assert!(narrow.iter().all(|row| text_width(row) <= 80));
         let wide = rows(&transcript, 300, false);
-        assert!(wide.len() > 6);
-        assert!(wide.iter().all(|row| text_width(row) <= MEASURE + PROMPT));
-        assert!(wide.iter().all(|row| !row.contains('*')));
+        let first = wide.iter().position(|row| row.contains("réponse")).unwrap();
+        assert!(wide[..first]
+            .iter()
+            .all(|row| text_width(row) <= MEASURE + PROMPT));
+        assert_eq!(wide[first..].len(), 2);
+        assert!(text_width(&wide[first]) > 200);
+        assert!(wide[first].ends_with(&time));
+        assert!(wide[first..]
+            .iter()
+            .all(|row| text_width(row) <= 300 && !row.contains('*')));
+        assert_eq!(rows(&transcript, 80, false), narrow);
     }
 
     #[test]
