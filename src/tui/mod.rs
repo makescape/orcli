@@ -3347,6 +3347,8 @@ mod tests {
             .borrow()
             .iter()
             .any(|(name, _)| *name == "harness_undo_turn"));
+        // The slash menu's listing has completed before the checkpoint edits below.
+        app.update(Msg::Reply(Call::McpPrompts(task.into(), 1), Ok(json!([]))));
 
         app.update(Msg::Reply(
             Call::Status,

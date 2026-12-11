@@ -613,6 +613,7 @@ pub struct Change {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TurnEditProgress {
+    WaitingForPrompts { redo: bool },
     Requested,
     Notified,
     Answered,
@@ -950,9 +951,9 @@ pub struct App {
     mcp_prompts: Option<(String, Vec<prompts::Prompt>)>,
     /// The harness has no `harness_mcp_prompts` (before 0.2.28): it is not asked again.
     mcp_prompts_unsupported: bool,
-    /// The latest listing of the prompts, and whether it still waits for its answer.
+    /// The latest listing of the prompts, and which task awaits its answer, if any.
     prompts_asked: u32,
-    prompts_listing: bool,
+    prompts_listing: Option<String>,
     /// The count of `turns` the last listing was asked at: it holds until a turn ends or
     /// `/mcps` connects or disconnects a server (`None`: ask again).
     prompts_read_at: Option<u32>,
@@ -1265,7 +1266,7 @@ impl App {
             mcp_prompts: None,
             mcp_prompts_unsupported: false,
             prompts_asked: 0,
-            prompts_listing: false,
+            prompts_listing: None,
             prompts_read_at: None,
             prompt_pending: None,
             prompts_run: 0,
@@ -6004,21 +6005,30 @@ impl App {
                 self.load_catalog();
             }
             (Call::Catalog(_), Err(_)) => self.catalog = Catalog::Loaded(Vec::new()),
-            (Call::McpPrompts(_, asked), _) if asked != self.prompts_asked => {}
-            (Call::McpPrompts(task, _), Ok(answer)) => {
-                self.prompts_listing = false;
-                if self.task.as_deref() == Some(task.as_str()) {
-                    self.mcp_prompts = Some((task, prompts::read(&answer)));
-                    self.refresh_prompt_choices();
+            (Call::McpPrompts(task, asked), result) if asked == self.prompts_asked => {
+                self.prompts_listing = None;
+                let current_task = self.task.as_ref() == Some(&task);
+                match result {
+                    Ok(answer) if current_task => {
+                        self.mcp_prompts = Some((task.clone(), prompts::read(&answer)));
+                        self.refresh_prompt_choices();
+                    }
+                    Ok(_) => {}
+                    // A harness before 0.2.28 has no prompts and is not asked again.
+                    // Any other failure keeps the last list, unsaid.
+                    Err(error) => {
+                        self.prompts_read_at = None;
+                        if catalog::unknown_method(&error) && error.contains("harness_mcp_prompts")
+                        {
+                            self.mcp_prompts_unsupported = true;
+                        }
+                    }
                 }
-            }
-            // A harness before 0.2.28 has no prompts: the menu goes on without them, and
-            // it is not asked again. Any other failure keeps the last list, unsaid.
-            (Call::McpPrompts(..), Err(error)) => {
-                self.prompts_listing = false;
-                self.prompts_read_at = None;
-                if catalog::unknown_method(&error) && error.contains("harness_mcp_prompts") {
-                    self.mcp_prompts_unsupported = true;
+                if let Some(TurnEditProgress::WaitingForPrompts { redo }) = self.turn_edit {
+                    self.turn_edit = None;
+                    if current_task {
+                        self.request_turn_edit(task, redo);
+                    }
                 }
             }
             (Call::McpPrompt(task, _), _) if self.task.as_deref() != Some(task.as_str()) => {}
@@ -8753,9 +8763,14 @@ impl App {
 
     /// Asks the harness for the task's prompts, between two turns only: it refuses during
     /// one. Without a task there are none (the harness needs one). Once per task until a
-    /// turn ends or `/mcps` changes a connection, and never twice at a time.
+    /// turn ends or `/mcps` changes a connection, with no overlapping listing or turn edit.
     fn ask_prompts(&mut self) {
-        if self.mcp_prompts_unsupported || self.busy || self.halting || self.prompts_listing {
+        if self.mcp_prompts_unsupported
+            || self.busy
+            || self.halting
+            || self.prompts_listing.is_some()
+            || self.editing_turn()
+        {
             return;
         }
         let Some(task) = self.task.clone() else {
@@ -8766,7 +8781,7 @@ impl App {
             return;
         }
         self.prompts_asked += 1;
-        self.prompts_listing = true;
+        self.prompts_listing = Some(task.clone());
         self.prompts_read_at = Some(self.turns);
         let params = json!({ "taskId": task });
         let call = Call::McpPrompts(task, self.prompts_asked);
@@ -8989,6 +9004,15 @@ impl App {
             self.dialog = Some(Dialog::ConfirmUndo);
             return;
         }
+        // The daemon holds this task until the prompt listing answers.
+        if self.prompts_listing.as_ref() == Some(&task) {
+            self.turn_edit = Some(TurnEditProgress::WaitingForPrompts { redo });
+        } else {
+            self.request_turn_edit(task, redo);
+        }
+    }
+
+    fn request_turn_edit(&mut self, task: String, redo: bool) {
         self.turn_edit = Some(TurnEditProgress::Requested);
         self.call(
             Call::TurnEdit(task.clone(), redo),
@@ -18058,6 +18082,97 @@ mod tests {
     }
 
     #[test]
+    fn turn_edits_wait_for_slash_prompt_discovery() {
+        for (command, method, redo, listed) in [
+            ("/undo", "harness_undo_turn", false, Ok(json!([]))),
+            (
+                "/redo",
+                "harness_redo_turn",
+                true,
+                Err("prompt listing failed".to_owned()),
+            ),
+        ] {
+            let mut app = app();
+            let task = "desk-t";
+            let expected = [json!({ "taskId": task })];
+            app.task = Some(task.into());
+            app.update(Msg::Reply(
+                Call::Status,
+                Ok(json!({ "turnEditProtocol": 1 })),
+            ));
+
+            type_text(&mut app, command);
+            assert_eq!(calls_of(&app, "harness_mcp_prompts"), expected);
+            let listing = app.prompts_asked;
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            if !redo {
+                assert!(matches!(app.dialog, Some(Dialog::ConfirmUndo)));
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert!(
+                calls_of(&app, method).is_empty(),
+                "{method} was sent before the prompt listing replied"
+            );
+            app.update(Msg::Reply(
+                Call::McpPrompts(task.into(), listing - 1),
+                Ok(json!([])),
+            ));
+            assert!(calls_of(&app, method).is_empty());
+
+            app.update(Msg::Reply(Call::McpPrompts(task.into(), listing), listed));
+            assert_eq!(calls_of(&app, method), expected);
+            // Opening the menu again cannot start another read during the edit, even
+            // when the listing failed and would otherwise be retried.
+            type_text(&mut app, "/");
+            assert_eq!(calls_of(&app, "harness_mcp_prompts"), expected);
+            let refusal = "turn edit refused by the harness";
+            app.update(Msg::Reply(
+                Call::TurnEdit(task.into(), redo),
+                Err(refusal.into()),
+            ));
+            assert_eq!(app.flash_text(), Some(refusal));
+            assert_eq!(calls_of(&app, method).len(), 1);
+        }
+    }
+
+    #[test]
+    fn leaving_the_session_discards_a_turn_edit_waiting_for_prompts() {
+        let mut app = app();
+        let old_task = "desk-t";
+        app.task = Some(old_task.into());
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "turnEditProtocol": 1 })),
+        ));
+        type_text(&mut app, "/undo");
+        let listing = app.prompts_asked;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_undo_turn").is_empty());
+
+        type_text(&mut app, "/new");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_close"),
+            [json!({ "taskId": old_task })]
+        );
+        app.task = Some("desk-next".into());
+        type_text(&mut app, "/redo");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_redo_turn"),
+            [json!({ "taskId": "desk-next" })]
+        );
+
+        app.update(Msg::Reply(
+            Call::McpPrompts(old_task.into(), listing),
+            Ok(json!([])),
+        ));
+        assert!(calls_of(&app, "harness_undo_turn").is_empty());
+        assert_eq!(calls_of(&app, "harness_redo_turn").len(), 1);
+    }
+
+    #[test]
     fn mcp_prompts_are_slash_commands_whose_text_is_sent_as_typed() {
         let project = tempfile::tempdir().unwrap();
         let commands = project.path().join(".orcli/commands");
@@ -18398,6 +18513,10 @@ mod tests {
             assert!(app.editor.is_empty());
             assert!(calls_of(&app, method).is_empty());
         }
+        app.update(Msg::Reply(
+            Call::McpPrompts("desk-turn".into(), app.prompts_asked),
+            Ok(json!([])),
+        ));
         app.update(Msg::Reply(
             Call::Status,
             Ok(json!({ "turnEditProtocol": 1, "compactionProtocol": 1 })),
