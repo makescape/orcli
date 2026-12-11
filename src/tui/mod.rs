@@ -807,14 +807,11 @@ mod tests {
         app.update(engines());
         app.task = Some("desk".into());
         app.transcript.push(Item::User("salut".into()));
-        let models: Vec<serde_json::Value> = (0..13)
-            .map(|at| json!({ "id": format!("m{at}"), "name": format!("Modèle {at}") }))
+        let engines: Vec<serde_json::Value> = (0..13)
+            .map(|at| json!({ "id": format!("engine{at}"), "name": format!("Moteur {at}") }))
             .collect();
-        app.update(Msg::Reply(
-            Call::Models(app.models_asked),
-            Ok(json!(models)),
-        ));
-        app.editor.set("/model".into());
+        app.update(Msg::Reply(Call::Engines, Ok(json!(engines))));
+        app.editor.set("/engine".into());
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.dialog, Some(dialog::Dialog::Picker(_))));
         for size in [(80, 13), (80, 24)] {
@@ -824,7 +821,7 @@ mod tests {
                 "{size:?}: {rows:#?}"
             );
             assert!(
-                has(&rows, "Modèle  › tape pour filtrer"),
+                has(&rows, "Moteur  › tape pour filtrer"),
                 "{size:?}: {rows:#?}"
             );
             assert!(
@@ -834,7 +831,7 @@ mod tests {
         }
         // Longer than its rows: a track in its last column, its thumb FAINT at the top.
         let buffer = frame(&mut app, 80, 24);
-        let (_, y) = locate(&buffer, "Modèle  ›").unwrap();
+        let (_, y) = locate(&buffer, "Moteur  ›").unwrap();
         let right = 80 - 3;
         assert_eq!(buffer[(right, y + 1)].bg, theme::FAINT);
         let last = (y + 2..24)
@@ -847,6 +844,37 @@ mod tests {
         }
         let rows = screen(&mut app, 80, 13);
         assert!(has(&rows, "❯ "), "{rows:#?}");
+    }
+
+    #[test]
+    fn model_command_opens_a_modal_that_updates_with_the_engine_catalog() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.editor.set("/model".into());
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let rows = screen(&mut app, 100, 40);
+        assert!(has(&rows, "Modèle") && has(&rows, "[✗]"), "{rows:#?}");
+        assert!(has(&rows, "Chargement des modèles"), "{rows:#?}");
+
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Err("La session Codex a expiré".into()),
+        ));
+        let rows = screen(&mut app, 100, 40);
+        assert!(has(&rows, "La session Codex a expiré"), "{rows:#?}");
+
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([{ "id": "gpt-sol", "name": "GPT Sol" }])),
+        ));
+        press(&mut app, KeyCode::Char('g'));
+        press_ctrl(&mut app, 'f');
+        let rows = screen(&mut app, 100, 40);
+        assert!(has(&rows, "★ GPT Sol"), "{rows:#?}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-sol"));
     }
 
     #[test]

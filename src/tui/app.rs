@@ -3156,11 +3156,12 @@ impl App {
             .filter_map(|model| {
                 let slug = model["id"].as_str().filter(|id| !id.ends_with(":batch"))?;
                 let id = format!("{OPENROUTER}/{slug}");
-                Some(Choice::new(
-                    &id,
-                    model["name"].as_str().unwrap_or(slug),
-                    slug,
-                ))
+                let mut choice = Choice::new(&id, model["name"].as_str().unwrap_or(slug), slug);
+                choice.favorite = self
+                    .model_order
+                    .get(OPENROUTER)
+                    .is_some_and(|order| order.favorites.contains(&id));
+                Some(choice)
             })
             .collect();
         if choices.is_empty() {
@@ -3337,7 +3338,9 @@ impl App {
                 ),
             );
         }
-        if self.task.is_some() && !self.can_switch_engine() {
+        let changed = self.settings.engine.as_deref() != Some(OPENROUTER)
+            || self.instance().as_deref() != Some(instance.as_str());
+        if changed && self.task.is_some() && !self.can_switch_engine() {
             return self.openrouter_retry(
                 Some(OpenRouterSelection {
                     model,
@@ -3363,8 +3366,6 @@ impl App {
             );
         }
         self.dialog = None;
-        let changed = self.settings.engine.as_deref() != Some(OPENROUTER)
-            || self.instance().as_deref() != Some(instance.as_str());
         self.openrouter_instance = Some(instance.clone());
         if changed {
             self.set_engine(OPENROUTER.to_owned());
@@ -3863,6 +3864,28 @@ impl App {
         choices
     }
 
+    fn refresh_model_picker(&mut self) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        if picker.kind != PickerKind::Model || picker.inline {
+            return;
+        }
+        let selected = picker.chosen();
+        let choices =
+            if self.models_error.is_none() && (self.models_answered || !self.models.is_empty()) {
+                self.model_choices()
+            } else {
+                Vec::new()
+            };
+        if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+            picker.choices = choices;
+            picker.selected = selected
+                .and_then(|choice| picker.visible().iter().position(|row| row.id == choice.id))
+                .unwrap_or_default();
+        }
+    }
+
     fn set_model(&mut self, model: String) {
         self.settings.model = Some(model).filter(|id| !id.is_empty());
         let efforts = self.efforts();
@@ -3877,15 +3900,20 @@ impl App {
         self.remember_choice();
     }
 
-    fn toggle_favorite(&mut self, model: &str) {
-        if let Some(engine) = self.settings.engine.clone() {
-            let order = self.model_order.entry(engine.clone()).or_default();
-            match order.favorites.iter().position(|id| id == model) {
-                Some(at) => drop(order.favorites.remove(at)),
-                None => order.favorites.push(model.to_owned()),
+    fn toggle_favorite(&mut self, engine: &str, model: &str) -> bool {
+        let order = self.model_order.entry(engine.to_owned()).or_default();
+        let favorite = match order.favorites.iter().position(|id| id == model) {
+            Some(at) => {
+                order.favorites.remove(at);
+                false
             }
-            self.remember_model_order(&engine);
-        }
+            None => {
+                order.favorites.push(model.to_owned());
+                true
+            }
+        };
+        self.remember_model_order(engine);
+        favorite
     }
 
     fn remember_model_order(&self, engine: &str) {
@@ -5560,6 +5588,7 @@ impl App {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
                 self.models_answered = true;
+                self.refresh_model_picker();
                 // The name shown next time, before the list comes.
                 self.remember_choice();
                 self.release_pending();
@@ -5570,6 +5599,7 @@ impl App {
                 self.models.clear();
                 self.models_error = Some(error);
                 self.models_answered = true;
+                self.refresh_model_picker();
                 self.release_pending();
             }
             // An answer about a task left meanwhile (another session opened, `/new`): it
@@ -6091,6 +6121,7 @@ impl App {
         // Whatever an earlier request answers now is for another engine or instance.
         self.models_asked += 1;
         (self.models_key, self.models_stale, self.models_answered) = (None, false, false);
+        self.refresh_model_picker();
         if let Some(engine) = self.settings.engine.clone() {
             let instance = self.instance();
             let mut params = json!({ "engine": engine });
@@ -6767,7 +6798,12 @@ impl App {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
                 keymap::Scope::Session
             }
-            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model => {
+            Some(Dialog::Picker(picker))
+                if matches!(
+                    picker.kind,
+                    PickerKind::Model | PickerKind::OpenRouterModels
+                ) =>
+            {
                 keymap::Scope::Model
             }
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Agents => {
@@ -7528,7 +7564,7 @@ impl App {
                 picker.kind,
                 PickerKind::ReviewBase | PickerKind::ReviewCommit | PickerKind::ReviewCustom
             ) {
-                let back = picker.back;
+                let back = picker.back.clone();
                 let scope = match picker.kind {
                     PickerKind::ReviewBase => 1,
                     PickerKind::ReviewCommit => 2,
@@ -7542,37 +7578,15 @@ impl App {
                 return;
             }
         }
-        let back = match &self.dialog {
-            Some(Dialog::Picker(picker)) if picker.back => Some(picker.kind),
+        let back = match &mut self.dialog {
+            Some(Dialog::Picker(picker)) => picker.back.take(),
             _ => None,
         };
         self.dialog = None;
-        let Some(kind) = back else {
+        let Some(id) = back else {
             return;
         };
         self.open_commands(String::new());
-        let id = match kind {
-            PickerKind::Engine => "engine",
-            PickerKind::Model => "model",
-            PickerKind::Effort => "effort",
-            PickerKind::Speed => "speed",
-            PickerKind::Mode => "mode",
-            PickerKind::Lang => "lang",
-            PickerKind::Theme => "theme",
-            PickerKind::Density => "density",
-            PickerKind::Skill => "skills",
-            PickerKind::Login => "login",
-            PickerKind::OpenRouterModels => "engine",
-            PickerKind::Copy => "copy",
-            PickerKind::Review
-            | PickerKind::ReviewBase
-            | PickerKind::ReviewCommit
-            | PickerKind::ReviewCustom => "review",
-            PickerKind::Fork => "fork",
-            PickerKind::Agents => "agents",
-            PickerKind::Rules => "rules",
-            PickerKind::Command | PickerKind::Session | PickerKind::File => return,
-        };
         if let Some(Dialog::Picker(palette)) = &mut self.dialog {
             let at = palette.choices.iter().position(|choice| choice.id == id);
             palette.selected = at.unwrap_or(0);
@@ -10417,16 +10431,16 @@ impl App {
                     self.engine_choices(),
                 )));
             }
+            "model"
+                if self.settings.engine.as_deref() == Some(OPENROUTER) && !self.bash_harness =>
+            {
+                self.open_openrouter();
+            }
             "model" => {
-                if let (true, Some(error)) = (self.models.is_empty(), &self.models_error) {
-                    self.flash(error.clone());
-                    return;
-                }
-                self.dialog = Some(Dialog::Picker(Picker::new(
-                    PickerKind::Model,
-                    tr!("Model", "Modèle"),
-                    self.model_choices(),
-                )));
+                let mut picker = Picker::new(PickerKind::Model, tr!("Model", "Modèle"), Vec::new());
+                picker.empty = Some(tr!("Loading models…", "Chargement des modèles…"));
+                self.dialog = Some(Dialog::Picker(picker));
+                self.refresh_model_picker();
             }
             "effort" => {
                 if !self.open_efforts() {
@@ -10650,12 +10664,27 @@ impl App {
             return self.menu_key(key, raw);
         }
         if action == Some(KeyAction::ModelFavorite)
-            && matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
+            && matches!(&self.dialog, Some(Dialog::Picker(picker))
+                if matches!(picker.kind, PickerKind::Model | PickerKind::OpenRouterModels))
         {
             if let Some(Dialog::Picker(mut picker)) = self.dialog.take() {
-                if let Some(choice) = picker.chosen().filter(|choice| !choice.id.is_empty()) {
-                    self.toggle_favorite(&choice.id);
-                    picker.choices = self.model_choices();
+                let engine = match picker.kind {
+                    PickerKind::OpenRouterModels => Some(OPENROUTER.to_owned()),
+                    _ => self.settings.engine.clone(),
+                };
+                if let (Some(engine), Some(choice)) = (
+                    engine,
+                    picker.chosen().filter(|choice| !choice.id.is_empty()),
+                ) {
+                    let favorite = self.toggle_favorite(&engine, &choice.id);
+                    if picker.kind == PickerKind::OpenRouterModels {
+                        if let Some(row) = picker.choices.iter_mut().find(|row| row.id == choice.id)
+                        {
+                            row.favorite = favorite;
+                        }
+                    } else {
+                        picker.choices = self.model_choices();
+                    }
                     picker.selected = picker
                         .visible()
                         .iter()
@@ -10683,7 +10712,7 @@ impl App {
         match key.code {
             KeyCode::Esc => self.leave_picker(),
             KeyCode::Left
-                if picker.back
+                if picker.back.is_some()
                     || matches!(
                         picker.kind,
                         PickerKind::ReviewBase
@@ -10732,7 +10761,7 @@ impl App {
                     }
                     return;
                 }
-                let (kind, chosen, back) = (picker.kind, picker.chosen(), picker.back);
+                let (kind, chosen) = (picker.kind, picker.chosen());
                 if kind == PickerKind::OpenRouterModels {
                     if let Some(choice) = chosen {
                         self.pick(kind, choice);
@@ -10740,18 +10769,28 @@ impl App {
                     return;
                 }
                 if chosen.is_none()
-                    && matches!(kind, PickerKind::ReviewBase | PickerKind::ReviewCommit)
+                    && matches!(
+                        kind,
+                        PickerKind::Model | PickerKind::ReviewBase | PickerKind::ReviewCommit
+                    )
                 {
                     return;
                 }
+                let back = picker.back.take();
                 self.dialog = None;
                 if let Some(choice) = chosen {
+                    let back = if kind == PickerKind::Command {
+                        Some(choice.id.clone())
+                    } else {
+                        back
+                    };
                     self.pick(kind, choice);
                     // A list the palette opened, or the one that follows it (a model's
                     // effort), leads back to the palette.
                     if let Some(Dialog::Picker(next)) = &mut self.dialog {
-                        next.back = (back || kind == PickerKind::Command)
-                            && next.kind != PickerKind::Session;
+                        if next.kind != PickerKind::Session {
+                            next.back = back;
+                        }
                     }
                 }
             }
@@ -13635,6 +13674,38 @@ mod tests {
     }
 
     #[test]
+    fn model_command_opens_the_openrouter_modal_without_a_key() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        app.settings.engine = Some(OPENROUTER.into());
+        app.models_error = Some("OpenRouter key missing".into());
+        type_text(&mut app, "/model");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).kind, PickerKind::OpenRouterModels);
+        openrouter_preview(&mut app);
+        assert_eq!(picker_of(&app).frontier, ["openrouter/vendor/two"]);
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert!(picker_of(&app).choices[0].favorite);
+        assert_eq!(app.settings.model, None);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        type_text(&mut app, "model");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).kind, PickerKind::OpenRouterModels);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "model");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        openrouter_preview(&mut app);
+        assert!(picker_of(&app).choices[0].favorite);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Ok(json!([])));
+        assert!(matches!(
+            &sign_in(&app).kind,
+            SignInKind::ApiKey { model: Some(model), .. } if model.id == "openrouter/vendor/two"
+        ));
+    }
+
+    #[test]
     fn openrouter_frontier_groups_distinct_models_by_provider_and_hides_batch_variants() {
         let mut app = app();
         with_openrouter(&mut app);
@@ -13833,9 +13904,13 @@ mod tests {
             ])),
         ));
         assert_eq!(app.settings.model.as_deref(), Some("old-model"));
+        // A turn that started while choosing only prevents switching engines or instances.
+        app.busy = true;
         openrouter_models(&mut app);
         assert_eq!(app.settings.model.as_deref(), Some("openrouter/vendor/two"));
         assert_eq!(app.instance().as_deref(), Some("fixed"));
+        assert_eq!(app.task.as_deref(), Some("open-task"));
+        assert!(app.busy);
         assert_eq!(app.editor.text(), "my draft");
         assert!(app.sent.borrow().iter().all(|(method, _)| {
             !matches!(*method, "harness_provider_instance_add" | "harness_close")
@@ -13982,11 +14057,13 @@ mod tests {
     #[test]
     fn the_model_list_of_an_engine_without_models_says_why_as_the_harness_did() {
         let mut app = app();
-        let why = "OpenRouter demande une connexion avec sa propre clé d’API dans Fournisseurs";
-        app.update(Msg::Reply(Call::Models(app.models_asked), Err(why.into())));
+        let why = "La session Codex a expiré";
         app.command("model");
-        assert!(app.dialog.is_none());
-        assert_eq!(app.flash_text(), Some(why));
+        app.update(Msg::Reply(Call::Models(app.models_asked), Err(why.into())));
+        assert_eq!(picker_of(&app).kind, PickerKind::Model);
+        assert!(picker_of(&app).choices.is_empty());
+        assert_eq!(app.models_error.as_deref(), Some(why));
+        assert_eq!(app.flash_text(), None);
     }
 
     #[test]

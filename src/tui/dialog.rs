@@ -133,8 +133,8 @@ pub struct Picker {
     pub openrouter: Option<OpenRouterConnect>,
     /// OpenRouter engine model IDs in the provider's ranking order.
     pub frontier: Vec<String>,
-    /// Opened from the palette: leaving it goes back there instead of closing.
-    pub back: bool,
+    /// Command to return to when this picker was opened from the palette.
+    pub back: Option<String>,
     /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
     /// where that character and what follows it stay as they filter the list.
     pub inline: bool,
@@ -152,7 +152,7 @@ impl Picker {
             empty: None,
             openrouter: None,
             frontier: Vec::new(),
-            back: false,
+            back: None,
             inline: false,
         }
     }
