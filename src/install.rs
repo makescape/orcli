@@ -94,14 +94,14 @@ pub fn selected(program: PathBuf) -> Result<Harness, String> {
         }
         (HarnessKind::Bash, true) => {
             let explicit = std::env::var_os("ORCLI_BASH_HARNESS").filter(|path| !path.is_empty());
-            let packaged = home().ok().map(|home| home.join("bin").join(BASH_PROGRAM));
-            if let Some(packaged) = packaged
-                .filter(|path| explicit.is_none() && path.is_absolute() && is_executable(path))
-            {
-                packaged
-            } else {
-                bash_program(explicit.as_deref(), std::env::var_os("PATH").as_deref())?
-            }
+            let installed = explicit
+                .is_none()
+                .then(|| home().ok().and_then(|home| installed_bash(&home)))
+                .flatten();
+            installed.map_or_else(
+                || bash_program(explicit.as_deref(), std::env::var_os("PATH").as_deref()),
+                Ok,
+            )?
         }
         (HarnessKind::Bash, false) => {
             let absolute = std::path::absolute(&program).map_err(|error| {
@@ -118,6 +118,16 @@ pub fn selected(program: PathBuf) -> Result<Harness, String> {
         program,
         version: None,
         kind,
+    })
+}
+
+fn installed_bash(home: &Path) -> Option<PathBuf> {
+    let executable = |path: &PathBuf| path.is_absolute() && is_executable(path);
+    let standalone = home.join("bin").join(BASH_PROGRAM);
+    Some(standalone).filter(executable).or_else(|| {
+        let package = installed(home).ok()?;
+        let binary = package.program.parent()?.join(BASH_PROGRAM);
+        Some(binary).filter(executable)
     })
 }
 
@@ -405,6 +415,24 @@ mod tests {
                 kind: HarnessKind::Kernel,
             })
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_can_run_from_the_active_linux_package() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let kernel = "bin/orcharness-kerneld";
+        package(home.path(), orcharness_rpc::PROTOCOL_VERSION, kernel);
+        let bash = home
+            .path()
+            .join("harness/0.2.3+abc1234-test/bin/orcharness-bash");
+        std::fs::create_dir(bash.parent().unwrap()).unwrap();
+        std::fs::write(&bash, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(installed_bash(home.path()), Some(bash));
+        package(home.path(), orcharness_rpc::PROTOCOL_VERSION - 1, kernel);
+        assert_eq!(installed_bash(home.path()), None);
     }
 
     /// The shared daemon is compared with the package of the program orcli would start.
