@@ -245,7 +245,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - a turn running: `Esc:interrupt`, with a draft `Enter:steer turn` (or `queue`) and
     `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
   - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; a quick
-    list: the same without `Tab`, `Ctrl+f:favorite` in the model list and `Esc:back` for a list the
+    list: the same without `Tab` and `Esc:back` for a list the
     palette opened (its only place: its rules no longer say them, as Grok's); the sign-in:
     `Esc:close`; a modal that says its own keys on its last row (the palette and its lists, help,
     `/status`, the reports, confirmations…): nothing, as Grok's footer under a modal;
@@ -313,7 +313,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
 - **Dialogs**, as Grok's. Two kinds, replacing the box in the input's place of before:
-  - *Quick lists* (engine, model then its effort, speed, mode, language, theme, tool density), opened by their
+  - *Quick lists* (engine, effort, speed, mode, language, theme, tool density), opened by their
     command or a click on its label on the composer's border: drawn as the menus of the message are (see *Menus of the
     message*), above the composer, which stays in view. Their first rule names the list in bold
     `STRONG` and what is typed to filter it (`› type to filter` in `FAINT` until then), the cursor
@@ -340,7 +340,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   model's effort list returns there too. Opened by its own command or a click, a list closes.
   The engine list holds every engine the harness announces, its hint the provider then its state
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
-  the footer says why. A model list the harness refused opens nothing: the footer gives its reason.
+  the footer says why. `/model` opens a searchable modal for every engine. The model modal shows
+  loading and harness errors inside the frame, and its bottom row shows the favorite shortcut.
   Another engine may be chosen in a session too, between two turns (during one, or while a shell
   command or a follow-up waits, the footer says to wait): the task closes (`harness_close`), the
   footer says `engine: Claude, the next message resumes the session with a summary`, and the next
@@ -380,10 +381,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the footer says where to go.
   In the Bash harness the same picker marks a missing CLI. Selecting a provider gives its CLI the
   current terminal for OAuth, then restores orcli and refreshes the account without changing engines.
-- **Choose an OpenRouter model**. `/engine openrouter` and the OpenRouter row of `/engine` open
-  the same modal, including when OpenRouter is already selected. It reads the harness's public
-  catalog before asking for a key. The first section, `Frontier`, shows compatible models from
-  OpenRouter's Intelligence Index ranking. Every compatible model is searchable by name or ID.
+- **Choose an OpenRouter model**. `/engine openrouter`, the OpenRouter row of `/engine`, and
+  `/model` when OpenRouter is active open the same modal. It reads the harness's public
+  catalog before asking for a key. The first section, `Frontier`, uses OpenRouter's Intelligence
+  Index ranking and groups up to two distinct models per provider, highest ranked first. Providers
+  follow the rank of their first model. Compatible models are searchable by name or ID. Batch
+  variants are left out of the OpenRouter picker and the session's model list.
   If the ranking is unavailable, the modal shows the compatible catalog on its own. Enter on a
   model checks for a usable saved instance. When one is missing, the masked key prompt names the
   selected model and Enter saves the key once. The harness must list that model for that exact
@@ -577,9 +580,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Its list has `Standard` and `Fast`, with the provider's description when available. It keeps
   the chosen speed per engine, independently of effort, and applies Fast only to models that offer it.
   `ctrl+t` cycles the current model's efforts in catalog order and names the new effort in a toast.
-  The model list puts favorites first, then recent models, then the remaining choices in catalog
-  order. `ctrl+f` toggles `◆` on the highlighted model and keeps it selected. Favorites and
-  recents are kept per engine, and a model becomes recent when a turn is sent with it.
+  The OpenRouter modal keeps Frontier's provider ranking. For other engines, the modal puts
+  favorites first, then recent models, then the remaining choices in catalog order. `ctrl+f`
+  toggles `★` on the highlighted model and keeps it selected. Favorites and recents are kept per
+  engine, and a model becomes recent when a turn is sent with it.
   `/plan` or `shift+tab` switches plan and build (the last other mode, `auto` at first) and a
   toast says which.
   During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
@@ -721,8 +725,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   closes. `/` opens the commands at the start of an empty message, each by its slash name in the
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
   completes `/name `, `enter` runs the command selected and takes its text out of the composer;
-  with no command of that name, `enter` sends the line as a message. The lists a command then
-  opens (engine, model, mode) are quick lists (see *Dialogs*), in the same place. A value after `/mode`, `/model`, `/effort`,
+  with no command of that name, `enter` sends the line as a message. Engine and mode open quick
+  lists in the same place. The model command opens a modal (see *Dialogs*). A value after `/mode`, `/model`, `/effort`,
   `/engine` or `/lang` applies that choice directly. A space after one of these names
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names

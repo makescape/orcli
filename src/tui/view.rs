@@ -623,7 +623,6 @@ fn quick(kind: PickerKind) -> bool {
     matches!(
         kind,
         PickerKind::Engine
-            | PickerKind::Model
             | PickerKind::Effort
             | PickerKind::Speed
             | PickerKind::Mode
@@ -664,7 +663,7 @@ fn menu_rule(left: Vec<Span<'static>>, right: Vec<Span<'static>>, room: usize) -
 }
 
 /// A menu against the input, as Grok shows its own: the menus a character typed in the
-/// message opens (`/`, `$`, `@`) and the quick lists (engine, model, effort, speed, mode,
+/// message opens (`/`, `$`, `@`) and the quick lists (engine, effort, speed, mode,
 /// language, theme). Above the input, as wide as it, between two rules, the number of
 /// matches at the right end of the first (`i/N` for files). Each entry is `  name   what it
 /// is` on the surface, the selected one `❯ name` in the selected style from its marker on;
@@ -3049,10 +3048,7 @@ fn state_hints(app: &App) -> Vec<Hint> {
         // A quick list says its keys here only, as Grok's (none on its rules).
         Some(Dialog::Picker(picker)) => {
             hints.extend([nav(tr!("move", "déplacer")), key(KeyAction::Submit, choose)]);
-            if picker.kind == PickerKind::Model {
-                hints.push(key(KeyAction::ModelFavorite, tr!("favorite", "favori")));
-            }
-            let leave = match picker.back {
+            let leave = match picker.back.is_some() {
                 true => tr!("back", "retour"),
                 false => close,
             };
@@ -3216,17 +3212,20 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     }
     let most = usize::from(area.height.saturating_sub(area.height / 5 + 7)).clamp(3, 22);
     let shown = rows.len().clamp(1, most);
-    let message: Vec<_> = match &picker.openrouter {
-        Some(OpenRouterConnect::Retry { reason, .. }) => {
+    let reason = match &picker.openrouter {
+        Some(OpenRouterConnect::Retry { reason, .. }) => Some(reason.as_str()),
+        _ if picker.kind == PickerKind::Model => app.models_error.as_deref(),
+        _ => None,
+    };
+    let message: Vec<_> = reason
+        .into_iter()
+        .flat_map(|reason| {
             let room = usize::from(area.width.min(84).saturating_sub(8)).max(1);
             wrap(reason, room)
-                .into_iter()
-                .take(2)
-                .map(|line| Line::styled(format!("  {line}"), theme::on_canvas(RED)))
-                .collect()
-        }
-        _ => Vec::new(),
-    };
+        })
+        .take(2)
+        .map(|line| Line::styled(format!("  {line}"), theme::on_canvas(RED)))
+        .collect();
     let modal = modal::open(
         frame,
         area,
@@ -3253,7 +3252,7 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         Line::default(),
     ];
     lines.extend(message);
-    if visible.is_empty() {
+    if visible.is_empty() && reason.is_none() {
         let empty = match (picker.choices.is_empty(), picker.empty) {
             (true, Some(empty)) => empty,
             _ => tr!("no result", "aucun résultat"),
@@ -3308,8 +3307,13 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
             true => theme::selected(),
             false => theme::on_canvas(STRONG),
         };
+        let marker = if choice.favorite {
+            Span::styled(" ★ ", theme::fg(YELLOW).bg(bg))
+        } else {
+            Span::styled(" ◆ ", theme::fg(FAINT).bg(bg))
+        };
         lines.push(Line::from(vec![
-            Span::styled(" ◆ ", theme::fg(FAINT).bg(bg)),
+            marker,
             Span::styled(format!("{label}{}", " ".repeat(gap)), main),
             Span::styled(format!("{hint}   "), theme::fg(HINT).bg(bg)),
         ]));
@@ -3330,14 +3334,20 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         ),
         (
             KeyAction::Cancel,
-            if picker.back || review {
+            if picker.back.is_some() || review {
                 tr!("back", "retour")
             } else {
                 tr!("close", "fermer")
             },
         ),
     ];
-    if picker.kind == PickerKind::Model {
+    if matches!(
+        picker.kind,
+        PickerKind::Model | PickerKind::OpenRouterModels
+    ) && visible
+        .get(picker.selected)
+        .is_some_and(|choice| !choice.id.is_empty())
+    {
         hints.insert(1, (KeyAction::ModelFavorite, tr!("favorite", "favori")));
     }
     if picker.kind == PickerKind::Agents
