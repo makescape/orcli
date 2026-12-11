@@ -82,6 +82,7 @@ Options
   --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
   -p, --print            One turn, no interface. A pipe supplies the prompt or adds context
+  --ephemeral            With -p, run a fresh session without keeping it for resume
   --json                 status: raw harness_status; doctor: every raw answer; -p or review: one JSON object
                          A JSON array for sessions list. A JSON file for sessions export
   --json-stream          -p: live JSON events, one object per line, then the result
@@ -140,6 +141,7 @@ Options
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
   -p, --print            Un tour sans interface. Un pipe fournit la consigne ou ajoute du contexte
+  --ephemeral            Avec -p, lance une nouvelle session sans la conserver pour la reprise
   --json                 status : réponse brute de harness_status ; doctor : réponses brutes ; -p ou review : un objet JSON
                          Un tableau JSON pour sessions list. Un fichier JSON pour sessions export
   --json-stream          -p : événements JSON en direct, un objet par ligne, puis le résultat
@@ -194,6 +196,7 @@ struct Options {
     output: Option<PathBuf>,
     force: bool,
     print: bool,
+    ephemeral: bool,
     review: Option<review::Target>,
     debug: bool,
     /// `mcp add`: a remote server's address, and its `--header` and `--env` pairs in order.
@@ -336,6 +339,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--force" => options.force = true,
             "--debug" => options.debug = true,
             "-p" | "--print" => options.print = true,
+            "--ephemeral" => options.ephemeral = true,
             "--base" | "--commit" | "--uncommitted" => {
                 if options.review.is_some() {
                     return Err(review_scope_usage().to_owned());
@@ -395,6 +399,25 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     }
     if options.output_schema.is_some() && !options.print {
         return Err(tr!("--output-schema needs -p", "--output-schema demande -p").to_owned());
+    }
+    if options.ephemeral {
+        if !options.print {
+            return Err(tr!("--ephemeral requires -p", "--ephemeral demande -p").to_owned());
+        }
+        if options.last || options.resume_id.is_some() {
+            return Err(tr!(
+                "--ephemeral cannot be combined with --continue or --session",
+                "--ephemeral ne se combine pas avec --continue ni --session"
+            )
+            .to_owned());
+        }
+        if options.workers {
+            return Err(tr!(
+                "--ephemeral cannot be combined with --workers",
+                "--ephemeral ne se combine pas avec --workers"
+            )
+            .to_owned());
+        }
     }
     let session_action = match options.positional.as_slice() {
         [command, action, ..]
@@ -1037,6 +1060,7 @@ fn run_turn(
             mode,
             placement: options.placement.clone(),
             workers: options.workers,
+            ephemeral: options.ephemeral,
             format: match (options.json, options.json_stream) {
                 (_, true) => print::Format::JsonStream,
                 (true, false) => print::Format::Json,
@@ -1455,6 +1479,32 @@ mod tests {
         assert_eq!(options.positional, ["dis", "bonjour"]);
         assert_eq!(options.mode.as_deref(), Some("auto"));
         assert!(parse(["--print".to_owned()]).unwrap().print);
+    }
+
+    #[test]
+    fn ephemeral_requires_a_fresh_print_turn_without_workers() {
+        let parse = |args: &[&str]| super::parse(args.iter().map(|arg| (*arg).to_owned()));
+        assert!(
+            parse(&["--print", "--ephemeral", "hello"])
+                .unwrap()
+                .ephemeral
+        );
+        assert!(!parse(&["-p", "--", "--ephemeral"]).unwrap().ephemeral);
+        for args in [
+            &["--ephemeral"][..],
+            &["resume", "--ephemeral"],
+            &["-p", "--ephemeral", "--workers"],
+        ] {
+            assert!(parse(args).unwrap_err().contains("--ephemeral"));
+        }
+        for flag in ["-c", "--continue", "--last"] {
+            let error = parse(&["-p", "--ephemeral", flag, "hello"]).unwrap_err();
+            assert!(error.contains("--continue") && error.contains("--session"));
+        }
+        for flag in ["-s", "--session", "--resume"] {
+            let error = parse(&["-p", "--ephemeral", flag, "desk-1", "hello"]).unwrap_err();
+            assert!(error.contains("--continue") && error.contains("--session"));
+        }
     }
 
     #[test]
