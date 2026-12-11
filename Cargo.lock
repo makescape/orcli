@@ -1001,8 +1001,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "orcharness-rpc"
-version = "0.4.5"
-source = "git+https://github.com/makescape/orcharness.git?rev=346432733b6c46b7073e9acdfd9a66a859cada38#346432733b6c46b7073e9acdfd9a66a859cada38"
+version = "0.4.6"
+source = "git+https://github.com/makescape/orcharness.git?rev=5a10b51714f25e3b15cfa9577c3a692b0bb69233#5a10b51714f25e3b15cfa9577c3a692b0bb69233"
 dependencies = [
  "serde",
  "serde_json",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "orcli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "image",
