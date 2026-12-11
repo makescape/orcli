@@ -655,10 +655,14 @@ mod tests {
             let found = rows.iter().position(|row| row.contains(text));
             found.unwrap_or_else(|| panic!("{text}: {rows:#?}"))
         };
+        let open_modes = |app: &mut App, height| {
+            let buffer = frame(app, 100, height);
+            let (x, y) = locate(&buffer, "auto ─╯").unwrap();
+            tap(app, x, y);
+        };
         // On the opening screen: against the input, which stays in view; the card goes, as
-        // Grok's goes once `/` is typed.
-        app.editor.set("/mode".into());
-        press(&mut app, KeyCode::Enter);
+        // Grok's goes once a list opens.
+        open_modes(&mut app, 36);
         let home = screen(&mut app, 100, 36);
         let top = at(&home, "Mode de permissions");
         assert!(home[top].starts_with("  ── Mode de permissions  › tape pour filtrer"));
@@ -699,8 +703,7 @@ mod tests {
         // In a session: above the input, under the conversation.
         app.task = Some("desk-status".into());
         app.transcript.push(Item::User("salut".into()));
-        app.editor.set("/mode".into());
-        press(&mut app, KeyCode::Enter);
+        open_modes(&mut app, 24);
         let session = screen(&mut app, 100, 24);
         assert!(at(&session, "❯ salut") < at(&session, "Mode de permissions"));
         assert!(!has(&session, "⏎ envoyer"), "{session:#?}");
@@ -714,8 +717,7 @@ mod tests {
         );
         press(&mut app, KeyCode::Esc);
         crate::i18n::with(crate::i18n::Lang::En, || {
-            app.editor.set("/mode".into());
-            press(&mut app, KeyCode::Enter);
+            open_modes(&mut app, 24);
             let english = screen(&mut app, 100, 24);
             assert!(
                 has(&english, "Permission mode  › type to filter"),
@@ -1190,7 +1192,7 @@ mod tests {
         let footer = |app: &mut App| footer_row(&screen(app, 109, 24)).trim().to_owned();
         assert_eq!(
             footer(&mut app),
-            "Maj+Tab:plan  │  Ctrl+p:commandes  │  Ctrl+o:outils  │  Ctrl+c:quitter"
+            "Maj+Tab:mode  │  Ctrl+p:commandes  │  Ctrl+o:outils  │  Ctrl+c:quitter"
         );
         // Typing: how to send it, and the rest.
         type_text(&mut app, "bonjour");
@@ -1254,7 +1256,7 @@ mod tests {
             // A conversation to read: Tab gives it the focus.
             assert_eq!(
                 footer(&mut app),
-                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit  │  \
+                "Shift+Tab:mode  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit  │  \
                  Tab:conversation"
             );
         });
@@ -1358,7 +1360,7 @@ mod tests {
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert_eq!(
             footer_row(&screen).trim(),
-            "Maj+Tab:plan  │  Ctrl+p:commandes  │  Ctrl+o:outils  │  Ctrl+c:quitter"
+            "Maj+Tab:mode  │  Ctrl+p:commandes  │  Ctrl+o:outils  │  Ctrl+c:quitter"
         );
     }
 
@@ -1383,7 +1385,7 @@ mod tests {
             assert_eq!(input, Some(screen.len() - 5));
             assert!(has(
                 &screen,
-                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
+                "Shift+Tab:mode  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
             ));
             assert!(!has(&screen, "Demande") && !has(&screen, "commandes"));
         });
@@ -1701,10 +1703,8 @@ mod tests {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
-        app.update(Msg::Term(Event::Key(KeyEvent::new(
-            KeyCode::BackTab,
-            KeyModifiers::SHIFT,
-        ))));
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::BackTab);
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
         let home = screen(&mut app, 100, 30);
@@ -1734,7 +1734,7 @@ mod tests {
             assert!(has(&english, "· plan ─╯"), "{english:#?}");
             assert!(has(
                 &english,
-                "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
+                "Shift+Tab:mode  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
             ));
         });
         // Back to Auto: the mode word stays visible with the plain border.
@@ -4819,9 +4819,9 @@ mod tests {
             has(&menu, "❯ /model [modèle]    Changer de modèle"),
             "{menu:#?}"
         );
-        assert!(menu[at("❯ /model") - 1].ends_with("─4─"), "{menu:#?}");
+        assert!(menu[at("❯ /model") - 1].ends_with("─3─"), "{menu:#?}");
         assert!(
-            at("/mode [mode]       Mode de permissions") < at("│ ❯ /mo "),
+            at("❯ /model") < at("│ ❯ /mo ") && !has(&menu, "/mode [mode]"),
             "{menu:#?}"
         );
         // The footer says the menu's keys.
@@ -5270,7 +5270,7 @@ mod tests {
             assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} palette");
             // Every modal and the inline lists sit on it too, their frame on the canvas.
             press(&mut session, KeyCode::Esc);
-            for command in ["/help", "/status", "/mode", "/diagnostic"] {
+            for command in ["/help", "/status", "/engine", "/diagnostic"] {
                 session.editor.set(command.into());
                 press(&mut session, KeyCode::Enter);
                 let buffer = frame(&mut session, 100, 30);

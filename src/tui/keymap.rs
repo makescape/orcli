@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Commands,
-    Plan,
+    CycleMode,
     Sidebar,
     Details,
     Find,
@@ -128,7 +128,7 @@ impl Action {
     /// The help's group of the action.
     pub fn category(self) -> Category {
         match self {
-            Submit | Newline | Cancel | Commands | Plan | Interrupt | QuitEmpty | Details
+            Submit | Newline | Cancel | Commands | CycleMode | Interrupt | QuitEmpty | Details
             | Sidebar => Category::Essentials,
             MoreOutput | Find | Follow | ScrollUp | ScrollDown | PageUp | PageDown
             | FocusConversation | FocusPrompt | FocusNext | FocusPrevious | FocusQuote => {
@@ -177,9 +177,9 @@ impl Action {
                 | (History, SessionRename)
                 | (CycleEffort, SessionArchiveFilter)
                 | (Home, SessionArchiveToggle)
-                | (Complete | Plan, SessionFolders)
+                | (Complete | CycleMode, SessionFolders)
                 | (Complete, QuestionNext)
-                | (Plan, QuestionPrevious)
+                | (CycleMode, QuestionPrevious)
                 // The conversation takes the focus from an empty composer with no menu
                 // open, where there is nothing to complete.
                 | (Complete, FocusConversation)
@@ -206,7 +206,7 @@ bindings! {
     "newline" => Newline, ["shift+enter", "alt+enter", "ctrl+j"], "Insert a new line", "Insérer une nouvelle ligne";
     "cancel" => Cancel, ["esc"], "Interrupt or close", "Interrompre ou fermer";
     "commands" => Commands, ["ctrl+p"], "Open commands", "Ouvrir les commandes";
-    "plan" => Plan, ["shift+tab"], "Switch plan / build", "Basculer entre plan et construction";
+    "plan" => CycleMode, ["shift+tab"], "Cycle permission modes", "Défiler entre les modes de permissions";
     "sidebar" => Sidebar, ["ctrl+b"], "Show or hide the sidebar", "Afficher ou masquer le panneau";
     "details" => Details, ["ctrl+o"], "Expand or collapse tools", "Déplier ou replier les outils";
     "more_output" => MoreOutput, ["ctrl+shift+o"], "Show the full tool output", "Afficher toute la sortie de l’outil";
@@ -662,7 +662,7 @@ impl Keys {
     pub fn command_hint(&self, id: &str, hint: &str) -> String {
         let Some(entry) = self.entries.iter().find(|entry| match entry.binding.1 {
             Command(command) => command == id,
-            Undo | Redo => false,
+            Undo | Redo | CycleMode => false,
             _ => entry.binding.0 == id,
         }) else {
             return hint.to_owned();
@@ -750,7 +750,7 @@ mod tests {
         let ctrl_e = KeyEvent::new(KeyCode::Char('e'), Mods::CONTROL);
         assert_eq!(keys.action(ctrl_e), Some(End));
         let back_tab = KeyEvent::new(KeyCode::BackTab, Mods::SHIFT);
-        assert_eq!(keys.action(back_tab), Some(Plan));
+        assert_eq!(keys.action(back_tab), Some(CycleMode));
         let space = KeyEvent::new(KeyCode::Char(' '), Mods::NONE);
         assert_eq!(keys.action_in(Scope::Question, space), None);
         assert!(!keys.removed_in(Scope::Question, space));

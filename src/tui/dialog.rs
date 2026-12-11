@@ -482,16 +482,7 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/effort",
         ),
         ("speed", tr!("Speed", "Vitesse"), "/speed"),
-        (
-            "mode",
-            tr!("Permission mode", "Mode de permissions"),
-            "/mode",
-        ),
-        (
-            "plan",
-            tr!("Plan / build", "Plan / construction"),
-            tr!("shift+tab", "maj+tab"),
-        ),
+        ("plan", tr!("Plan / build", "Plan / construction"), "/plan"),
         (
             "skills",
             tr!("Skills & agents", "Compétences et agents"),
@@ -645,7 +636,6 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("model", &["model", "modele", "modèle"]),
     ("effort", &["effort"]),
     ("speed", &["speed", "vitesse"]),
-    ("mode", &["mode"]),
     ("plan", &["plan", "build", "construction"]),
     ("skills", &["skills", "competences", "compétences"]),
     ("agents", &["agents"]),
@@ -757,7 +747,6 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
         "engine" => tr!("[engine]", "[moteur]"),
         "model" => tr!("[model]", "[modèle]"),
         "effort" => tr!("[effort]", "[effort]"),
-        "mode" => tr!("[mode]", "[mode]"),
         "lang" => tr!("[language]", "[langue]"),
         "rename" => tr!("[title]", "[titre]"),
         "export" => tr!("[path] [--json] [--force]", "[chemin] [--json] [--force]"),
@@ -773,7 +762,7 @@ pub fn palette_section(id: &str) -> &'static str {
         "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "diff" => {
             tr!("Session", "Session")
         }
-        "engine" | "model" | "effort" | "speed" | "mode" | "plan" => {
+        "engine" | "model" | "effort" | "speed" | "plan" => {
             tr!("Model & mode", "Modèle et mode")
         }
         "skills" | "agents" | "workers" | "init" | "review" => {
@@ -789,7 +778,6 @@ pub fn value_kind(id: &str) -> Option<PickerKind> {
         "engine" => PickerKind::Engine,
         "model" => PickerKind::Model,
         "effort" => PickerKind::Effort,
-        "mode" => PickerKind::Mode,
         "lang" => PickerKind::Lang,
         _ => return None,
     })
@@ -897,7 +885,6 @@ mod tests {
                     ("/aide", "help"),
                     ("/quit", "quit"),
                     ("/quitter", "quit"),
-                    ("/mode", "mode"),
                     ("/speed", "speed"),
                     ("/vitesse", "speed"),
                     ("/details", "details"),
@@ -936,6 +923,7 @@ mod tests {
                 ] {
                     assert_eq!(command_of(alias), Some(id), "{alias}");
                 }
+                assert_eq!(command_of("/mode"), None);
             });
         }
         let hints = |lang| with(lang, || commands().iter().map(|c| c.2).collect::<Vec<_>>());
@@ -958,7 +946,7 @@ mod tests {
             ids,
             [
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
-                "model", "effort", "speed", "mode", "plan", "skills", "agents", "workers", "init",
+                "model", "effort", "speed", "plan", "skills", "agents", "workers", "init",
                 "review", "apply", "details", "sidebar", "find", "copy", "export", "login", "lang",
                 "theme", "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps",
                 "editor", "help", "quit"
@@ -972,7 +960,7 @@ mod tests {
                     .map(|command| command.2)
             })
         };
-        assert_eq!(hint(crate::i18n::Lang::En, "plan"), Some("shift+tab"));
+        assert_eq!(hint(crate::i18n::Lang::En, "plan"), Some("/plan"));
         assert_eq!(hint(crate::i18n::Lang::Fr, "skills"), Some("$"));
     }
 }

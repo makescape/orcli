@@ -171,10 +171,10 @@ under their delegation. A click on a reasoning or a step opens it, `ctrl+o` open
 model's text is revealed smoothly as it comes, and a permission card takes the place of the composer
 until it is answered. The composer shows the message's images and `$names` as chips, and a toolbar
 whose engine, model, effort and mode each open their list on a click. `ctrl+p` or `/` opens the
-commands (new session, resume, engine, model, effort, permission mode, plan / build, skills and
+commands (new session, resume, engine, model, effort, plan / build, skills and
 agents, apply changes, language), `esc` stops the running turn.
-`shift+tab` (or `/plan`) switches between plan mode and the mode used before it. `$` at the start of
-a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
+`shift+tab` cycles through Plan, Auto and YOLO. `/plan` switches between Plan and the last build
+mode. `$` at the start of a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
 harness) and inserts the one chosen as `$name`; `@` lists its files and folders and inserts
 `@path`. The task works in the folder itself, as OpenCode and Codex do, so the project's dev server
 and editor see each change at once; with `--placement worktree` it works in an isolated worktree of a
