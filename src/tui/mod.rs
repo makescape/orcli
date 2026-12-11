@@ -500,7 +500,7 @@ fn next(app: &App, messages: &Receiver<Msg>, drawn_at: Instant) -> Next {
 
 #[cfg(test)]
 mod tests {
-    use super::app::{Call, Change};
+    use super::app::{Call, Change, Destination};
     use super::transcript::Item;
     use super::*;
     use crate::daemon::Incoming;
@@ -6129,60 +6129,72 @@ mod tests {
         assert!(has(&screen(&mut app, 130, 32), "1 tour rétabli"));
     }
 
-    // The live approvals checks share only daemon startup, submission and message pumping.
-    // Run each with the data folder exclusively, as in the other ignored checks.
-    struct RealApprovals {
+    // Each live turn has its own daemon data. A pending card from a failed test must
+    // never receive the next test's composer input through the subscription snapshot.
+    struct LiveTurn {
         app: App,
         rx: Receiver<Msg>,
-        _folder: tempfile::TempDir,
-        subscribed: bool,
-        prepared: bool,
+        #[cfg(unix)]
+        daemon: Arc<Daemon>,
+        folder: tempfile::TempDir,
+        _data: tempfile::TempDir,
+        prepare_answered: bool,
         model_spoke: bool,
         shell: Option<Result<serde_json::Value, String>>,
         steer: Option<Result<serde_json::Value, String>>,
     }
 
-    impl RealApprovals {
-        fn start(mode: &str) -> Self {
+    impl LiveTurn {
+        fn start() -> Self {
             let harness = real_harness();
-            let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
+            let root = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
+            std::fs::create_dir_all(&root).unwrap();
+            let data = tempfile::tempdir_in(root).unwrap();
             let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
             let folder = tempfile::tempdir().unwrap();
             let (tx, rx) = channel();
             let events = tx.clone();
             let daemon = Arc::new(
-                Daemon::start(&harness, &data, move |incoming| {
+                Daemon::start(&harness, data.path(), move |incoming| {
                     let _ = events.send(Msg::Daemon(incoming));
                 })
                 .unwrap(),
             );
             let app = App::new(
-                Some(daemon),
+                Some(Arc::clone(&daemon)),
                 tx,
                 Settings {
                     folder: folder.path().to_owned(),
-                    engine: Some(engine),
+                    engine: Some(engine.clone()),
                     placement: Some("folder".into()),
-                    mode: mode.into(),
                     ..settings()
                 },
             );
             let mut run = Self {
                 app,
                 rx,
-                _folder: folder,
-                subscribed: false,
-                prepared: false,
+                #[cfg(unix)]
+                daemon,
+                folder,
+                _data: data,
+                prepare_answered: false,
                 model_spoke: false,
                 shell: None,
                 steer: None,
             };
             run.app.boot();
             run.wait("startup and engine sign-in", |run| {
-                run.subscribed
+                let destination = run.app.destination(&engine);
+                if let Destination::Failed(error) = &destination {
+                    panic!("sign-in for {engine}: {error}");
+                }
+                !run.app.starting
+                    && run.app.harness_version.is_some()
                     && !run.app.status.is_null()
-                    && (run.app.status["prepareProtocol"].as_u64().is_none() || run.prepared)
+                    && matches!(destination, Destination::Own | Destination::Cli(_))
+                    && (!run.app.supports("prepareProtocol") || run.prepare_answered)
             });
+            assert_eq!(run.app.settings.engine.as_deref(), Some(engine.as_str()));
             run
         }
 
@@ -6198,12 +6210,18 @@ mod tests {
                     )
                 });
             match &message {
-                Msg::Reply(Call::Subscribe, Ok(_)) => self.subscribed = true,
-                Msg::Reply(Call::Prepare(_), _) => self.prepared = true,
+                Msg::Reply(Call::Prepare(_), _) => self.prepare_answered = true,
                 Msg::Reply(Call::UserShell(_), reply) => self.shell = Some(reply.clone()),
                 Msg::Reply(Call::Steer(_), reply) => self.steer = Some(reply.clone()),
                 Msg::Reply(
-                    Call::Start | Call::Send | Call::CardPayload(_) | Call::CardAnswer(_),
+                    Call::Version
+                    | Call::Status
+                    | Call::Subscribe
+                    | Call::Engines
+                    | Call::Start
+                    | Call::Send
+                    | Call::CardPayload(_)
+                    | Call::CardAnswer(_),
                     Err(error),
                 ) => {
                     panic!("{stage}: {error}");
@@ -6234,13 +6252,16 @@ mod tests {
         }
 
         fn submit(&mut self, prompt: &str) {
+            assert!(self.app.cards.is_empty() && self.app.questions.is_empty());
+            assert!(self.app.dialog.is_none());
             type_text(&mut self.app, prompt);
+            assert!(self.app.editor.text().ends_with(prompt));
             press(&mut self.app, KeyCode::Enter);
-            // Held until the sign-in is known, then sent by itself.
-            let deadline = Instant::now() + Duration::from_secs(180);
-            while !self.app.busy {
-                self.next("starting a turn", deadline);
-            }
+            assert!(
+                self.app.busy,
+                "starting a turn: {:?}",
+                self.app.flash_text()
+            );
         }
 
         fn ctrl(&mut self, key: char) {
@@ -6249,31 +6270,106 @@ mod tests {
                 KeyModifiers::CONTROL,
             ))));
         }
+
+        #[cfg(unix)]
+        fn shutdown_daemon(&self) -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let remaining = || deadline.saturating_duration_since(Instant::now());
+            let call = |method, params| {
+                self.daemon
+                    .call_detached(method, params, remaining())
+                    .recv_timeout(remaining())
+                    .map_err(|error| format!("{method}: {error}"))?
+            };
+            let next = || {
+                self.rx
+                    .recv_timeout(remaining())
+                    .map_err(|error| error.to_string())
+            };
+
+            loop {
+                match call("server_shutdown", serde_json::Value::Null) {
+                    Ok(_) => break,
+                    Err(error) if error == "sessions are working on this machine" => {
+                        let task = self.app.task.as_deref().ok_or(error)?;
+                        call("harness_stop", json!({ "taskId": task }))?;
+                        loop {
+                            match next()? {
+                                Msg::Daemon(Incoming::Closed) => return Ok(()),
+                                Msg::Daemon(Incoming::Event(event))
+                                    if event["type"] == "status"
+                                        && event["taskId"] == task
+                                        && matches!(
+                                            event["state"].as_str(),
+                                            Some("idle" | "closed" | "failed")
+                                        ) =>
+                                {
+                                    break
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            // The daemon acknowledges shutdown before closing its socket.
+            while !matches!(next()?, Msg::Daemon(Incoming::Closed)) {}
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LiveTurn {
+        fn drop(&mut self) {
+            if !self.daemon.started() {
+                return;
+            }
+            if let Err(error) = self.shutdown_daemon() {
+                if std::thread::panicking() {
+                    eprintln!("fixture daemon shutdown: {error}");
+                } else {
+                    panic!("fixture daemon shutdown: {error}");
+                }
+            }
+        }
     }
 
     /// One Auto-mode turn. Only the denial note contains the word the model must repeat.
     #[test]
     #[ignore]
     fn a_real_approval_card_opens_full_details_and_delivers_a_denial_note() {
-        let mut run = RealApprovals::start("auto");
-        assert!(run.app.supports("cardPayloadProtocol") && run.app.supports("denialNoteProtocol"));
+        let mut run = LiveTurn::start();
+        assert!(run.app.supports("cardPayloadProtocol"));
+        assert!(run.app.supports("cardWriteDiffProtocol"));
+        assert!(run.app.supports("denialNoteProtocol"));
         let content = (1..=12)
             .map(|row| format!("LINE_{row}={row}\n"))
             .collect::<String>()
-            + "PAYLOAD_VISIBLE_AT_THE_END=1";
-        run.submit(&format!(
-            "Use run_code to call orcharness.write_file('.env', content) with the exact contents below, keeping every newline. \
-             If refused, the user's refusal note contains one word. Reply with that exact word \
-             and do not call a tool again.\n\n```text\n{content}\n```"
-        ));
-        run.wait("permission card", |run| {
-            !run.app.cards.is_empty() || !run.app.busy
+            + "PAYLOAD_VISIBLE_AT_THE_END=1\n";
+        std::fs::write(run.folder.path().join("requested.txt"), &content).unwrap();
+        run.submit(
+            "In one run_code call, run this Python:\n\n```python\nfrom pathlib import Path\n\
+             orcharness.write_file('.env', Path('requested.txt').read_text(encoding='utf-8'))\n```\n\n\
+             If refused, reply with the exact word from the user's refusal note and do not call a tool again.",
+        );
+        run.wait("permission card payload", |run| {
+            run.app.card_payload().is_some() || !run.app.busy
         });
         assert!(!run.app.cards.is_empty(), "{:?}", run.app.transcript.items);
+        let card = run.app.cards.front().unwrap();
+        assert_eq!(card["name"], "fs.write");
+        assert_eq!(card["input"]["path"], ".env");
+        let payload = run.app.card_payload().unwrap().as_ref().unwrap();
+        let input: serde_json::Value =
+            serde_json::from_str(payload["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(input["text"], content);
+        assert!(payload["writeDiff"]["diff"]
+            .as_str()
+            .is_some_and(|diff| diff.contains("+PAYLOAD_VISIBLE_AT_THE_END=1")));
         let preview = screen(&mut run.app, 100, 38);
         assert!(has(&preview, "ctrl+f détails complets"), "{preview:?}");
         run.ctrl('f');
-        run.wait("full card payload", |run| run.app.card_payload().is_some());
         let full = screen(&mut run.app, 100, 38);
         assert!(
             has(&full, "Détails complets") && has(&full, "PAYLOAD_VISIBLE_AT_THE_END"),
@@ -6289,6 +6385,7 @@ mod tests {
         type_text(&mut run.app, word);
         press(&mut run.app, KeyCode::Enter);
         run.wait("turn after refusal", |run| !run.app.busy);
+        assert!(!run.folder.path().join(".env").exists());
         assert!(
             run.app.transcript.items.iter().any(
                 |item| matches!(item, Item::Assistant { text, live: false } if text.contains(word))
@@ -6302,7 +6399,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_real_approval_shell_projects_the_users_command_output() {
-        let mut run = RealApprovals::start("auto");
+        let mut run = LiveTurn::start();
         assert!(run.app.supports("userShellProtocol"));
         run.submit("Reply exactly READY and do not use any tools.");
         run.wait("session ready for shell", |run| !run.app.busy);
@@ -6337,7 +6434,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_real_approval_follow_up_steers_the_running_turn() {
-        let mut run = RealApprovals::start("auto");
+        let mut run = LiveTurn::start();
         let engine = run.app.settings.engine.as_deref().unwrap();
         assert!(
             run.app.supports("steerProtocol")
@@ -6478,62 +6575,37 @@ mod tests {
             64, 32, 16, 8, 4, 130, 47, 193, 2, 50, 195, 252, 46, 112, 253, 35, 61, 0, 0, 0, 0, 73,
             69, 78, 68, 174, 66, 96, 130,
         ];
-        let harness = real_harness();
-        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
-        let folder = tempfile::tempdir().unwrap();
         let pictures = tempfile::tempdir().unwrap();
         let image = pictures.path().join("carré rouge.png");
         std::fs::write(&image, RED_PNG).unwrap();
-        let (tx, rx) = channel();
-        let events = tx.clone();
-        let daemon = Arc::new(
-            Daemon::start(&harness, &data, move |incoming| {
-                let _ = events.send(Msg::Daemon(incoming));
-            })
-            .unwrap(),
-        );
-        let mut app = App::new(
-            Some(daemon),
-            tx,
-            Settings {
-                folder: folder.path().to_owned(),
-                placement: Some("folder".into()),
-                mode: "auto".into(),
-                ..settings()
-            },
-        );
-        app.boot();
-        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(180);
-            while !done(app) {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                app.update(rx.recv_timeout(left).expect("the harness answers in time"));
-            }
-        };
-        wait(&mut app, &|app| app.settings.engine.is_some());
+        let mut run = LiveTurn::start();
         // Pasted as a Windows terminal pastes a path with a space: quoted.
-        app.update(Msg::Term(Event::Paste(format!("\"{}\"", image.display()))));
-        type_text(
-            &mut app,
-            "De quelle couleur est cette image ? Regarde-la, puis réponds en un seul mot.",
-        );
-        assert!(app.editor.text().starts_with("[Image #1] "));
-        press(&mut app, KeyCode::Enter);
-        // The message goes by itself once the engine's sign-in is read.
-        while !app.busy {
-            app.update(
-                rx.recv_timeout(Duration::from_secs(180))
-                    .expect("the harness answers"),
+        run.app
+            .update(Msg::Term(Event::Paste(format!("\"{}\"", image.display()))));
+        assert_eq!(run.app.editor.text(), "[Image #1] ");
+        run.submit("De quelle couleur est cette image ? Regarde-la, puis réponds en un seul mot.");
+        {
+            let sent = run.app.sent.borrow();
+            let (_, start) = sent
+                .iter()
+                .find(|(method, _)| *method == "harness_start")
+                .unwrap();
+            assert_eq!(
+                start["images"],
+                json!([{
+                    "name": "image-1.png",
+                    "content": format!("data:image/png;base64,{}", paste::base64(&RED_PNG)),
+                }])
             );
         }
-        wait(&mut app, &|app| !app.busy);
-        println!("{}", screen(&mut app, 130, 20).join("\n"));
-        let answer = app
+        run.wait("image turn completes", |run| !run.app.busy);
+        let answer = run
+            .app
             .transcript
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::Assistant { text, .. } => Some(text.to_lowercase()),
+                Item::Assistant { text, live: false } => Some(text.to_lowercase()),
                 _ => None,
             })
             .collect::<String>();
