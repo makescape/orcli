@@ -95,7 +95,7 @@ pub struct Settings {
 
 /// The permission mode with explicit full access within the harness's limits (`--yolo`).
 pub const BYPASS: &str = "full";
-/// The permission mode that reads and plans, and changes nothing (shift+tab).
+/// The permission mode that reads and plans, and changes nothing.
 pub const PLAN: &str = "plan";
 
 const INIT_PROMPT: &str = "\
@@ -949,7 +949,7 @@ pub struct App {
     /// then. Any edit drops it, even one an undo takes back (`update`).
     prompt_pending: Option<(u32, u64)>,
     prompts_run: u32,
-    /// The mode shift+tab comes back to from `plan`: the last other one used.
+    /// The last build mode, used by `/plan` and the offer to carry out a plan.
     build_mode: String,
     /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
     plan_turn: bool,
@@ -3095,7 +3095,7 @@ impl App {
             Some(PageDown) => report.scroll += 10,
             Some(Home) => report.scroll = 0,
             // The tabs of /status: tab and shift+tab as in Claude Code, and the arrows.
-            Some(side @ (Left | Right | Complete | Plan)) => {
+            Some(side @ (Left | Right | Complete | CycleMode)) => {
                 if let Some(status) = &mut report.status {
                     status.turn(matches!(side, Right | Complete));
                     report.scroll = 0;
@@ -6657,7 +6657,7 @@ impl App {
                 self.focused = None;
                 self.enter_focus();
             }
-            Some(Plan) => self.toggle_plan(),
+            Some(CycleMode) => self.cycle_mode(),
             Some(CycleEffort) => self.cycle_effort(),
             Some(Find) => {
                 self.leave_focus();
@@ -7088,7 +7088,7 @@ impl App {
                 self.editor.backspace();
                 self.editor.insert('#');
             }
-            Some(Plan) => self.toggle_plan(),
+            Some(CycleMode) => self.cycle_mode(),
             Some(Commands) => self.open_commands(String::new()),
             Some(Details) => self.expanded = !self.expanded,
             Some(Command(id)) => self.command(id),
@@ -7250,26 +7250,47 @@ impl App {
         before.is_none_or(char::is_whitespace)
     }
 
-    /// Shift+tab: `plan`, or back to the mode used before it (`auto` at first). The next
-    /// turn runs with it.
+    fn cycle_mode(&mut self) {
+        let next = crate::MODES
+            .iter()
+            .position(|&mode| mode == self.settings.mode)
+            .map_or(0, |at| (at + 1) % crate::MODES.len());
+        self.set_mode(crate::MODES[next].to_owned());
+        self.announce_mode();
+    }
+
+    fn set_mode(&mut self, mode: String) {
+        if mode != PLAN {
+            self.build_mode.clone_from(&mode);
+            self.plan_offer = None;
+        }
+        self.settings.mode = mode;
+    }
+
+    /// `/plan`: switch between Plan and the last build mode.
     fn toggle_plan(&mut self) {
-        if self.settings.mode == PLAN {
-            self.settings.mode = self.build_mode.clone();
-            // The daemon's `full` is `yolo` on screen, as in the list of modes.
-            let mode = match self.settings.mode.as_str() {
-                BYPASS => "yolo",
-                mode => mode,
-            };
-            self.toast(trf!(
-                "build mode ({mode}): the next turn may change files",
-                "mode construction ({mode}) : le prochain tour peut modifier les fichiers"
-            ));
+        let mode = if self.settings.mode == PLAN {
+            self.build_mode.clone()
         } else {
-            self.build_mode = std::mem::replace(&mut self.settings.mode, PLAN.to_owned());
-            self.toast(tr!(
+            PLAN.to_owned()
+        };
+        self.set_mode(mode);
+        self.announce_mode();
+    }
+
+    fn announce_mode(&mut self) {
+        match self.settings.mode.as_str() {
+            PLAN => self.toast(tr!(
                 "plan mode: the next turn reads and plans, and changes nothing",
                 "mode plan : le prochain tour lit et planifie, sans rien modifier"
-            ));
+            )),
+            mode => {
+                let mode = if mode == BYPASS { "yolo" } else { mode };
+                self.toast(trf!(
+                    "build mode ({mode}): the next turn may change files",
+                    "mode construction ({mode}) : le prochain tour peut modifier les fichiers"
+                ));
+            }
         }
     }
 
@@ -7296,8 +7317,7 @@ impl App {
                 "toujours en mode plan : dis ce qu’il faut changer"
             ));
         }
-        self.build_mode = id.to_owned();
-        self.settings.mode = id.to_owned();
+        self.set_mode(id.to_owned());
         let message = Outgoing {
             text: tr!("Carry out the plan.", "Exécute le plan.").to_owned(),
             ..Outgoing::default()
@@ -8705,10 +8725,6 @@ impl App {
                 .iter()
                 .map(|effort| Choice::new(effort, effort, ""))
                 .collect(),
-            PickerKind::Mode => dialog::modes(self.bash_harness)
-                .into_iter()
-                .map(|(id, label, hint)| Choice::new(id, label, hint))
-                .collect(),
             PickerKind::Lang => vec![
                 Choice::new("en", "English", ""),
                 Choice::new("fr", "Français", ""),
@@ -8726,16 +8742,12 @@ impl App {
             .into_iter()
             .filter(|choice| !choice.id.is_empty())
             .map(|choice| {
-                if kind == PickerKind::Mode {
-                    choice
+                let hint = if choice.label == choice.id {
+                    &choice.hint
                 } else {
-                    let hint = if choice.label == choice.id {
-                        &choice.hint
-                    } else {
-                        &choice.label
-                    };
-                    Choice::new(&choice.id, &choice.id, hint)
-                }
+                    &choice.label
+                };
+                Choice::new(&choice.id, &choice.id, hint)
             })
             .collect();
         let mut picker = Picker::new(kind, tr!("Values", "Valeurs"), choices);
@@ -8764,13 +8776,7 @@ impl App {
             let valid = choices
                 .iter()
                 .filter(|choice| !choice.id.is_empty())
-                .map(|choice| {
-                    if kind == PickerKind::Mode {
-                        choice.label.as_str()
-                    } else {
-                        choice.id.as_str()
-                    }
-                })
+                .map(|choice| choice.id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
             self.flash(if valid.is_empty() {
@@ -10736,7 +10742,10 @@ impl App {
                 self.dialog = Some(Dialog::Picker(Picker::new(
                     PickerKind::Mode,
                     tr!("Permission mode", "Mode de permissions"),
-                    self.value_choices(PickerKind::Mode),
+                    dialog::modes(self.bash_harness)
+                        .into_iter()
+                        .map(|(id, label, hint)| Choice::new(id, label, hint))
+                        .collect(),
                 )));
             }
             "apply" => match &self.task {
@@ -11197,12 +11206,7 @@ impl App {
                 self.speed_fast = Some(choice.id == "fast");
                 self.remember_choice();
             }
-            PickerKind::Mode => {
-                if choice.id != PLAN {
-                    self.build_mode = choice.id.clone();
-                }
-                self.settings.mode = choice.id;
-            }
+            PickerKind::Mode => self.set_mode(choice.id),
             PickerKind::Lang => {
                 i18n::set(if choice.id == "fr" {
                     Lang::Fr
@@ -16620,13 +16624,13 @@ mod tests {
         // then the names that start so, then a word of a description.
         type_text(&mut app, "/mo");
         assert_eq!(app.editor.text(), "/mo");
-        assert_eq!(shown(&app), ["/model", "/mode", "/engine", "/doctor"]);
+        assert_eq!(shown(&app), ["/model", "/engine", "/doctor"]);
         type_text(&mut app, "de");
-        assert_eq!(shown(&app)[..2], ["/mode", "/model"]);
+        assert_eq!(shown(&app).first().map(String::as_str), Some("/model"));
         // Backspace narrows less, and over the slash closes the menu.
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
-        assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 4));
+        assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 3));
         // Tab completes the name selected, to be run by Enter.
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -16640,24 +16644,11 @@ mod tests {
         );
         assert!(app.editor.is_empty());
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        // Enter runs the command selected and takes its text out of the input.
-        type_text(&mut app, "/mode");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(
-            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Mode && !picker.inline)
-        );
-        assert!(app.editor.is_empty());
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        // Esc keeps the text; a space starts the values; erasing the slash closes.
+        // Esc keeps the text; erasing the slash closes the menu.
         type_text(&mut app, "/ai");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
         assert_eq!(app.editor.text(), "/ai");
-        app.editor.take();
-        type_text(&mut app, "/mode ");
-        assert_eq!(shown(&app), ["plan", "auto", "yolo"]);
-        assert_eq!(app.editor.text(), "/mode ");
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
         type_text(&mut app, "/");
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
@@ -16695,16 +16686,17 @@ mod tests {
     #[test]
     fn the_palette_filters_commands_and_a_pick_changes_the_setting() {
         let mut app = app();
+        with_models(&mut app);
         press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
-        type_text(&mut app, "mode de");
+        type_text(&mut app, "changer de modèle");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
-            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Mode)
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
         );
-        type_text(&mut app, "auto");
+        type_text(&mut app, "plain");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
-        assert_eq!(app.settings.mode, "auto");
+        assert_eq!(app.settings.model.as_deref(), Some("plain"));
         assert!(app.editor.is_empty());
     }
 
@@ -16714,7 +16706,7 @@ mod tests {
         for (typed, opened) in [
             ("nouveau", None),
             ("reprendre", None),
-            ("mode", Some(PickerKind::Mode)),
+            ("moteur", Some(PickerKind::Engine)),
         ] {
             let mut app = app();
             app.task = Some("desk-t".into());
@@ -16889,7 +16881,7 @@ mod tests {
         let shared = project.path().join(".orcli/commands");
         std::fs::create_dir_all(&local).unwrap();
         std::fs::create_dir_all(&shared).unwrap();
-        std::fs::write(local.join("mode.md"), "Reserved").unwrap();
+        std::fs::write(local.join("plan.md"), "Reserved").unwrap();
         std::fs::write(local.join("check.md"), "User copy").unwrap();
         std::fs::write(
             shared.join("check.md"),
@@ -16917,7 +16909,7 @@ mod tests {
             "Check two words and src (\"two words\" src)."
         );
         assert!(!app.busy);
-        assert!(app.run_custom("mode", ""));
+        assert!(app.run_custom("plan", ""));
         assert_eq!(app.flash_text(), Some("nom intégré réservé"));
     }
 
@@ -18325,16 +18317,16 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.effort.as_deref(), Some("medium"));
 
-        type_text(&mut app, "/mode au");
+        type_text(&mut app, "/model gpt-lu");
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "/mode auto");
+        assert_eq!(app.editor.text(), "/model gpt-luna");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.settings.mode, "auto");
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
 
-        type_text(&mut app, "/mode missing");
+        type_text(&mut app, "/model missing");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "/mode missing");
-        assert!(app.flash_text().unwrap().contains("plan, auto, yolo"));
+        assert_eq!(app.editor.text(), "/model missing");
+        assert!(app.flash_text().unwrap().contains("gpt-sol"));
 
         i18n::with(Lang::En, || {
             app.editor.set("/lang fr".into());
@@ -18388,13 +18380,13 @@ mod tests {
     fn a_list_opened_from_the_palette_goes_back_to_it() {
         let mut app = app();
         press(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
-        type_text(&mut app, "mode");
+        type_text(&mut app, "moteur");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let kind = |app: &App| match &app.dialog {
             Some(Dialog::Picker(picker)) => Some(picker.kind),
             _ => None,
         };
-        assert_eq!(kind(&app), Some(PickerKind::Mode));
+        assert_eq!(kind(&app), Some(PickerKind::Engine));
         // `échap` there is the palette again, on the row left; `échap` again closes it.
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         let Some(Dialog::Picker(palette)) = &app.dialog else {
@@ -18403,7 +18395,7 @@ mod tests {
         assert_eq!(palette.kind, PickerKind::Command);
         assert_eq!(
             palette.chosen().map(|choice| choice.id),
-            Some("mode".into())
+            Some("engine".into())
         );
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
@@ -18411,15 +18403,9 @@ mod tests {
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
         // Opened by its own command, a list just closes.
-        app.editor.set("/mode".into());
+        app.editor.set("/engine".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(kind(&app), Some(PickerKind::Mode));
-        // The daemon's `full` is listed as `yolo`.
-        let Some(Dialog::Picker(modes)) = &app.dialog else {
-            panic!("no list of modes");
-        };
-        let yolo = modes.choices.iter().find(|choice| choice.id == BYPASS);
-        assert_eq!(yolo.map(|choice| choice.label.as_str()), Some("yolo"));
+        assert_eq!(kind(&app), Some(PickerKind::Engine));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
     }
@@ -18559,8 +18545,7 @@ mod tests {
         assert_eq!(app.plan_offer, None);
         // A plan turn does, the last build mode selected, and never as a dialog over the
         // plan; typing refines, in plan mode.
-        app.pick(PickerKind::Mode, Choice::new("auto", "auto", ""));
-        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        app.command("plan");
         send_text(&mut app, "propose");
         plan(&mut app);
         idle(&mut app);
@@ -18654,12 +18639,13 @@ mod tests {
         let mut app = app();
         app.bash_harness = true;
         app.settings.mode = "auto".into();
-        let modes: Vec<_> = app
-            .value_choices(PickerKind::Mode)
+        let modes: Vec<_> = dialog::modes(app.bash_harness)
             .into_iter()
-            .map(|choice| choice.id)
+            .map(|(id, _, _)| id)
             .collect();
         assert_eq!(modes, ["plan", "auto", "full"]);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.settings.mode, BYPASS);
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         assert_eq!(app.settings.mode, PLAN);
         press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
@@ -18798,10 +18784,17 @@ mod tests {
     }
 
     #[test]
-    fn shift_tab_switches_plan_and_back_to_the_last_other_mode() {
+    fn shift_tab_cycles_modes_without_editing_or_sending_the_draft() {
         let back_tab = |app: &mut App| press(app, KeyCode::BackTab, KeyModifiers::SHIFT);
         let mut app = app();
         assert_eq!(app.settings.mode, "auto");
+        type_text(&mut app, "regarde");
+        back_tab(&mut app);
+        assert_eq!(app.settings.mode, BYPASS);
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .starts_with("mode construction (yolo)"));
         back_tab(&mut app);
         assert_eq!(app.settings.mode, PLAN);
         assert!(app.flash_text().unwrap().starts_with("mode plan"));
@@ -18811,24 +18804,16 @@ mod tests {
             .flash_text()
             .unwrap()
             .starts_with("mode construction (auto)"));
-        // A mode chosen in the list is the one shift+tab comes back to; `--yolo`'s too.
-        app.pick(PickerKind::Mode, Choice::new(BYPASS, BYPASS, ""));
+        assert_eq!(app.editor.text(), "regarde");
+        assert!(!app.busy);
         back_tab(&mut app);
-        assert_eq!(app.settings.mode, PLAN);
-        // The mode goes with the turn.
-        type_text(&mut app, "regarde");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        app.busy = false;
-        back_tab(&mut app);
-        assert_eq!(app.settings.mode, BYPASS);
-        assert!(app
-            .flash_text()
-            .unwrap()
-            .starts_with("mode construction (yolo)"));
-        // `/plan` does the same; started in plan, build is `ask`.
+        // /plan can still return directly to the last build mode.
         app.editor.set("/plan".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.mode, PLAN);
+        app.editor.set("/plan".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.mode, BYPASS);
         let (tx, _) = channel();
         let mut planned = App::new(
             None,

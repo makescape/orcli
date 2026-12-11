@@ -3117,7 +3117,7 @@ fn state_hints(app: &App) -> Vec<Hint> {
             key(KeyAction::Commands, tr!("commands", "commandes")),
         ]),
         None => hints.extend([
-            key(KeyAction::Plan, "plan"),
+            key(KeyAction::CycleMode, "mode"),
             key(KeyAction::Commands, tr!("commands", "commandes")),
             key(KeyAction::Details, tr!("tools", "outils")),
             key(KeyAction::Interrupt, tr!("quit", "quitter")),

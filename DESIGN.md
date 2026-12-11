@@ -232,7 +232,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
 - **Footer**, as Grok's: one row of key hints (`Key:action  │  …`, *Colours*) for the state the
   screen is in, the messages in line counted first (`2 queued`):
-  - nothing typed: `Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`, then
+  - nothing typed: `Shift+Tab:mode  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`, then
     `Tab:conversation` once there is a conversation to focus (last, so it goes first when the
     row is short);
   - the focus on the conversation, as Grok's scrollback: `Space:prompt  │  Enter:open  │
@@ -573,8 +573,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Plan and yolo tint the whole border (`PLAN_BORDER`,
   `BYPASS_BORDER`); auto keeps `BORDER`, as Grok's auto-review. A border too short gives up the
   speed, then the effort, then the engine, then cuts the model; the mode's word stays. A click on
-  the engine, the model, the effort, the speed or the mode opens its list, as its command does;
-  The mode list is also available through `/mode` or the palette. While the focus is elsewhere
+  the engine, the model, the effort, the speed or the mode opens its list. While the focus is elsewhere
   (`composer_idle`, set by the conversation's focus) or behind the reader, as Grok's: the border `BORDER_IDLE`, the
   prompt `FOCUS`, the placeholder `BORDER`, the labels `FAINT` and the text `MUTED` (the nearest
   greys of the palette to Grok's `#414141`, `#4E4E4E` and `#5C5C5C`). How to send is in the footer, no longer on the
@@ -586,8 +585,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   favorites first, then recent models, then the remaining choices in catalog order. `ctrl+f`
   toggles `★` on the highlighted model and keeps it selected. Favorites and recents are kept per
   engine, and a model becomes recent when a turn is sent with it.
-  `/plan` or `shift+tab` switches plan and build (the last other mode, `auto` at first) and a
-  toast says which.
+  `shift+tab` cycles through Plan, Auto and YOLO for the next turn. `/plan` switches
+  between Plan and the last build mode (`auto` at first). A toast names the resulting mode.
   During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
   into that turn and the conversation displays the harness's projected message. The footer
   says `Enter:steer turn` or `Enter:queue` during the turn. Attachments and file ranges wait in the queue.
@@ -727,8 +726,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   closes. `/` opens the commands at the start of an empty message, each by its slash name in the
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
   completes `/name `, `enter` runs the command selected and takes its text out of the composer;
-  with no command of that name, `enter` sends the line as a message. Engine and mode open quick
-  lists in the same place. The model command opens a modal (see *Dialogs*). A value after `/mode`, `/model`, `/effort`,
+  with no command of that name, `enter` sends the line as a message. The engine command opens a quick
+  list in the same place. The model command opens a modal (see *Dialogs*). A value after `/model`, `/effort`,
   `/engine` or `/lang` applies that choice directly. A space after one of these names
   opens its values in the same menu, filtered as the value is typed. Tab completes the
   highlighted value and Enter applies it. An unknown value leaves the draft and names
@@ -766,12 +765,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   mode and asks for findings by severity, with file and line references. The composer
   keeps its draft and the review ends without the choice to build a plan.
 - **Palette** (`ctrl+p`): a modal titled `Commands`, as Grok's: the session (new, resume), what
-  the next turn runs with (engine, model, effort, mode, plan / build), skills and agents, then the
+  the next turn runs with (engine, model, effort, plan / build), skills and agents, then the
   rest (apply, tools, find, copy, language, theme, tool density, diagnosis, help, quit), in those sections while nothing
   is typed (see *Dialogs*). Each row's hint is its slash name, the same in every
   language as in Claude Code and Codex (only the description is translated; a French name typed
-  whole, `/nouveau`, still runs its command), or its key (`shift+tab`,
-  `$`, `ctrl+o`). Language opens a choice of `English` and `Français`, the current one selected.
+  whole, `/nouveau`, still runs its command), or its key (`$`, `ctrl+o`).
+  Language opens a choice of `English` and `Français`, the current one selected.
 - **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
   (a dialog when the palette opens it) of the folder's
   skills and declared agents, each named with its kind and description as the hint, filtered by what
