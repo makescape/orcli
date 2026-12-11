@@ -10,6 +10,8 @@
 use crate::install;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,6 +41,7 @@ struct Asset {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     version: String,
+    target: String,
     #[serde(default)]
     rpc_protocol: serde_json::Value,
     files: std::collections::BTreeMap<String, Pinned>,
@@ -154,6 +157,13 @@ fn choose(source: &str, target: &str, work: &Path) -> Result<Choice, String> {
         let text = std::fs::read(&path).map_err(|e| e.to_string())?;
         let manifest: Manifest = serde_json::from_slice(&text)
             .map_err(|e| trf!("{manifest_url}: {e}", "{manifest_url} : {e}"))?;
+        if manifest.target != target {
+            let found = &manifest.target;
+            return Err(trf!(
+                "{manifest_name} targets {found}, expected {target}",
+                "{manifest_name} cible {found}, cible attendue : {target}"
+            ));
+        }
         let theirs = install::announced(&manifest.rpc_protocol, &manifest_name);
         newest_protocol.get_or_insert(theirs.clone());
         if theirs == Ok(ours) {
@@ -199,7 +209,7 @@ pub(crate) fn newer(home: &Path, source: &str, target: &str) -> Result<Option<St
 /// [`update`] from the release list at `source`, for the packages of `target`.
 pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<String, String> {
     let root = home.join("harness");
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let _lock = lock(&root)?;
     let work = Staging(root.join(format!(".download.{}", std::process::id())));
     std::fs::create_dir_all(&work.0).map_err(|e| e.to_string())?;
     let Choice {
@@ -212,34 +222,22 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
     let archive_name = format!("orcharness-kernel-{target}.tar.gz");
     let manifest_name = format!("orcharness-kernel-{target}.json");
     let build = manifest.version.clone();
+    package_name(&build)?;
     let current = std::fs::read_to_string(root.join("current")).unwrap_or_default();
-    if current.trim() == build && install::package(&root.join(&build)).is_ok() {
+    let sums_path = work.0.join("SHA256SUMS");
+    fetch(&sums_url, &sums_path)?;
+    let sums = std::fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;
+    let manifest_digest = checked_digest(&sums, &manifest_name, &manifest_path)?;
+    if current.trim() == build && matches_package(&root.join(&build), &manifest, &manifest_digest) {
         return Ok(trf!(
             "harness {build} ({}) is already the active one",
             "le harness {build} ({}) est déjà celui en service",
             tag
         ));
     }
-    if !install::stays_inside(Path::new(&build)) || Path::new(&build).components().count() != 1 {
-        return Err(trf!(
-            "invalid harness version: {build}",
-            "version du harness invalide : {build}"
-        ));
-    }
-
-    let sums_path = work.0.join("SHA256SUMS");
-    fetch(&sums_url, &sums_path)?;
-    let sums = std::fs::read_to_string(&sums_path).map_err(|e| e.to_string())?;
     let archive = work.0.join(&archive_name);
     fetch(&archive_url, &archive)?;
-    for (name, path) in [(&archive_name, &archive), (&manifest_name, &manifest_path)] {
-        if listed(&sums, name).as_deref() != Some(sha256(path)?.as_str()) {
-            return Err(trf!(
-                "{name} does not match SHA256SUMS: nothing was changed",
-                "{name} ne correspond pas à SHA256SUMS : rien n’a été changé"
-            ));
-        }
-    }
+    checked_digest(&sums, &archive_name, &archive)?;
 
     let staging = Staging(root.join(format!(".staging.{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&staging.0);
@@ -258,51 +256,17 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
         ));
     }
     // The manifest in the archive is the one checked above, and pins every file it ships.
-    if sha256(&staging.0.join("harness.json"))? != sha256(&manifest_path)? {
+    if sha256(&staging.0.join("harness.json"))? != manifest_digest {
         return Err(trf!(
             "{archive_name}: its harness.json is not {manifest_name}",
             "{archive_name} : son harness.json n’est pas {manifest_name}"
         ));
     }
-    for (path, pinned) in &manifest.files {
-        let file = Path::new(path);
-        if !install::stays_inside(file)
-            || sha256(&staging.0.join(file)).ok() != Some(pinned.sha256.clone())
-        {
-            return Err(trf!(
-                "harness file {path} does not match its harness.json: nothing was changed",
-                "le fichier {path} du harness ne correspond pas à son harness.json : rien n’a été changé"
-            ));
-        }
-    }
-    let package = install::package(&staging.0)?;
-    crate::daemon::check_program(&package.program, crate::daemon::PROTOCOL_WAIT)?;
-
-    // The same build again (a repair) replaces its folder by two renames, never a half-written one.
-    let folder = root.join(&build);
-    let replaced = root.join(format!(".replaced.{}", std::process::id()));
-    if folder.exists() {
-        std::fs::rename(&folder, &replaced).map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&staging.0, &folder).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&replaced);
-    let pointer = root.join(format!("current.new.{}", std::process::id()));
-    std::fs::write(&pointer, format!("{build}\n")).map_err(|e| e.to_string())?;
-    std::fs::rename(&pointer, root.join("current")).map_err(|e| e.to_string())?;
+    verify_package(&staging.0, &manifest)?;
+    activate(&root, &work.0, &staging.0, &build, |pointer, current| {
+        fs::rename(pointer, current).map_err(|e| e.to_string())
+    })?;
     let previous = current.trim();
-    // The package just installed and the one it replaces stay (writing the previous name back in
-    // `current` returns to it); older ones are no longer reachable.
-    for entry in std::fs::read_dir(&root)
-        .map_err(|e| e.to_string())?
-        .flatten()
-    {
-        let name = entry.file_name();
-        let kept =
-            name == build.as_str() || name == previous || name.to_string_lossy().starts_with('.');
-        if !kept && entry.path().join("harness.json").is_file() {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
     Ok(match previous.is_empty() {
         true => trf!(
             "harness {build} ({}) installed",
@@ -316,6 +280,160 @@ pub(crate) fn update_from(home: &Path, source: &str, target: &str) -> Result<Str
             root.display()
         ),
     })
+}
+
+fn checked_digest(sums: &str, name: &str, path: &Path) -> Result<String, String> {
+    let actual = sha256(path)?;
+    if listed(sums, name).as_deref() != Some(actual.as_str()) {
+        return Err(trf!(
+            "{name} does not match SHA256SUMS: nothing was changed",
+            "{name} ne correspond pas à SHA256SUMS : rien n’a été changé"
+        ));
+    }
+    Ok(actual)
+}
+
+fn verify_package(folder: &Path, manifest: &Manifest) -> Result<(), String> {
+    let package = install::package(folder)?;
+    if !manifest
+        .files
+        .keys()
+        .any(|path| folder.join(path) == package.program)
+    {
+        let program = package.program.display();
+        return Err(trf!(
+            "{program} has no digest in harness.json",
+            "{program} n’a pas de somme de contrôle dans harness.json"
+        ));
+    }
+    for (path, pinned) in &manifest.files {
+        let file = Path::new(path);
+        if !install::stays_inside(file)
+            || sha256(&folder.join(file)).as_deref() != Ok(pinned.sha256.as_str())
+        {
+            return Err(trf!(
+                "harness file {path} does not match its harness.json: nothing was changed",
+                "le fichier {path} du harness ne correspond pas à son harness.json : rien n’a été changé"
+            ));
+        }
+    }
+    crate::daemon::check_program(&package.program, crate::daemon::PROTOCOL_WAIT)
+}
+
+fn matches_package(folder: &Path, manifest: &Manifest, digest: &str) -> bool {
+    sha256(&folder.join("harness.json")).as_deref() == Ok(digest)
+        && verify_package(folder, manifest).is_ok()
+}
+
+pub(crate) fn lock(root: &Path) -> Result<File, String> {
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("install.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
+pub(crate) fn package_name(build: &str) -> Result<&Path, String> {
+    let name = Path::new(build);
+    if !install::stays_inside(name) || name.components().count() != 1 {
+        return Err(trf!(
+            "invalid harness version: {build}",
+            "version du harness invalide : {build}"
+        ));
+    }
+    Ok(name)
+}
+
+/// With the install lock held, place the verified package and let the caller commit the
+/// pointer. A refused switch puts back the previous directory when repairing a build.
+pub(crate) fn activate(
+    root: &Path,
+    work: &Path,
+    staging: &Path,
+    build: &str,
+    commit: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let folder = root.join(build);
+    let current = root.join("current");
+    let previous = fs::read_to_string(&current).unwrap_or_default();
+    let pointer = work.join("current.new");
+    fs::write(&pointer, format!("{build}\n")).map_err(|e| e.to_string())?;
+    let text = fs::read(staging.join("harness.json")).map_err(|e| e.to_string())?;
+    let manifest: Manifest = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    if matches_package(&folder, &manifest, &hex(&Sha256::digest(&text))) {
+        commit(&pointer, &current)?;
+    } else {
+        let replaced = root.join(format!(".replaced.{}", std::process::id()));
+        replace(staging, &folder, &replaced, || commit(&pointer, &current))?;
+    }
+
+    // Keep the new and previous package. Pruning must not turn a committed update into an error.
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let kept =
+            name == build || name == previous.trim() || name.to_string_lossy().starts_with('.');
+        if !kept && entry.path().join("harness.json").is_file() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// All paths must share a filesystem. Moving the old entry also works for a running Windows
+/// executable. If restoring it fails, leave it in place and include its path in the error.
+pub(crate) fn replace(
+    from: &Path,
+    to: &Path,
+    aside: &Path,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let previous = match fs::symlink_metadata(to) {
+        Ok(meta) => {
+            fs::rename(to, aside).map_err(|e| e.to_string())?;
+            Some(meta.is_dir())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let result = match fs::rename(from, to) {
+        Ok(()) => commit().map_err(|error| match fs::rename(to, from) {
+            Ok(()) => error,
+            Err(e) => {
+                let to = to.display();
+                trf!(
+                    "{error} (could not move {to}: {e})",
+                    "{error} (impossible de déplacer {to} : {e})"
+                )
+            }
+        }),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Some(directory) = previous {
+        match result {
+            Ok(()) if directory => {
+                let _ = fs::remove_dir_all(aside);
+            }
+            Ok(()) => {
+                let _ = fs::remove_file(aside);
+            }
+            Err(error) => {
+                fs::rename(aside, to).map_err(|e| {
+                    let aside = aside.display();
+                    trf!(
+                        "{error} (could not restore {aside}: {e})",
+                        "{error} (impossible de restaurer {aside} : {e})"
+                    )
+                })?;
+                return Err(error);
+            }
+        }
+    }
+    result
 }
 
 /// A folder removed when the update stops before it becomes the package's own.
@@ -338,9 +456,25 @@ pub(crate) mod tests {
     /// A published package of `build` speaking `protocol`, in `dir/<tag>/`: archive, manifest,
     /// SHA256SUMS, as `scripts-release.ts` uploads them. Returns the release's list entry.
     pub(crate) fn publish(dir: &Path, tag: &str, build: &str, protocol: u32) -> serde_json::Value {
+        publish_target(dir, tag, build, protocol, TARGET, TARGET)
+    }
+
+    fn publish_target(
+        dir: &Path,
+        tag: &str,
+        build: &str,
+        protocol: u32,
+        target: &str,
+        manifest_target: &str,
+    ) -> serde_json::Value {
         let package = dir.join(format!("{tag}-package"));
         std::fs::create_dir_all(package.join("bin")).unwrap();
-        let program = package.join("bin/orcharness-kerneld");
+        let name = if target == "x86_64-pc-windows-msvc" {
+            "bin/orcharness-kerneld.exe"
+        } else {
+            "bin/orcharness-kerneld"
+        };
+        let program = package.join(name);
         std::fs::write(
             &program,
             format!("#!/bin/sh\n[ \"$1\" = --rpc-protocol ] && {{ echo {protocol}; exit 0; }}\nexit 3\n"),
@@ -348,29 +482,29 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let manifest = json!({
-            "format": 1, "id": "orcharness", "version": build, "target": TARGET,
-            "launch": { "protocol": 1, "program": "bin/orcharness-kerneld" },
+            "format": 1, "id": "orcharness", "version": build, "target": manifest_target,
+            "launch": { "protocol": 1, "program": name },
             "rpcProtocol": protocol,
-            "files": { "bin/orcharness-kerneld": { "sha256": sha256(&program).unwrap(), "executable": true } },
+            "files": { name: { "sha256": sha256(&program).unwrap(), "executable": true } },
         })
         .to_string();
         std::fs::write(package.join("harness.json"), &manifest).unwrap();
         let assets = dir.join(tag);
         std::fs::create_dir_all(&assets).unwrap();
-        let archive = assets.join(format!("orcharness-kernel-{TARGET}.tar.gz"));
+        let archive = assets.join(format!("orcharness-kernel-{target}.tar.gz"));
         let made = Command::new("tar")
             .arg("-czf")
             .arg(&archive)
             .arg("-C")
             .arg(&package)
-            .args(["harness.json", "bin/orcharness-kerneld"])
+            .args(["harness.json", name])
             .status()
             .unwrap();
         assert!(made.success());
-        let json = assets.join(format!("orcharness-kernel-{TARGET}.json"));
+        let json = assets.join(format!("orcharness-kernel-{target}.json"));
         std::fs::write(&json, &manifest).unwrap();
         let sums = format!(
-            "{}  orcharness-kernel-{TARGET}.json\n{}  orcharness-kernel-{TARGET}.tar.gz\n",
+            "{}  orcharness-kernel-{target}.json\n{}  orcharness-kernel-{target}.tar.gz\n",
             sha256(&json).unwrap(),
             sha256(&archive).unwrap()
         );
@@ -379,11 +513,59 @@ pub(crate) mod tests {
         json!({
             "tag_name": tag, "draft": false, "prerelease": false,
             "assets": [
-                asset(&format!("orcharness-kernel-{TARGET}.tar.gz")),
-                asset(&format!("orcharness-kernel-{TARGET}.json")),
+                asset(&format!("orcharness-kernel-{target}.tar.gz")),
+                asset(&format!("orcharness-kernel-{target}.json")),
                 asset("SHA256SUMS"),
             ],
         })
+    }
+
+    #[test]
+    fn the_manifest_and_package_must_match_each_requested_target() {
+        let protocol = orcharness_rpc::PROTOCOL_VERSION;
+        for target in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let source = list(
+                dir.path(),
+                &[
+                    publish(dir.path(), "v9.0.0", "9.0.0+0000009", protocol),
+                    publish_target(
+                        dir.path(),
+                        "v1.0.0",
+                        "1.0.0+0000001",
+                        protocol,
+                        target,
+                        target,
+                    ),
+                ],
+            );
+            update_from(&home, &source, target).unwrap();
+            assert_eq!(current(&home), "1.0.0+0000001\n");
+            let program = install::installed(&home).unwrap().program;
+            assert!(program.is_file());
+            assert_eq!(program.extension().is_some(), target.contains("windows"));
+
+            let source = list(
+                dir.path(),
+                &[publish_target(
+                    dir.path(),
+                    "v2.0.0",
+                    "2.0.0+0000002",
+                    protocol,
+                    target,
+                    TARGET,
+                )],
+            );
+            let error =
+                i18n::with(i18n::Lang::En, || update_from(&home, &source, target)).unwrap_err();
+            assert!(
+                error.ends_with(&format!("targets {TARGET}, expected {target}")),
+                "{error}"
+            );
+            assert_eq!(current(&home), "1.0.0+0000001\n");
+            assert!(!home.join("harness/2.0.0+0000002").exists());
+        }
     }
 
     pub(crate) fn list(dir: &Path, releases: &[serde_json::Value]) -> String {

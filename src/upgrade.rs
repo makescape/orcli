@@ -9,9 +9,9 @@
 //! never updates a local build: its harness is updated and it says how to update it. A release
 //! build replaces only `<home>/bin/orcli`, the program the installer put there.
 //!
-//! The new orcli is checked against the release's `SHA256SUMS`, then installs its harness
-//! itself (`harness update`: the harness of its own protocol) before it replaces this one by a
-//! rename. Any refusal before that rename leaves both as they were.
+//! The new orcli is checked against the release's `SHA256SUMS`, then stages its harness
+//! itself (`harness update`: the harness of its own protocol). The installed binary and
+//! harness pointer are switched together, with rollback on a refused switch.
 use crate::update::{self, Staging};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -382,11 +382,47 @@ fn steps(
         ));
     };
 
-    // The new orcli installs the harness of its own protocol, before it is put in place.
-    let harness = Command::new(&new)
+    let harness = install_pair(home, &new, &sources.harness)?;
+    Ok((
+        vec![
+            trf!("orcli {current} → {version}", "orcli {current} → {version}"),
+            harness,
+        ],
+        Some(version),
+    ))
+}
+
+/// Used by the public installers after verifying the CLI archive checksum.
+pub(crate) fn install_release(home: &Path) -> Result<String, String> {
+    let candidate = std::env::current_exe().map_err(|e| e.to_string())?;
+    install_pair(home, &candidate, &Sources::from_env().harness)
+}
+
+fn install_pair(home: &Path, new: &Path, source: &str) -> Result<String, String> {
+    let root = home.join("harness");
+    let _lock = update::lock(&root)?;
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    let installed = bin.join(program_name());
+    if installed.is_dir() {
+        let installed = installed.display();
+        return Err(trf!(
+            "{installed} is a directory",
+            "{installed} est un dossier"
+        ));
+    }
+    let pid = std::process::id();
+    let work = Staging(home.join(format!(".install.{pid}")));
+    std::fs::create_dir(&work.0).map_err(|e| e.to_string())?;
+    let staged_cli = work.0.join(program_name());
+    std::fs::copy(new, &staged_cli).map_err(|e| e.to_string())?;
+
+    // Let the candidate select, download and verify the harness using its own RPC protocol.
+    // Its temporary home keeps the real harness pointer untouched until both files are ready.
+    let harness = Command::new(new)
         .args(["harness", "update"])
-        .env("ORCLI_HOME", home)
-        .env("ORCLI_HARNESS_RELEASES", &sources.harness)
+        .env("ORCLI_HOME", &work.0)
+        .env("ORCLI_HARNESS_RELEASES", source)
         .output()
         .map_err(|e| format!("{}: {e}", new.display()))?;
     let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
@@ -394,10 +430,8 @@ fn steps(
     // update` cannot install its harness this way.
     if harness.status.code() == Some(2) {
         return Err(trf!(
-            "orcli {version} predates `orcli upgrade`, nothing was changed: install it with \
-             the install.sh of its release",
-            "orcli {version} est antérieur à `orcli upgrade`, rien n’a été changé : \
-             installe-le avec le install.sh de sa release"
+            "this orcli has no harness updater: use the installer of its release",
+            "ce orcli ne sait pas mettre à jour le harness : utilise l’installateur de sa release"
         ));
     }
     if !harness.status.success() {
@@ -410,25 +444,22 @@ fn steps(
             .collect();
         let why = lines[lines.len().saturating_sub(3)..].join("\n");
         return Err(trf!(
-            "orcli {version} could not install its harness, nothing was changed: {why}",
-            "orcli {version} n’a pas pu installer son harness, rien n’a été changé : {why}"
+            "orcli could not install its harness: {why}",
+            "orcli n’a pas pu installer son harness : {why}"
         ));
     }
 
-    // A rename keeps the running program's file whole; the old one goes once the new one is in.
-    let old = work.0.join("orcli.old");
-    std::fs::rename(&installed, &old).map_err(|e| e.to_string())?;
-    if let Err(error) = std::fs::rename(&new, &installed) {
-        let _ = std::fs::rename(&old, &installed);
-        return Err(error.to_string());
-    }
-    Ok((
-        vec![
-            trf!("orcli {current} → {version}", "orcli {current} → {version}"),
-            said(&harness.stdout),
-        ],
-        Some(version),
-    ))
+    let packages = work.0.join("harness");
+    let current = std::fs::read_to_string(packages.join("current")).map_err(|e| e.to_string())?;
+    let build = current.trim();
+    let package = packages.join(update::package_name(build)?);
+    let old = bin.join(format!(".orcli.replaced.{pid}"));
+    update::activate(&root, &work.0, &package, build, |pointer, current| {
+        update::replace(&staged_cli, &installed, &old, || {
+            std::fs::rename(pointer, current).map_err(|e| e.to_string())
+        })
+    })?;
+    Ok(said(&harness.stdout))
 }
 
 fn program_name() -> &'static str {
@@ -455,7 +486,12 @@ mod tests {
         let program = app.join("orcli");
         let body = match said {
             Some(said) => format!(
-                "[ \"$1 $2\" = \"harness update\" ] && {{ echo '{said}'; exit 0; }}\nexit 9\n"
+                r#"[ "$1 $2" = "harness update" ] || exit 9
+mkdir -p "$ORCLI_HOME/harness/9.9.9"
+printf '9.9.9\n' > "$ORCLI_HOME/harness/current"
+printf '%s\n' '{{"version":"9.9.9","target":"{TARGET}","files":{{}}}}' > "$ORCLI_HOME/harness/9.9.9/harness.json"
+echo '{said}'
+"#
             ),
             None => "echo 'no harness' >&2\nexit 1\n".into(),
         };
@@ -531,7 +567,7 @@ mod tests {
             said.lines,
             ["orcli 0.1.0 → 0.2.0", "harness 9.9.9 installed"]
         );
-        assert_eq!(said.installed, ["orcli 0.2.0"]);
+        assert_eq!(said.installed, ["orcli 0.2.0", "harness 9.9.9"]);
         assert!(std::fs::read_to_string(&program)
             .unwrap()
             .contains("harness update"));

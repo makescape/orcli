@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
 # Installs or updates orcli and its harness from a published release, without Rust or the
-# sources. Linux x86_64 has a published package. Other systems build from the sources.
+# sources, on Linux x86_64 or macOS arm64. On Windows x64, use install.ps1 from the release.
 #
 #   curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
 #   bash install.sh [--version <tag>] [--home <dir>] [--no-link]
 #
 # Downloads orcli-<target>.tar.gz and SHA256SUMS and checks the archive, then has the new
-# orcli install its harness (`orcli harness update`: the newest package of its RPC protocol
-# published on the releases of makescape/orcharness, checked against its SHA256SUMS and harness.json)
-# before orcli itself is put in place. Any refusal keeps the previous installation. Run it
-# again to update.
+# orcli verify and stage its harness from the releases of makescape/orcharness before activating
+# the pair. Any refusal keeps the previous installation. Run it again to update.
 #
-# Installs, under the orcli folder (ORCLI_HOME, else $XDG_DATA_HOME/orcli or
-# ~/.local/share/orcli), bin/orcli, harness/<build>/ and harness/current, and links
+# Installs under ORCLI_HOME, ~/Library/Application Support/orcli on macOS, or on Linux
+# $XDG_DATA_HOME/orcli or ~/.local/share/orcli, and links
 # ~/.local/bin/orcli. ORCLI_RELEASE_URL replaces the download address (tests, mirrors);
 # ORCLI_HARNESS_RELEASES, the harness release list `harness update` reads.
 set -euo pipefail
@@ -42,45 +40,45 @@ fi
 
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+    Darwin-arm64) target=aarch64-apple-darwin ;;
     *) fail "$(t "no published build for $(uname -s) $(uname -m) yet: build from the sources (scripts/install.sh of the orcli repository)" \
         "pas encore de version publiée pour $(uname -s) $(uname -m) : compile depuis les sources (scripts/install.sh du dépôt orcli)")" ;;
 esac
 [ -n "$home" ] || {
     [ -n "${HOME:-}" ] || fail "$(t "HOME is not set: give --home <folder>" "HOME n'est pas défini : donne --home <dossier>")"
-    home="${XDG_DATA_HOME:-$HOME/.local/share}/orcli"
+    case "$target" in
+        aarch64-apple-darwin) home="$HOME/Library/Application Support/orcli" ;;
+        *) home="${XDG_DATA_HOME:-$HOME/.local/share}/orcli" ;;
+    esac
 }
 command -v curl >/dev/null 2>&1 || fail "$(t "curl not found" "curl est introuvable")"
 command -v tar >/dev/null 2>&1 || fail "$(t "tar not found" "tar est introuvable")"
 sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work" "$home/bin/orcli.new.$$"' EXIT
+trap 'rm -rf "$work"' EXIT
 
 step "$(t "Downloading from $base" "Téléchargement depuis $base")"
-for file in SHA256SUMS "orcli-$target.tar.gz"; do
+archive="orcli-$target.tar.gz"
+for file in SHA256SUMS "$archive"; do
     curl -fsSL --retry 2 -o "$work/$file" "$base/$file" || fail "$(t "cannot download $base/$file" "impossible de télécharger $base/$file")"
 done
 
 step "$(t "Checking the downloads" "Vérification des téléchargements")"
-for file in "orcli-$target.tar.gz"; do
-    expected="$(awk -v name="$file" '$2 == name || $2 == "*" name { print $1 }' "$work/SHA256SUMS")"
-    [ -n "$expected" ] || fail "$(t "$file is not in SHA256SUMS" "$file n'est pas dans SHA256SUMS")"
-    [ "$(sum "$work/$file")" = "$expected" ] || fail "$(t "$file does not match its SHA-256: nothing was changed" "$file ne correspond pas à son SHA-256 : rien n'a été changé")"
-done
+expected="$(awk -v name="$archive" '{ sub(/\r$/, "") } $2 == name || $2 == "*" name { print $1 }' "$work/SHA256SUMS")"
+[ -n "$expected" ] || fail "$(t "$archive is not in SHA256SUMS" "$archive n'est pas dans SHA256SUMS")"
+[ "$(sum "$work/$archive")" = "$expected" ] || fail "$(t "$archive does not match its SHA-256: nothing was changed" "$archive ne correspond pas à son SHA-256 : rien n'a été changé")"
 mkdir -p "$work/app"
-tar -xzf "$work/orcli-$target.tar.gz" -C "$work/app"
-cli="$(find "$work/app" -type f -name orcli | head -n 1)"
-[ -x "$cli" ] || fail "$(t "unexpected archive layout" "contenu d'archive inattendu")"
+tar -xzf "$work/$archive" -C "$work/app"
+programs=("$work/app/"*/orcli)
+if [ "${#programs[@]}" != 1 ] || [ ! -f "${programs[0]}" ] || [ ! -x "${programs[0]}" ]; then
+    fail "$(t "unexpected archive layout" "contenu d'archive inattendu")"
+fi
+cli="${programs[0]}"
 
-step "$(t "Installing the harness of this orcli" "Installation du harness de ce orcli")"
-mkdir -p "$home/bin" "$home/harness"
-ORCLI_HOME="$home" "$cli" harness update \
-    || fail "$(t "no harness installed: the previous installation stays in place" "aucun harness installé : l'installation précédente reste en place")"
-
-step "$(t "Installing orcli" "Installation de orcli")"
-cp "$cli" "$home/bin/orcli.new.$$"
-chmod 755 "$home/bin/orcli.new.$$"
-mv -f "$home/bin/orcli.new.$$" "$home/bin/orcli"
+installed="$("$cli" --version)"
+step "$(t "Installing orcli and its harness" "Installation d’orcli et de son harness")"
+ORCLI_HOME="$home" "$cli" __install-release
 
 if [ "$link" = 1 ]; then
     links="$HOME/.local/bin"
@@ -88,8 +86,9 @@ if [ "$link" = 1 ]; then
     ln -sf "$home/bin/orcli" "$links/orcli"
     case ":$PATH:" in
         *":$links:"*) ;;
-        *) printf "$(t '    %s is not in PATH: add to your shell profile' '    %s n’est pas dans PATH : ajoute à ton profil de shell')\n      export PATH=\"%s:\$PATH\"\n" "$links" "$links" ;;
+        *) printf "    %s\n      export PATH=\"%s:\$PATH\"\n" \
+            "$(t "$links is not in PATH: add to your shell profile" "$links n’est pas dans PATH : ajoute à ton profil de shell")" "$links" ;;
     esac
 fi
-printf "\n\033[32m$(t '%s installed in %s' '%s installé dans %s')\033[0m\n" "$("$home/bin/orcli" --version)" "$home/bin"
+printf '\n\033[32m%s\033[0m\n' "$(t "$installed installed in $home/bin" "$installed installé dans $home/bin")"
 echo "$(t 'Run it with:' 'Lance-le avec :') orcli"
