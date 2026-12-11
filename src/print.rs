@@ -10,10 +10,10 @@
 //! (the daemon refuses to reopen a task still open). Ctrl+C stops the turn before orcli
 //! ends, never leaving it to run in the daemon with no one to see it.
 use crate::choices;
-use crate::daemon::{Daemon, Incoming};
+use crate::daemon::{Daemon, Endpoint, Incoming};
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
-use crate::{install::Harness, review};
+use crate::{install::HarnessKind, review};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -68,18 +68,13 @@ struct Outcome {
 }
 
 /// The exit code: 0 for a turn that ended well, 1 for one that failed, [`INTERRUPTED`].
-pub fn run(harness: &Harness, data: &Path, request: Request<'_>) -> Result<u8, String> {
+pub fn run(endpoint: &Endpoint, request: Request<'_>) -> Result<u8, String> {
     crate::interrupt::catch();
     let (tx, rx) = channel();
-    let daemon = Daemon::start(harness, data, move |incoming| {
+    let daemon = endpoint.start(move |incoming| {
         let _ = tx.send(incoming);
     })?;
-    let ended = turn(
-        &daemon,
-        &rx,
-        request,
-        harness.kind == crate::install::HarnessKind::Bash,
-    );
+    let ended = turn(&daemon, &rx, request, endpoint.kind() == HarnessKind::Bash);
     // A daemon started for a run that failed (an unknown engine, a model the engine
     // refuses, a data folder mistyped) is not left behind. A working daemon refuses.
     if daemon.started() && ended != Ok(0) {
@@ -234,13 +229,13 @@ fn turn(
         let event = match rx.recv_timeout(TICK) {
             Ok(Incoming::Event(event)) => event,
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
-                outcome.error = Some(
+                outcome.error = Some(daemon.ssh_lost().unwrap_or_else(|| {
                     tr!(
                         "the orcharness-kerneld daemon stopped",
                         "le daemon orcharness-kerneld s’est arrêté"
                     )
-                    .to_owned(),
-                );
+                    .to_owned()
+                }));
                 break;
             }
             Err(RecvTimeoutError::Timeout) if started.elapsed() < TURN_LIMIT => continue,

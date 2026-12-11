@@ -5,6 +5,8 @@
 //! in the background when none answers, and left running when orcli closes, its agents
 //! with it. Windows has no such socket: there each command starts its own `--stdio` daemon,
 //! ended when orcli closes its stdin, so one command at a time per data folder.
+//! Over SSH, only the OpenSSH client belongs to orcli. The attach command bridges to the
+//! remote server's own socket, and closing the SSH connection leaves that server running.
 use crate::client::{Client, CALL_LIMIT};
 use crate::install::{Harness, HarnessKind};
 use serde_json::Value;
@@ -18,6 +20,9 @@ const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a new daemon gets to say which RPC protocol it speaks; past it, it is refused.
 pub const PROTOCOL_WAIT: Duration = Duration::from_secs(5);
+
+/// Covers the SSH connection and the remote attach command's wait for its daemon.
+const SSH_PROTOCOL_WAIT: Duration = Duration::from_secs(25);
 
 /// How long the protocol check runs before the waiting is said (`on_wait`).
 const WAIT_NOTICE: Duration = Duration::from_millis(300);
@@ -36,6 +41,10 @@ enum Link {
     /// and the tests' fake daemons elsewhere.
     #[cfg_attr(all(unix, not(test)), allow(dead_code))]
     Stdio(Mutex<Child>),
+    Ssh {
+        child: Mutex<Child>,
+        host: String,
+    },
     /// The daemon shared on the data folder's socket: only this connection ends with orcli.
     #[cfg(unix)]
     Shared(std::os::unix::net::UnixStream),
@@ -44,11 +53,47 @@ enum Link {
 pub struct Daemon {
     link: Link,
     client: Arc<Client>,
-    log: PathBuf,
-    data: PathBuf,
+    data: Option<PathBuf>,
     /// Whether this orcli started the shared daemon it reached (none answered on the
     /// socket). A daemon of its own (`spawn`) ends with it: `false`.
     started: bool,
+}
+
+pub enum Endpoint {
+    Local { harness: Harness, data: PathBuf },
+    Ssh(String),
+}
+
+impl Endpoint {
+    pub fn kind(&self) -> HarnessKind {
+        match self {
+            Self::Local { harness, .. } => harness.kind,
+            Self::Ssh(_) => HarnessKind::Kernel,
+        }
+    }
+
+    pub fn start(
+        &self,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Daemon, String> {
+        match self {
+            Self::Local { harness, data } => Daemon::start(harness, data, on_incoming),
+            Self::Ssh(host) => Daemon::connect_ssh(host, on_incoming, || {}),
+        }
+    }
+
+    pub fn start_waiting(
+        &self,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+        on_wait: impl FnOnce(),
+    ) -> Result<Daemon, String> {
+        match self {
+            Self::Local { harness, data } => {
+                Daemon::start_waiting(harness, data, on_incoming, PROTOCOL_WAIT, on_wait)
+            }
+            Self::Ssh(host) => Daemon::connect_ssh(host, on_incoming, on_wait),
+        }
+    }
 }
 
 /// The lock a `orcharness-kerneld` holds on its data folder for its whole life
@@ -285,6 +330,42 @@ impl Daemon {
         Self::start_waiting(harness, data, on_incoming, PROTOCOL_WAIT, || {})
     }
 
+    /// Connects only to the daemon already serving this data folder. A waiter must not
+    /// start or replace that daemon, even when the installed package has changed.
+    #[cfg(unix)]
+    pub fn attach(
+        harness: &Harness,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
+        check_data_kind(data, harness.kind)?;
+        let socket = data.join(SOCKET);
+        let stream = std::os::unix::net::UnixStream::connect(&socket).map_err(|error| {
+            let socket = socket.display();
+            trf!(
+                "cannot connect to the shared daemon at {socket}: {error}",
+                "impossible de se connecter au daemon partagé sur {socket} : {error}"
+            )
+        })?;
+        let mut daemon = Self::from_socket(data, stream, false, on_incoming)?;
+        daemon.check_kind(harness.kind, data, || {})?;
+        daemon.check(&harness.program, PROTOCOL_WAIT, || {})?;
+        Ok(daemon)
+    }
+
+    #[cfg(not(unix))]
+    pub fn attach(
+        _harness: &Harness,
+        _data: &Path,
+        _on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
+        Err(tr!(
+            "sessions wait requires a shared daemon on Linux or macOS",
+            "sessions wait exige un daemon partagé sous Linux ou macOS"
+        )
+        .to_owned())
+    }
+
     /// `start`, with `on_wait` called when the daemon is slow to say its protocol.
     pub fn start_waiting(
         harness: &Harness,
@@ -324,7 +405,17 @@ impl Daemon {
     ) -> Result<Self, String> {
         check_data_kind(data, harness.kind)?;
         let daemon = Self::connect(harness, data, on_incoming, &mut on_wait)?;
-        let answer = daemon.call_detached("server_version", Value::Null, PROTOCOL_WAIT);
+        daemon.check_kind(harness.kind, data, on_wait)?;
+        Ok(daemon)
+    }
+
+    fn check_kind(
+        &self,
+        kind: HarnessKind,
+        data: &Path,
+        on_wait: impl FnOnce(),
+    ) -> Result<(), String> {
+        let answer = self.call_detached("server_version", Value::Null, PROTOCOL_WAIT);
         let version = answer
             .recv_timeout(WAIT_NOTICE)
             .or_else(|_| {
@@ -335,9 +426,9 @@ impl Daemon {
             .and_then(Result::ok);
         let version = version.as_ref().and_then(Value::as_str);
         let bash = version.is_some_and(|version| version.starts_with(BASH_VERSION_PREFIX));
-        if bash != (harness.kind == HarnessKind::Bash) {
+        if bash != (kind == HarnessKind::Bash) {
             let data = data.display();
-            return Err(match harness.kind {
+            return Err(match kind {
                 HarnessKind::Bash => trf!(
                     "the daemon for {data} did not identify itself as the Bash harness",
                     "le daemon de {data} ne s’est pas identifié comme le harness Bash"
@@ -348,14 +439,14 @@ impl Daemon {
                 ),
             });
         }
-        Ok(daemon)
+        Ok(())
     }
 
     #[cfg(unix)]
     fn connect(
         harness: &Harness,
         data: &Path,
-        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
         on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
@@ -369,6 +460,16 @@ impl Daemon {
         });
         let (stream, started) = stream
             .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))?;
+        Self::from_socket(data, stream, started, on_incoming)
+    }
+
+    #[cfg(unix)]
+    fn from_socket(
+        data: &Path,
+        stream: std::os::unix::net::UnixStream,
+        started: bool,
+        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
         let lost = |e: std::io::Error| trf!("harness socket: {e}", "socket du harness : {e}");
         let input = stream.try_clone().map_err(lost)?;
         let output = stream.try_clone().map_err(lost)?;
@@ -381,8 +482,7 @@ impl Daemon {
         Ok(Self {
             link: Link::Shared(stream),
             client,
-            log: data.join("orcharness-kerneld.log"),
-            data: data.to_owned(),
+            data: Some(data.to_owned()),
             started,
         })
     }
@@ -404,7 +504,7 @@ impl Daemon {
     pub fn spawn(
         program: &Path,
         data: &Path,
-        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
     ) -> Result<Self, String> {
         let failed = |path: &Path, e: std::io::Error| {
             let path = path.display();
@@ -426,6 +526,78 @@ impl Daemon {
             .stderr(stderr)
             .spawn()
             .map_err(|e| failed(program, e))?;
+        let client = Self::stdio_client(&mut child, on_incoming);
+        Ok(Self {
+            link: Link::Stdio(Mutex::new(child)),
+            client,
+            data: Some(data.to_owned()),
+            started: false,
+        })
+    }
+
+    fn connect_ssh(
+        host: &str,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+        on_wait: impl FnOnce(),
+    ) -> Result<Self, String> {
+        // OpenSSH reads the user's host configuration, known hosts and identity files.
+        // The destination is one argument; OpenSSH sends only the fixed command to a shell.
+        let mut command = Command::new("ssh");
+        command
+            .args([
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "--",
+                host,
+                "orcharness-kernel-server",
+                "attach",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        // The print command handles Ctrl+C itself and sends harness_stop over this link.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().map_err(|error| {
+            trf!(
+                "could not start SSH for {host}: {error}",
+                "impossible de lancer SSH pour {host} : {error}"
+            )
+        })?;
+        let client = Self::stdio_client(&mut child, on_incoming);
+        let daemon = Self {
+            link: Link::Ssh {
+                child: Mutex::new(child),
+                host: host.to_owned(),
+            },
+            client,
+            data: None,
+            started: false,
+        };
+        let status = daemon.protocol_status(SSH_PROTOCOL_WAIT, on_wait);
+        let status = match status {
+            Err(error) if crate::client::is_lost(&error) => return Err(error),
+            status => status,
+        };
+        let label = trf!("the SSH harness on {host}", "le harness SSH sur {host}");
+        if let Some(error) = refused(status, &label) {
+            return Err(error);
+        }
+        Ok(daemon)
+    }
+
+    fn stdio_client(
+        child: &mut Child,
+        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Arc<Client> {
         let input = child.stdin.take().expect("stdin is piped");
         let output = child.stdout.take().expect("stdout is piped");
         let client = Arc::new(Client::traced(input, crate::trace::active()));
@@ -434,13 +606,7 @@ impl Daemon {
             reader.read(output, |event| on_incoming(Incoming::Event(event)));
             on_incoming(Incoming::Closed);
         });
-        Ok(Self {
-            link: Link::Stdio(Mutex::new(child)),
-            client,
-            log,
-            data: data.to_owned(),
-            started: false,
-        })
+        client
     }
 
     /// Refuses the daemon unless its `harness_status` announces orcli's RPC protocol
@@ -452,19 +618,10 @@ impl Daemon {
         limit: Duration,
         on_wait: impl FnOnce(),
     ) -> Result<(), String> {
-        let client = Arc::clone(&self.client);
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(client.call("harness_status", Value::Null, limit));
-        });
-        let answer = rx.recv_timeout(WAIT_NOTICE).or_else(|_| {
-            on_wait();
-            rx.recv()
-        });
-        let answer = answer
-            .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))
-            .map_err(|error| self.with_log(error));
-        match refused(answer, program) {
+        let status = self.protocol_status(limit, on_wait);
+        let program = program.display();
+        let label = trf!("the harness {program}", "le harness {program}");
+        match refused(status, &label) {
             Some(refusal) => {
                 self.client.close();
                 match &mut self.link {
@@ -474,8 +631,8 @@ impl Daemon {
                         let child = child.get_mut().unwrap_or_else(|p| p.into_inner());
                         let _ = child.kill();
                         let _ = child.wait();
-                        if data_in_use(&self.data) {
-                            return Err(in_use(&self.data));
+                        if let Some(data) = self.data.as_deref().filter(|data| data_in_use(data)) {
+                            return Err(in_use(data));
                         }
                     }
                     // Shared: other sessions may use it, only this connection ends.
@@ -483,11 +640,24 @@ impl Daemon {
                     Link::Shared(stream) => {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                     }
+                    Link::Ssh { .. } => self.shutdown(),
                 }
                 Err(refusal)
             }
             None => Ok(()),
         }
+    }
+
+    fn protocol_status(&self, limit: Duration, on_wait: impl FnOnce()) -> Result<Value, String> {
+        let answer = self.call_detached("harness_status", Value::Null, limit);
+        answer
+            .recv_timeout(WAIT_NOTICE)
+            .or_else(|_| {
+                on_wait();
+                answer.recv()
+            })
+            .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))
+            .map_err(|error| self.with_log(error))
     }
 
     /// The call `doctor` makes, answered within `limit` or given up.
@@ -527,29 +697,45 @@ impl Daemon {
         answer
     }
 
-    /// A lost connection names the log.
-    fn with_log(&self, error: String) -> String {
-        match crate::client::is_lost(&error) {
-            true => {
-                let log = self.log.display();
-                trf!("{error} (log: {log})", "{error} (journal : {log})")
-            }
-            false => error,
+    pub fn ssh_host(&self) -> Option<&str> {
+        match &self.link {
+            Link::Ssh { host, .. } => Some(host),
+            _ => None,
         }
+    }
+
+    pub fn ssh_lost(&self) -> Option<String> {
+        self.ssh_host().map(|host| {
+            trf!(
+                "connection lost: SSH to {host}. Reconnect to see the remote session",
+                "connexion perdue : SSH vers {host}. Reconnecte-toi pour voir la session distante"
+            )
+        })
+    }
+
+    /// A lost connection names the local log or the SSH host.
+    fn with_log(&self, error: String) -> String {
+        if !crate::client::is_lost(&error) {
+            return error;
+        }
+        if let Some(data) = &self.data {
+            let log = data.join("orcharness-kerneld.log");
+            let log = log.display();
+            return trf!("{error} (log: {log})", "{error} (journal : {log})");
+        }
+        self.ssh_lost().unwrap_or(error)
     }
 }
 
-/// Why the daemon at `program` is refused, from its answer to `harness_status`: it
+/// Why the daemon is refused, from its answer to `harness_status`: it
 /// announces another RPC protocol than orcli's, none, or did not answer.
-fn refused(status: Result<Value, String>, program: &Path) -> Option<String> {
+fn refused(status: Result<Value, String>, harness: &str) -> Option<String> {
     let theirs = status
         .and_then(|status| crate::install::announced(&status["rpcProtocol"], "harness_status"));
     if theirs == Ok(u64::from(orcharness_rpc::PROTOCOL_VERSION)) {
         return None;
     }
-    let program = program.display();
-    let harness = trf!("the harness {program}", "le harness {program}");
-    Some(crate::install::protocol_refused(&harness, theirs))
+    Some(crate::install::protocol_refused(harness, theirs))
 }
 
 /// The flag that makes `orcharness-kerneld` print its RPC protocol and exit, touching nothing.
@@ -770,10 +956,18 @@ impl Daemon {
     }
 
     pub fn shutdown(&self) {
-        // A single link on Windows.
-        #[cfg_attr(not(unix), allow(clippy::infallible_destructuring_match))]
         let child = match &self.link {
             Link::Stdio(child) => child,
+            Link::Ssh { child, .. } => {
+                // This child only forwards the RPC streams. End it without telling the
+                // remote daemon to stop or waiting for the remote turn.
+                self.client.close();
+                let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
+                if matches!(child.try_wait(), Ok(None)) {
+                    kill_group(&mut child);
+                }
+                return;
+            }
             #[cfg(unix)]
             Link::Shared(stream) => {
                 self.client.close();
@@ -814,7 +1008,7 @@ impl Daemon {
     #[cfg(all(test, unix))]
     fn child(&self) -> &Mutex<Child> {
         match &self.link {
-            Link::Stdio(child) => child,
+            Link::Stdio(child) | Link::Ssh { child, .. } => child,
             #[cfg(unix)]
             Link::Shared(_) => panic!("a shared daemon is no child of orcli"),
         }
@@ -835,7 +1029,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_daemon_of_another_protocol_or_none_is_refused_with_both_versions() {
-        let program = Path::new("orcharness-kerneld");
+        let program = tr!(
+            "the harness orcharness-kerneld",
+            "le harness orcharness-kerneld"
+        );
         let cli = env!("CARGO_PKG_VERSION");
         assert_eq!(refused(Ok(json!({ "rpcProtocol": 4 })), program), None);
         assert_eq!(
@@ -848,7 +1045,7 @@ pub(crate) mod tests {
         assert_eq!(
             with(Lang::En, || refused(
                 Ok(json!({ "rpcProtocol": 5 })),
-                program
+                "the harness orcharness-kerneld"
             )),
             Some(format!(
                 "the harness orcharness-kerneld speaks RPC protocol 5, this orcli ({cli}) speaks \
@@ -866,7 +1063,7 @@ pub(crate) mod tests {
         assert_eq!(
             with(Lang::En, || refused(
                 Ok(json!({ "rpcProtocol": "4" })),
-                program
+                "the harness orcharness-kerneld"
             )),
             Some(format!(
                 "the harness orcharness-kerneld did not say which RPC protocol it speaks (its \
@@ -1186,8 +1383,7 @@ pub(crate) mod tests {
         Daemon {
             link: Link::Stdio(Mutex::new(child)),
             client,
-            log,
-            data: data.to_owned(),
+            data: Some(data.to_owned()),
             started: false,
         }
     }

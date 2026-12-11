@@ -6,6 +6,174 @@
 use std::process::{Command, Stdio};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
+fn cli_with_ssh(dir: &Path) -> Command {
+    let ssh = dir.join("ssh");
+    let protocol = orcharness_rpc::PROTOCOL_VERSION;
+    let script = format!("#!/bin/sh\nprotocol={protocol}\n")
+        + r#"
+printf '%s\n' "$@" > ssh.args
+while IFS= read -r line; do
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    method=${line#*'"method":"'}
+    method=${method%%'"'*}
+    printf '%s\n' "$method" >> rpc.log
+    case "$method" in
+        harness_status)
+            [ ! -f protocol ] || protocol=$(cat protocol)
+            result="{\"rpcProtocol\":$protocol,\"available\":true}"
+            ;;
+        harness_send)
+            [ "${line#*'"taskId":"remote-turn"'}" != "$line" ] || exit 1
+            printf running > turn.state
+            result=null
+            ;;
+        harness_sessions) result='[{"taskId":"remote-turn","repo":"/srv/remote/project","title":"Remote turn"}]' ;;
+        subscribe)
+            result="{\"tasks\":[{\"taskId\":\"remote-turn\",\"state\":\"$(cat turn.state)\"}]}"
+            ;;
+        harness_transcript)
+            result='[{"role":"assistant","content":[{"type":"text","text":"Already working remotely"}]}]'
+            ;;
+        server_version) result='"remote fixture"' ;;
+        test_lose_connection)
+            printf '%s\n' 'ssh: connection reset by peer' >&2
+            exit 255
+            ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    std::fs::write(&ssh, script).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(dir.to_owned()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_orcli"));
+    cli.current_dir(dir)
+        .env("PATH", path)
+        .env("ORCLI_HOME", dir.join("local-home"))
+        .env("ORCLI_HARNESS", dir.join("missing-local-program"))
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_PROFILE")
+        .env_remove("ORCLI_DEBUG")
+        .args(["--ssh", "test-host", "--lang", "en"]);
+    cli
+}
+
+#[test]
+fn ssh_reconnects_to_the_same_running_turn_without_opening_local_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = cli_with_ssh(dir.path());
+    let sent = cli
+        .args(["call", "harness_send", r#"{"taskId":"remote-turn"}"#])
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{sent:?}");
+    let listed = cli_with_ssh(dir.path())
+        .args(["sessions", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let sessions: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        sessions,
+        serde_json::json!([{
+            "id": "remote-turn", "folder": "/srv/remote/project",
+            "status": "running", "title": "Remote turn"
+        }])
+    );
+    let exported = cli_with_ssh(dir.path())
+        .args(["sessions", "export", "remote-turn"])
+        .output()
+        .unwrap();
+    assert!(exported.status.success(), "{exported:?}");
+    assert!(std::fs::read_to_string(dir.path().join("remote-turn.md"))
+        .unwrap()
+        .contains("Already working remotely"));
+    let methods = std::fs::read_to_string(dir.path().join("rpc.log")).unwrap();
+    assert_eq!(
+        methods.lines().collect::<Vec<_>>(),
+        [
+            "harness_status",
+            "harness_send",
+            "harness_status",
+            "harness_sessions",
+            "subscribe",
+            "harness_status",
+            "harness_transcript"
+        ]
+    );
+    assert!(!dir.path().join("local-home").exists());
+}
+
+#[test]
+fn ssh_keeps_argument_boundaries_and_reports_protocol_mismatch_and_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = cli_with_ssh(dir.path());
+    let other = orcharness_rpc::PROTOCOL_VERSION + 1;
+    std::fs::write(dir.path().join("protocol"), other.to_string()).unwrap();
+    let refused = cli.args(["call", "server_version"]).output().unwrap();
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains(&format!(
+            "SSH harness on test-host speaks RPC protocol {other}"
+        )) && error.contains(&format!("speaks {}", orcharness_rpc::PROTOCOL_VERSION)),
+        "{error}"
+    );
+    let args = std::fs::read_to_string(dir.path().join("ssh.args")).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "--",
+            "test-host",
+            "orcharness-kernel-server",
+            "attach"
+        ]
+    );
+    let methods = std::fs::read_to_string(dir.path().join("rpc.log")).unwrap();
+    assert_eq!(methods, "harness_status\n");
+
+    std::fs::remove_file(dir.path().join("protocol")).unwrap();
+    let lost = cli_with_ssh(dir.path())
+        .args(["call", "test_lose_connection"])
+        .output()
+        .unwrap();
+    assert!(!lost.status.success());
+    let error = String::from_utf8_lossy(&lost.stderr);
+    assert!(error.contains("ssh: connection reset by peer"), "{error}");
+    assert!(
+        error.contains("connection lost: SSH to test-host"),
+        "{error}"
+    );
+
+    let invalid = cli_with_ssh(dir.path())
+        .args(["--ssh", "-oProxyCommand=false", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--ssh expects an OpenSSH host"));
+    let methods = std::fs::read_to_string(dir.path().join("rpc.log")).unwrap();
+    assert_eq!(
+        methods,
+        "harness_status\nharness_status\ntest_lose_connection\n"
+    );
+}
+
 fn cli_with_daemon(dir: &Path) -> Command {
     let daemon = dir.join("harness");
     let protocol = orcharness_rpc::PROTOCOL_VERSION;
@@ -369,19 +537,53 @@ fn review_runs_in_plan_from_the_git_root_and_keeps_findings_in_the_result() {
 #[test]
 fn sessions_rejects_print_mode_before_starting_a_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
-        .env("ORCLI_HOME", dir.path())
-        .env("ORCLI_LANG", "en")
-        .env_remove("ORCLI_PROFILE")
-        .args(["sessions", "list", "-p"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("sessions cannot be combined with -p"),
-        "{stderr}"
-    );
+    for args in [
+        ["sessions", "list"].as_slice(),
+        &["sessions", "wait", "desk-target"],
+        &["task", "wait", "desk-target"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .env("ORCLI_HOME", dir.path())
+            .env("ORCLI_LANG", "en")
+            .env_remove("ORCLI_PROFILE")
+            .args(args)
+            .arg("-p")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("sessions cannot be combined with -p"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn session_wait_aliases_require_an_already_running_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    for command in ["sessions", "task"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .env("ORCLI_HOME", dir.path())
+            .env("ORCLI_LANG", "en")
+            .env_remove("ORCLI_PROFILE")
+            .arg("--harness")
+            .arg(dir.path().join("unused-harness"))
+            .arg("--data")
+            .arg(&data)
+            .args([command, "wait", "desk-target", "--timeout", "1", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot connect to the shared daemon"),
+            "{stderr}"
+        );
+        assert!(!data.exists());
+    }
 }
 
 #[test]

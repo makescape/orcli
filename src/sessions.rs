@@ -1,11 +1,13 @@
 //! Read-only session commands. The harness owns the history and each live task's state.
 use crate::install::HarnessKind;
 use crate::tui::{export::Export, sessions::same_folder};
-use crate::{daemon::Daemon, harness, say, start_daemon, Options};
+use crate::{daemon::Daemon, endpoint, say, start_daemon, Options};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
+
+pub mod wait;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,13 +32,13 @@ struct Session {
 }
 
 pub fn list(options: &Options) -> Result<(), String> {
-    let folder = (!options.all)
+    let folder = (!options.all && options.ssh.is_none())
         .then(std::env::current_dir)
         .transpose()
         .map_err(|error| trf!("current folder: {error}", "dossier courant : {error}"))?;
-    let (harness, data) = harness(options)?;
-    let daemon = Daemon::start(&harness, &data, |_| {})?;
-    let sessions = read_sessions(&daemon, harness.kind, folder.as_deref())?;
+    let endpoint = endpoint(options)?;
+    let daemon = endpoint.start(|_| {})?;
+    let sessions = read_sessions(&daemon, endpoint.kind(), folder.as_deref())?;
     let invalid = |error| trf!("session list: {error}", "liste des sessions : {error}");
     if options.json {
         say(serde_json::to_string(&sessions).map_err(invalid)?);

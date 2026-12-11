@@ -10,13 +10,12 @@ pub struct Custom {
     project: bool,
 }
 
-pub fn commands(user: Option<&Path>, folder: &Path) -> BTreeMap<String, Custom> {
-    let project = folder.join(".orcli/commands");
+pub fn commands(user: Option<&Path>, folder: Option<&Path>) -> BTreeMap<String, Custom> {
     let mut commands = BTreeMap::new();
     for (directory, project) in user
         .map(|path| (path.join("commands"), false))
         .into_iter()
-        .chain([(project, true)])
+        .chain(folder.map(|path| (path.join(".orcli/commands"), true)))
     {
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
