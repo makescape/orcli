@@ -342,6 +342,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
   the footer says why. `/model` opens a searchable modal for every engine. The model modal shows
   loading and harness errors inside the frame, and its bottom row shows the favorite shortcut.
+  Its reset choice is a single `Default (Opus 5.5)` row with the catalog's default model name
+  when known, or `Default` when the catalog does not name it.
   Another engine may be chosen in a session too, between two turns (during one, or while a shell
   command or a follow-up waits, the footer says to wait): the task closes (`harness_close`), the
   footer says `engine: Claude, the next message resumes the session with a summary`, and the next

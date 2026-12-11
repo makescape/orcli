@@ -3857,20 +3857,25 @@ impl App {
             .map(|_| tier)
     }
 
-    fn model_choices(&self) -> Vec<Choice> {
+    fn model_choices(&self, modal: bool) -> Vec<Choice> {
         let order = self
             .settings
             .engine
             .as_deref()
             .and_then(|id| self.model_order.get(id));
-        let mut choices = vec![Choice::new(
-            "",
-            tr!("Engine’s default model", "Modèle par défaut du moteur"),
-            "",
-        )];
+        let mut choices = Vec::new();
+        if modal {
+            let label = match self.models.first().and_then(Self::catalog_model_name) {
+                Some(name) => trf!("Default ({name})", "Par défaut ({name})"),
+                None => tr!("Default", "Par défaut").to_owned(),
+            };
+            choices.push(Choice::new("", &label, ""));
+        }
         choices.extend(self.models.iter().filter_map(|model| {
             let id = model["id"].as_str().unwrap_or_default();
-            if self.settings.engine.as_deref() == Some(OPENROUTER) && id.ends_with(":batch") {
+            if (modal && id == "default")
+                || (self.settings.engine.as_deref() == Some(OPENROUTER) && id.ends_with(":batch"))
+            {
                 return None;
             }
             let mut choice = Choice::new(id, model["name"].as_str().unwrap_or_default(), id);
@@ -3896,7 +3901,7 @@ impl App {
         let selected = picker.chosen();
         let choices =
             if self.models_error.is_none() && (self.models_answered || !self.models.is_empty()) {
-                self.model_choices()
+                self.model_choices(true)
             } else {
                 Vec::new()
             };
@@ -4034,6 +4039,16 @@ impl App {
         true
     }
 
+    fn catalog_model_name(entry: &Value) -> Option<&str> {
+        let name = if entry["id"] == "default" {
+            entry["description"].as_str()?.split_once(" · ")?.0
+        } else {
+            entry["name"].as_str().or_else(|| entry["id"].as_str())?
+        };
+        let name = name.trim();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// The name of the model the next turn runs with; without one chosen, the engine's
     /// default by its own name. Claude Code lists it as `default`, its model named first in
     /// its description (`Opus 5.5 · Best for…`). While the list is read, the name kept from
@@ -4071,14 +4086,9 @@ impl App {
                 .or_else(|| self.settings.model.clone())
                 .unwrap_or_else(|| "…".to_owned());
         };
-        let described = entry["description"]
-            .as_str()
-            .and_then(|description| description.split_once(" · "))
-            .map(|(model, _)| model)
-            .filter(|_| entry["id"] == "default");
-        described
-            .or(entry["name"].as_str())
-            .or(entry["id"].as_str())
+        Self::catalog_model_name(entry)
+            .or_else(|| entry["name"].as_str())
+            .or_else(|| entry["id"].as_str())
             .unwrap_or("…")
             .to_owned()
     }
@@ -8689,7 +8699,7 @@ impl App {
     fn value_choices(&self, kind: PickerKind) -> Vec<Choice> {
         match kind {
             PickerKind::Engine => self.engine_choices(),
-            PickerKind::Model => self.model_choices(),
+            PickerKind::Model => self.model_choices(false),
             PickerKind::Effort => self
                 .efforts()
                 .iter()
@@ -10933,7 +10943,7 @@ impl App {
                             row.favorite = favorite;
                         }
                     } else {
-                        picker.choices = self.model_choices();
+                        picker.choices = self.model_choices(true);
                     }
                     picker.selected = picker
                         .visible()
@@ -14035,7 +14045,7 @@ mod tests {
             json!({ "id": "openrouter/anthropic/claude-fable-5.2" }),
             json!({ "id": "openrouter/anthropic/claude-fable-5.2:batch" }),
         ];
-        assert_eq!(app.model_choices().len(), 2);
+        assert_eq!(app.model_choices(true).len(), 2);
     }
 
     fn choose_openrouter_from_engine(app: &mut App) {
@@ -15164,6 +15174,36 @@ mod tests {
         app.settings.model = None;
         app.models = vec![json!({ "id": "gpt-sol", "name": "GPT-Sol", "description": "a · b" })];
         assert_eq!(app.model_name(), "GPT-Sol");
+    }
+
+    #[test]
+    fn the_model_picker_names_the_default_once_and_can_reset_to_it() {
+        crate::i18n::with(Lang::En, || {
+            let mut app = app();
+            app.settings.engine = Some("claude".into());
+            app.settings.model = Some("sonnet".into());
+            app.models = vec![
+                json!({ "id": "default", "name": "Default (recommended)",
+                        "description": "Opus 5.5 · Best for everyday, complex tasks" }),
+                json!({ "id": "sonnet", "name": "Sonnet 5.5" }),
+            ];
+            app.command("model");
+            let labels: Vec<_> = picker_of(&app)
+                .choices
+                .iter()
+                .map(|choice| choice.label.as_str())
+                .collect();
+            assert_eq!(labels, ["Default (Opus 5.5)", "Sonnet 5.5"]);
+
+            pick_in_list(&mut app, "Default");
+            assert!(app.settings.model.is_none());
+            app.run_value("model", "default");
+            assert_eq!(app.settings.model.as_deref(), Some("default"));
+
+            app.models[0]["description"] = json!("Recommended");
+            app.command("model");
+            assert_eq!(picker_of(&app).choices[0].label, "Default");
+        });
     }
 
     /// The harness refused a 3180x1363 px screenshot (past its 3000 px): it now goes smaller.
