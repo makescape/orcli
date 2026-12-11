@@ -770,6 +770,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   letters are highlighted; long paths lose their beginning so the file name stays visible.
   It opens at once, `the list is loading…` until the listing, run off the interface's thread,
   comes back. Tab on a folder completes `@folder/` and keeps the list open inside it.
+  An explicit `@../` or `@../../` lists the immediate entries of that directory. Tab on a
+  folder keeps browsing from that path. Choosing a file there puts a removable file reference
+  in the draft and includes a snapshot of its text with the message. The session keeps its
+  folder and tool permissions. An external file must be regular UTF-8 text. The message and
+  its joined text together fit within the harness's 64 KiB prompt limit.
   Enter or Tab on a file inserts `@path `, as Claude Code and Codex name a file. Enter on a
   folder inserts its path and a space. Esc leaves what is typed.
   Typing `#` (the `file_range` shortcut) after choosing a file replaces the inserted space, so `@path#10` names

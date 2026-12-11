@@ -13,13 +13,25 @@ use unicode_width::UnicodeWidthChar;
 pub struct Editor {
     text: String,
     /// Collapsed text, in display order, bound to its exact occurrence in the draft.
-    pastes: Vec<(Range<usize>, Arc<str>)>,
+    pastes: Vec<(Range<usize>, Collapsed)>,
     /// Byte index in `text`, always on a character boundary.
     cursor: usize,
     /// A placeholder selected with a click: the next Backspace, Delete or typed text
     /// replaces it, any other key forgets it.
     selection: Option<Range<usize>>,
     pub revision: u64,
+}
+
+#[derive(Clone)]
+enum Collapsed {
+    Paste(Arc<str>),
+    File(Arc<str>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct JoinedFile {
+    pub range: Range<usize>,
+    pub block: Arc<str>,
 }
 
 impl Editor {
@@ -149,23 +161,33 @@ impl Editor {
             "[Pasted Content {count} chars]",
             "[Texte collé {count} caractères]"
         );
+        self.insert_collapsed(&label, Collapsed::Paste(text.into()));
+    }
+
+    pub(super) fn join_file(&mut self, label: &str, block: Arc<str>) {
+        self.insert_collapsed(label, Collapsed::File(block));
+    }
+
+    fn insert_collapsed(&mut self, label: &str, content: Collapsed) {
         let start = self.cursor;
-        self.insert_str(&label);
+        self.insert_str(label);
         let at = self
             .pastes
             .partition_point(|(range, _)| range.start < start);
-        self.pastes.insert(at, (start..self.cursor, text.into()));
+        self.pastes.insert(at, (start..self.cursor, content));
     }
 
     pub fn expand_paste_at(&mut self, at: usize) -> bool {
         let Some(index) = self
             .pastes
             .iter()
-            .position(|(range, _)| range.contains(&at))
+            .position(|(range, item)| matches!(item, Collapsed::Paste(_)) && range.contains(&at))
         else {
             return false;
         };
-        let (range, text) = self.pastes.remove(index);
+        let (range, Collapsed::Paste(text)) = self.pastes.remove(index) else {
+            unreachable!("only a paste can be expanded");
+        };
         self.cursor = range.start + text.len();
         self.selection = None;
         self.edit(range, &text);
@@ -173,11 +195,38 @@ impl Editor {
     }
 
     pub fn expanded(&self) -> String {
-        let mut text = self.text.clone();
-        for (range, pasted) in self.pastes.iter().rev() {
-            text.replace_range(range.clone(), pasted);
+        self.expanded_with_files().0
+    }
+
+    pub(super) fn has_files(&self) -> bool {
+        self.pastes
+            .iter()
+            .any(|(_, item)| matches!(item, Collapsed::File(_)))
+    }
+
+    /// Draft text expands ordinary pastes. Joined files stay out of the text scanned for
+    /// composer syntax, with their labels bound to the exact occurrence in the message.
+    pub(super) fn expanded_with_files(&self) -> (String, Vec<JoinedFile>) {
+        let mut text = String::new();
+        let mut files = Vec::new();
+        let mut start = 0;
+        for (range, content) in &self.pastes {
+            text.push_str(&self.text[start..range.start]);
+            match content {
+                Collapsed::Paste(paste) => text.push_str(paste),
+                Collapsed::File(block) => {
+                    let at = text.len();
+                    text.push_str(&self.text[range.clone()]);
+                    files.push(JoinedFile {
+                        range: at..text.len(),
+                        block: block.clone(),
+                    });
+                }
+            }
+            start = range.end;
         }
-        text
+        text.push_str(&self.text[start..]);
+        (text, files)
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str) {
@@ -212,7 +261,11 @@ impl Editor {
     /// Pasted text, its line ends made `\n`.
     pub fn insert_str(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        self.edit(self.cursor..self.cursor, &text);
+        self.insert_verbatim(&text);
+    }
+
+    pub(super) fn insert_verbatim(&mut self, text: &str) {
+        self.edit(self.cursor..self.cursor, text);
         self.cursor += text.len();
     }
 

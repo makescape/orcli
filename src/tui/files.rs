@@ -3,11 +3,14 @@
 //! build output. A name that is not UTF-8 is left out: written back as text, it would name
 //! another file.
 use std::cmp::Reverse;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Paths listed at most, files and folders together: a larger folder is cut.
 const MOST: usize = 20_000;
+/// The byte limit of a harness prompt, including its joined text.
+pub const PROMPT_BYTES: usize = 64 * 1024;
 /// Folders a walk does not enter: build output and dependencies.
 const SKIPPED: &[&str] = &[
     "node_modules",
@@ -100,6 +103,83 @@ fn subsequence(path: &str, query: &str) -> Option<(Vec<usize>, usize)> {
 /// In the order of their names, `MOST` at most.
 pub fn paths(folder: &Path) -> Vec<String> {
     paths_within(folder, MOST)
+}
+
+/// A path typed outside the session's folder is completed one directory at a time.
+pub fn parent_prefix(query: &str) -> &str {
+    if query.starts_with("../") {
+        &query[..query.rfind('/').expect("a parent prefix contains a slash") + 1]
+    } else {
+        ""
+    }
+}
+
+pub fn mention(path: &str) -> String {
+    if path.contains(|ch: char| ch.is_whitespace() || ch == '#' || ch == '"') {
+        format!(
+            "@{}",
+            serde_json::to_string(path).expect("a path serializes as JSON")
+        )
+    } else {
+        format!("@{path}")
+    }
+}
+
+pub fn parent_paths(folder: &Path, prefix: &str) -> std::io::Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(folder.join(prefix))?.flatten() {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.chars().any(char::is_control) {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file() || kind.is_dir() {
+            let suffix = if kind.is_dir() { "/" } else { "" };
+            paths.push(format!("{prefix}{name}{suffix}"));
+        }
+        if paths.len() == MOST {
+            break;
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Reads only the file the user selected. The harness is given its text, not its path to open.
+pub fn selected_text(folder: &Path, name: &str) -> Result<String, String> {
+    let path = folder.join(name);
+    let unreadable = |error: std::io::Error| {
+        trf!(
+            "Cannot attach {name}: {error}",
+            "Impossible de joindre {name} : {error}"
+        )
+    };
+    if !path.symlink_metadata().map_err(unreadable)?.is_file() {
+        return Err(trf!(
+            "{name} is not a regular file",
+            "{name} n’est pas un fichier ordinaire"
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|file| file.take(PROMPT_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(unreadable)?;
+    if bytes.len() > PROMPT_BYTES {
+        return Err(trf!("{name} exceeds 64 KiB", "{name} dépasse 64 Kio"));
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+        .ok_or_else(|| {
+            trf!(
+                "{name} is not a UTF-8 text file",
+                "{name} n’est pas un fichier texte UTF-8"
+            )
+        })
 }
 
 fn paths_within(folder: &Path, most: usize) -> Vec<String> {

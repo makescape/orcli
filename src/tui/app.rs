@@ -201,7 +201,7 @@ pub struct OwnFolder {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     /// The files and folders of this folder, listed outside the interface's thread (`@`).
-    Files(PathBuf),
+    Files(PathBuf, String),
     Version,
     Subscribe,
     Status,
@@ -914,7 +914,7 @@ pub struct App {
     /// takes the place of.
     at_typed: bool,
     /// The folder whose files are being listed: another `@` on it does not start one more.
-    files_listing: Option<PathBuf>,
+    files_listing: Option<(PathBuf, String)>,
 }
 
 /// What a command that waits for the turn to end says meanwhile.
@@ -944,6 +944,7 @@ fn turn_edit_wait() -> &'static str {
 pub struct Outgoing {
     pub text: String,
     pub images: Vec<Image>,
+    files: Vec<super::editor::JoinedFile>,
 }
 
 /// The input when Enter was pressed before where it goes was known, and the session it was
@@ -3817,8 +3818,8 @@ impl App {
                     .to_owned(),
                 ));
             }
-            Msg::Reply(Call::Files(folder), result) => {
-                self.listed_files(folder, &result.unwrap_or_default());
+            Msg::Reply(Call::Files(folder, prefix), result) => {
+                self.listed_files(folder, prefix, result);
             }
             Msg::SessionsPage(asked, result) if asked == self.sessions_asked.get() => {
                 self.sessions_page(result);
@@ -6767,7 +6768,7 @@ impl App {
         self.settings.mode = id.to_owned();
         let message = Outgoing {
             text: tr!("Carry out the plan.", "Exécute le plan.").to_owned(),
-            images: Vec::new(),
+            ..Outgoing::default()
         };
         if let Err(error) = self.send(message) {
             self.flash(error);
@@ -6964,24 +6965,45 @@ impl App {
             tr!("Files & folders", "Fichiers et dossiers"),
             Vec::new(),
         );
-        picker.empty = Some(tr!("the list is loading…", "la liste se charge…"));
         picker.inline = true;
         self.dialog = Some(Dialog::Picker(picker));
+        self.browse_files(String::new());
+    }
+
+    fn browse_files(&mut self, prefix: String) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        picker.file_folder = prefix.clone();
+        picker.choices.clear();
+        picker.empty = Some(tr!("the list is loading…", "la liste se charge…"));
         let folder = self.settings.folder.clone();
-        if self.files_listing.as_ref() != Some(&folder) {
-            self.files_listing = Some(folder.clone());
+        let key = (folder.clone(), prefix.clone());
+        if self.files_listing.as_ref() != Some(&key) {
+            self.files_listing = Some(key);
             let tx = self.tx.clone();
             std::thread::spawn(move || {
-                let listed = json!(files::paths(&folder));
-                let _ = tx.send(Msg::Reply(Call::Files(folder), Ok(listed)));
+                let listed = if prefix.is_empty() {
+                    Ok(files::paths(&folder))
+                } else {
+                    files::parent_paths(&folder, &prefix).map_err(|error| error.to_string())
+                };
+                let _ = tx.send(Msg::Reply(
+                    Call::Files(folder, prefix),
+                    listed.map(|paths| json!(paths)),
+                ));
             });
         }
     }
 
     /// The listing of `@` for `folder` came back: the list open fills, its filter kept. A
     /// listing of another folder than the session's (one left meanwhile) is dropped.
-    fn listed_files(&mut self, folder: PathBuf, paths: &Value) {
-        if self.files_listing.as_ref() == Some(&folder) {
+    fn listed_files(&mut self, folder: PathBuf, prefix: String, paths: Result<Value, String>) {
+        if self
+            .files_listing
+            .as_ref()
+            .is_some_and(|key| key.0 == folder && key.1 == prefix)
+        {
             self.files_listing = None;
         }
         if folder != self.settings.folder {
@@ -6990,9 +7012,16 @@ impl App {
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             return;
         };
-        if picker.kind != PickerKind::File {
+        if picker.kind != PickerKind::File || files::parent_prefix(&picker.filter) != prefix {
             return;
         }
+        let Ok(paths) = paths else {
+            picker.empty = Some(tr!(
+                "cannot list this folder",
+                "impossible de lister ce dossier"
+            ));
+            return;
+        };
         picker.choices = paths
             .as_array()
             .into_iter()
@@ -7281,13 +7310,10 @@ impl App {
             self.pending_send = Some(self.pending_input());
             return self.flash(tr!("loading the session…", "session en chargement…"));
         }
-        let message = Outgoing {
-            text: self.editor.expanded(),
-            images: self.images.clone(),
-        };
+        let message = self.outgoing();
         if let Some((task, turn)) = self
             .steering_target()
-            .filter(|_| Self::steerable(&message.text, &message.images))
+            .filter(|_| message.files.is_empty() && Self::steerable(&message.text, &message.images))
         {
             let task = task.to_owned();
             let params = json!({ "taskId": task, "expectedTurn": turn, "text": message.text });
@@ -7427,17 +7453,25 @@ impl App {
     }
 
     pub fn composer_steers(&self) -> bool {
-        self.steering_target().is_some() && Self::steerable(&self.editor.expanded(), &self.images)
+        self.steering_target().is_some()
+            && !self.editor.has_files()
+            && Self::steerable(&self.editor.expanded(), &self.images)
+    }
+
+    fn outgoing(&self) -> Outgoing {
+        let (text, files) = self.editor.expanded_with_files();
+        Outgoing {
+            text,
+            files,
+            images: self.images.clone(),
+        }
     }
 
     /// What the input holds now, for the session open now (`PendingSend`).
     fn pending_input(&self) -> PendingSend {
         PendingSend {
             typed: self.editor.text().to_owned(),
-            message: Outgoing {
-                text: self.editor.expanded(),
-                images: self.images.clone(),
-            },
+            message: self.outgoing(),
             task: self.task.clone(),
         }
     }
@@ -7457,12 +7491,11 @@ impl App {
             return self.submit();
         }
         if !self.editor.text().trim().is_empty() {
-            let text = self.editor.expanded();
-            let images = self.images.clone();
+            let message = self.outgoing();
             self.take_input();
             self.history_at = None;
             self.draft = None;
-            self.queued.push_front(Outgoing { text, images });
+            self.queued.push_front(message);
         } else if self.queued.is_empty() {
             return;
         }
@@ -7657,7 +7690,7 @@ impl App {
         }
         let message = Outgoing {
             text,
-            images: Vec::new(),
+            ..Outgoing::default()
         };
         if let Err(error) = self.send_with_context(message, mode, &[]) {
             self.flash(error);
@@ -7685,20 +7718,32 @@ impl App {
             return;
         }
         self.finish_history_search(false);
-        let typed = Outgoing {
-            text: std::mem::take(&mut self.editor).expanded(),
-            images: std::mem::take(&mut self.images),
-        };
-        let mut parts = Vec::new();
+        let typed = self.outgoing();
+        self.editor.take();
+        self.images.clear();
         for message in messages.into_iter().chain([typed]) {
             if message.text.is_empty() {
                 continue;
             }
+            if !self.editor.is_empty() {
+                self.editor.insert('\n');
+            }
             let offset = self.images.len();
-            parts.push(shift_images(&message.text, message.images.len(), offset));
+            let mut start = 0;
+            for file in message.files {
+                let before = &message.text[start..file.range.start];
+                self.editor
+                    .insert_verbatim(&shift_images(before, message.images.len(), offset));
+                start = file.range.end;
+                self.editor.join_file(&message.text[file.range], file.block);
+            }
+            self.editor.insert_verbatim(&shift_images(
+                &message.text[start..],
+                message.images.len(),
+                offset,
+            ));
             self.images.extend(message.images);
         }
-        self.editor.set(parts.join("\n"));
         self.number_images();
     }
 
@@ -7776,13 +7821,25 @@ impl App {
             }
         }
         let mut params = self.message(&message)?;
+        if !blocks.is_empty() || !message.files.is_empty() {
+            let consigne = std::iter::once(message.text.as_str())
+                .chain(message.files.iter().map(|file| file.block.as_ref()))
+                .chain(blocks.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !message.files.is_empty() && consigne.len() > files::PROMPT_BYTES {
+                return Err(tr!(
+                    "the message and its joined files exceed 64 KiB",
+                    "le message et ses fichiers joints dépassent 64 Kio"
+                )
+                .into());
+            }
+            params["consigne"] = json!(consigne);
+        }
         // What waited goes now, by this Enter or by itself: never a second time.
         self.pending_send = None;
         self.retry = None;
         self.sent_input = held.map(|held| held.message);
-        if !blocks.is_empty() {
-            params["consigne"] = json!(format!("{}\n\n{}", message.text, blocks.join("\n\n")));
-        }
         if let Some(mode) = mode {
             params["permissionMode"] = json!(mode);
         }
@@ -10463,13 +10520,8 @@ impl App {
                 if path.ends_with('/') {
                     self.editor.insert_str(&format!("@{path} "));
                 } else {
-                    let name =
-                        if path.contains(|ch: char| ch.is_whitespace() || ch == '#' || ch == '"') {
-                            serde_json::to_string(&path).expect("a path serializes as JSON")
-                        } else {
-                            path
-                        };
-                    self.editor.insert_str(&format!("@{name} "));
+                    self.editor
+                        .insert_str(&format!("{} ", files::mention(&path)));
                     self.picked_file = Some((self.editor.revision, self.editor.cursor()));
                 }
             }
@@ -10540,6 +10592,7 @@ impl App {
         // The character that opened the menu, then its filter.
         let typed = picker.filter.chars().count() + 1;
         let kind = picker.kind;
+        let parent = files::parent_prefix(&picker.filter).to_owned();
         let values = !matches!(
             kind,
             PickerKind::Command | PickerKind::Skill | PickerKind::File
@@ -10626,6 +10679,29 @@ impl App {
                     && picker.selected == 0)
                     .then(|| dialog::command_of(&picker.filter))
                     .flatten();
+                if let Some(choice) = chosen.as_ref().filter(|choice| {
+                    kind == PickerKind::File
+                        && choice.id.starts_with("../")
+                        && !choice.id.ends_with('/')
+                }) {
+                    let name = &choice.id;
+                    match files::selected_text(&self.settings.folder, name) {
+                        Ok(content) => {
+                            let mention = files::mention(name);
+                            let label = trf!("Attached file {name}", "Fichier joint {name}");
+                            let block = super::ranges::text_block(&label, &content);
+                            self.dialog = None;
+                            erase(self);
+                            self.editor.join_file(&mention, block.into());
+                            self.editor.insert(' ');
+                        }
+                        Err(error) => {
+                            self.dialog = None;
+                            self.flash(error);
+                        }
+                    }
+                    return;
+                }
                 self.dialog = None;
                 if typed_command.is_some_and(|id| !self.command_available(id)) {
                     return self.submit();
@@ -10658,6 +10734,14 @@ impl App {
             _ => {
                 self.dialog = None;
                 self.key(raw);
+            }
+        }
+        if kind == PickerKind::File {
+            if let Some(Dialog::Picker(picker)) = &self.dialog {
+                let prefix = files::parent_prefix(&picker.filter);
+                if picker.kind == PickerKind::File && parent != prefix {
+                    self.browse_files(prefix.to_owned());
+                }
             }
         }
     }
@@ -10861,6 +10945,7 @@ mod tests {
         Outgoing {
             text: text.to_owned(),
             images: app.images.clone(),
+            files: Vec::new(),
         }
     }
 
@@ -15012,7 +15097,7 @@ mod tests {
         assert!(list.choices.is_empty());
         let listed = files::paths(dir.path());
         app.update(Msg::Reply(
-            Call::Files(dir.path().to_path_buf()),
+            Call::Files(dir.path().to_path_buf(), String::new()),
             Ok(json!(listed)),
         ));
         let Some(Dialog::Picker(list)) = &app.dialog else {
@@ -15026,7 +15111,7 @@ mod tests {
         // A folder too, named with its `/`.
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
         app.update(Msg::Reply(
-            Call::Files(dir.path().to_path_buf()),
+            Call::Files(dir.path().to_path_buf(), String::new()),
             Ok(json!(listed)),
         ));
         type_text(&mut app, "src/tui/");
@@ -15037,7 +15122,7 @@ mod tests {
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
         app.settings.folder = PathBuf::from("/ailleurs");
         app.update(Msg::Reply(
-            Call::Files(dir.path().to_path_buf()),
+            Call::Files(dir.path().to_path_buf(), String::new()),
             Ok(json!(listed)),
         ));
         let Some(Dialog::Picker(list)) = &app.dialog else {
@@ -15047,7 +15132,10 @@ mod tests {
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.set(String::new());
         press(&mut app, KeyCode::Char('@'), KeyModifiers::NONE);
-        assert_eq!(app.files_listing, Some(PathBuf::from("/ailleurs")));
+        assert_eq!(
+            app.files_listing,
+            Some((PathBuf::from("/ailleurs"), String::new()))
+        );
         app.dialog = None;
         // Inside a word, `@` is a character.
         app.editor.set("kev".into());
@@ -15063,14 +15151,15 @@ mod tests {
         type_text(&mut app, "@");
         app.listed_files(
             app.settings.folder.clone(),
-            &json!([
+            String::new(),
+            Ok(json!([
                 "docs/",
                 "docs/src/",
                 "docs/src/app.rs",
                 "docs/index.md",
                 "other/",
                 "other/app.rs"
-            ]),
+            ])),
         );
         type_text(&mut app, "dcs");
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
@@ -15090,6 +15179,135 @@ mod tests {
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "@docs/src/app.rs ");
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn parent_mentions_browse_one_directory_and_send_only_the_selected_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("workspace/cli");
+        let sibling = dir.path().join("harness");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let file = sibling.join("Cargo setup.toml");
+        let content = "Text with @other.rs#42 and [Image #1] inside the attached file.";
+        std::fs::write(&file, content).unwrap();
+        std::fs::write(sibling.join("unselected.txt"), "not selected").unwrap();
+
+        let mut app = app();
+        let (tx, rx) = channel();
+        app.tx = tx;
+        app.settings.folder = folder.clone();
+        let listed = |app: &mut App, expected: &str| loop {
+            let reply = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let matches =
+                matches!(&reply, Msg::Reply(Call::Files(_, prefix), _) if prefix == expected);
+            app.update(reply);
+            if matches {
+                let Some(Dialog::Picker(picker)) = &app.dialog else {
+                    panic!("no file menu");
+                };
+                break picker
+                    .visible()
+                    .iter()
+                    .map(|choice| choice.id.clone())
+                    .collect::<Vec<_>>();
+            }
+        };
+        type_text(&mut app, "Read @../");
+        assert_eq!(listed(&mut app, "../"), ["../cli/"]);
+        app.listed_files(folder.clone(), String::new(), Ok(json!(["late.txt"])));
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no file menu");
+        };
+        assert_eq!(picker.choices[0].id, "../cli/");
+        type_text(&mut app, "../");
+        assert_eq!(
+            listed(&mut app, "../../"),
+            ["../../harness/", "../../workspace/"]
+        );
+        type_text(&mut app, "harn");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "Read @../../harness/");
+        assert_eq!(
+            listed(&mut app, "../../harness/"),
+            [
+                "../../harness/Cargo setup.toml",
+                "../../harness/unselected.txt"
+            ]
+        );
+        type_text(&mut app, "Cargo");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            app.editor.text(),
+            "Read @\"../../harness/Cargo setup.toml\" "
+        );
+        assert!(app.editor.has_files());
+        std::fs::write(&file, "changed after selection").unwrap();
+
+        app.busy = true;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.editor.is_empty());
+        assert_eq!(app.queued.len(), 1);
+        app.restore_queue();
+        assert!(app.editor.has_files());
+        app.busy = false;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+        let sent = calls_of(&app, "harness_start");
+        assert_eq!(sent.len(), 1);
+        let prompt = sent[0]["consigne"].as_str().unwrap();
+        assert!(prompt.contains(content), "{prompt}");
+        assert!(!prompt.contains("changed after selection") && !prompt.contains("not selected"));
+        assert!(calls_of(&app, "harness_read_file").is_empty());
+        assert_eq!(sent[0]["attachments"], json!([]));
+        assert_eq!(app.settings.folder, folder);
+    }
+
+    #[test]
+    fn deleting_a_parent_file_reference_removes_its_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cli");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(dir.path().join("note.txt"), "file contents").unwrap();
+        let mut app = app();
+        app.settings.folder = folder;
+        type_text(&mut app, "Read @../note");
+        app.listed_files(
+            app.settings.folder.clone(),
+            "../".into(),
+            Ok(json!(["../note.txt"])),
+        );
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.editor.has_files());
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "Read ");
+        assert!(app.outgoing().files.is_empty());
+    }
+
+    #[test]
+    fn a_parent_file_that_would_exceed_the_prompt_limit_stays_in_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cli");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(dir.path().join("note.txt"), "a".repeat(files::PROMPT_BYTES)).unwrap();
+        let mut app = app();
+        app.settings.folder = folder;
+        type_text(&mut app, "Read @../note");
+        app.listed_files(
+            app.settings.folder.clone(),
+            "../".into(),
+            Ok(json!(["../note.txt"])),
+        );
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(app.editor.text(), "Read @../note.txt ");
+        assert!(app.editor.has_files());
+        assert_eq!(
+            app.flash.as_ref().map(|(text, _)| text.as_str()),
+            Some("le message et ses fichiers joints dépassent 64 Kio")
+        );
     }
 
     /// A card or a question already waiting when orcli subscribes (a second window,
@@ -15358,7 +15576,7 @@ mod tests {
         let task = app.prepared.as_ref().unwrap().task.clone();
         type_text(&mut app, "Read @");
         app.update(Msg::Reply(
-            Call::Files(app.settings.folder.clone()),
+            Call::Files(app.settings.folder.clone(), String::new()),
             Ok(json!(["a b.rs"])),
         ));
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);

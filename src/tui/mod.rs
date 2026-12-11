@@ -4057,7 +4057,7 @@ mod tests {
         assert!(app.editor.is_empty());
         type_text(&mut app, "Lire @");
         app.update(Msg::Reply(
-            app::Call::Files(app.settings.folder.clone()),
+            app::Call::Files(app.settings.folder.clone(), String::new()),
             Ok(json!(["notes.md"])),
         ));
         press(&mut app, KeyCode::F(8));
@@ -5529,7 +5529,7 @@ mod tests {
         type_text(&mut app, "@af");
         let path = "long_parent_name/another_long_parent/useful_name/app_file.rs";
         app.update(Msg::Reply(
-            Call::Files(app.settings.folder.clone()),
+            Call::Files(app.settings.folder.clone(), String::new()),
             Ok(json!([path])),
         ));
         let buffer = frame(&mut app, 28, 30);
