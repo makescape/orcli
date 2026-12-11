@@ -1,17 +1,18 @@
 # orcli
 
-[![Release](https://img.shields.io/github/v/release/makescape/orcli?include_prereleases&label=release)](https://github.com/makescape/orcli/releases/latest)
+[![Release](https://img.shields.io/github/v/release/makescape/orcli?label=release)](https://github.com/makescape/orcli/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2021-orange)
 ![Platforms](https://img.shields.io/badge/builds-Linux%20x86__64-lightgrey)
 ![CI: none](https://img.shields.io/badge/CI-none%20(local%20checks)-inactive)
 
-A coding agent in your terminal. orcli drives Claude Code, Codex and other engines through the
-[orcharness-kernel](https://github.com/makescape/orcharness) harness, which runs the model's code in a
-sandboxed Python kernel and asks you before anything risky.
+A coding agent in your terminal. orcli drives Claude Code, Codex and other engines through
+[Orcharness](https://github.com/makescape/orcharness). Kernel runs the model's code in a sandboxed
+Python kernel. Bash runs one shell tool in Bubblewrap on Linux. Both support permission cards and
+changing engines within the same task.
 
 > [!NOTE]
-> Open beta. Published builds cover **Linux x86_64**; macOS and Windows install from the sources
+> Published builds cover **Linux x86_64**. macOS and Windows install from the sources
 > ([Install from local checkouts](#install-from-local-checkouts)). Feedback is welcome in the
 > [issues](https://github.com/makescape/orcli/issues).
 
@@ -19,10 +20,10 @@ sandboxed Python kernel and asks you before anything risky.
 
 - [Features](#features)
 - [Quick start](#quick-start)
-- [Install (beta)](#install-beta)
+- [Install](#install)
 - [Layout on a machine](#layout-on-a-machine)
 - [Commands](#commands)
-- [Not there yet](#not-there-yet)
+- [Current limits](#current-limits)
 - [Install from local checkouts](#install-from-local-checkouts)
 - [Development](#development)
 - [License](#license)
@@ -34,6 +35,7 @@ sandboxed Python kernel and asks you before anything risky.
 - **Modes**: `plan`, `auto` (default), and `full` (`--yolo`, outside the sandbox, at your own risk).
 - **One-shot mode** for scripts: `orcli -p "<prompt>"`, with `--json` or `--json-stream` output.
 - **Sessions** to resume, in this folder (`-c`) or any (`resume --all`).
+- **Engine handoff** with `/engine`, keeping the conversation and working directory within the same task.
 - **MCP servers** from your own configuration (`orcli mcp list`, `mcp add`, `mcp auth`).
 - English or French interface (`--lang fr`).
 
@@ -46,6 +48,10 @@ orcli doctor            # which engines can run, and why one cannot
 orcli                   # open an interactive session in this folder
 orcli -p "Explain this repository in five lines"
 ```
+
+The Linux package installs both harnesses. Use `orcli --harness bash doctor` to check Bash and its
+available engines. With Grok signed in, `orcli --harness bash --engine grok` opens a Bash session.
+Kernel and Bash store their sessions in separate data folders.
 
 orcli is a client of the orcharness-kernel daemon: it installs an orcharness-kernel package, starts its
 `orcharness-kerneld` and drives it over the JSON-lines RPC. The CLI and the harness are updated separately as
@@ -207,6 +213,11 @@ return to its coordinator. It also exposes pause, resume, and stop for a
 declared plan. An interrupted child can be reopened by its exact ID with
 `orcli -s <task-id>`. Bash sessions run solo.
 
+Between turns, select another engine with `/engine` and submit your next message. Kernel keeps
+the live Python state and can summarize older turns to fit the target model. Bash has a 20 KiB
+allowance for the serialized handoff and incoming message. A refused switch leaves the message
+in the composer. The new engine starts its own provider conversation for that same task.
+
 The interface speaks English by default; `--lang fr` (or `ORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Menus name slash commands the same in both languages (`/new`, `/status`); only their
 descriptions are translated, and a French name typed whole (`/nouveau`, `/reprendre`…) still runs its command. What the harness says is shown as it wrote it.
@@ -262,7 +273,7 @@ keeps its engine and account. Invalid settings and unknown profiles report the f
 
 As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer orcli
 release and a newer harness of its RPC protocol. A build from the sources is never replaced: it hears of a
-newer release only (`orcli 0.1.0-beta.7 (scripts/install.sh)`), to rebuild it. `update` in `config.json` (or a profile) says what it does then:
+newer release only (`orcli 0.1.0 (scripts/install.sh)`), to rebuild it. `update` in `config.json` (or a profile) says what it does then:
 
 | `update` | What happens |
 | --- | --- |
@@ -299,7 +310,7 @@ kept as `debug.log.1`.
 
 The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([jeremy-prt/bloub](https://github.com/jeremy-prt/bloub), MIT) from `assets/bloub.bin`, made by `tools/bloub/render.ts`.
 
-## Install (beta)
+## Install
 
 Linux x86_64, without Rust or the sources:
 
@@ -319,10 +330,9 @@ an engine to answer: `orcli doctor` says what is missing.
 macOS and Windows have no published build yet: install from the sources below. A release is built by
 `scripts/package-release.sh` on each system it covers.
 
-## Not there yet
+## Current limits
 
-- A signed release and a command to return to the previous harness (it stays in `harness/`: write its name in
-  `harness/current`). The beta checks SHA-256 sums only.
+- Packages are checked with SHA-256. A retained harness package can be selected manually in `harness/current`.
 - Published builds for macOS and Windows.
 - Attachments other than pasted images.
 - A data compatibility floor that refuses a harness older than the data.
@@ -357,6 +367,9 @@ script says what to add to the shell's profile when that folder is not in PATH).
 the refusal of `--skip-harness` across a protocol change included. The Claude
 engine's bridge (`kernel/claude-sdk/dist` of orcharness, built with Bun) is installed when it was built
 for this system.
+
+On Linux, `scripts/install.sh --bash` also builds a standalone Bash binary. Use the explicit path
+printed by the installer to run that build when an official package is installed alongside it.
 
 ```
 scripts/uninstall.sh [--home <dir>] [--purge]

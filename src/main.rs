@@ -66,8 +66,8 @@ Session
 
 Options
   --harness <bash|path>  Bash or an RPC executable to run instead of the installed package (also ORCLI_HARNESS)
-                         Bash needs Linux and Bubblewrap. Set ORCLI_BASH_HARNESS to an absolute path
-                         or install orcharness-bash on PATH. Bash supports Plan, Auto and YOLO in Bubblewrap
+                         Bash is included in the Linux package and needs Bubblewrap. Override its path
+                         with ORCLI_BASH_HARNESS. Bash supports Plan, Auto and YOLO in Bubblewrap
   --data <folder>        Data folder (defaults under the orcli folder: data for Kernel, bash-data for Bash)
   --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
@@ -114,8 +114,8 @@ Session
 
 Options
   --harness <bash|prog>  Bash ou un exécutable RPC à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
-                         Bash nécessite Linux et Bubblewrap. Donne un chemin absolu dans ORCLI_BASH_HARNESS
-                         ou installe orcharness-bash dans le PATH. Bash propose Plan, Auto et YOLO dans Bubblewrap
+                         Bash est inclus dans le paquet Linux et nécessite Bubblewrap. Change son chemin
+                         avec ORCLI_BASH_HARNESS. Bash propose Plan, Auto et YOLO dans Bubblewrap
   --data <dossier>       Données (par défaut dans le dossier de orcli : data pour Kernel, bash-data pour Bash)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
@@ -581,8 +581,17 @@ fn doctor(options: &Options) -> Result<(), String> {
 /// written: the daemon opens no data folder for this flag.
 fn check_package(folder: &Path) -> Result<(), String> {
     if folder.is_file() {
-        daemon::check_bash_program(folder, daemon::PROTOCOL_WAIT)?;
-        return daemon::check_program(folder, daemon::PROTOCOL_WAIT);
+        #[cfg(target_os = "linux")]
+        {
+            daemon::check_bash_program(folder, daemon::PROTOCOL_WAIT)?;
+            return daemon::check_program(folder, daemon::PROTOCOL_WAIT);
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(tr!(
+            "the Bash harness requires Linux and Bubblewrap",
+            "le harness Bash nécessite Linux et Bubblewrap"
+        )
+        .to_owned());
     }
     let harness = install::package(folder)?;
     daemon::check_program(&harness.program, daemon::PROTOCOL_WAIT)
