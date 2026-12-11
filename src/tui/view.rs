@@ -2,7 +2,9 @@
 //! permission card, sidebar), a footer, and the dialog that may open over them.
 use super::activity;
 use super::app::{App, Area, Find, InputArea, LinkArea, Phase, UpdateNotice, BYPASS, PLAN};
-use super::dialog::{self, Dialog, Picker, PickerKind, Report, SignIn, SignInKind};
+use super::dialog::{
+    self, Dialog, OpenRouterConnect, Picker, PickerKind, Report, SignIn, SignInKind,
+};
 use super::files;
 use super::icon;
 use super::keymap::{Action as KeyAction, Keys};
@@ -3184,12 +3186,25 @@ fn confirm_undo_box(frame: &mut Frame, area: Rect, keys: &Keys) {
 fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     let keys = &app.keys;
     let visible = picker.visible();
-    let sections = picker.kind == PickerKind::Command && picker.filter.is_empty();
     // Each row as `Some(choice)`, or a section's header and the blank row before it.
     let mut rows: Vec<Result<usize, &'static str>> = Vec::new();
     let mut last_section = None;
     for (at, choice) in visible.iter().enumerate() {
-        let section = sections.then(|| dialog::palette_section(&choice.id));
+        let section = match picker.kind {
+            PickerKind::Command if picker.filter.is_empty() => {
+                Some(dialog::palette_section(&choice.id))
+            }
+            PickerKind::OpenRouterModels
+                if picker.filter.is_empty() && !picker.frontier.is_empty() =>
+            {
+                Some(if picker.frontier.contains(&choice.id) {
+                    "Frontier"
+                } else {
+                    tr!("Other models", "Autres modèles")
+                })
+            }
+            _ => None,
+        };
         if let Some(section) = section.filter(|section| Some(*section) != last_section) {
             if !rows.is_empty() {
                 rows.push(Err(""));
@@ -3201,7 +3216,24 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     }
     let most = usize::from(area.height.saturating_sub(area.height / 5 + 7)).clamp(3, 22);
     let shown = rows.len().clamp(1, most);
-    let modal = modal::open(frame, area, 84, shown as u16 + 7, picker.title);
+    let message: Vec<_> = match &picker.openrouter {
+        Some(OpenRouterConnect::Retry { reason, .. }) => {
+            let room = usize::from(area.width.min(84).saturating_sub(8)).max(1);
+            wrap(reason, room)
+                .into_iter()
+                .take(2)
+                .map(|line| Line::styled(format!("  {line}"), theme::on_canvas(RED)))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let modal = modal::open(
+        frame,
+        area,
+        84,
+        shown as u16 + 7 + message.len() as u16,
+        picker.title,
+    );
     let inner = modal.body;
     let room = usize::from(inner.width);
     let filter = match picker.filter.is_empty() {
@@ -3220,6 +3252,7 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         ]),
         Line::default(),
     ];
+    lines.extend(message);
     if visible.is_empty() {
         let empty = match (picker.choices.is_empty(), picker.empty) {
             (true, Some(empty)) => empty,
@@ -3852,7 +3885,14 @@ fn sign_in_box(
                 }),
             }
         }
-        SignInKind::ApiKey { endpoint_name, .. } => {
+        SignInKind::ApiKey {
+            endpoint_name,
+            model,
+            ..
+        } => {
+            if let Some(model) = model {
+                lines.extend(say(&trf!("Model: {}", "Modèle : {}", model.label), TEXT));
+            }
             lines.extend(say(
                 &trf!(
                     "Paste your {endpoint_name} API key. The harness keeps it in its vault; it is never shown.",

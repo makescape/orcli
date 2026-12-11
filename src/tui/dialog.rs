@@ -33,6 +33,7 @@ pub enum PickerKind {
     Copy,
     /// The provider to sign in to (`/login`).
     Login,
+    OpenRouterModels,
     Review,
     ReviewBase,
     ReviewCommit,
@@ -129,6 +130,9 @@ pub struct Picker {
     pub selected: usize,
     /// What the list says when it has no choice at all; `None`: "no result".
     pub empty: Option<&'static str>,
+    pub openrouter: Option<OpenRouterConnect>,
+    /// OpenRouter engine model IDs in the provider's ranking order.
+    pub frontier: Vec<String>,
     /// Opened from the palette: leaving it goes back there instead of closing.
     pub back: bool,
     /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
@@ -146,6 +150,8 @@ impl Picker {
             choices,
             selected: 0,
             empty: None,
+            openrouter: None,
+            frontier: Vec::new(),
             back: false,
             inline: false,
         }
@@ -249,6 +255,29 @@ impl Picker {
     }
 }
 
+/// What the OpenRouter picker is waiting for, or the catalog it can choose from.
+pub enum OpenRouterConnect {
+    Catalog(u32),
+    Choose,
+    Listing(OpenRouterSelection),
+    Checking {
+        model: Choice,
+        instance: String,
+        request: u32,
+    },
+    Retry {
+        selection: Option<OpenRouterSelection>,
+        reason: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct OpenRouterSelection {
+    pub model: Choice,
+    /// Set once this flow has saved a key or picked an existing instance.
+    pub instance: Option<String>,
+}
+
 pub enum Dialog {
     Picker(Picker),
     /// The MCP servers panel (`/mcp`, `/mcps`): its state is `App::mcps`.
@@ -330,6 +359,7 @@ pub enum SignInKind {
     ApiKey {
         endpoint: String,
         endpoint_name: String,
+        model: Option<Choice>,
     },
     /// The OAuth sign-in of the MCP server named `SignIn::engine` (`harness_mcp_login`):
     /// its page opened here, the address the browser landed on pasted when it cannot come

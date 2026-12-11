@@ -380,6 +380,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the footer says where to go.
   In the Bash harness the same picker marks a missing CLI. Selecting a provider gives its CLI the
   current terminal for OAuth, then restores orcli and refreshes the account without changing engines.
+- **Choose an OpenRouter model**. `/engine openrouter` and the OpenRouter row of `/engine` open
+  the same modal, including when OpenRouter is already selected. It reads the harness's public
+  catalog before asking for a key. The first section, `Frontier`, shows compatible models from
+  OpenRouter's Intelligence Index ranking. Every compatible model is searchable by name or ID.
+  If the ranking is unavailable, the modal shows the compatible catalog on its own. Enter on a
+  model checks for a usable saved instance. When one is missing, the masked key prompt names the
+  selected model and Enter saves the key once. The harness must list that model for that exact
+  instance before the engine and model change. Esc leaves the previous destination and draft in
+  place. A key already submitted may still reach the vault. The service checks the key when used.
 - **Diagnosis** (`/doctor`, `/diagnostic`): a modal as tall as four
   fifths of the screen at most, titled `Diagnosis`. `asking the harness…` until its answers
   are in, then the report of `orcli doctor` in `TEXT`: the installation, then one block per engine,
