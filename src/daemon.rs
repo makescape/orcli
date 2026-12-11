@@ -657,7 +657,11 @@ impl Daemon {
                 answer.recv()
             })
             .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))
-            .map_err(|error| self.with_log(error))
+            .map_err(|error| match (&self.link, &self.data) {
+                // A silent stdio child may already have said why it cannot start on stderr.
+                (Link::Stdio(_), Some(data)) => with_local_log(error, data),
+                _ => self.with_log(error),
+            })
     }
 
     /// The call `doctor` makes, answered within `limit` or given up.
@@ -719,12 +723,16 @@ impl Daemon {
             return error;
         }
         if let Some(data) = &self.data {
-            let log = data.join("orcharness-kerneld.log");
-            let log = log.display();
-            return trf!("{error} (log: {log})", "{error} (journal : {log})");
+            return with_local_log(error, data);
         }
         self.ssh_lost().unwrap_or(error)
     }
+}
+
+fn with_local_log(error: String, data: &Path) -> String {
+    let log = data.join("orcharness-kerneld.log");
+    let log = log.display();
+    trf!("{error} (log: {log})", "{error} (journal : {log})")
 }
 
 /// Why the daemon is refused, from its answer to `harness_status`: it
@@ -1669,23 +1677,25 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_mute_daemon_is_refused_within_the_limit() {
+    fn a_mute_daemon_is_refused_within_the_limit_and_names_its_log() {
         let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let log = data.join("orcharness-kerneld.log");
         let program = fake_daemon(dir.path(), "0", None);
         let started = Instant::now();
-        let error = start_fake(
-            &program,
-            &dir.path().join("data"),
-            Duration::from_millis(500),
-            || {},
-        )
-        .err()
-        .unwrap();
+        let error = start_fake(&program, &data, Duration::from_millis(500), || {})
+            .err()
+            .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(
-            error.contains("n’a pas dit quel protocole RPC il parle (le daemon orcharness-kerneld n’a pas répondu)"),
+            error.contains("n’a pas dit quel protocole RPC il parle (le daemon orcharness-kerneld n’a pas répondu"),
             "{error}"
         );
+        assert!(
+            error.contains(&format!("journal : {}", log.display())),
+            "{error}"
+        );
+        assert!(log.is_file());
     }
 
     #[cfg(unix)]
