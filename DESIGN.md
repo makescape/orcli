@@ -382,8 +382,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   current terminal for OAuth, then restores orcli and refreshes the account without changing engines.
 - **Choose an OpenRouter model**. `/engine openrouter` and the OpenRouter row of `/engine` open
   the same modal, including when OpenRouter is already selected. It reads the harness's public
-  catalog before asking for a key. The first section, `Frontier`, shows compatible models from
-  OpenRouter's Intelligence Index ranking. Every compatible model is searchable by name or ID.
+  catalog before asking for a key. The first section, `Frontier`, uses OpenRouter's Intelligence
+  Index ranking and groups up to two distinct models per provider, highest ranked first. Providers
+  follow the rank of their first model. Compatible models are searchable by name or ID. Batch
+  variants are left out of the OpenRouter picker and the session's model list.
   If the ranking is unavailable, the modal shows the compatible catalog on its own. Enter on a
   model checks for a usable saved instance. When one is missing, the masked key prompt names the
   selected model and Enter saves the key once. The harness must list that model for that exact

@@ -50,7 +50,7 @@ fn openrouter_frontier() -> Vec<String> {
             "2",
             "--max-filesize",
             "1048576",
-            "https://openrouter.ai/api/v1/models?sort=intelligence-high-to-low&supported_parameters=tools&limit=8",
+            "https://openrouter.ai/api/v1/models?sort=intelligence-high-to-low&supported_parameters=tools&limit=32",
         ])
         .output();
     response
@@ -62,7 +62,7 @@ fn openrouter_frontier() -> Vec<String> {
                 value["data"]
                     .as_array()?
                     .iter()
-                    .take(8)
+                    .take(32)
                     .filter_map(|row| row["id"].as_str().map(str::to_owned))
                     .collect(),
             )
@@ -3154,7 +3154,7 @@ impl App {
             .flatten()
             .filter(|model| model["compatible"] == true)
             .filter_map(|model| {
-                let slug = model["id"].as_str()?;
+                let slug = model["id"].as_str().filter(|id| !id.ends_with(":batch"))?;
                 let id = format!("{OPENROUTER}/{slug}");
                 Some(Choice::new(
                     &id,
@@ -3173,13 +3173,34 @@ impl App {
                 .to_owned(),
             );
         }
-        let frontier: Vec<_> = preview["frontier"]
+        // A provider gets the position of its highest-ranked model, followed
+        // by its next distinct model. Routing variants don't get a second slot.
+        let mut providers: Vec<(&str, Vec<(&str, String)>)> = Vec::new();
+        for slug in preview["frontier"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|slug| format!("{OPENROUTER}/{slug}"))
-            .filter(|id| choices.iter().any(|choice| &choice.id == id))
+        {
+            let Some((provider, model)) = slug.split_once('/') else {
+                continue;
+            };
+            let id = format!("{OPENROUTER}/{slug}");
+            if !choices.iter().any(|choice| choice.id == id) {
+                continue;
+            }
+            let model = model.split_once(':').map_or(model, |(model, _)| model);
+            if let Some((_, models)) = providers.iter_mut().find(|(name, _)| *name == provider) {
+                if models.len() < 2 && !models.iter().any(|(name, _)| *name == model) {
+                    models.push((model, id));
+                }
+            } else if providers.len() < 4 {
+                providers.push((provider, vec![(model, id)]));
+            }
+        }
+        let frontier: Vec<_> = providers
+            .into_iter()
+            .flat_map(|(_, models)| models.into_iter().map(|(_, id)| id))
             .collect();
         choices.sort_by_key(|choice| {
             frontier
@@ -3824,12 +3845,15 @@ impl App {
             tr!("Engine’s default model", "Modèle par défaut du moteur"),
             "",
         )];
-        choices.extend(self.models.iter().map(|model| {
+        choices.extend(self.models.iter().filter_map(|model| {
             let id = model["id"].as_str().unwrap_or_default();
+            if self.settings.engine.as_deref() == Some(OPENROUTER) && id.ends_with(":batch") {
+                return None;
+            }
             let mut choice = Choice::new(id, model["name"].as_str().unwrap_or_default(), id);
             choice.favorite =
                 order.is_some_and(|order| order.favorites.iter().any(|favorite| favorite == id));
-            choice
+            Some(choice)
         }));
         choices.sort_by_key(|choice| {
             let recent =
@@ -13608,6 +13632,65 @@ mod tests {
                 "frontier": ["vendor/image", "vendor/two"]
             })),
         ));
+    }
+
+    #[test]
+    fn openrouter_frontier_groups_distinct_models_by_provider_and_hides_batch_variants() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        choose_openrouter_from_engine(&mut app);
+        app.update(Msg::Reply(
+            Call::OpenRouterCatalog(app.sign_ins),
+            Ok(json!({
+                "models": [
+                    { "id": "anthropic/claude-fable-5.2", "compatible": true },
+                    { "id": "anthropic/claude-fable-5.2:batch", "compatible": true },
+                    { "id": "anthropic/claude-fable-5.2:beta", "compatible": true },
+                    { "id": "anthropic/claude-opus-5.5", "compatible": true },
+                    { "id": "anthropic/claude-sonnet-5.5", "compatible": true },
+                    { "id": "google/gemini-4-neon", "compatible": true },
+                    { "id": "google/gemini-4-carbon", "compatible": true },
+                    { "id": "vendor/older-model:batch", "compatible": true }
+                ],
+                "frontier": [
+                    "anthropic/claude-fable-5.2", "anthropic/claude-fable-5.2:batch",
+                    "google/gemini-4-neon", "anthropic/claude-fable-5.2:beta",
+                    "google/gemini-4-carbon", "anthropic/claude-opus-5.5",
+                    "anthropic/claude-sonnet-5.5"
+                ]
+            })),
+        ));
+        let picker = picker_of(&app);
+        assert_eq!(
+            picker.frontier,
+            [
+                "openrouter/anthropic/claude-fable-5.2",
+                "openrouter/anthropic/claude-opus-5.5",
+                "openrouter/google/gemini-4-neon",
+                "openrouter/google/gemini-4-carbon"
+            ]
+        );
+        assert_eq!(
+            picker
+                .choices
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "openrouter/anthropic/claude-fable-5.2",
+                "openrouter/anthropic/claude-opus-5.5",
+                "openrouter/google/gemini-4-neon",
+                "openrouter/google/gemini-4-carbon",
+                "openrouter/anthropic/claude-fable-5.2:beta",
+                "openrouter/anthropic/claude-sonnet-5.5"
+            ]
+        );
+        app.settings.engine = Some(OPENROUTER.to_owned());
+        app.models = vec![
+            json!({ "id": "openrouter/anthropic/claude-fable-5.2" }),
+            json!({ "id": "openrouter/anthropic/claude-fable-5.2:batch" }),
+        ];
+        assert_eq!(app.model_choices().len(), 2);
     }
 
     fn choose_openrouter_from_engine(app: &mut App) {
