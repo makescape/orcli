@@ -183,7 +183,11 @@ while IFS= read -r line; do
     id=${line#*'"id":'}
     id=${id%%,*}
     case "$line" in
-        *'"method":"harness_status"'*) result="{\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1}" ;;
+        *'"method":"harness_status"'*)
+            schema_protocol=1
+            if [ -f no-schema-protocol ]; then schema_protocol=null; fi
+            result="{\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1,\"outputSchemaProtocol\":$schema_protocol}"
+            ;;
         *'"method":"harness_answer"'*)
             printf '%s\n' "$line" >> answer.log
             printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
@@ -197,6 +201,10 @@ while IFS= read -r line; do
         *'"method":"harness_journal"'*)
             result='[]'
             case "$line" in
+                *'"engine.message"'*) result="$(cat schema-journal.json)" ;;
+                *'"kind":"task.created"'*'"taskId":"previous-codex"'*)
+                    result="[{\"taskId\":\"previous-codex\",\"kind\":\"task.created\",\"payload\":{\"repo\":\"$PWD\",\"engine\":\"codex\"}}]"
+                    ;;
                 *'"kind":"task.created"'*)
                     case "$(cat start.json 2>/dev/null)" in
                         *'"placement":"worktree"'*) result="[{\"kind\":\"task.created\",\"taskId\":\"$task\",\"payload\":{\"inPlace\":false,\"worktree\":\"/data/worktrees/$task\",\"base\":\"ddbd9d2a0b1c\"}}]" ;;
@@ -220,10 +228,29 @@ while IFS= read -r line; do
             result=null
             ;;
         *'"method":"harness_mcp_login_cancel"'*) printf '%s\n' "$line" >> cancel.log; result='{"login":7,"state":{"status":"failed","error":"cancelled"}}' ;;
-        *'"method":"harness_start"'*)
+        *'"method":"harness_start"'*|*'"method":"harness_resume"'*)
             task=${line#*'"taskId":"'}
             task=${task%%'"'*}
             printf '%s\n' "$line" > start.json
+            case "$line" in
+                *'"outputSchema":{"type":"object"}'*)
+                    printf '{"id":%s,"error":"outputSchema: object schemas require a properties object"}\n' "$id"
+                    continue
+                    ;;
+                *'"outputSchema":'*'"permissionMode":"plan"'*)
+                    printf '{"id":%s,"error":"outputSchema is unavailable in Plan mode"}\n' "$id"
+                    continue
+                    ;;
+                *'"outputSchema":'*)
+                    printf 'admitted\n' > schema-admitted
+                    printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+                    printf '{"event":{"type":"delta","taskId":"%s","kind":"text","text":"unvalidated preview"}}\n' "$task"
+                    printf '{"event":{"type":"entries","taskId":"%s","seq":15,"entries":%s}}\n' "$task" "$(cat schema-entries.json)"
+                    printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+                    printf '{"id":%s,"result":{}}\n' "$id"
+                    continue
+                    ;;
+            esac
             printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
             case "$line" in
                 *'"model":"review-failure"'*)
@@ -868,6 +895,186 @@ fn json_stream_writes_only_live_json_lines_and_the_same_result_as_json() {
     streamed.insert("durationMs".into(), final_object["durationMs"].clone());
     streamed.insert("taskId".into(), final_object["taskId"].clone());
     assert_eq!(Value::Object(streamed), final_object);
+}
+
+const VERDICT_SCHEMA: &str = r#"{
+    "type": "object", "additionalProperties": false, "required": ["verdict", "findings"],
+    "properties": {"verdict": {"type": "string"}, "findings": {"type": "array", "items": {"type": "string"}}}
+}"#;
+
+#[test]
+fn schema_output_uses_the_validated_object_for_text_json_stream_and_file() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let schema: Value = serde_json::from_str(VERDICT_SCHEMA).unwrap();
+    std::fs::write(dir.path().join("verdict.json"), VERDICT_SCHEMA).unwrap();
+    for (flags, length, method) in [
+        (&["--engine", "codex"][..], 12, "harness_start"),
+        (
+            &["--json", "--session", "previous-codex"][..],
+            5_000,
+            "harness_resume",
+        ),
+        (
+            &["--json-stream", "--engine", "codex"][..],
+            12,
+            "harness_start",
+        ),
+    ] {
+        let expected = json!({"verdict": "pass", "findings": ["x".repeat(length)]});
+        let text = expected.to_string();
+        let entries = json!([{
+            "role": "assistant", "content": [{"type": "text", "text": text}]
+        }]);
+        std::fs::write(dir.path().join("schema-entries.json"), entries.to_string()).unwrap();
+        let mut payload = json!({"text": text, "source": "outputSchema", "final": true});
+        let serialized = payload.to_string();
+        if serialized.len() > 4096 {
+            payload = json!({"truncated": &serialized[..4096]});
+        }
+        let journal = json!([
+            {"seq": 16, "turn": 2, "kind": "turn.finished"},
+            {"seq": 15, "turn": 2, "kind": "engine.message", "payload": payload},
+        ]);
+        std::fs::write(dir.path().join("schema-journal.json"), journal.to_string()).unwrap();
+        let output = print_cli(dir.path())
+            .args(flags)
+            .args([
+                "review this",
+                "--output-schema",
+                "verdict.json",
+                "-o",
+                "answer.json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let wire: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if flags[0] == "--engine" {
+            assert_eq!(wire, expected);
+        } else {
+            assert_eq!(wire["result"], expected);
+            assert_eq!(wire["isError"], false);
+            if flags[0] == "--json-stream" {
+                assert_eq!(wire["type"], "result");
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("answer.json")).unwrap(),
+            text
+        );
+        let start = std::fs::read(dir.path().join("start.json")).unwrap();
+        let start: Value = serde_json::from_slice(&start).unwrap();
+        assert_eq!(start["method"], method);
+        assert_eq!(start["params"]["engine"], "codex");
+        assert_eq!(start["params"]["outputSchema"], schema);
+    }
+}
+
+#[test]
+fn schema_output_rejects_bad_files_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("broken.json"), "{").unwrap();
+    std::fs::write(dir.path().join("null.json"), "null").unwrap();
+    for (file, message) in [
+        ("absent.json", "could not read"),
+        ("broken.json", "invalid JSON"),
+        ("null.json", "must contain a JSON object"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .current_dir(dir.path())
+            .env("ORCLI_HOME", dir.path())
+            .env("ORCLI_LANG", "en")
+            .env_remove("ORCLI_PROFILE")
+            .args([
+                "--harness",
+                "absent-daemon",
+                "-p",
+                "review this",
+                "--output-schema",
+                file,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(file) && error.contains(message), "{error}");
+    }
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn schema_output_checks_support_and_schema_before_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = dir.path().join("verdict.json");
+    let run = |options: &[&str], message: &str| {
+        let output = print_cli(dir.path())
+            .args(["review this", "--output-schema", "verdict.json"])
+            .args(options)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(message), "{error}");
+        assert!(!dir.path().join("schema-admitted").exists());
+    };
+    std::fs::write(&schema, VERDICT_SCHEMA).unwrap();
+    run(&["--engine", "claude"], "requires Codex");
+    let old_daemon = dir.path().join("no-schema-protocol");
+    std::fs::write(&old_daemon, "").unwrap();
+    run(
+        &["--engine", "codex"],
+        "requires a Kernel harness with outputSchemaProtocol 1",
+    );
+    assert!(!dir.path().join("start.json").exists());
+    std::fs::remove_file(old_daemon).unwrap();
+    run(
+        &["--engine", "codex", "--mode", "plan"],
+        "unavailable in Plan mode",
+    );
+    std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+    run(
+        &["--engine", "codex"],
+        "object schemas require a properties object",
+    );
+}
+
+#[test]
+fn schema_output_fails_a_malformed_reply_without_writing_the_answer_file() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("verdict.json"), VERDICT_SCHEMA).unwrap();
+    std::fs::write(dir.path().join("schema-entries.json"), "[]").unwrap();
+    let answer = dir.path().join("answer.json");
+    std::fs::write(&answer, "previous answer").unwrap();
+    let error = "Structured final response is not valid JSON (line 1, column 2)";
+    let journal = json!([
+        {"seq": 16, "turn": 2, "kind": "turn.failed", "payload": {"error": error}},
+        {"seq": 15, "turn": 1, "kind": "engine.message", "payload": {
+            "text": "{}", "source": "outputSchema", "final": true
+        }},
+    ]);
+    std::fs::write(dir.path().join("schema-journal.json"), journal.to_string()).unwrap();
+    let output = print_cli(dir.path())
+        .args([
+            "review this",
+            "--engine",
+            "codex",
+            "--output-schema",
+            "verdict.json",
+        ])
+        .args(["--json-stream", "-o", "answer.json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let wire: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(wire["type"], "result");
+    assert_eq!(wire["isError"], true);
+    assert_eq!(wire["result"], Value::Null);
+    assert_eq!(wire["error"], error);
+    assert_eq!(std::fs::read_to_string(answer).unwrap(), "previous answer");
 }
 
 /// `orcli --help | head -0`: the pipe is gone before the usage is written, and

@@ -576,6 +576,20 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   object per line to standard output: `text` as it arrives, `tool` when a step starts and
   ends, `question` when the harness accepts a skip, and a final `result` with the fields of
   the `--json` object.
+- **Structured print output** (`orcli -p <prompt> --engine codex --output-schema <file>`):
+  reads a JSON Schema file for one turn, including when continuing a Codex session.
+  The Kernel harness must advertise `outputSchemaProtocol: 1`. It validates the schema
+  before admitting the turn and validates Codex's final reply before publishing it.
+  The schema root is an object. Each object declares `properties`, lists every key in
+  `required`, and sets `additionalProperties: false`. Arrays declare `items`.
+  Other supported keywords and limits are listed in the [Harness schema contract](https://github.com/makescape/orcharness/blob/a446b451d123df6f4d2ab6bfc0cceb2005a311dc/docs/agents/orcharness-kerneld-daemon.md#caller-defined-final-replies).
+  Standard output gets the validated JSON object, or `result` holds that object with
+  `--json` and `--json-stream`. The stream carries tool and question events and the final
+  `result` event. With `-o`, the file gets the validated JSON object as well.
+  An unreadable or invalid schema, an unsupported harness, engine or mode, and a
+  malformed or nonconforming reply exit `1`. A missing option argument or use outside
+  `-p` exits `2`. A failed structured reply leaves the answer file untouched and uses
+  `result: null` if it reaches a final JSON envelope.
 - **Git review** (`orcli review --base <ref>|--commit <ref>|--uncommitted [--json]`):
   checks the local scope before opening a daemon connection, then uses the same review
   prompt as `/review` in a fresh read-only Plan turn using the print runner. A base

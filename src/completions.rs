@@ -48,6 +48,7 @@ const WORDS: &[(&str, Kind)] = &[
     ("--print", Flag),
     ("--json", Flag),
     ("--json-stream", Flag),
+    ("--output-schema", Path),
     ("--base", Value),
     ("--commit", Value),
     ("--uncommitted", Flag),

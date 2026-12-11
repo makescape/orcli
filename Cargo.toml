@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 # The wire contract only (serde and serde_json): the harness itself is never linked in, it is
 # the installed package this program starts. Pinned to an immutable revision of orcharness.
-orcharness-rpc = { git = "https://github.com/makescape/orcharness.git", rev = "425146590a1c6ebd940094f4b9183502e3cc4192" }
+orcharness-rpc = { git = "https://github.com/makescape/orcharness.git", rev = "a446b451d123df6f4d2ab6bfc0cceb2005a311dc" }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
