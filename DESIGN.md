@@ -306,7 +306,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   stopping turn prevents a fork, and the footer gives the reason.
 - **Turn undo and redo** (`/undo`, `/annuler`; `/redo`, `/retablir`): before the first
   undo of the session, a box warns that the task's files go back to their state before the
-  turn and the kernel restarts. Enter confirms and Esc cancels. Undo reloads the conversation
+  turn and the kernel restarts. Enter confirms and Esc cancels. Undo and redo wait for
+  any slash-menu prompt listing already in progress for that task. Undo reloads the conversation
   and task changes, puts the returned prompt in the composer, and adds a muted row
   `1 turn undone · /redo to restore it`, with the paths reported changed back when known.
   Redo restores the conversation and files and clears an untouched restored prompt.
@@ -742,7 +743,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   its servers' prompts after the custom commands, each with its server and description.
   The menu asks the harness (`harness_mcp_prompts`) as it opens between two turns, once
   per task until a turn ends or `/mcps` connects or disconnects a server, never while a
-  listing is still on its way, and shows the last list meanwhile. During a turn it
+  listing or turn edit is in progress, and shows the last list meanwhile. During a turn it
   offers none (the harness refuses them then). Without a task there are
   none: the harness needs one, and orcli does not open a task for them. A built-in
   or custom command of the same name wins and hides the prompt (a custom one only on
