@@ -106,15 +106,7 @@ pub fn write_status(
 }
 
 fn resolve(folder: &Path, target: &Target) -> Result<(PathBuf, Scope, bool), String> {
-    let root = git(folder, &["rev-parse", "--show-toplevel"])?;
-    let root = std::str::from_utf8(&root.stdout).map_err(|_| {
-        tr!(
-            "The Git worktree path is not valid UTF-8",
-            "Le chemin du worktree Git n’est pas en UTF-8 valide"
-        )
-        .to_owned()
-    })?;
-    let root = PathBuf::from(root.strip_suffix('\n').unwrap_or(root));
+    let root = worktree_root(folder)?;
     let scope = match target {
         Target::Base(reference) => {
             let base = commit(&root, reference)?;
@@ -160,6 +152,18 @@ fn resolve(folder: &Path, target: &Target) -> Result<(PathBuf, Scope, bool), Str
         }
     };
     Ok((root, scope, true))
+}
+
+pub(crate) fn worktree_root(folder: &Path) -> Result<PathBuf, String> {
+    let output = git(folder, &["rev-parse", "--show-toplevel"])?;
+    let root = std::str::from_utf8(&output.stdout).map_err(|_| {
+        tr!(
+            "The Git worktree path is not valid UTF-8",
+            "Le chemin du worktree Git n’est pas en UTF-8 valide"
+        )
+        .to_owned()
+    })?;
+    Ok(PathBuf::from(root.strip_suffix('\n').unwrap_or(root)))
 }
 
 fn commit(root: &Path, reference: &str) -> Result<String, String> {

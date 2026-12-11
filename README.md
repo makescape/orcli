@@ -278,6 +278,35 @@ specific SSH command when the harness shows its card. Use `orcli --placement wor
 changes that should live in an isolated Git worktree. Continue with `orcli -c`. If more than one session matches the project, pick it with
 `/resume` in the terminal. Use `--yolo` in a disposable container or VM without host credentials.
 
+### Pin a project's orchestration package
+
+Set `orchestration.systems` to `true` in the daemon's `flags.json`. The
+data directory shown by `orcli status` contains that file. The daemon reads
+the setting when it starts.
+
+Put `.orcli/system.json` at the root of the Git worktree. Outside Git, orcli looks in
+the current folder.
+
+```json
+{
+  "id": "team-workflow",
+  "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Use the ID and full SHA-256 digest returned by Orcharness when you import the
+declarative package, for example with
+`orcli call harness_system_import '{"path":"/absolute/path/to/package"}'`.
+Approve the revision for the project through Orcharness's project trust flow.
+orcli sends the two values to Orcharness for new interactive and non-interactive
+sessions, including when launched from a subdirectory. A harness without exact
+digest support stops before the first turn. Orcharness checks the installed
+revision and project trust and reports any refusal.
+
+To select another revision, update the digest and open a fresh session (in the
+terminal, use `/new`). Resuming a saved session uses the revision in its journal.
+If the file is absent, session creation uses the regular harness defaults.
+
 ### Defaults and profiles
 
 The optional `config.json` lives in [`~/.orcli`](#layout-on-a-machine). Without it, a session
