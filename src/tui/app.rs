@@ -5,7 +5,8 @@ use super::activity::{self, Activity};
 use super::catalog::{self, Catalog};
 use super::chrome::{self, Alert};
 use super::dialog::{
-    self, Choice, Confirmation, DeviceCode, Dialog, Picker, PickerKind, Report, SignIn, SignInKind,
+    self, Choice, Confirmation, DeviceCode, Dialog, OpenRouterConnect, OpenRouterSelection, Picker,
+    PickerKind, Report, SignIn, SignInKind,
 };
 use super::editor::Editor;
 use super::files;
@@ -32,6 +33,42 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const OPENROUTER: &str = "openrouter";
+
+/// OpenRouter's public Intelligence Index ranking. It is optional enrichment of
+/// the harness catalog and does not receive a key or any session information.
+fn openrouter_frontier() -> Vec<String> {
+    let response = std::process::Command::new("curl")
+        .args([
+            "-q",
+            "--silent",
+            "--fail",
+            "--proto",
+            "=https",
+            "--max-time",
+            "2",
+            "--max-filesize",
+            "1048576",
+            "https://openrouter.ai/api/v1/models?sort=intelligence-high-to-low&supported_parameters=tools&limit=8",
+        ])
+        .output();
+    response
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+        .and_then(|value| {
+            Some(
+                value["data"]
+                    .as_array()?
+                    .iter()
+                    .take(8)
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
+}
 
 pub struct Settings {
     pub chrome: chrome::Settings,
@@ -249,6 +286,9 @@ pub enum Call {
     /// The models of the engine, as the `models_asked`-th request asked them: an older
     /// answer is for another engine or instance.
     Models(u32),
+    /// Public preview and instance-scoped catalog for the OpenRouter modal.
+    OpenRouterCatalog(u32),
+    OpenRouterModels(u32),
     Start,
     /// The first message's start in the folder of its own made for this task.
     StartOwn(String),
@@ -668,6 +708,8 @@ pub struct App {
     models_answered: bool,
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
+    /// The credential chosen through /connect for new OpenRouter tasks in this process.
+    openrouter_instance: Option<String>,
     pub models: Vec<Value>,
     model_order: HashMap<String, ModelOrder>,
     /// The name of the model last shown for this engine, kept from the session before:
@@ -1072,6 +1114,7 @@ impl App {
             models_answered: false,
             models_error: None,
             instances: Vec::new(),
+            openrouter_instance: None,
             models: Vec::new(),
             model_order,
             model_kept: None,
@@ -1865,7 +1908,17 @@ impl App {
         };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Reply(call, daemon.call(method, params)));
+            let mut result = daemon.call(method, params);
+            if let (Call::OpenRouterCatalog(_), Ok(Value::Object(preview))) = (&call, &mut result) {
+                if preview
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .is_some_and(|models| models.iter().any(|model| model["compatible"] == true))
+                {
+                    preview.insert("frontier".into(), json!(openrouter_frontier()));
+                }
+            }
+            let _ = tx.send(Msg::Reply(call, result));
         });
     }
 
@@ -2085,12 +2138,20 @@ impl App {
     fn key_instance(&self, engine: &str) -> Option<&str> {
         self.instances
             .iter()
-            .find(|instance| {
-                instance["driver"] == engine
-                    && instance["auth"] == "api-key"
-                    && instance["availability"]["state"] == "ready"
-            })
+            .find(|instance| Self::ready_key(instance, engine))
             .and_then(|instance| instance["id"].as_str())
+    }
+
+    fn ready_key(instance: &Value, engine: &str) -> bool {
+        instance["driver"] == engine
+            && instance["auth"] == "api-key"
+            && instance["availability"]["state"] == "ready"
+    }
+
+    fn openrouter_key_ready(&self, id: &str) -> bool {
+        self.instances
+            .iter()
+            .any(|instance| instance["id"] == id && Self::ready_key(instance, OPENROUTER))
     }
 
     /// The instance the engine in use runs on: the task's own once there is one, else
@@ -2107,6 +2168,9 @@ impl App {
     fn instance_for(&self, engine: &str) -> Option<String> {
         let described = self.engines.iter().find(|one| one["id"] == engine)?;
         if described["api"] == true {
+            if engine == OPENROUTER && self.openrouter_instance.is_some() {
+                return self.openrouter_instance.clone();
+            }
             return self.key_instance(engine).map(str::to_owned);
         }
         match self.destination(engine) {
@@ -2443,7 +2507,7 @@ impl App {
             self.flash(trf!("{name}: checking…", "{name} : vérification…"));
             return;
         }
-        self.sign_in(id);
+        self.sign_in(id, None);
     }
 
     pub fn finished_external_login(&mut self, engine: &str, result: Result<(), String>) {
@@ -2492,7 +2556,7 @@ impl App {
             // A read that failed leaves the sign-in to the harness, which checks first.
             } else if self.destination(&id) != Destination::Reading {
                 self.login_after_check = None;
-                self.sign_in(&id);
+                self.sign_in(&id, None);
             }
         }
         // The model list first: a speed kept for the engine waits for it.
@@ -3044,9 +3108,294 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
     }
 
+    fn open_openrouter(&mut self) {
+        self.sign_ins += 1;
+        let request = self.sign_ins;
+        self.openrouter_picker(
+            OpenRouterConnect::Catalog(request),
+            tr!(
+                "Loading OpenRouter models…",
+                "Chargement des modèles OpenRouter…"
+            ),
+        );
+        self.call(
+            Call::OpenRouterCatalog(request),
+            "harness_model_catalog",
+            json!({ "engine": OPENROUTER, "provider": OPENROUTER }),
+        );
+    }
+
+    fn openrouter_picker(&mut self, phase: OpenRouterConnect, message: &'static str) {
+        let mut picker = Picker::new(
+            PickerKind::OpenRouterModels,
+            tr!("OpenRouter models", "Modèles OpenRouter"),
+            Vec::new(),
+        );
+        picker.empty = Some(message);
+        picker.openrouter = Some(phase);
+        self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn openrouter_preview(&mut self, request: u32, result: Result<Value, String>) {
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        if !matches!(picker.openrouter, Some(OpenRouterConnect::Catalog(asked)) if asked == request)
+        {
+            return;
+        }
+        let preview = match result {
+            Ok(preview) => preview,
+            Err(error) => return self.openrouter_retry(None, error),
+        };
+        let mut choices: Vec<_> = preview["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|model| model["compatible"] == true)
+            .filter_map(|model| {
+                let slug = model["id"].as_str()?;
+                let id = format!("{OPENROUTER}/{slug}");
+                Some(Choice::new(
+                    &id,
+                    model["name"].as_str().unwrap_or(slug),
+                    slug,
+                ))
+            })
+            .collect();
+        if choices.is_empty() {
+            return self.openrouter_retry(
+                None,
+                tr!(
+                    "The catalog has no compatible OpenRouter models.",
+                    "Le catalogue ne contient aucun modèle OpenRouter compatible."
+                )
+                .to_owned(),
+            );
+        }
+        let frontier: Vec<_> = preview["frontier"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|slug| format!("{OPENROUTER}/{slug}"))
+            .filter(|id| choices.iter().any(|choice| &choice.id == id))
+            .collect();
+        choices.sort_by_key(|choice| {
+            frontier
+                .iter()
+                .position(|id| id == &choice.id)
+                .unwrap_or(usize::MAX)
+        });
+        picker.frontier = frontier;
+        picker.choices = choices;
+        picker.selected = 0;
+        picker.empty = None;
+        picker.openrouter = Some(OpenRouterConnect::Choose);
+    }
+
+    fn openrouter_check_key(&mut self, selection: OpenRouterSelection) {
+        self.openrouter_picker(
+            OpenRouterConnect::Listing(selection),
+            tr!(
+                "Checking saved API keys…",
+                "Vérification des clés d’API enregistrées…"
+            ),
+        );
+        self.refresh_keys();
+    }
+
+    fn openrouter_listed(&mut self) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        let Some(OpenRouterConnect::Listing(selection)) = &picker.openrouter else {
+            return;
+        };
+        let Some(listing) = &self.listing else {
+            return;
+        };
+        let selection = selection.clone();
+        if let Err(error) = listing {
+            return self.openrouter_retry(Some(selection), error.clone());
+        }
+        let instance = match &selection.instance {
+            Some(id) if self.openrouter_key_ready(id) => id.clone(),
+            Some(_) => {
+                return self.openrouter_retry(
+                    Some(selection),
+                    tr!(
+                        "The saved key is unavailable.",
+                        "La clé enregistrée est indisponible."
+                    )
+                    .to_owned(),
+                );
+            }
+            None => {
+                let ready = if self.settings.engine.as_deref() == Some(OPENROUTER) {
+                    self.instance()
+                } else {
+                    self.instance_for(OPENROUTER)
+                }
+                .filter(|id| self.openrouter_key_ready(id))
+                .or_else(|| self.key_instance(OPENROUTER).map(str::to_owned));
+                let Some(id) = ready else {
+                    return self.sign_in(OPENROUTER, Some(selection.model));
+                };
+                id
+            }
+        };
+        self.sign_ins += 1;
+        let request = self.sign_ins;
+        self.openrouter_picker(
+            OpenRouterConnect::Checking {
+                model: selection.model,
+                instance: instance.clone(),
+                request,
+            },
+            tr!(
+                "Checking the selected model…",
+                "Vérification du modèle sélectionné…"
+            ),
+        );
+        self.call(
+            Call::OpenRouterModels(request),
+            "harness_models",
+            json!({ "engine": OPENROUTER, "instance": instance }),
+        );
+    }
+
+    fn openrouter_catalog(&mut self, request: u32, result: Result<Value, String>) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        let Some(OpenRouterConnect::Checking {
+            model,
+            instance,
+            request: asked,
+        }) = &picker.openrouter
+        else {
+            return;
+        };
+        if *asked != request {
+            return;
+        }
+        let (model, instance) = (model.clone(), instance.clone());
+        let models = match result {
+            Ok(value) => value.as_array().cloned().unwrap_or_default(),
+            Err(error) => {
+                return self.openrouter_retry(
+                    Some(OpenRouterSelection {
+                        model,
+                        instance: Some(instance),
+                    }),
+                    error,
+                )
+            }
+        };
+        if models.is_empty() {
+            return self.openrouter_retry(
+                Some(OpenRouterSelection {
+                    model,
+                    instance: Some(instance),
+                }),
+                tr!(
+                    "The catalog has no OpenRouter models.",
+                    "Le catalogue ne contient aucun modèle OpenRouter."
+                )
+                .to_owned(),
+            );
+        }
+        if !models.iter().any(|entry| entry["id"] == model.id) {
+            return self.openrouter_retry(
+                None,
+                trf!(
+                    "{} is no longer available. Choose another OpenRouter model.",
+                    "{} n’est plus disponible. Choisis un autre modèle OpenRouter.",
+                    model.label
+                ),
+            );
+        }
+        if self.task.is_some() && !self.can_switch_engine() {
+            return self.openrouter_retry(
+                Some(OpenRouterSelection {
+                    model,
+                    instance: Some(instance),
+                }),
+                busy().to_owned(),
+            );
+        }
+        if self.keys_reading
+            || self.listing != Some(Ok(()))
+            || !self.openrouter_key_ready(&instance)
+        {
+            return self.openrouter_retry(
+                Some(OpenRouterSelection {
+                    model,
+                    instance: Some(instance),
+                }),
+                tr!(
+                    "Check the saved key again.",
+                    "Vérifie à nouveau la clé enregistrée."
+                )
+                .to_owned(),
+            );
+        }
+        self.dialog = None;
+        let changed = self.settings.engine.as_deref() != Some(OPENROUTER)
+            || self.instance().as_deref() != Some(instance.as_str());
+        self.openrouter_instance = Some(instance.clone());
+        if changed {
+            self.set_engine(OPENROUTER.to_owned());
+        }
+        // Replies for the previous engine may still be in flight.
+        self.models_asked += 1;
+        self.models_key = Some((OPENROUTER.to_owned(), Some(instance)));
+        self.models = models;
+        self.models_answered = true;
+        self.models_stale = false;
+        self.models_error = None;
+        self.set_model(model.id);
+        if changed {
+            self.load_catalog();
+        }
+    }
+
+    fn openrouter_retry(&mut self, selection: Option<OpenRouterSelection>, reason: String) {
+        if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+            picker.filter.clear();
+            picker.selected = 0;
+            picker.empty = None;
+            picker.choices = vec![Choice::new("", tr!("Retry", "Réessayer"), "")];
+            picker.openrouter = Some(OpenRouterConnect::Retry { selection, reason });
+        }
+    }
+
+    fn pick_openrouter_model(&mut self, choice: Choice) {
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        match &picker.openrouter {
+            Some(OpenRouterConnect::Retry {
+                selection: Some(selection),
+                ..
+            }) => {
+                self.openrouter_check_key(selection.clone());
+            }
+            Some(OpenRouterConnect::Retry {
+                selection: None, ..
+            }) => self.open_openrouter(),
+            Some(OpenRouterConnect::Choose) => self.openrouter_check_key(OpenRouterSelection {
+                model: choice,
+                instance: None,
+            }),
+            _ => {}
+        }
+    }
+
     /// Signs in to the provider of engine `id` the way it signs in: its page in the
     /// browser, an API key typed here, or its own terminal.
-    fn sign_in(&mut self, id: &str) {
+    fn sign_in(&mut self, id: &str, model: Option<Choice>) {
         let Some(engine) = self
             .engines
             .iter()
@@ -3069,6 +3418,7 @@ impl App {
             let kind = SignInKind::ApiKey {
                 endpoint: endpoint.to_owned(),
                 endpoint_name: endpoint_name.to_owned(),
+                model,
             };
             let mut sign_in = SignIn::new(id, &name, kind);
             self.sign_ins += 1;
@@ -3234,6 +3584,30 @@ impl App {
             _ => None,
         };
         match (&call, result) {
+            (Call::KeyAdd(_), Ok(saved))
+                if sign_in.as_ref().is_some_and(|sign_in| {
+                    matches!(sign_in.kind, SignInKind::ApiKey { model: Some(_), .. })
+                }) =>
+            {
+                if let Some(SignInKind::ApiKey {
+                    model: Some(model), ..
+                }) = sign_in.map(|sign_in| sign_in.kind.clone())
+                {
+                    if let Some(instance) = saved["id"].as_str().filter(|id| !id.is_empty()) {
+                        self.openrouter_check_key(OpenRouterSelection {
+                            model,
+                            instance: Some(instance.to_owned()),
+                        });
+                    } else {
+                        self.dialog = None;
+                        self.refresh_keys();
+                        self.flash(tr!(
+                            "Key saved. Use /engine openrouter to choose a model again.",
+                            "Clé enregistrée. Utilise /engine openrouter pour choisir un modèle à nouveau."
+                        ));
+                    }
+                }
+            }
             (Call::LoginUrl(_), Ok(url)) => {
                 if let (Some(sign_in), Some(url)) = (sign_in, url.as_str()) {
                     // An address that comes wrapped in a terminal link (OSC 8) holds it
@@ -3463,6 +3837,20 @@ impl App {
             (!choice.favorite, recent.unwrap_or(usize::MAX))
         });
         choices
+    }
+
+    fn set_model(&mut self, model: String) {
+        self.settings.model = Some(model).filter(|id| !id.is_empty());
+        let efforts = self.efforts();
+        if self
+            .settings
+            .effort
+            .as_ref()
+            .is_some_and(|effort| !efforts.contains(effort))
+        {
+            self.settings.effort = None;
+        }
+        self.remember_choice();
     }
 
     fn toggle_favorite(&mut self, model: &str) {
@@ -3760,6 +4148,15 @@ impl App {
                     picker
                         .filter
                         .push_str(&text.lines().collect::<Vec<_>>().join(" "));
+                }
+            }
+            Msg::Term(Event::Paste(text))
+                if matches!(&self.dialog, Some(Dialog::Picker(picker))
+                if picker.kind == PickerKind::OpenRouterModels) =>
+            {
+                if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                    picker.filter.push_str(text.trim());
+                    picker.selected = 0;
                 }
             }
             // Pasted in the MCP panel: into its line of `a`, else its search line.
@@ -5119,6 +5516,7 @@ impl App {
                     self.read_cli_accounts(&id);
                 }
                 self.settle_engine();
+                self.openrouter_listed();
                 self.login_checked();
             }
             (
@@ -5130,6 +5528,8 @@ impl App {
                 | Call::KeyAdd(_)),
                 result,
             ) => self.signed(call, result),
+            (Call::OpenRouterCatalog(request), result) => self.openrouter_preview(request, result),
+            (Call::OpenRouterModels(request), result) => self.openrouter_catalog(request, result),
             // An answer to an older request: the engine or its instance changed since.
             (Call::Models(asked), _) if asked != self.models_asked => {}
             (Call::Models(_), Ok(models)) => {
@@ -7138,6 +7538,7 @@ impl App {
             PickerKind::Density => "density",
             PickerKind::Skill => "skills",
             PickerKind::Login => "login",
+            PickerKind::OpenRouterModels => "engine",
             PickerKind::Copy => "copy",
             PickerKind::Review
             | PickerKind::ReviewBase
@@ -7376,6 +7777,13 @@ impl App {
     /// The session's task goes on another engine, already chosen: closed now if it is
     /// open, reopened on that engine by the next message (`send_turn`).
     fn select_engine(&mut self, engine: String) {
+        self.set_engine(engine);
+        self.sync_models();
+        self.load_catalog();
+        self.release_pending();
+    }
+
+    fn set_engine(&mut self, engine: String) {
         let from = self.task.is_some().then(|| self.engine_name());
         self.remember_engine(&engine);
         self.settings.engine = Some(engine);
@@ -7385,9 +7793,6 @@ impl App {
         self.settings.model = None;
         self.settings.effort = None;
         self.recall_choice();
-        self.sync_models();
-        self.load_catalog();
-        self.release_pending();
     }
 
     fn switch_engine(&mut self, from: &str) {
@@ -10304,6 +10709,12 @@ impl App {
                     return;
                 }
                 let (kind, chosen, back) = (picker.kind, picker.chosen(), picker.back);
+                if kind == PickerKind::OpenRouterModels {
+                    if let Some(choice) = chosen {
+                        self.pick(kind, choice);
+                    }
+                    return;
+                }
                 if chosen.is_none()
                     && matches!(kind, PickerKind::ReviewBase | PickerKind::ReviewCommit)
                 {
@@ -10381,9 +10792,24 @@ impl App {
                 self.login_after_check = None;
                 self.choose_login(&choice.id);
             }
+            PickerKind::OpenRouterModels => self.pick_openrouter_model(choice),
             // The session may have started since the list opened.
             PickerKind::Engine if self.task.is_some() && !self.can_switch_engine() => {
                 self.flash(busy())
+            }
+            PickerKind::Engine if choice.id == OPENROUTER && !self.bash_harness => {
+                if self
+                    .engines
+                    .iter()
+                    .any(|engine| engine["id"] == OPENROUTER && engine["enabled"] == false)
+                {
+                    self.flash(tr!(
+                        "OpenRouter is off on this machine.",
+                        "OpenRouter est désactivé sur cette machine."
+                    ));
+                } else {
+                    self.open_openrouter();
+                }
             }
             PickerKind::Engine if self.settings.engine.as_deref() == Some(choice.id.as_str()) => {
                 if self.bash_engine_to_check.take().is_some() {
@@ -10436,17 +10862,7 @@ impl App {
             }
             // The effort of the model follows, as Codex asks it.
             PickerKind::Model => {
-                self.settings.model = Some(choice.id).filter(|id| !id.is_empty());
-                let efforts = self.efforts();
-                if self
-                    .settings
-                    .effort
-                    .as_ref()
-                    .is_some_and(|effort| !efforts.contains(effort))
-                {
-                    self.settings.effort = None;
-                }
-                self.remember_choice();
+                self.set_model(choice.id);
                 self.open_efforts();
             }
             PickerKind::Effort => {
@@ -13170,12 +13586,288 @@ mod tests {
             app.engine_hint(&app.engines[3]),
             "OpenRouter · clé enregistrée"
         );
-        assert_eq!(app.instance(), None);
-        app.pick(
-            PickerKind::Engine,
-            Choice::new("openrouter", "OpenRouter", ""),
+        assert_eq!(app.key_instance(OPENROUTER), Some("openrouter-perso"));
+    }
+
+    fn openrouter_key(id: &str) -> Value {
+        json!({
+            "id": id, "driver": OPENROUTER, "auth": "api-key",
+            "availability": { "state": "ready" }
+        })
+    }
+
+    fn openrouter_preview(app: &mut App) {
+        app.update(Msg::Reply(
+            Call::OpenRouterCatalog(app.sign_ins),
+            Ok(json!({
+                "models": [
+                    { "id": "vendor/one", "name": "First", "compatible": true },
+                    { "id": "vendor/two", "name": "Second", "compatible": true },
+                    { "id": "vendor/image", "name": "Image", "compatible": false }
+                ],
+                "frontier": ["vendor/image", "vendor/two"]
+            })),
+        ));
+    }
+
+    fn choose_openrouter_from_engine(app: &mut App) {
+        app.command("engine");
+        type_text(app, "openrouter");
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    fn openrouter_models(app: &mut App) {
+        app.update(Msg::Reply(
+            Call::OpenRouterModels(app.sign_ins),
+            Ok(json!([
+                { "id": "openrouter/vendor/two", "name": "Second" }
+            ])),
+        ));
+    }
+
+    #[test]
+    fn openrouter_engine_command_opens_the_catalog_before_asking_for_a_key() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        app.settings.engine = Some("codex".into());
+        app.settings.model = Some("previous-model".into());
+        app.editor.set("/engine openrouter".into());
+        app.sent.borrow_mut().clear();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.editor.text().is_empty());
+        assert_eq!(picker_of(&app).kind, PickerKind::OpenRouterModels);
+        assert_eq!(
+            app.sent.borrow().as_slice(),
+            [(
+                "harness_model_catalog",
+                json!({ "engine": OPENROUTER, "provider": OPENROUTER })
+            )]
         );
-        assert_eq!(app.instance().as_deref(), Some("openrouter-perso"));
+        openrouter_preview(&mut app);
+        let picker = picker_of(&app);
+        assert_eq!(picker.frontier, ["openrouter/vendor/two"]);
+        assert_eq!(
+            picker
+                .choices
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["openrouter/vendor/two", "openrouter/vendor/one"]
+        );
+        app.update(Msg::Term(Event::Paste("vendor/two".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Ok(json!([])));
+        assert!(matches!(&sign_in(&app).kind,
+            SignInKind::ApiKey { model: Some(model), .. } if model.id == "openrouter/vendor/two"));
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert_eq!(app.settings.model.as_deref(), Some("previous-model"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!sign_in(&app).saving);
+        app.update(Msg::Term(Event::Paste(
+            "  synthetic-key
+"
+            .into(),
+        )));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let writes: Vec<_> = app
+            .sent
+            .borrow()
+            .iter()
+            .filter(|(method, _)| *method == "harness_provider_instance_add")
+            .map(|(_, params)| params.clone())
+            .collect();
+        assert_eq!(
+            writes,
+            [json!({
+                "driver": OPENROUTER, "label": "OpenRouter", "auth": "api-key",
+                "endpoint": OPENROUTER, "apiKey": "synthetic-key"
+            })]
+        );
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(
+            Call::KeyAdd(attempt),
+            Ok(json!({ "id": "saved" })),
+        ));
+        listing(
+            &mut app,
+            Ok(json!([openrouter_key("other"), openrouter_key("saved")])),
+        );
+        assert!(app.sent.borrow().iter().any(|(method, params)| {
+            *method == "harness_models"
+                && *params == json!({ "engine": OPENROUTER, "instance": "saved" })
+        }));
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        openrouter_models(&mut app);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.settings.engine.as_deref(), Some(OPENROUTER));
+        assert_eq!(app.settings.model.as_deref(), Some("openrouter/vendor/two"));
+        assert!(app
+            .sent
+            .borrow()
+            .iter()
+            .all(|(method, _)| *method != "harness_start"));
+        type_text(&mut app, "hello");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let sent = app.sent.borrow();
+        let start = &sent
+            .iter()
+            .find(|(method, _)| *method == "harness_start")
+            .unwrap()
+            .1;
+        assert_eq!(start["instance"], "saved");
+        assert_eq!(start["model"], "openrouter/vendor/two");
+        assert_eq!(start["consigne"], "hello");
+    }
+
+    #[test]
+    fn openrouter_engine_picker_reuses_the_current_key_and_keeps_the_draft() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        app.settings.engine = Some(OPENROUTER.to_owned());
+        app.settings.model = Some("old-model".into());
+        app.task = Some("open-task".into());
+        app.task_instance = Some(Some("fixed".into()));
+        app.editor.set("my draft".into());
+        let instances = json!([openrouter_key("other"), openrouter_key("fixed")]);
+        choose_openrouter_from_engine(&mut app);
+        openrouter_preview(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Ok(instances.clone()));
+        let stale = app.sign_ins;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        choose_openrouter_from_engine(&mut app);
+        openrouter_preview(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Ok(instances));
+        assert!(app.sent.borrow().iter().any(|(method, params)| {
+            *method == "harness_models" && params["instance"] == "fixed"
+        }));
+        app.update(Msg::Reply(
+            Call::OpenRouterModels(stale),
+            Ok(json!([
+                { "id": "openrouter/vendor/two", "name": "Stale" }
+            ])),
+        ));
+        assert_eq!(app.settings.model.as_deref(), Some("old-model"));
+        openrouter_models(&mut app);
+        assert_eq!(app.settings.model.as_deref(), Some("openrouter/vendor/two"));
+        assert_eq!(app.instance().as_deref(), Some("fixed"));
+        assert_eq!(app.editor.text(), "my draft");
+        assert!(app.sent.borrow().iter().all(|(method, _)| {
+            !matches!(*method, "harness_provider_instance_add" | "harness_close")
+        }));
+    }
+
+    #[test]
+    fn openrouter_engine_retries_catalog_reads_without_resaving_a_key() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        choose_openrouter_from_engine(&mut app);
+        openrouter_preview(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Err("cannot read credentials".into()));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Ok(json!([])));
+        type_text(&mut app, "first");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(
+            Call::KeyAdd(attempt),
+            Err("vault refused the save".into()),
+        ));
+        assert_eq!(
+            sign_in(&app).error.as_deref(),
+            Some("vault refused the save")
+        );
+        assert!(sign_in(&app).input.is_empty());
+        assert!(matches!(&sign_in(&app).kind,
+            SignInKind::ApiKey { model: Some(model), .. } if model.id == "openrouter/vendor/two"));
+        type_text(&mut app, "replacement");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Reply(
+            Call::KeyAdd(attempt),
+            Ok(json!({ "id": "saved" })),
+        ));
+        let instances = json!([openrouter_key("saved")]);
+        listing(&mut app, Ok(instances.clone()));
+        for result in [Err("catalog refused".into()), Ok(json!([]))] {
+            app.update(Msg::Reply(Call::OpenRouterModels(app.sign_ins), result));
+            assert!(matches!(
+                picker_of(&app).openrouter,
+                Some(OpenRouterConnect::Retry { .. })
+            ));
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            listing(&mut app, Ok(instances.clone()));
+        }
+        openrouter_models(&mut app);
+        assert_eq!(app.settings.model.as_deref(), Some("openrouter/vendor/two"));
+        assert_eq!(
+            app.sent
+                .borrow()
+                .iter()
+                .filter(|(method, _)| { *method == "harness_provider_instance_add" })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn openrouter_engine_cancels_the_switch_after_a_late_save() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        app.settings.engine = Some("codex".into());
+        app.settings.model = Some("previous".into());
+        app.editor.set("my draft".into());
+        choose_openrouter_from_engine(&mut app);
+        openrouter_preview(&mut app);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Ok(json!([])));
+        type_text(&mut app, "synthetic");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let attempt = sign_in(&app).attempt;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.command("engine");
+        app.update(Msg::Reply(
+            Call::KeyAdd(attempt),
+            Ok(json!({ "id": "saved" })),
+        ));
+        listing(&mut app, Ok(json!([openrouter_key("saved")])));
+        assert_eq!(picker_of(&app).kind, PickerKind::Engine);
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert_eq!(app.settings.model.as_deref(), Some("previous"));
+        assert_eq!(app.editor.text(), "my draft");
+    }
+
+    #[test]
+    fn openrouter_engine_can_choose_offline_and_refuses_a_model_missing_from_the_instance() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        app.settings.engine = Some("codex".into());
+        choose_openrouter_from_engine(&mut app);
+        app.update(Msg::Reply(
+            Call::OpenRouterCatalog(app.sign_ins),
+            Ok(json!({
+                "error": "public catalog refresh unavailable",
+                "models": [{ "id": "vendor/one", "name": "First", "compatible": true }]
+            })),
+        ));
+        let picker = picker_of(&app);
+        assert!(picker.frontier.is_empty());
+        assert_eq!(picker.choices[0].id, "openrouter/vendor/one");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        listing(&mut app, Ok(json!([openrouter_key("saved")])));
+        openrouter_models(&mut app);
+        let picker = picker_of(&app);
+        assert!(matches!(
+            &picker.openrouter,
+            Some(OpenRouterConnect::Retry { selection: None, reason })
+                if reason.contains("First")
+        ));
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert!(app.sent.borrow().iter().all(|(method, _)| {
+            !matches!(*method, "harness_start" | "harness_provider_instance_add")
+        }));
     }
 
     /// OpenCode, a kernel engine the harness signs in from its own terminal

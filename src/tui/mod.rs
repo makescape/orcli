@@ -2361,6 +2361,82 @@ mod tests {
     }
 
     #[test]
+    fn openrouter_engine_shows_frontier_then_masks_the_key_in_both_languages() {
+        use super::dialog::{Dialog, OpenRouterConnect};
+        for (lang, checking, retry, prompt) in [
+            (
+                crate::i18n::Lang::En,
+                "Checking saved API keys",
+                "Retry",
+                "Paste your OpenRouter API key",
+            ),
+            (
+                crate::i18n::Lang::Fr,
+                "Vérification des clés d’API",
+                "Réessayer",
+                "Colle ta clé d’API OpenRouter",
+            ),
+        ] {
+            crate::i18n::with(lang, || {
+                let (tx, _rx) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.update(Msg::Reply(
+                    Call::Engines,
+                    Ok(json!([{
+                        "id": "openrouter", "name": "OpenRouter", "api": true, "enabled": true,
+                        "apiEndpoints": [{ "id": "openrouter", "name": "OpenRouter" }]
+                    }])),
+                ));
+                for ch in "/engine openrouter".chars() {
+                    press(&mut app, KeyCode::Char(ch));
+                }
+                press(&mut app, KeyCode::Enter);
+                let Some(Dialog::Picker(picker)) = &app.dialog else {
+                    panic!("expected OpenRouter catalog picker");
+                };
+                let Some(OpenRouterConnect::Catalog(request)) = picker.openrouter else {
+                    panic!("expected catalog request");
+                };
+                app.update(Msg::Reply(
+                    Call::OpenRouterCatalog(request),
+                    Ok(json!({
+                        "models": [
+                            { "id": "vendor/one", "name": "First", "compatible": true },
+                            { "id": "vendor/two", "name": "Second", "compatible": true }
+                        ],
+                        "frontier": ["vendor/two"]
+                    })),
+                ));
+                let models = screen(&mut app, 76, 24);
+                assert!(has(&models, "Frontier"));
+                assert!(has(&models, "Second"));
+                assert!(has(&models, "First"));
+                press(&mut app, KeyCode::Enter);
+                assert!(has(&screen(&mut app, 76, 24), checking));
+                app.update(Msg::Reply(
+                    Call::Instances(app.listing_generation),
+                    Err("vault offline".into()),
+                ));
+                let failed = screen(&mut app, 76, 24);
+                assert!(has(&failed, "vault offline"));
+                assert!(has(&failed, retry));
+                press(&mut app, KeyCode::Enter);
+                app.update(Msg::Reply(
+                    Call::Instances(app.listing_generation),
+                    Ok(json!([])),
+                ));
+                app.update(Msg::Term(Event::Paste("synthetic-key".into())));
+                let sign_in = screen(&mut app, 76, 24);
+                assert!(has(&sign_in, prompt));
+                assert!(has(&sign_in, "Second"));
+                assert!(has(&sign_in, "••••"));
+                assert!(!has(&sign_in, "synthetic-key"));
+                assert!(app.editor.text().is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn an_ended_sign_in_shows_its_error_and_how_to_leave_and_takes_no_input() {
         use super::dialog::{Dialog, SignIn, SignInKind};
         let (tx, _rx) = channel();
