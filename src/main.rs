@@ -65,7 +65,7 @@ Session
 Options
   --harness <bash|path>  Bash or an RPC executable to run instead of the installed package (also ORCLI_HARNESS)
                          Bash needs Linux and Bubblewrap. Set ORCLI_BASH_HARNESS to an absolute path
-                         or install orcharness-bash on PATH. Sessions require --mode full and run in Bubblewrap
+                         or install orcharness-bash on PATH. Bash supports Plan, Auto and YOLO in Bubblewrap
   --data <folder>        Data folder (defaults under the orcli folder: data for Kernel, bash-data for Bash)
   --lang <en|fr>         Language of the interface (default: en; also ORCLI_LANG)
   --profile <name>       Defaults from a named profile (also ORCLI_PROFILE)
@@ -111,7 +111,7 @@ Session
 Options
   --harness <bash|prog>  Bash ou un exécutable RPC à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
                          Bash nécessite Linux et Bubblewrap. Donne un chemin absolu dans ORCLI_BASH_HARNESS
-                         ou installe orcharness-bash dans le PATH. Les sessions exigent --mode full et tournent dans Bubblewrap
+                         ou installe orcharness-bash dans le PATH. Bash propose Plan, Auto et YOLO dans Bubblewrap
   --data <dossier>       Données (par défaut dans le dossier de orcli : data pour Kernel, bash-data pour Bash)
   --lang <en|fr>         Langue de l’interface (défaut : en ; aussi ORCLI_LANG)
   --profile <nom>        Valeurs d’un profil nommé (aussi ORCLI_PROFILE)
@@ -353,14 +353,21 @@ fn session_mode(options: &Options, kind: install::HarnessKind) -> Result<String,
     } else {
         options.mode.as_deref().unwrap_or(DEFAULT_MODE)
     };
-    if kind == install::HarnessKind::Bash
-        && (mode != "full" || options.mode_from_profile && !options.yolo)
-    {
-        return Err(tr!(
-            "Bash harness sessions require --mode full. Commands still run in Bubblewrap",
-            "les sessions du harness Bash exigent --mode full. Les commandes restent dans Bubblewrap"
-        )
-        .to_owned());
+    if kind == install::HarnessKind::Bash {
+        if !matches!(mode, "plan" | "auto" | "full") {
+            return Err(tr!(
+                "Bash supports --mode plan, --mode auto or --yolo",
+                "Bash accepte --mode plan, --mode auto ou --yolo"
+            )
+            .to_owned());
+        }
+        if mode == "full" && options.mode_from_profile && !options.yolo {
+            return Err(tr!(
+                "Select Bash YOLO explicitly with --yolo or --mode full",
+                "Sélectionne YOLO pour Bash avec --yolo ou --mode full"
+            )
+            .to_owned());
+        }
     }
     Ok(mode.to_owned())
 }
@@ -920,13 +927,15 @@ mod tests {
     }
 
     #[test]
-    fn bash_requires_an_explicit_full_mode_for_sessions() {
+    fn bash_offers_three_modes_with_an_explicit_yolo() {
         use install::HarnessKind::{Bash, Kernel};
         let options = Options::default();
         assert_eq!(session_mode(&options, Kernel), Ok("auto".to_owned()));
-        assert!(session_mode(&options, Bash)
-            .unwrap_err()
-            .contains("--mode full"));
+        assert_eq!(session_mode(&options, Bash), Ok("auto".to_owned()));
+        for mode in ["plan", "auto"] {
+            let options = parse(["--mode", mode].map(String::from)).unwrap();
+            assert_eq!(session_mode(&options, Bash), Ok(mode.to_owned()));
+        }
         let options = parse(["--mode", "ask"].map(String::from)).unwrap();
         assert!(session_mode(&options, Bash).is_err());
         let options = parse(["--mode", "full"].map(String::from)).unwrap();

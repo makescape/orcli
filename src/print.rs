@@ -223,7 +223,12 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
             let card = &event["card"];
             let name = card["name"].as_str().unwrap_or_default().to_owned();
             // A host command asks a human each time, whatever the mode.
-            let hint = if name == "command.once" {
+            let hint = if name == "bash.https" {
+                tr!(
+                    "HTTPS access in Bash Auto needs an interactive orcli",
+                    "l’accès HTTPS en Bash Auto demande un orcli interactif"
+                )
+            } else if name == "command.once" {
                 tr!(
                     "a host command needs an interactive orcli",
                     "une commande sur la machine demande un orcli interactif"

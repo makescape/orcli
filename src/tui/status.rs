@@ -634,7 +634,7 @@ impl StatusReport {
                 said(ran, if same { TEXT } else { YELLOW }),
             ));
         }
-        let mode = dialog::modes()
+        let mode = dialog::modes(app.bash_harness)
             .into_iter()
             .find(|mode| mode.0 == app.settings.mode);
         let mut permissions = said(mode.map_or(app.settings.mode.as_str(), |mode| mode.1), TEXT);

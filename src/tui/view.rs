@@ -382,14 +382,7 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     // Idle while the focus is on the conversation or the reader is open over it.
     let idle = app.composer_idle || matches!(app.dialog, Some(Dialog::Reader(_)));
-    let (word, tint) = if app.bash_harness {
-        (
-            Some(("Bash · Bubblewrap".to_owned(), theme::fg(MUTED))),
-            BORDER,
-        )
-    } else {
-        mode_look(&app.settings.mode)
-    };
+    let (word, tint) = mode_look(&app.settings.mode, app.bash_harness);
     let border = if idle { theme::BORDER_IDLE } else { tint };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -481,7 +474,15 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
 
 /// The mode's word on the composer's border, in its colour, and the border's tint, as
 /// Grok writes its mode: `ask`, its Normal, has no word and the plain `BORDER`.
-fn mode_look(mode: &str) -> (Option<(String, Style)>, Color) {
+fn mode_look(mode: &str, bash: bool) -> (Option<(String, Style)>, Color) {
+    if bash {
+        let (mode, style, border) = match mode {
+            PLAN => ("plan", theme::fg(theme::PLAN), theme::PLAN_BORDER),
+            BYPASS => ("yolo", theme::fg(MUTED), BORDER),
+            _ => ("auto", theme::fg(theme::AUTO_REVIEW), BORDER),
+        };
+        return (Some((format!("{mode} · Bubblewrap"), style)), border);
+    }
     match mode {
         // No card and no sandbox: said where the eye goes before each message.
         BYPASS => (
@@ -1428,7 +1429,7 @@ fn question_lines(
 }
 
 /// What to do with the plan a turn just ended on.
-fn plan_lines(selected: usize, room: usize, keys: &Keys) -> Vec<Line<'static>> {
+fn plan_lines(selected: usize, room: usize, keys: &Keys, bash: bool) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("›  ", theme::on_surface(HINT)),
@@ -1441,7 +1442,7 @@ fn plan_lines(selected: usize, room: usize, keys: &Keys) -> Vec<Line<'static>> {
         ]),
         Line::default(),
     ];
-    let choices = dialog::plan_choices();
+    let choices = dialog::plan_choices(bash);
     // The hints start on one column.
     let widest = choices.iter().map(|(_, label, _)| width(label)).max();
     for (at, (_, label, hint)) in choices.into_iter().enumerate() {
@@ -2376,7 +2377,9 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
                 .max(1),
             &app.keys,
         )),
-        (None, None, Some(selected)) => Some(plan_lines(selected, room, &app.keys)),
+        (None, None, Some(selected)) => {
+            Some(plan_lines(selected, room, &app.keys, app.bash_harness))
+        }
         (None, None, None) => None,
     };
     let low = match &card {
@@ -2761,8 +2764,14 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             BLUE,
         ),
         match app.settings.mode.as_str() {
-            BYPASS if app.bash_harness => {
-                pair("Mode", "Bash · Bubblewrap", room, theme::AUTO_REVIEW)
+            mode if app.bash_harness => {
+                let label = if mode == BYPASS { "yolo" } else { mode };
+                pair(
+                    "Mode",
+                    &format!("{label} · Bubblewrap"),
+                    room,
+                    theme::AUTO_REVIEW,
+                )
             }
             BYPASS => Line::from(vec![
                 Span::styled(pad("Mode", 9), theme::fg(HINT)),

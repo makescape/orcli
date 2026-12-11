@@ -639,7 +639,29 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
 
 /// The permission modes, as `(id, name shown, what it does)`. The daemon's `full` is
 /// shown as `yolo`, the name of the flag that asks for it.
-pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
+pub fn modes(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    if bash {
+        return vec![
+            (
+                "plan",
+                "plan",
+                tr!("Project read-only", "Projet en lecture seule"),
+            ),
+            (
+                "auto",
+                "auto",
+                tr!("Asks before HTTPS access", "Demande avant un accès HTTPS"),
+            ),
+            (
+                "full",
+                "yolo",
+                tr!(
+                    "Bubblewrap · no approval cards",
+                    "Bubblewrap · sans carte d’autorisation"
+                ),
+            ),
+        ];
+    }
     vec![
         (
             "ask",
@@ -678,21 +700,28 @@ pub fn modes() -> Vec<(&'static str, &'static str, &'static str)> {
 
 /// What follows a plan, as `(id, label, hint)`: the mode that builds it, or `plan` to keep
 /// planning.
-pub fn plan_choices() -> Vec<(&'static str, &'static str, &'static str)> {
-    let modes = modes();
-    vec![
-        ("ask", tr!("build · ask", "construire · ask"), modes[0].2),
-        ("auto", tr!("build · auto", "construire · auto"), modes[1].2),
-        ("full", tr!("build · yolo", "construire · yolo"), modes[3].2),
-        (
-            "plan",
-            tr!("keep planning", "affiner le plan"),
-            tr!(
-                "Stay in plan mode and type what to change",
-                "Reste en mode plan et écris ce qu’il faut changer"
-            ),
+pub fn plan_choices(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut choices: Vec<_> = modes(bash)
+        .into_iter()
+        .filter_map(|(id, _, hint)| {
+            let label = match id {
+                "ask" => tr!("build · ask", "construire · ask"),
+                "auto" => tr!("build · auto", "construire · auto"),
+                "full" => tr!("build · yolo", "construire · yolo"),
+                _ => return None,
+            };
+            Some((id, label, hint))
+        })
+        .collect();
+    choices.push((
+        "plan",
+        tr!("keep planning", "affiner le plan"),
+        tr!(
+            "Stay in plan mode and type what to change",
+            "Reste en mode plan et écris ce qu’il faut changer"
         ),
-    ]
+    ));
+    choices
 }
 
 /// The command a line typed with a slash names, by its id or one of its slash names, in

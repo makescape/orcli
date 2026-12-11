@@ -55,7 +55,7 @@ pub struct Settings {
     pub user: Option<PathBuf>,
 }
 
-/// The permission mode without cards nor sandbox (`--yolo`).
+/// The permission mode with explicit full access within the harness's limits (`--yolo`).
 pub const BYPASS: &str = "full";
 /// The permission mode that reads and plans, and changes nothing (shift+tab).
 pub const PLAN: &str = "plan";
@@ -4587,6 +4587,9 @@ impl App {
             // A card of this task or of one of its workers: only the human answers it.
             "card" => {
                 let card = &event["card"];
+                if self.bash_harness && self.task.as_deref() != card["taskId"].as_str() {
+                    return;
+                }
                 if !self.cards.iter().any(|known| known["id"] == card["id"]) {
                     self.cards.push_back(card.clone());
                     self.close_inline_menu();
@@ -6433,7 +6436,7 @@ impl App {
             return self.preview_match(None);
         }
         if let Some(selected) = self.plan_offer {
-            let rows = dialog::plan_choices();
+            let rows = dialog::plan_choices(self.bash_harness);
             match action {
                 Some(Up) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
@@ -6654,13 +6657,6 @@ impl App {
     /// Shift+tab: `plan`, or back to the mode used before it (`ask` at first). The next
     /// turn runs with it.
     fn toggle_plan(&mut self) {
-        if self.bash_harness {
-            self.toast(tr!(
-                "Bash commands run in Bubblewrap",
-                "Les commandes Bash s’exécutent dans Bubblewrap"
-            ));
-            return;
-        }
         if self.settings.mode == PLAN {
             self.settings.mode = self.build_mode.clone();
             // The daemon's `full` is `yolo` on screen, as in the list of modes.
@@ -6689,7 +6685,7 @@ impl App {
             return;
         }
         // The mode used before the plan comes first to hand.
-        let at = dialog::plan_choices()
+        let at = dialog::plan_choices(self.bash_harness)
             .iter()
             .position(|(id, _, _)| *id == self.build_mode);
         self.plan_offer = Some(at.unwrap_or(0));
@@ -8032,12 +8028,7 @@ impl App {
                 .iter()
                 .map(|effort| Choice::new(effort, effort, ""))
                 .collect(),
-            PickerKind::Mode if self.bash_harness => vec![Choice::new(
-                BYPASS,
-                "Bash",
-                tr!("Bubblewrap sandbox", "Sandbox Bubblewrap"),
-            )],
-            PickerKind::Mode => dialog::modes()
+            PickerKind::Mode => dialog::modes(self.bash_harness)
                 .into_iter()
                 .map(|(id, label, hint)| Choice::new(id, label, hint))
                 .collect(),
@@ -10311,9 +10302,6 @@ impl App {
                 self.remember_choice();
             }
             PickerKind::Mode => {
-                if self.bash_harness && choice.id != BYPASS {
-                    return;
-                }
                 if choice.id != PLAN {
                     self.build_mode = choice.id.clone();
                 }
@@ -17098,6 +17086,41 @@ mod tests {
         app.event(&json!({ "type": "status", "taskId": task, "state": "running" }));
         app.event(&json!({ "type": "status", "taskId": task, "state": "idle", "error": "failed after plan" }));
         assert!(app.plan_offer.is_none());
+    }
+
+    #[test]
+    fn bash_keeps_the_three_mode_choices_and_routes_approval_to_its_task() {
+        let mut app = app();
+        app.bash_harness = true;
+        app.settings.mode = "auto".into();
+        let modes: Vec<_> = app
+            .value_choices(PickerKind::Mode)
+            .into_iter()
+            .map(|choice| choice.id)
+            .collect();
+        assert_eq!(modes, ["plan", "auto", "full"]);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.settings.mode, PLAN);
+        press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.settings.mode, "auto");
+
+        send_text(&mut app, "Connect to the public test host");
+        let task = app.task.clone().unwrap();
+        let approval = |task: &str| {
+            json!({"type": "card", "card": {
+                "id": "test-https", "taskId": task, "name": "bash.https", "groupable": false
+            }})
+        };
+        app.event(&approval("another-task"));
+        assert!(app.cards.is_empty());
+        app.event(&approval(&task));
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_answer"),
+            [json!({
+                "cardId": "test-https", "decision": "allow", "scope": "once"
+            })]
+        );
     }
 
     #[test]
