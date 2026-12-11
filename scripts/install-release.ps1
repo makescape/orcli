@@ -68,18 +68,18 @@ try {
         if (Test-Path -LiteralPath $program -PathType Leaf) { $program }
     })
     if ($cli.Count -ne 1) {
-        throw (Localized 'Unexpected archive layout.' 'Contenu d’archive inattendu.')
+        throw (Localized 'Unexpected archive layout.' "Contenu d’archive inattendu.")
     }
     $program = $cli[0]
     $installed = & $program --version
     if ($LASTEXITCODE -ne 0) {
         throw (Localized 'Cannot run the downloaded orcli.' 'Impossible de lancer le binaire orcli téléchargé.')
     }
-    Write-Host (Localized 'Installing orcli and its harness' 'Installation d’orcli et de son harness')
+    Write-Host (Localized 'Installing orcli and its harness' "Installation d’orcli et de son harness")
     $env:ORCLI_HOME = $OrcliHome
     & $program __install-release
     if ($LASTEXITCODE -ne 0) {
-        throw (Localized 'Could not install the orcli and harness pair.' 'Impossible d’installer la paire orcli et harness.')
+        throw (Localized 'Could not install the orcli and harness pair.' "Impossible d’installer la paire orcli et harness.")
     }
 } finally {
     $env:ORCLI_HOME = $previousHome
