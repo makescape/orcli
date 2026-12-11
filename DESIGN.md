@@ -344,14 +344,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   loading and harness errors inside the frame, and its bottom row shows the favorite shortcut.
   Its reset choice is a single `Default (Opus 5.5)` row with the catalog's default model name
   when known, or `Default` when the catalog does not name it.
-  Another engine may be chosen in a session too, between two turns (during one, or while a shell
-  command or a follow-up waits, the footer says to wait): the task closes (`harness_close`), the
-  footer says `engine: Claude, the next message resumes the session with a summary`, and the next
-  message reopens the task on that engine (`harness_resume`,
-  the engine's default model and account, never the former engine's). The harness journals
-  `task.engine_changed` and `task.reopened`, said under that message (*Sidebar*, the harness's
-  notices), and gives the new engine a summary of the turns, not the former engine's own
-  conversation. A message sent before the harness said the task closed waits for it.
+  Another engine may be chosen between turns. On daemons advertising `engineSwitchProtocol`, the
+  next message names the target engine and its own instance in `harness_send` while the task stays
+  open. The daemon prepares the context and reports `task.engine_changed`. A refusal returns the
+  prompt to the composer and restores the previous engine selection. An older daemon or a Kernel
+  session with writing workers uses `harness_close` and `harness_resume` instead, waiting for the
+  close before sending the new message. A closed session resumes directly on the selected engine.
   The mode list names the kernel's sandbox and what asks: sensitive calls in auto,
   code without approval in read-only plan, and approval for secrets in yolo. The choices after a
   plan use the same build-mode hints.
