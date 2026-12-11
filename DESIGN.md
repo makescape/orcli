@@ -382,6 +382,16 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the footer says where to go.
   In the Bash harness the same picker marks a missing CLI. Selecting a provider gives its CLI the
   current terminal for OAuth, then restores orcli and refreshes the account without changing engines.
+- **Connect an OpenAI-compatible endpoint**. The kernel flag `providers.declarative` exposes
+  `openai-compatible`. Its `/login` row asks for a name, an HTTPS API base URL, an optional
+  model ID and a masked key in the sign-in box. Leaving the model ID empty asks the endpoint for
+  its models. The kernel validates the address and stores the key in its vault. The box shows validation errors and model-list
+  failures, and retrying a model list uses the saved instance. A configured model skips discovery,
+  so the service checks its key on the first turn. `/engine openai-compatible` lists saved endpoints
+  by name. Both paths open a searchable picker for the chosen endpoint's models. The next message
+  uses that endpoint only after a model is selected. The selection applies to the running orcli
+  process. Esc preserves the draft and previous selection.
+  A connection already submitted may still be saved by the kernel.
 - **Choose an OpenRouter model**. `/engine openrouter`, the OpenRouter row of `/engine`, and
   `/model` when OpenRouter is active open the same modal. It reads the harness's public
   catalog before asking for a key. The first section, `Frontier`, uses OpenRouter's Intelligence

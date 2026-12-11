@@ -35,6 +35,8 @@ pub enum PickerKind {
     /// The provider to sign in to (`/login`).
     Login,
     OpenRouterModels,
+    Endpoints,
+    EndpointModels,
     Review,
     ReviewBase,
     ReviewCommit,
@@ -132,6 +134,8 @@ pub struct Picker {
     /// What the list says when it has no choice at all; `None`: "no result".
     pub empty: Option<&'static str>,
     pub openrouter: Option<OpenRouterConnect>,
+    /// A catalog read for one custom endpoint before changing the current destination.
+    pub endpoint_models: Option<EndpointModels>,
     /// OpenRouter engine model IDs in the provider's ranking order.
     pub frontier: Vec<String>,
     /// Command to return to when this picker was opened from the palette.
@@ -152,6 +156,7 @@ impl Picker {
             selected: 0,
             empty: None,
             openrouter: None,
+            endpoint_models: None,
             frontier: Vec::new(),
             back: None,
             inline: false,
@@ -279,6 +284,11 @@ pub struct OpenRouterSelection {
     pub instance: Option<String>,
 }
 
+pub struct EndpointModels {
+    pub instance: String,
+    pub models: Vec<Value>,
+}
+
 pub enum Dialog {
     Picker(Picker),
     /// The MCP servers panel (`/mcp`, `/mcps`): its state is `App::mcps`.
@@ -355,21 +365,40 @@ impl Report {
 pub enum SignInKind {
     /// Its own page in the browser (Claude, ChatGPT), opened by the harness on this
     /// machine; Claude may then give a code to paste here.
-    Browser { provider: String },
+    Browser {
+        provider: String,
+    },
     /// An API key, kept by the harness in its vault (OpenRouter).
     ApiKey {
         endpoint: String,
         endpoint_name: String,
         model: Option<Choice>,
     },
+    Endpoint(EndpointForm),
     /// The OAuth sign-in of the MCP server named `SignIn::engine` (`harness_mcp_login`):
     /// its page opened here, the address the browser landed on pasted when it cannot come
     /// back to the harness's machine.
     Mcp,
 }
 
-/// A sign-in in progress: what it waits for, what is typed, what went wrong.
 #[derive(Debug, Clone, PartialEq)]
+pub enum EndpointStep {
+    Label,
+    Url,
+    Model,
+    Key,
+    Catalog(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndpointForm {
+    pub step: EndpointStep,
+    pub base_url: String,
+    pub model: String,
+}
+
+/// A sign-in in progress: what it waits for, what is typed, what went wrong.
+#[derive(Clone, PartialEq)]
 pub struct SignIn {
     pub engine: String,
     pub name: String,
@@ -427,8 +456,20 @@ impl SignIn {
     pub fn provider(&self) -> Option<&str> {
         match &self.kind {
             SignInKind::Browser { provider } => Some(provider),
-            SignInKind::ApiKey { .. } | SignInKind::Mcp => None,
+            SignInKind::ApiKey { .. } | SignInKind::Endpoint(_) | SignInKind::Mcp => None,
         }
+    }
+
+    pub fn accepts_input(&self) -> bool {
+        !self.saving
+            && !self.ended
+            && !matches!(
+                &self.kind,
+                SignInKind::Endpoint(EndpointForm {
+                    step: EndpointStep::Catalog(_),
+                    ..
+                })
+            )
     }
 }
 

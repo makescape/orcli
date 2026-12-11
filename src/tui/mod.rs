@@ -2462,6 +2462,56 @@ mod tests {
     }
 
     #[test]
+    fn custom_provider_form_masks_the_key_in_both_languages() {
+        for (lang, label, url, model, key) in [
+            (
+                crate::i18n::Lang::En,
+                "Endpoint name",
+                "HTTPS API base URL",
+                "Model ID",
+                "API key",
+            ),
+            (
+                crate::i18n::Lang::Fr,
+                "Nom de l’endpoint",
+                "URL de base HTTPS",
+                "Identifiant du modèle",
+                "Clé d’API",
+            ),
+        ] {
+            crate::i18n::with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.update(Msg::Reply(
+                    Call::Engines,
+                    Ok(json!([{
+                        "id": "openai-compatible", "name": "OpenAI-compatible",
+                        "api": true, "apiEndpoints": []
+                    }])),
+                ));
+                type_text(&mut app, "/login");
+                press(&mut app, KeyCode::Enter);
+                press(&mut app, KeyCode::Enter);
+                for (field, value) in [
+                    (label, "Fixture endpoint"),
+                    (url, "https://provider.example/v1"),
+                    (model, ""),
+                ] {
+                    assert!(has(&screen(&mut app, 76, 24), field));
+                    app.update(Msg::Term(Event::Paste(value.into())));
+                    press(&mut app, KeyCode::Enter);
+                }
+                app.update(Msg::Term(Event::Paste("fixture-key".into())));
+                let form = screen(&mut app, 42, 16);
+                assert!(has(&form, key));
+                assert!(has(&form, "••••"));
+                assert!(!has(&form, "fixture-key"));
+                assert!(app.editor.text().is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn an_ended_sign_in_shows_its_error_and_how_to_leave_and_takes_no_input() {
         use super::dialog::{Dialog, SignIn, SignInKind};
         let (tx, _rx) = channel();
