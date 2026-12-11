@@ -9,12 +9,13 @@
 #   harness/current                         the name of that package
 # and links ~/.local/bin/orcli to the app. Run it again after a change to rebuild and replace.
 #
-#   scripts/install.sh [--harness <dir>] [--home <dir>] [--debug] [--skip-harness] [--no-link]
+#   scripts/install.sh [--harness <dir>] [--home <dir>] [--debug] [--bash|--skip-harness] [--no-link]
 #
 #   --harness <dir>   the orcharness checkout to build the daemon from (default: ../orcharness)
 #   --home <dir>      the orcli folder (default: see above)
 #   --debug           build both in the dev profile: faster to compile, slower to run
 #   --skip-harness    only rebuild and install orcli; keep the installed harness (refused if its RPC protocol differs)
+#   --bash            install orcli and the Bash harness for Linux
 #   --no-link         do not link ~/.local/bin/orcli
 set -euo pipefail
 
@@ -25,7 +26,7 @@ step() { printf '\033[33m==> %s\033[0m\n' "$1"; }
 fail() { printf '%s%s\n' "$(t 'error: ' 'erreur : ')" "$1" >&2; exit 1; }
 usage() {
     if [ "${ORCLI_LANG:-}" != fr ]; then
-        sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
         return
     fi
     cat <<'EOF'
@@ -39,24 +40,26 @@ sous macOS, $XDG_DATA_HOME/orcli ou ~/.local/share/orcli sous Linux) :
   harness/current                         le nom de ce paquet
 et lie ~/.local/bin/orcli à l'application. Relance-le après un changement pour recompiler et remplacer.
 
-  scripts/install.sh [--harness <dossier>] [--home <dossier>] [--debug] [--skip-harness] [--no-link]
+  scripts/install.sh [--harness <dossier>] [--home <dossier>] [--debug] [--bash|--skip-harness] [--no-link]
 
   --harness <dossier>   le dépôt orcharness d'où compiler le daemon (défaut : ../orcharness)
   --home <dossier>      le dossier de orcli (défaut : voir plus haut)
   --debug               compile les deux en profil dev : plus rapide à compiler, plus lent à l'usage
   --skip-harness        recompile et installe orcli seul ; garde le harness installé (refusé si son protocole RPC diffère)
+  --bash                installe orcli et le harness Bash pour Linux
   --no-link             ne lie pas ~/.local/bin/orcli
 EOF
 }
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-harness="" home="${ORCLI_HOME:-}" flavor=release skip_harness=0 link=1
+harness="" home="${ORCLI_HOME:-}" flavor=release skip_harness=0 link=1 bash_harness=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --harness) [ $# -ge 2 ] || fail "$(t "--harness expects a folder" "--harness attend un dossier")"; harness="$2"; shift 2 ;;
         --home) [ $# -ge 2 ] || fail "$(t "--home expects a folder" "--home attend un dossier")"; home="$2"; shift 2 ;;
         --debug) flavor=debug; shift ;;
         --skip-harness) skip_harness=1; shift ;;
+        --bash) bash_harness=1; shift ;;
         --no-link) link=0; shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "$(t "unknown option: $1 (see --help)" "option inconnue : $1 (voir --help)")" ;;
@@ -69,6 +72,10 @@ case "$system" in
     MINGW*|MSYS*|CYGWIN*) fail "$(t "on Windows, run scripts\\install.cmd" "sous Windows, lance scripts\\install.cmd")" ;;
     *) fail "$(t "unsupported system: $system (Linux or macOS)" "système non pris en charge : $system (Linux ou macOS)")" ;;
 esac
+if [ "$bash_harness" = 1 ]; then
+    [ "$system" = Linux ] || fail "$(t 'The Bash harness requires Linux' 'Le harness Bash nécessite Linux')"
+    [ "$skip_harness" = 0 ] || fail "$(t 'Choose --bash or --skip-harness' 'Choisis --bash ou --skip-harness')"
+fi
 # The folder orcli itself looks for (src/install.rs): both must agree.
 if [ -z "$home" ]; then
     [ -n "${HOME:-}" ] || fail "$(t "HOME is not set: give --home <folder>" "HOME n'est pas défini : donne --home <dossier>")"
@@ -114,6 +121,19 @@ if [ "$skip_harness" = 0 ]; then
     [ -n "$harness" ] || harness="$root/../orcharness"
     [ -f "$harness/Cargo.toml" ] || fail "$(t "orcharness checkout not found in $harness: give --harness <folder>" "dépôt orcharness introuvable dans $harness : donne --harness <dossier>")"
     harness="$(cd "$harness" && pwd)"
+fi
+
+if [ "$bash_harness" = 1 ]; then
+    step "$(t 'Building the Bash harness' 'Compilation du harness Bash')"
+    (cd "$harness" && cargo "${build_args[@]}" -p orcharness-bash --bin orcharness-bash)
+    bash_bin="$harness/target/$flavor/orcharness-bash"
+    "$cli" check-package "$bash_bin" || fail "$(t 'Bash harness refused: the previous installation stays in place' 'Harness Bash refusé : l’installation précédente reste en place')"
+    trap 'rm -f "$home/bin/orcharness-bash.new.$$" "$home/bin/orcli.new.$$"' EXIT
+    stage "$bash_bin" "$home/bin/orcharness-bash" 755
+    stage "$cli" "$home/bin/orcli" 755
+    mv -f "$home/bin/orcharness-bash.new.$$" "$home/bin/orcharness-bash"
+    mv -f "$home/bin/orcli.new.$$" "$home/bin/orcli"
+elif [ "$skip_harness" = 0 ]; then
 
     # The package says what it is: the workspace version, the commit, and the RPC protocol of the source.
     version="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$harness/Cargo.toml" | head -n 1)"
@@ -211,8 +231,10 @@ fi
 
 installed="$("$home/bin/orcli" --version)"
 printf "\n\033[32m$(t '%s installed in %s' '%s installé dans %s')\033[0m\n" "$installed" "$home/bin"
+run_args=""
+[ "$bash_harness" = 0 ] || run_args=" --harness bash doctor"
 if [ "$link" = 1 ]; then
-    echo "$(t 'Run it with:' 'Lance-le avec :') orcli"
+    echo "$(t 'Run it with:' 'Lance-le avec :') orcli$run_args"
 else
-    echo "$(t 'Run it with:' 'Lance-le avec :') \"$home/bin/orcli\""
+    echo "$(t 'Run it with:' 'Lance-le avec :') \"$home/bin/orcli\"$run_args"
 fi

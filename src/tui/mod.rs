@@ -184,7 +184,15 @@ pub fn run(harness: &Harness, data: &Path, settings: Settings) -> Result<(), Str
         }
     });
 
-    let outcome = pump(&mut terminal, &mut app, &rx, &pause, &mut enhanced, mouse);
+    let outcome = pump(
+        &mut terminal,
+        &mut app,
+        &rx,
+        &pause,
+        &mut enhanced,
+        mouse,
+        harness,
+    );
     drop(pause);
     // The terminal is given back first: the cleanup below never holds it.
     disable_input(enhanced, mouse);
@@ -231,14 +239,13 @@ struct PauseInput {
     resume: Receiver<()>,
 }
 
-fn edit_draft(
+fn in_terminal<T>(
     terminal: &mut ratatui::DefaultTerminal,
-    app: &mut App,
-    command: &std::ffi::OsStr,
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
     mouse: bool,
-) -> Result<(), String> {
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<Result<T, String>, String> {
     let (ready, paused) = channel();
     let (resume, wait) = channel();
     if pause
@@ -249,19 +256,18 @@ fn edit_draft(
         .is_err()
         || paused.recv().is_err()
     {
-        app.edited_externally(Err(tr!(
-            "cannot give the terminal to the editor",
-            "impossible de donner le terminal à l’éditeur"
+        return Ok(Err(tr!(
+            "terminal input is unavailable",
+            "l’entrée du terminal est indisponible"
         )
         .to_owned()));
-        return Ok(());
     }
     let terminal_error = |error| trf!("terminal: {error}", "terminal : {error}");
     let had_enhancement = std::mem::take(enhanced);
     disable_input(had_enhancement, mouse);
     let result = ratatui::try_restore()
         .map_err(terminal_error)
-        .and_then(|()| editor::edit_externally(command, &app.editor.expanded()));
+        .and_then(|()| run());
     enable_raw_mode().map_err(terminal_error)?;
     execute!(
         std::io::stdout(),
@@ -276,8 +282,7 @@ fn edit_draft(
     *terminal =
         ratatui::Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(terminal_error)?;
     let _ = resume.send(());
-    app.edited_externally(result);
-    Ok(())
+    Ok(result)
 }
 
 /// What stays in the terminal once orcli closes on a session, as OpenCode and Codex
@@ -352,7 +357,7 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
             true => app.hover != hover,
             false => moves,
         };
-        if app.external_editor.is_some() {
+        if app.external_editor.is_some() || app.external_login.is_some() {
             break;
         }
     }
@@ -389,6 +394,7 @@ fn pump(
     pause: &Sender<PauseInput>,
     enhanced: &mut bool,
     mouse: bool,
+    harness: &Harness,
 ) -> Result<(), String> {
     let mut redraw = true;
     let mut drawn_at = Instant::now();
@@ -396,7 +402,18 @@ fn pump(
     while !app.quit {
         if let Some(command) = app.external_editor.take() {
             tab.restore();
-            edit_draft(terminal, app, &command, pause, enhanced, mouse)?;
+            let result = in_terminal(terminal, pause, enhanced, mouse, || {
+                editor::edit_externally(&command, &app.editor.expanded())
+            })?;
+            app.edited_externally(result);
+            redraw = true;
+        }
+        if let Some(engine) = app.external_login.take() {
+            tab.restore();
+            let result = in_terminal(terminal, pause, enhanced, mouse, || {
+                harness.bash_login(&engine, false)
+            })?;
+            app.finished_external_login(&engine, result);
             redraw = true;
         }
         if redraw {

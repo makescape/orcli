@@ -4,6 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
+extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
 /// From now on, Ctrl+C sets [`caught`] instead of ending the process, from the C library or
 /// the system library std already links (no crate). On Unix a closed terminal (SIGHUP) and
 /// `kill` (SIGTERM) too: either would leave the daemon's work running with no one to see it.
@@ -13,14 +18,11 @@ pub fn catch() {
         extern "C" fn on_interrupt(_: i32) {
             INTERRUPTED.store(true, Ordering::SeqCst);
         }
-        extern "C" {
-            fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-        }
         // SIGHUP, SIGINT and SIGTERM: the same numbers on Linux and macOS.
         for number in [1, 2, 15] {
             // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
             unsafe {
-                signal(number, on_interrupt);
+                signal(number, on_interrupt as *const () as usize);
             }
         }
     }
@@ -47,4 +49,23 @@ pub fn catch() {
 /// Whether Ctrl+C (or a signal [`catch`] names) came since [`catch`].
 pub fn caught() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// A foreground CLI receives Ctrl+C in the terminal's process group. Keep orcli alive
+/// until it can restore its screen. The caught handler is reset when the child execs.
+#[cfg(target_os = "linux")]
+pub fn with_foreground_child<T>(run: impl FnOnce() -> T) -> T {
+    extern "C" fn handle_child_interrupt(_: i32) {}
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if self.0 != usize::MAX {
+                // SAFETY: this is the previous handler returned by signal(2).
+                unsafe { signal(2, self.0) };
+            }
+        }
+    }
+    // SAFETY: the handler has C ABI and performs no operations in signal context.
+    let _restore = Restore(unsafe { signal(2, handle_child_interrupt as *const () as usize) });
+    run()
 }

@@ -378,6 +378,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in
   `FAINT` closes it. Engines that sign in through their own terminal (OpenCode) open nothing here:
   the footer says where to go.
+  In the Bash harness the same picker marks a missing CLI. Selecting a provider gives its CLI the
+  current terminal for OAuth, then restores orcli and refreshes the account without changing engines.
 - **Diagnosis** (`/doctor`, `/diagnostic`): a modal as tall as four
   fifths of the screen at most, titled `Diagnosis`. `asking the harness…` until its answers
   are in, then the report of `orcli doctor` in `TEXT`: the installation, then one block per engine,

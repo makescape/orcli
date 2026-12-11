@@ -15,6 +15,42 @@ pub struct Harness {
     pub kind: HarnessKind,
 }
 
+impl Harness {
+    pub fn bash_login(&self, engine: &str, device: bool) -> Result<(), String> {
+        if self.kind != HarnessKind::Bash {
+            return Err(tr!(
+                "Use --harness bash for this login command",
+                "Utilise --harness bash pour cette commande de connexion"
+            )
+            .to_owned());
+        }
+        let mut login = std::process::Command::new(&self.program);
+        login.args(["login", engine]);
+        if device {
+            login.arg("device");
+        }
+        #[cfg(target_os = "linux")]
+        let status = crate::interrupt::with_foreground_child(|| login.status());
+        #[cfg(not(target_os = "linux"))]
+        let status = login.status();
+        let status = status.map_err(|error| {
+            trf!(
+                "Cannot open sign-in: {error}",
+                "Impossible d’ouvrir la connexion : {error}"
+            )
+        })?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(tr!(
+                "Sign-in did not finish. Check /doctor for the current status.",
+                "Connexion interrompue. Vérifie l’état actuel dans /doctor."
+            )
+            .to_owned())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HarnessKind {
     Kernel,
@@ -56,10 +92,17 @@ pub fn selected(program: PathBuf) -> Result<Harness, String> {
             )
             .to_owned());
         }
-        (HarnessKind::Bash, true) => bash_program(
-            std::env::var_os("ORCLI_BASH_HARNESS").as_deref(),
-            std::env::var_os("PATH").as_deref(),
-        )?,
+        (HarnessKind::Bash, true) => {
+            let explicit = std::env::var_os("ORCLI_BASH_HARNESS").filter(|path| !path.is_empty());
+            let packaged = home().ok().map(|home| home.join("bin").join(BASH_PROGRAM));
+            if let Some(packaged) = packaged
+                .filter(|path| explicit.is_none() && path.is_absolute() && is_executable(path))
+            {
+                packaged
+            } else {
+                bash_program(explicit.as_deref(), std::env::var_os("PATH").as_deref())?
+            }
+        }
         (HarnessKind::Bash, false) => {
             let absolute = std::path::absolute(&program).map_err(|error| {
                 trf!(

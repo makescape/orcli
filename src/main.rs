@@ -37,6 +37,7 @@ orcli <command> [options]
 
   status                 Start the harness and show its version, sandbox and RPC protocol
   doctor                 What the harness says of itself and of each engine, and why one cannot run
+  login <engine>         Sign in to a Bash engine (add device to use a code)
   call <method> [JSON]   One raw RPC call, its JSON answer on standard output
   mcp list               The MCP servers of your file and of this folder, with their status (--json: raw)
   mcp add <name> [opts]  Add an MCP server to the harness's mcp.json. [opts]: --url URL
@@ -46,7 +47,7 @@ orcli <command> [options]
                          auth, logout: [--source claude|codex|opencode|user], the declaration of a
                          name two agents declare differently (the source mcp list shows)
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
-  check-package <folder> Whether this orcli can run the harness package in that folder (installers)
+  check-package <path>   Check the installed harness package or Bash binary (installers)
   harness update         Install the newest published harness of this orcli's RPC protocol
   upgrade [<version>]    Update orcli and its harness from their releases (alias: update)
   help, --help, -h       This help
@@ -83,6 +84,7 @@ orcli <commande> [options]
 
   status                 Démarre le harness et affiche sa version, sa sandbox et son protocole RPC
   doctor                 Ce que le harness dit de lui et de chaque moteur, et pourquoi l’un ne tourne pas
+  login <moteur>         Connecte un moteur Bash (ajoute device pour utiliser un code)
   call <méthode> [JSON]  Un appel RPC brut, réponse JSON sur la sortie standard
   mcp list               Les serveurs MCP de ton fichier et de ce dossier, avec leur état (--json : brut)
   mcp add <nom> [opts]   Ajoute un serveur MCP au mcp.json du harness. [opts] : --url URL
@@ -92,7 +94,7 @@ orcli <commande> [options]
                          auth, logout : [--source claude|codex|opencode|user], la déclaration d’un
                          nom que deux agents déclarent différemment (la source qu’affiche mcp list)
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
-  check-package <chemin> Si ce orcli peut lancer le paquet harness de ce dossier (installeurs)
+  check-package <chemin> Vérifie le paquet du harness ou le binaire Bash (installeurs)
   harness update         Installe le dernier harness publié du protocole RPC de ce orcli
   upgrade [<version>]    Met à jour orcli et son harness depuis leurs releases (alias : update)
   help, --help, -h       Cette aide
@@ -547,6 +549,10 @@ fn doctor(options: &Options) -> Result<(), String> {
 /// manifest is refused, as one older than the flag or one that does not answer. Nothing is
 /// written: the daemon opens no data folder for this flag.
 fn check_package(folder: &Path) -> Result<(), String> {
+    if folder.is_file() {
+        daemon::check_bash_program(folder, daemon::PROTOCOL_WAIT)?;
+        return daemon::check_program(folder, daemon::PROTOCOL_WAIT);
+    }
     let harness = install::package(folder)?;
     daemon::check_program(&harness.program, daemon::PROTOCOL_WAIT)
 }
@@ -637,6 +643,11 @@ fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
 fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
     let (harness, data) = harness(options)?;
     let mode = session_mode(options, harness.kind)?;
+    let engine = match (harness.kind, options.engine.as_deref()) {
+        (install::HarnessKind::Bash, Some("claude")) => Some("claude-bash".into()),
+        (install::HarnessKind::Bash, Some("chatgpt")) => Some("codex".into()),
+        _ => options.engine.clone(),
+    };
     let folder = std::env::current_dir()
         .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
     tui::run(
@@ -645,7 +656,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
         tui::Settings {
             placement: options.placement.clone(),
             folder,
-            engine: options.engine.clone(),
+            engine,
             model: options.model.clone(),
             effort: options.effort.clone(),
             mode,
@@ -839,6 +850,12 @@ fn main() -> ExitCode {
         ["status"] => status(&options),
         ["doctor"] => {
             doctor(&options).map_err(|error| format!("{error}\n{}", configuration_location()))
+        }
+        ["login", engine] => {
+            harness(&options).and_then(|(harness, _)| harness.bash_login(engine, false))
+        }
+        ["login", engine, "device"] => {
+            harness(&options).and_then(|(harness, _)| harness.bash_login(engine, true))
         }
         ["call", method] => call(&options, method, None),
         ["call", method, params] => call(&options, method, Some(params)),

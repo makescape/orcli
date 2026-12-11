@@ -72,7 +72,12 @@ pub fn run(harness: &Harness, data: &Path, request: Request) -> Result<u8, Strin
     let daemon = Daemon::start(harness, data, move |incoming| {
         let _ = tx.send(incoming);
     })?;
-    let ended = turn(&daemon, &rx, request);
+    let ended = turn(
+        &daemon,
+        &rx,
+        request,
+        harness.kind == crate::install::HarnessKind::Bash,
+    );
     // A daemon started for a run that failed (an unknown engine, a model the engine
     // refuses, a data folder mistyped) is not left behind. A working daemon refuses.
     if daemon.started() && ended != Ok(0) {
@@ -81,7 +86,12 @@ pub fn run(harness: &Harness, data: &Path, request: Request) -> Result<u8, Strin
     ended
 }
 
-fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8, String> {
+fn turn(
+    daemon: &Daemon,
+    rx: &Receiver<Incoming>,
+    request: Request,
+    bash: bool,
+) -> Result<u8, String> {
     daemon.call("subscribe", Value::Null)?;
     let kept = choices::read(choices::path().as_deref());
     let mut params = json!({
@@ -147,6 +157,18 @@ fn turn(daemon: &Daemon, rx: &Receiver<Incoming>, request: Request) -> Result<u8
             ("harness_start", crate::tui::new_task_id(), engine)
         }
     };
+    if bash {
+        let account = call("harness_account", json!({"provider": engine}))?;
+        if account["connected"] != true {
+            if let Some(error) = account["error"].as_str() {
+                return Err(error.to_owned());
+            }
+            return Err(trf!(
+                "{engine} is signed out. Run orcli --harness bash login {engine}, or select a connected engine.",
+                "{engine} est déconnecté. Lance orcli --harness bash login {engine}, ou sélectionne un moteur connecté."
+            ));
+        }
+    }
     let previous = &kept["engines"][&engine];
     if let Some(model) = request
         .model
