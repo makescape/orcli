@@ -364,7 +364,7 @@ fn panel(frame: &mut Frame, area: Rect) -> Rect {
 }
 
 /// The composer, as Grok's: a rounded border on the canvas, the prompt `❯ ` before its text,
-/// and what the next turn runs with on its bottom border (engine, model, effort, mode, each
+/// and what the next turn runs with on its bottom border (model, effort, speed, mode, each
 /// a click away from its list), the border tinted by the mode.
 fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     if let Some(query) = app.history_query().filter(|_| area.height > 0) {
@@ -506,9 +506,9 @@ fn mode_look(mode: &str, bash: bool) -> (Option<(String, Style)>, Color) {
 }
 
 /// The composer's bottom border: `! Shell` on its left in shell mode; on its right
-/// `─ ChatGPT · GPT-6.2-Sol (high, fast) · plan ─╯`, each part a click away from its list.
-/// When the border is too short, the speed goes first, then the effort, then the engine,
-/// then the model is cut; the mode's word stays.
+/// `─ GPT-6.2-Sol (high, Fast) · plan ─╯`, each part a click away from its list.
+/// When the border is too short, the speed goes first, then the effort, then the model
+/// is cut; the mode's word stays.
 fn border_labels(
     frame: &mut Frame,
     area: Rect,
@@ -533,14 +533,9 @@ fn border_labels(
     // Inside `╰─` and `─╯`, a space each side, and the shell's label.
     let room = usize::from(area.width).saturating_sub(6 + left);
     let model = app.model_name();
-    let parts = |engine: bool, effort: bool, speed: bool, model: &str| {
+    let parts = |effort: bool, speed: bool, model: &str| {
         let mut parts: Vec<(Span<'static>, Option<&'static str>)> = Vec::new();
         let separator = || (Span::styled(" · ", theme::fg(FAINT)), None);
-        if engine {
-            let style = theme::bold(app.family().color());
-            parts.push((Span::styled(app.engine_name(), dim(style)), Some("engine")));
-            parts.push(separator());
-        }
         parts.push((
             Span::styled(model.to_owned(), dim(theme::fg(MUTED))),
             Some("model"),
@@ -568,20 +563,15 @@ fn border_labels(
         parts
     };
     let wide = |parts: &[(Span, Option<&str>)]| parts.iter().map(|(span, _)| span.width()).sum();
-    let mut chosen = [
-        (true, true, true),
-        (true, true, false),
-        (true, false, false),
-    ]
-    .into_iter()
-    .chain([(false, false, false)])
-    .map(|(engine, effort, speed)| parts(engine, effort, speed, &model))
-    .find(|parts| wide(parts) <= room);
+    let mut chosen = [(true, true), (true, false), (false, false)]
+        .into_iter()
+        .map(|(effort, speed)| parts(effort, speed, &model))
+        .find(|parts| wide(parts) <= room);
     if chosen.is_none() {
         // The model cut to what is left beside the mode's word.
         let word = word.as_ref().map_or(0, |(word, _)| width(word) + 3);
         let model = truncate(&model, room.saturating_sub(word));
-        chosen = Some(parts(false, false, false, &model)).filter(|parts| wide(parts) <= room);
+        chosen = Some(parts(false, false, &model)).filter(|parts| wide(parts) <= room);
     }
     let Some(parts) = chosen.filter(|parts| !parts.is_empty()) else {
         return;

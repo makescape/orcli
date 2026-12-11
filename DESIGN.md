@@ -89,7 +89,7 @@ as Grok's auto-review does (measured `#505058`). Light: `#80621E`*, `#C4B692`*; 
 
 **Engine colours** (`theme::Family`, read from the engine's id or name): Codex (or OpenAI) `GREEN`,
 Claude `ORANGE`, Grok, xAI and OpenRouter `BLUE`, OpenCode `VIOLET`, any other `ORANGE`. The
-engine's colour is its name in the composer and in the sidebar, the mark and the model of its turns'
+engine's colour is its name in the sidebar, the mark and the model of its turns'
 header, and the spinner of its reasoning.
 
 **The engine's name**, outside the engine lists, is its provider as the harness names it
@@ -566,14 +566,14 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   text. The text in `STRONG`, as Grok's; a command typed at its start (`/`, `/mo`, `/model`, to
   the first space), its `[Image #N]` and known `$name` in `BLUE` (no other row repeats them), its
   placeholder `Ask anything…` in `FAINT`. What the next turn runs with is on the bottom border at
-  the right: `─ ChatGPT · GPT-6.2-Sol (high, Fast) · plan ─╯`, the engine bold in its colour, the
+  the right: `─ GPT-6.2-Sol (high, Fast) · plan ─╯`, the
   model, effort and speed in `MUTED` (with no model chosen, the engine's default by its own name,
   `Opus 5.5`, never "default model"; `…` while the list is read), `·` in `FAINT`, then the mode's
   word in its colour (*Colours*): `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`;
   Plan and yolo tint the whole border (`PLAN_BORDER`,
   `BYPASS_BORDER`); auto keeps `BORDER`, as Grok's auto-review. A border too short gives up the
-  speed, then the effort, then the engine, then cuts the model; the mode's word stays. A click on
-  the engine, the model, the effort, the speed or the mode opens its list. While the focus is elsewhere
+  speed, then the effort, then cuts the model; the mode's word stays. A click on
+  the model, the effort, the speed or the mode opens its list. While the focus is elsewhere
   (`composer_idle`, set by the conversation's focus) or behind the reader, as Grok's: the border `BORDER_IDLE`, the
   prompt `FOCUS`, the placeholder `BORDER`, the labels `FAINT` and the text `MUTED` (the nearest
   greys of the palette to Grok's `#414141`, `#4E4E4E` and `#5C5C5C`). How to send is in the footer, no longer on the
@@ -858,10 +858,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   columns in (an answer's prose, a step's `◆`, a turn's footer); a live or failed block's `┃` is on
   the block's edge and its rows follow two columns after it, under the same column.
 - **Turn header**: before what the model does first in a turn, `◆ GPT-6.2-Sol · high`: `◆` and the
-  model bold in the engine's colour, the effort in `MUTED`; the engine is not repeated (the composer
-  and the sidebar name it). The answer, its reasoning and its steps follow it with no blank row. A
-  past session's turns, whose model is not journaled, and a turn sent before the model list was
-  read name the engine instead: `◆ ChatGPT`.
+  model bold in the engine's colour, the effort in `MUTED`. The answer, reasoning and steps
+  follow with no blank row. A turn with an unknown model names the engine (`◆ ChatGPT`).
 - **Reasoning**, as Grok shows it: while the model reasons, a live block behind a `┃` in `FAINT`:
   the thinking orb then `◆ Thinking… 4s` (`◆` and the seconds `HINT`, the word bold `HINT`), then
   its last three lines in `MUTED`, after a `…` in `HINT` when earlier ones are left out. The orb

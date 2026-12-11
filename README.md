@@ -170,7 +170,7 @@ calls are a timeline of steps, one row each with their state, kind, target and d
 under their delegation. A click on a reasoning or a step opens it, `ctrl+o` opens them all. The
 model's text is revealed smoothly as it comes, and a permission card takes the place of the composer
 until it is answered. The composer shows the message's images and `$names` as chips, and a toolbar
-whose engine, model, effort and mode each open their list on a click. `ctrl+p` or `/` opens the
+whose model, effort, speed and mode each open their list on a click. `ctrl+p` or `/` opens the
 commands (new session, resume, engine, model, effort, plan / build, skills and
 agents, apply changes, language), `esc` stops the running turn.
 `shift+tab` cycles through Plan, Auto and YOLO. `/plan` switches between Plan and the last build
