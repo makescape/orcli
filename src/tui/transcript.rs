@@ -4228,7 +4228,6 @@ mod tests {
             let lines = transcript.lines(60, false);
             let shown = rows(&transcript, 60, false);
             // The message's block takes three rows, a blank one parts it from the turn.
-            // The engine is not repeated: the composer and the sidebar name it.
             assert_eq!(shown[4], "   ◆ GPT-6.2-Sol · high", "{engine}");
             // The answer right under it.
             assert_eq!(shown[5], "   Bonjour");
