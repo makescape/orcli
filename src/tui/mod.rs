@@ -870,6 +870,8 @@ mod tests {
             Call::Models(app.models_asked),
             Ok(json!([{ "id": "gpt-sol", "name": "GPT Sol" }])),
         ));
+        let rows = screen(&mut app, 100, 40);
+        assert!(has(&rows, "Par défaut (GPT Sol)"), "{rows:#?}");
         press(&mut app, KeyCode::Char('g'));
         press_ctrl(&mut app, 'f');
         let rows = screen(&mut app, 100, 40);
