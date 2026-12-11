@@ -517,6 +517,7 @@ mod tests {
             model: None,
             mode: "auto".into(),
             placement: Some("worktree".into()),
+            workers: false,
             resume: None,
             effort: None,
             history: None,

@@ -81,6 +81,7 @@ pub struct Settings {
     /// `worktree` or `folder`. `None` until the harness says what the folder gets, unless
     /// the user chose.
     pub placement: Option<String>,
+    pub workers: bool,
     /// A past session to open instead of a new one (`orcli resume`).
     pub resume: Option<Resume>,
     /// Where the messages sent are kept across sessions; `None`: this session only.
@@ -242,6 +243,8 @@ pub enum Call {
     Version,
     Subscribe,
     Status,
+    Workers(String),
+    WorkerPlan(String),
     Folder,
     Engines,
     /// Whether the account of the engine at this index of `engines` is signed in, for the
@@ -1286,6 +1289,7 @@ impl App {
             "undo" | "redo" => self.supports("turnEditProtocol"),
             "compact" => self.supports("compactionProtocol"),
             "rules" => self.supports("projectRuleProtocol"),
+            "workers" => self.supports("workersProtocol"),
             _ => true,
         }
     }
@@ -1731,8 +1735,19 @@ impl App {
     fn open_past(&mut self, past: Past) {
         self.cancel_range_send();
         self.engine_switch = None;
+        let current = self.task.as_deref();
+        let current_parent = self
+            .past
+            .as_ref()
+            .and_then(|past| past.coordinator.as_deref());
+        let related = current.is_some()
+            && (past.coordinator.as_deref() == current
+                || current_parent == Some(past.id.as_str())
+                || current_parent.is_some() && current_parent == past.coordinator.as_deref());
         if let Some(task) = self.task.take() {
-            self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+            if !related {
+                self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+            }
         }
         // As for `/new`: a turn stopped on the task left behind no longer holds messages.
         self.halting = false;
@@ -1782,6 +1797,13 @@ impl App {
         self.own_start = None;
         let state = self.states.get(&past.id).map(String::as_str);
         self.closed = !matches!(state, Some("starting" | "running" | "idle"));
+        if related || past.coordinator.is_some() {
+            self.busy = matches!(state, Some("starting" | "running"));
+            self.ran = state == Some("running");
+            self.in_flight = None;
+            self.stop_asked = false;
+            self.subscribe();
+        }
         self.sync_models();
         self.call(
             Call::Transcript(past.id.clone()),
@@ -4607,6 +4629,11 @@ impl App {
     /// What the harness refuses (an engine it does not prepare, one not signed in) is
     /// left to the first message, which then starts as it always did.
     pub fn prepare_ahead(&mut self) {
+        // Worker opt-in is checked with the actual first turn and its placement.
+        if self.settings.workers {
+            self.drop_prepared();
+            return;
+        }
         // Where it would run is not known: what is prepared stays.
         if let (None, Some(engine)) = (&self.task, &self.settings.engine) {
             if !matches!(
@@ -4847,12 +4874,29 @@ impl App {
     }
 
     fn event(&mut self, event: &Value) {
+        if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Workers)
+            && self.worker_coordinator() == event["taskId"].as_str()
+            && matches!(
+                event["kind"].as_str(),
+                Some("worker.spawned" | "plan.declared" | "plan.node" | "plan.held")
+            )
+        {
+            self.read_workers();
+        }
         if let (Some("status"), Some(task), Some(state)) = (
             event["type"].as_str(),
             event["taskId"].as_str(),
             event["state"].as_str(),
         ) {
             self.states.insert(task.to_owned(), state.to_owned());
+            if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Workers)
+                && self.worker_coordinator().is_some_and(|parent| {
+                    task.strip_prefix(parent)
+                        .is_some_and(|suffix| suffix.starts_with("-w"))
+                })
+            {
+                self.read_workers();
+            }
             if self
                 .range_send
                 .as_ref()
@@ -5211,6 +5255,24 @@ impl App {
                 self.flash(error);
                 if self.starting {
                     self.subscribe();
+                }
+            }
+            (Call::Workers(task), result) if self.worker_coordinator() == Some(task.as_str()) => {
+                if let Err(error) = result.map(|view| self.show_workers(&view)) {
+                    self.flash(error);
+                    if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Workers)
+                    {
+                        self.dialog = None;
+                    }
+                }
+            }
+            (Call::Workers(_), _) => {}
+            (Call::WorkerPlan(task), result) => {
+                if self.worker_coordinator() == Some(task.as_str()) {
+                    match result {
+                        Ok(_) => self.open_workers(),
+                        Err(error) => self.flash(error),
+                    }
                 }
             }
             (Call::CardPayload(id), result) => {
@@ -7546,6 +7608,7 @@ impl App {
             | PickerKind::ReviewCustom => "review",
             PickerKind::Fork => "fork",
             PickerKind::Agents => "agents",
+            PickerKind::Workers => "workers",
             PickerKind::Rules => "rules",
             PickerKind::Command | PickerKind::Session | PickerKind::File => return,
         };
@@ -8226,6 +8289,26 @@ impl App {
             }
         }
         let mut params = self.message(&message)?;
+        if self.settings.workers
+            && (self.task.is_none()
+                || self.closed
+                    && self
+                        .past
+                        .as_ref()
+                        .is_none_or(|past| past.coordinator.is_none()))
+        {
+            if !self.supports("workersProtocol") {
+                return Err(crate::workers_unavailable().to_owned());
+            }
+            if self.settings.placement.as_deref() != Some("worktree") || self.own_folder.is_some() {
+                return Err(tr!(
+                    "Writing workers require a Git worktree",
+                    "Les travailleurs qui modifient le code exigent un worktree Git"
+                )
+                .to_owned());
+            }
+            params["workers"] = json!(true);
+        }
         if !blocks.is_empty() || !message.files.is_empty() {
             let consigne = std::iter::once(message.text.as_str())
                 .chain(message.files.iter().map(|file| file.block.as_ref()))
@@ -9024,6 +9107,7 @@ impl App {
         let id = new_task_id();
         let past = Past {
             id: id.clone(),
+            coordinator: None,
             repo: self.settings.folder.clone(),
             engine: self.settings.engine.clone().unwrap_or_default(),
             engine_named: true,
@@ -9920,6 +10004,172 @@ impl App {
         self.refresh_agents_picker();
     }
 
+    fn worker_coordinator(&self) -> Option<&str> {
+        self.past
+            .as_ref()
+            .and_then(|past| past.coordinator.as_deref())
+            .or(self.task.as_deref())
+    }
+
+    fn read_workers(&self) {
+        if let Some(task) = self.worker_coordinator() {
+            self.call(
+                Call::Workers(task.to_owned()),
+                "harness_workers",
+                json!({ "taskId": task }),
+            );
+        }
+    }
+
+    fn open_workers(&mut self) {
+        if !self.supports("workersProtocol") {
+            return self.flash(crate::workers_unavailable());
+        }
+        if self.task.is_none() {
+            return self.flash(if self.settings.workers {
+                tr!("Workers requested for the next session", "Travailleurs demandés pour la prochaine session")
+            } else {
+                tr!("Start with --workers to enable writing workers", "Lance orcli avec --workers pour activer les travailleurs qui modifient le code")
+            });
+        }
+        let mut picker = Picker::new(
+            PickerKind::Workers,
+            tr!("Workers", "Travailleurs"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("Reading workers…", "Lecture des travailleurs…"));
+        self.dialog = Some(Dialog::Picker(picker));
+        self.read_workers();
+    }
+
+    fn show_workers(&mut self, view: &Value) {
+        let current = self.task.as_deref();
+        let parent = self
+            .past
+            .as_ref()
+            .and_then(|past| past.coordinator.as_deref());
+        let Some(Dialog::Picker(picker)) = &mut self.dialog else {
+            return;
+        };
+        if picker.kind != PickerKind::Workers {
+            return;
+        }
+        let mut choices = Vec::new();
+        if let Some(parent) = parent {
+            choices.push(Choice::new(
+                parent,
+                tr!("Coordinator", "Coordinateur"),
+                parent,
+            ));
+        }
+        for worker in view["workers"].as_array().into_iter().flatten() {
+            let Some(id) = worker["taskId"].as_str() else {
+                continue;
+            };
+            if current == Some(id) {
+                continue;
+            }
+            let state = match worker["state"].as_str() {
+                Some("starting") => tr!("Starting", "Démarrage"),
+                Some("working") => tr!("Working", "En cours"),
+                Some("queued") => tr!("Queued", "En attente"),
+                Some("waiting_for_user") => tr!("Waiting for you", "Attend ta réponse"),
+                Some("done") => tr!("Done", "Terminé"),
+                Some("failed") => tr!("Failed", "Échec"),
+                Some("interrupted") => tr!("Interrupted", "Interrompu"),
+                _ => tr!("Unknown state", "État inconnu"),
+            };
+            let mut hint = format!("{state} · {id}");
+            for detail in ["detail", "checkpoint"]
+                .into_iter()
+                .filter_map(|field| worker[field].as_str())
+            {
+                hint.push_str(" · ");
+                hint.push_str(detail);
+            }
+            choices.push(Choice::new(
+                id,
+                worker["title"]
+                    .as_str()
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(id),
+                &hint,
+            ));
+        }
+        if let Some(plan) = view.get("plan").filter(|plan| plan.is_object()) {
+            if let Some(holds) = plan["holds"].as_array() {
+                for hold in holds {
+                    let Some(node) = hold["node"].as_str() else {
+                        continue;
+                    };
+                    let reason = hold["reason"].as_str().unwrap_or_default();
+                    choices.push(Choice::new(":hold", node, reason));
+                }
+            }
+            if plan["paused"] == true {
+                choices.push(Choice::new(
+                    ":resume",
+                    tr!("Resume plan", "Reprendre le plan"),
+                    "",
+                ));
+            } else {
+                choices.push(Choice::new(
+                    ":pause",
+                    tr!("Pause plan", "Mettre le plan en pause"),
+                    "",
+                ));
+            }
+            choices.push(Choice::new(
+                ":stop",
+                tr!("Stop plan", "Arrêter le plan"),
+                "",
+            ));
+        }
+        picker.empty = Some(if view["enabled"] == true {
+            tr!(
+                "No workers launched yet",
+                "Aucun travailleur lancé pour le moment"
+            )
+        } else {
+            tr!(
+                "Workers are off in this session",
+                "Les travailleurs sont désactivés dans cette session"
+            )
+        });
+        let selected = picker.chosen().map(|choice| choice.id);
+        picker.choices = choices;
+        picker.selected = selected
+            .and_then(|id| picker.visible().iter().position(|choice| choice.id == id))
+            .unwrap_or(0);
+    }
+
+    fn pick_worker(&mut self, id: String) {
+        if id == ":hold" {
+            return self.open_workers();
+        }
+        if let Some(action) = id.strip_prefix(':') {
+            if let Some(task) = self.worker_coordinator().map(str::to_owned) {
+                self.call(
+                    Call::WorkerPlan(task.clone()),
+                    "harness_plan_control",
+                    json!({ "taskId": task, "action": action }),
+                );
+            }
+        } else if self.halting
+            || self.pending_send.is_some()
+            || !self.queued.is_empty()
+            || self.steering.is_some()
+        {
+            self.flash(tr!(
+                "Finish sending your queued messages first",
+                "Attends l’envoi de tes messages en attente"
+            ));
+        } else {
+            self.settings.resume = Some(Resume::Id(id));
+            self.list_sessions();
+        }
+    }
+
     pub fn agent_interrupt_target(&self, id: &str) -> Option<(&str, u64)> {
         let task = self.task.as_deref()?;
         if !self.supports("agentInterruptProtocol")
@@ -10471,6 +10721,7 @@ impl App {
             "plan" => self.toggle_plan(),
             "skills" => self.open_skills(false),
             "agents" => self.open_agents(),
+            "workers" => self.open_workers(),
             "rules" => self.open_rules(),
             "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
             "review" => self.open_review(),
@@ -10765,6 +11016,7 @@ impl App {
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
             PickerKind::Agents | PickerKind::Rules => {}
+            PickerKind::Workers => self.pick_worker(choice.id),
             PickerKind::Review => match choice.id.as_str() {
                 "working" => {
                     self.run_review("Uncommitted changes: staged, unstaged and untracked files.")
@@ -11402,6 +11654,7 @@ mod tests {
                 model: None,
                 mode: "auto".into(),
                 placement: Some("worktree".into()),
+                workers: false,
                 resume: None,
                 effort: None,
                 history: None,
@@ -11419,6 +11672,27 @@ mod tests {
             ])),
         ));
         app
+    }
+
+    #[test]
+    fn opening_a_worker_keeps_its_live_coordinator_open() {
+        let mut app = app();
+        let parent = "desk-coordinator";
+        let child = "desk-coordinator-w1";
+        app.task = Some(parent.into());
+        app.busy = true;
+        app.states.insert(child.into(), "running".into());
+        let created = json!([{"taskId": child, "payload": {
+            "repo": "/projets/demo", "engine": "codex", "worker": {"coordinator": parent}
+        }}]);
+        let past = sessions::read_with_workers(&created, &Value::Null)
+            .pop()
+            .unwrap();
+        app.open_past(past);
+        assert_eq!(app.task.as_deref(), Some(child));
+        assert_eq!(app.worker_coordinator(), Some(parent));
+        assert!(app.busy);
+        assert!(calls_of(&app, "harness_close").is_empty());
     }
 
     fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
@@ -12774,6 +13048,7 @@ mod tests {
         app.closed = true;
         app.past = Some(Past {
             id: "desk-past".into(),
+            coordinator: None,
             engine: "claude".into(),
             engine_named: true,
             instance: None,
@@ -18334,6 +18609,7 @@ mod tests {
                 model: None,
                 mode: PLAN.into(),
                 placement: None,
+                workers: false,
                 resume: None,
                 effort: None,
                 history: None,

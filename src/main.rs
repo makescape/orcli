@@ -62,6 +62,7 @@ Session
   -s, --session <id>     Continue the session with this ID
   --all                  resume: the sessions of every folder
   --placement <place>    worktree or folder (default: folder, in place)
+  --workers              Enable writing workers in a Kernel worktree session
 
 Options
   --harness <bash|path>  Bash or an RPC executable to run instead of the installed package (also ORCLI_HARNESS)
@@ -109,6 +110,7 @@ Session
   -s, --session <id>     Reprendre la session avec cet identifiant
   --all                  resume : les sessions de tous les dossiers
   --placement <lieu>     worktree ou folder (défaut : folder, sur place)
+  --workers              Active les travailleurs sur un worktree Kernel
 
 Options
   --harness <bash|prog>  Bash ou un exécutable RPC à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
@@ -154,6 +156,7 @@ struct Options {
     mode: Option<String>,
     mode_from_profile: bool,
     placement: Option<String>,
+    workers: bool,
     lang: Option<i18n::Lang>,
     chrome: tui::chrome::Settings,
     yolo: bool,
@@ -247,6 +250,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--effort" => options.effort = one_of(&arg, value()?, &EFFORTS)?,
             "--mode" => options.mode = one_of(&arg, value()?, &MODES)?,
             "--placement" => options.placement = one_of(&arg, value()?, &["worktree", "folder"])?,
+            "--workers" => options.workers = true,
             "--lang" => options.lang = Some(lang_of(&arg, &value()?)?),
             // Read before parsing so the profile can supply the language of errors and help.
             "--profile" => drop(value()?),
@@ -318,6 +322,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         )
         .to_owned());
     }
+    if options.workers {
+        if options.placement.as_deref() == Some("folder") {
+            return Err(tr!(
+                "--workers requires a Git worktree",
+                "--workers exige un worktree Git"
+            )
+            .to_owned());
+        }
+        options.placement = Some("worktree".into());
+    }
     Ok(options)
 }
 
@@ -355,6 +369,16 @@ fn session_mode(options: &Options, kind: install::HarnessKind) -> Result<String,
     } else {
         options.mode.as_deref().unwrap_or(DEFAULT_MODE)
     };
+    if options.workers && kind == install::HarnessKind::Bash {
+        return Err(workers_unavailable().to_owned());
+    }
+    if options.workers && mode == "plan" {
+        return Err(tr!(
+            "--workers requires Auto or Full access",
+            "--workers exige le mode Auto ou Accès complet"
+        )
+        .to_owned());
+    }
     if kind == install::HarnessKind::Bash {
         if !matches!(mode, "plan" | "auto" | "full") {
             return Err(tr!(
@@ -372,6 +396,13 @@ fn session_mode(options: &Options, kind: install::HarnessKind) -> Result<String,
         }
     }
     Ok(mode.to_owned())
+}
+
+pub(crate) fn workers_unavailable() -> &'static str {
+    tr!(
+        "Writing workers are unavailable on the selected harness",
+        "Les travailleurs qui modifient le code sont indisponibles sur ce harness"
+    )
 }
 
 fn start_daemon(options: &Options) -> Result<daemon::Daemon, String> {
@@ -655,6 +686,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
         &data,
         tui::Settings {
             placement: options.placement.clone(),
+            workers: options.workers,
             folder,
             engine,
             model: options.model.clone(),
@@ -709,6 +741,7 @@ fn print_turn(options: &Options) -> Result<u8, String> {
             effort: options.effort.clone(),
             mode,
             placement: options.placement.clone(),
+            workers: options.workers,
             format: match (options.json, options.json_stream) {
                 (_, true) => print::Format::JsonStream,
                 (true, false) => print::Format::Json,

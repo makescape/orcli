@@ -280,6 +280,7 @@ bindings! {
     "mode" => Command("mode"), [], "Choose a permission mode", "Choisir un mode de permissions";
     "skills" => Command("skills"), [], "Skills and agents", "Compétences et agents";
     "agents" => Command("agents"), [], "List the session’s sub-agents", "Lister les sous-agents de la session";
+    "workers" => Command("workers"), [], "View writing workers and plan controls", "Voir les travailleurs et les commandes de leur plan";
     "agent_interrupt" => AgentInterrupt, ["ctrl+x"], "Interrupt the selected sub-agent", "Interrompre le sous-agent sélectionné";
     "init" => Command("init"), [], "Write project instructions", "Écrire les consignes du projet";
     "review" => Command("review"), [], "Review changes", "Examiner les changements";
