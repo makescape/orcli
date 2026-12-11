@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs or updates orcli and its harness from a published release, without Rust or the
-# sources. Linux x86_64 for the beta; other systems build from the sources (scripts/install.sh).
+# sources. Linux x86_64 has a published package. Other systems build from the sources.
 #
 #   curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
 #   bash install.sh [--version <tag>] [--home <dir>] [--no-link]

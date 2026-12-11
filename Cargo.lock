@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "orcli"
-version = "0.1.0-beta.8"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "image",
