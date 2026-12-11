@@ -57,6 +57,19 @@ while IFS= read -r line; do
             task=${task%%'"'*}
             printf '%s\n' "$line" > start.json
             printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+            case "$line" in
+                *'"model":"review-failure"'*)
+                    printf '{"event":{"type":"status","taskId":"%s","state":"failed","error":"provider failed"}}\n' "$task"
+                    printf '{"id":%s,"result":{}}\n' "$id"
+                    continue
+                    ;;
+                *'"consigne":"Review only the scope below.'*)
+                    printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"High: tracked.txt:1 fixture finding"}]}]}}\n' "$task"
+                    printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+                    printf '{"id":%s,"result":{}}\n' "$id"
+                    continue
+                    ;;
+            esac
             printf '{"event":{"type":"delta","taskId":"%s","kind":"text","text":"bonjour\\n"}}\n' "$task"
             printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"bonjour\\n"},{"type":"tool_use","id":"step","name":"read","input":{"path":"README.md"}}]}]}}\n' "$task"
             printf '{"event":{"type":"question","question":{"id":"q","taskId":"%s","questions":[{"id":"a","question":"Continuer ?"}]}}}\n' "$task"
@@ -129,6 +142,228 @@ fn print_cli(dir: &Path) -> Command {
     let mut cli = cli_with_daemon(dir);
     cli.arg("-p");
     cli
+}
+
+fn git(path: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", path.join(".unused-git-config"))
+        .args([
+            "-c",
+            "user.name=Review Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn review_history(root: &Path) -> [String; 3] {
+    std::fs::create_dir(root).unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    for file in ["tracked.txt", "second.txt"] {
+        std::fs::write(root.join(file), "original\n").unwrap();
+    }
+    git(root, &["add", "--", "tracked.txt", "second.txt"]);
+    git(root, &["commit", "-qm", "root"]);
+    let ancestor = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["checkout", "-qb", "feature"]);
+    std::fs::write(root.join("tracked.txt"), "feature\n").unwrap();
+    git(root, &["commit", "-qam", "feature patch"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("second.txt"), "base\n").unwrap();
+    git(root, &["commit", "-qam", "base patch"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["checkout", "-q", "feature"]);
+    [ancestor, base, head]
+}
+
+fn review_without_daemon(home: &Path, folder: &Path) -> Command {
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_orcli"));
+    cli.current_dir(folder)
+        .env("ORCLI_HOME", home)
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_PROFILE")
+        .env_remove("ORCLI_DEBUG")
+        .args(["review", "--json", "--harness"])
+        .arg(home.join("missing-daemon"));
+    cli
+}
+
+#[test]
+fn review_rejects_bad_scopes_and_conflicting_arguments_before_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    review_history(&repo);
+    git(&repo, &["tag", "feature", "main"]);
+    for args in [
+        ["--base", "missing-ref"],
+        ["--base", "feature"],
+        ["--commit", "HEAD:tracked.txt"],
+    ] {
+        let output = review_without_daemon(dir.path(), &repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["status"], "invalid_scope");
+        assert_eq!(json["isError"], true);
+        assert!(json["scope"].is_null());
+        assert!(json["error"].as_str().unwrap().contains(args[1]));
+    }
+    for args in [
+        &[][..],
+        &["--base", "main", "--commit", "HEAD"],
+        &["--uncommitted", "--uncommitted"],
+        &["--base", "main", "--mode", "full"],
+        &["--uncommitted", "--workers"],
+        &["--uncommitted", "-p"],
+    ] {
+        let output = review_without_daemon(dir.path(), &repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("review"));
+    }
+    let output = review_without_daemon(dir.path(), dir.path())
+        .arg("--uncommitted")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["status"], "invalid_scope");
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn review_resolves_git_scopes_and_reports_failures_before_a_turn() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let [ancestor, base, head] = review_history(&repo);
+    let invoke = |args: &[&str]| {
+        let output = review_without_daemon(dir.path(), &repo)
+            .args(args)
+            .output()
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), answer)
+    };
+    let (code, answer) = invoke(&["--uncommitted"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(answer["status"], "no_changes");
+    assert_eq!(answer["isError"], false);
+    assert_eq!(answer["scope"], json!({ "kind": "uncommitted" }));
+    assert!(!dir.path().join("data").exists());
+
+    std::fs::write(repo.join("tracked.txt"), "staged\n").unwrap();
+    git(&repo, &["add", "--", "tracked.txt"]);
+    std::fs::write(repo.join("second.txt"), "unstaged\n").unwrap();
+    std::fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
+    let index = std::fs::read(repo.join(".git/index")).unwrap();
+    for (args, scope) in [
+        (&["--uncommitted"][..], json!({ "kind": "uncommitted" })),
+        (
+            &["--base", "main"],
+            json!({ "kind": "base", "base": base, "head": head, "mergeBase": ancestor }),
+        ),
+        (
+            &["--commit", &head[..12]],
+            json!({ "kind": "commit", "commit": head }),
+        ),
+    ] {
+        let (code, answer) = invoke(args);
+        assert_eq!(code, Some(1), "{answer}");
+        assert_eq!(answer["status"], "failed");
+        assert_eq!(answer["isError"], true);
+        assert_eq!(answer["scope"], scope);
+        assert!(answer["result"].is_null());
+        assert!(answer["error"].as_str().unwrap().contains("missing-daemon"));
+    }
+    assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "staged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("second.txt")).unwrap(),
+        "unstaged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("untracked.txt")).unwrap(),
+        "untracked\n"
+    );
+}
+
+#[test]
+fn review_runs_in_plan_from_the_git_root_and_keeps_findings_in_the_result() {
+    use serde_json::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let [ancestor, _, head] = review_history(&repo);
+    let nested = repo.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("untracked.txt"), "worktree only\n").unwrap();
+    std::fs::write(dir.path().join("config.json"), r#"{"mode":"full"}"#).unwrap();
+    let output = cli_with_daemon(dir.path())
+        .current_dir(&nested)
+        .args(["review", "--base", "main", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["status"], "completed");
+    assert_eq!(answer["isError"], false);
+    assert_eq!(answer["result"], "High: tracked.txt:1 fixture finding");
+    let start: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("start.json")).unwrap()).unwrap();
+    let params = &start["params"];
+    assert_eq!(params["permissionMode"], "plan");
+    assert_eq!(params["placement"], "folder");
+    assert_eq!(
+        params["repo"],
+        repo.canonicalize().unwrap().to_str().unwrap()
+    );
+    let prompt = params["consigne"].as_str().unwrap();
+    assert!(prompt.contains(&format!(
+        "git diff --no-ext-diff --no-textconv {ancestor} {head} --"
+    )));
+    assert!(prompt.contains("without modifying files"));
+
+    let output = cli_with_daemon(dir.path())
+        .current_dir(&repo)
+        .args([
+            "review",
+            "--uncommitted",
+            "--json",
+            "--model",
+            "review-failure",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["status"], "failed");
+    assert_eq!(answer["isError"], true);
+    assert_eq!(answer["error"], "provider failed");
+    let start: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("start.json")).unwrap()).unwrap();
+    let prompt = start["params"]["consigne"].as_str().unwrap();
+    for command in [
+        "git diff --cached --",
+        "git diff --",
+        "git ls-files --others --exclude-standard",
+    ] {
+        assert!(prompt.contains(command), "{prompt}");
+    }
 }
 
 #[test]

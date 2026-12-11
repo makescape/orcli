@@ -11,9 +11,9 @@
 //! ends, never leaving it to run in the daemon with no one to see it.
 use crate::choices;
 use crate::daemon::{Daemon, Incoming};
-use crate::install::Harness;
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
+use crate::{install::Harness, review};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -33,7 +33,7 @@ const INTERRUPTED: u8 = 130;
 /// How long orcli waits for its task to close, behind a turn still stopping.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
-pub struct Request {
+pub struct Request<'a> {
     pub prompt: String,
     pub folder: PathBuf,
     pub engine: Option<String>,
@@ -45,6 +45,7 @@ pub struct Request {
     pub format: Format,
     pub resume: Option<Resume>,
     pub output: Option<PathBuf>,
+    pub review_scope: Option<&'a review::Scope>,
 }
 
 pub enum Resume {
@@ -67,7 +68,7 @@ struct Outcome {
 }
 
 /// The exit code: 0 for a turn that ended well, 1 for one that failed, [`INTERRUPTED`].
-pub fn run(harness: &Harness, data: &Path, request: Request) -> Result<u8, String> {
+pub fn run(harness: &Harness, data: &Path, request: Request<'_>) -> Result<u8, String> {
     crate::interrupt::catch();
     let (tx, rx) = channel();
     let daemon = Daemon::start(harness, data, move |incoming| {
@@ -90,7 +91,7 @@ pub fn run(harness: &Harness, data: &Path, request: Request) -> Result<u8, Strin
 fn turn(
     daemon: &Daemon,
     rx: &Receiver<Incoming>,
-    request: Request,
+    request: Request<'_>,
     bash: bool,
 ) -> Result<u8, String> {
     daemon.call("subscribe", Value::Null)?;
@@ -196,7 +197,12 @@ fn turn(
     params["taskId"] = json!(task);
     params["engine"] = json!(engine);
     if crate::interrupt::caught() {
-        eprintln!("{}", stopped());
+        let error = stopped();
+        if let (Format::Json, Some(scope)) = (request.format, request.review_scope) {
+            review::write_status("failed", Some(scope), None, Some(&error));
+        } else {
+            eprintln!("{error}");
+        }
         return Ok(INTERRUPTED);
     }
     let started = Instant::now();
@@ -254,7 +260,12 @@ fn turn(
             let card = &event["card"];
             let name = card["name"].as_str().unwrap_or_default().to_owned();
             // A host command asks a human each time, whatever the mode.
-            let hint = if name == "bash.https" {
+            let hint = if request.review_scope.is_some() {
+                tr!(
+                    "review runs in read-only Plan mode",
+                    "la revue se déroule en mode Plan, en lecture seule"
+                )
+            } else if name == "bash.https" {
                 tr!(
                     "HTTPS access in Bash Auto needs an interactive orcli",
                     "l’accès HTTPS en Bash Auto demande un orcli interactif"
@@ -276,7 +287,12 @@ fn turn(
             );
             let mut answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
             if *notes.get_or_insert_with(|| takes_notes(daemon)) {
-                answer["note"] = json!(refusal_note(&name));
+                answer["note"] = json!(if request.review_scope.is_some() {
+                    "This is a read-only review and no one can approve a permission request. \
+                     Continue within the review scope using read-only tools."
+                } else {
+                    refusal_note(&name)
+                });
             }
             outcome.denied.push(name);
             if let Err(error) = daemon.call("harness_answer", answer) {
@@ -375,6 +391,15 @@ fn turn(
         })
     });
 
+    if request.review_scope.is_some() && !outcome.denied.is_empty() {
+        outcome.error.get_or_insert_with(|| {
+            tr!(
+                "The review requested a permission that could not be granted",
+                "La revue a demandé une autorisation qui n’a pas pu être accordée"
+            )
+            .to_owned()
+        });
+    }
     if request.format != Format::Text {
         let mut answer = json!({
             "result": outcome.text,
@@ -393,6 +418,14 @@ fn turn(
         });
         if request.format == Format::JsonStream {
             answer["type"] = json!("result");
+        }
+        if let Some(scope) = request.review_scope {
+            answer["scope"] = json!(scope);
+            answer["status"] = json!(if outcome.error.is_some() {
+                "failed"
+            } else {
+                "completed"
+            });
         }
         crate::say(answer);
     } else {
