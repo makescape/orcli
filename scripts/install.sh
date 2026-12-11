@@ -232,9 +232,12 @@ fi
 installed="$("$home/bin/orcli" --version)"
 printf "\n\033[32m$(t '%s installed in %s' '%s installé dans %s')\033[0m\n" "$installed" "$home/bin"
 run_args=""
-[ "$bash_harness" = 0 ] || run_args=" --harness bash doctor"
+if [ "$bash_harness" = 1 ]; then
+    installed_bash="$(cd -- "$home/bin" && pwd)/orcharness-bash"
+    printf -v run_args ' --harness %q doctor' "$installed_bash"
+fi
 if [ "$link" = 1 ]; then
-    echo "$(t 'Run it with:' 'Lance-le avec :') orcli$run_args"
+    printf '%s\n' "$(t 'Run it with:' 'Lance-le avec :') orcli$run_args"
 else
-    echo "$(t 'Run it with:' 'Lance-le avec :') \"$home/bin/orcli\"$run_args"
+    printf '%s\n' "$(t 'Run it with:' 'Lance-le avec :') \"$home/bin/orcli\"$run_args"
 fi
