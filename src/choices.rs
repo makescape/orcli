@@ -15,11 +15,15 @@ pub fn read(path: Option<&Path>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// The saved engine when it is still usable, else the first engine enabled by the harness.
-pub fn engine(engines: &[Value], last: Option<&str>) -> Option<String> {
+/// Keep Bash on the saved provider even if unavailable. Other harnesses can fall back
+/// to the first engine they enabled.
+pub fn engine(engines: &[Value], last: Option<&str>, bash: bool) -> Option<String> {
     let usable = || engines.iter().filter(|engine| engine["enabled"] != false);
-    usable()
-        .find(|engine| last.is_some() && engine["id"].as_str() == last)
+    engines
+        .iter()
+        .find(|engine| {
+            last.is_some() && engine["id"].as_str() == last && (bash || engine["enabled"] != false)
+        })
         .or_else(|| usable().next())
         .and_then(|engine| engine["id"].as_str())
         .map(str::to_owned)

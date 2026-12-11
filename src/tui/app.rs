@@ -4994,8 +4994,11 @@ impl App {
                 if self.settings.engine.is_none() {
                     // The engine of last time, when it is still there: its session is
                     // prepared from the start, not from the moment it is picked again.
-                    self.settings.engine =
-                        crate::choices::engine(&self.engines, self.kept()["engine"].as_str());
+                    self.settings.engine = crate::choices::engine(
+                        &self.engines,
+                        self.kept()["engine"].as_str(),
+                        self.bash_harness,
+                    );
                 }
                 self.settle_engine();
                 if self.models.is_empty() {

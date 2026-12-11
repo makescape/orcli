@@ -137,6 +137,7 @@ fn turn(
                     choices::engine(
                         listed.map(Vec::as_slice).unwrap_or_default(),
                         kept["engine"].as_str(),
+                        bash,
                     )
                 })
                 .ok_or_else(|| {
@@ -919,10 +920,14 @@ mod tests {
             json!({ "id": "codex" }),
         ];
         assert_eq!(
-            choices::engine(&engines, Some("opencode")),
+            choices::engine(&engines, Some("opencode"), false),
             Some("codex".into())
         );
-        assert_eq!(choices::engine(&[], None), None);
+        assert_eq!(
+            choices::engine(&engines, Some("opencode"), true),
+            Some("opencode".to_owned())
+        );
+        assert_eq!(choices::engine(&[], None, false), None);
     }
 
     /// A harness with Claude's CLI listed ready: its own account and its CLI's as given.
