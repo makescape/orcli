@@ -285,6 +285,42 @@ impl Daemon {
         Self::start_waiting(harness, data, on_incoming, PROTOCOL_WAIT, || {})
     }
 
+    /// Connects only to the daemon already serving this data folder. A waiter must not
+    /// start or replace that daemon, even when the installed package has changed.
+    #[cfg(unix)]
+    pub fn attach(
+        harness: &Harness,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
+        check_data_kind(data, harness.kind)?;
+        let socket = data.join(SOCKET);
+        let stream = std::os::unix::net::UnixStream::connect(&socket).map_err(|error| {
+            let socket = socket.display();
+            trf!(
+                "cannot connect to the shared daemon at {socket}: {error}",
+                "impossible de se connecter au daemon partagé sur {socket} : {error}"
+            )
+        })?;
+        let mut daemon = Self::from_socket(data, stream, false, on_incoming)?;
+        daemon.check_kind(harness.kind, || {})?;
+        daemon.check(&harness.program, PROTOCOL_WAIT, || {})?;
+        Ok(daemon)
+    }
+
+    #[cfg(not(unix))]
+    pub fn attach(
+        _harness: &Harness,
+        _data: &Path,
+        _on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
+        Err(tr!(
+            "sessions wait requires a shared daemon on Linux or macOS",
+            "sessions wait exige un daemon partagé sous Linux ou macOS"
+        )
+        .to_owned())
+    }
+
     /// `start`, with `on_wait` called when the daemon is slow to say its protocol.
     pub fn start_waiting(
         harness: &Harness,
@@ -324,7 +360,12 @@ impl Daemon {
     ) -> Result<Self, String> {
         check_data_kind(data, harness.kind)?;
         let daemon = Self::connect(harness, data, on_incoming, &mut on_wait)?;
-        let answer = daemon.call_detached("server_version", Value::Null, PROTOCOL_WAIT);
+        daemon.check_kind(harness.kind, on_wait)?;
+        Ok(daemon)
+    }
+
+    fn check_kind(&self, kind: HarnessKind, on_wait: impl FnOnce()) -> Result<(), String> {
+        let answer = self.call_detached("server_version", Value::Null, PROTOCOL_WAIT);
         let version = answer
             .recv_timeout(WAIT_NOTICE)
             .or_else(|_| {
@@ -335,9 +376,9 @@ impl Daemon {
             .and_then(Result::ok);
         let version = version.as_ref().and_then(Value::as_str);
         let bash = version.is_some_and(|version| version.starts_with(BASH_VERSION_PREFIX));
-        if bash != (harness.kind == HarnessKind::Bash) {
-            let data = data.display();
-            return Err(match harness.kind {
+        if bash != (kind == HarnessKind::Bash) {
+            let data = self.data.display();
+            return Err(match kind {
                 HarnessKind::Bash => trf!(
                     "the daemon for {data} did not identify itself as the Bash harness",
                     "le daemon de {data} ne s’est pas identifié comme le harness Bash"
@@ -348,14 +389,14 @@ impl Daemon {
                 ),
             });
         }
-        Ok(daemon)
+        Ok(())
     }
 
     #[cfg(unix)]
     fn connect(
         harness: &Harness,
         data: &Path,
-        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
         on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
@@ -369,6 +410,16 @@ impl Daemon {
         });
         let (stream, started) = stream
             .unwrap_or_else(|_| Err(tr!("connection lost", "connexion perdue").to_owned()))?;
+        Self::from_socket(data, stream, started, on_incoming)
+    }
+
+    #[cfg(unix)]
+    fn from_socket(
+        data: &Path,
+        stream: std::os::unix::net::UnixStream,
+        started: bool,
+        mut on_incoming: impl FnMut(Incoming) + Send + 'static,
+    ) -> Result<Self, String> {
         let lost = |e: std::io::Error| trf!("harness socket: {e}", "socket du harness : {e}");
         let input = stream.try_clone().map_err(lost)?;
         let output = stream.try_clone().map_err(lost)?;

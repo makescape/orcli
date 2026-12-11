@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
+pub mod wait;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Row {

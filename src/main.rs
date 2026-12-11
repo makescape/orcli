@@ -46,6 +46,8 @@ orcli <command> [options]
   sessions list          List the current folder's sessions (every folder with --all)
   sessions export <id>   Write a transcript as Markdown or JSON. Choose [path] or --output
                          Use --force to overwrite an existing file
+  sessions wait <id>     Observe an existing session (alias: task wait)
+                         --timeout <seconds> (default: 120), --json for the observed status
   mcp list               The MCP servers of your file and of this folder, with their status (--json: raw)
   mcp add <name> [opts]  Add an MCP server to the harness's mcp.json. [opts]: --url URL
                          [--header name=value]... (remote), or [--env name=value]... -- command... (local)
@@ -100,6 +102,8 @@ orcli <commande> [options]
   sessions list          Liste les sessions du dossier courant (tous les dossiers avec --all)
   sessions export <id>   Écrit une transcription en Markdown ou JSON. Indique [chemin] ou --output
                          Utilise --force pour remplacer un fichier existant
+  sessions wait <id>     Observe une session existante (alias : task wait)
+                         --timeout <secondes> (120 par défaut), --json pour l’état observé
   mcp list               Les serveurs MCP de ton fichier et de ce dossier, avec leur état (--json : brut)
   mcp add <nom> [opts]   Ajoute un serveur MCP au mcp.json du harness. [opts] : --url URL
                          [--header nom=valeur]... (distant), ou [--env nom=valeur]... -- commande... (local)
@@ -179,6 +183,8 @@ struct Options {
     all: bool,
     json: bool,
     json_stream: bool,
+    /// `sessions wait`: the observation deadline, in seconds.
+    timeout: Option<u32>,
     output: Option<PathBuf>,
     force: bool,
     print: bool,
@@ -277,6 +283,21 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--all" => options.all = true,
             "--json" => options.json = true,
             "--json-stream" => options.json_stream = true,
+            "--timeout" => {
+                options.timeout = Some(
+                    value()?
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            tr!(
+                                "--timeout expects a positive whole number of seconds",
+                                "--timeout attend un nombre entier positif de secondes"
+                            )
+                            .to_owned()
+                        })?,
+                );
+            }
             "-o" | "--output" => options.output = Some(value()?.into()),
             "--force" => options.force = true,
             "--debug" => options.debug = true,
@@ -339,14 +360,25 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         .to_owned());
     }
     let session_action = match options.positional.as_slice() {
-        [command, action, ..] if command == "sessions" => Some(action.as_str()),
+        [command, action, ..]
+            if command == "sessions" || (command == "task" && action == "wait") =>
+        {
+            Some(action.as_str())
+        }
         _ => None,
     };
     let session_export = session_action == Some("export");
-    if options.print && matches!(session_action, Some("list" | "export")) {
+    if options.print && matches!(session_action, Some("list" | "export" | "wait")) {
         return Err(tr!(
             "sessions cannot be combined with -p",
             "sessions ne se combine pas avec -p"
+        )
+        .to_owned());
+    }
+    if options.timeout.is_some() && session_action != Some("wait") {
+        return Err(tr!(
+            "--timeout needs sessions wait",
+            "--timeout demande sessions wait"
         )
         .to_owned());
     }
@@ -981,13 +1013,7 @@ fn main() -> ExitCode {
         return ExitCode::from(review::run(&options, target));
     }
     if options.print {
-        return match print_turn(&options) {
-            Ok(code) => ExitCode::from(code),
-            Err(error) => {
-                eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
-                ExitCode::FAILURE
-            }
-        };
+        return command_exit(print_turn(&options));
     }
     let positional: Vec<&str> = options.positional.iter().map(String::as_str).collect();
     let result = match positional.as_slice() {
@@ -1020,6 +1046,9 @@ fn main() -> ExitCode {
         ["sessions", "export", id, path @ ..] if path.len() <= 1 => {
             sessions::export(&options, id, path.first().copied().map(Path::new))
         }
+        ["sessions" | "task", "wait", id] => {
+            return command_exit(sessions::wait::run(&options, id))
+        }
         ["mcp", "list"] => mcp_list(&options),
         ["mcp", "add", name, command @ ..] => {
             let command: Vec<String> = command.iter().map(|word| (*word).to_owned()).collect();
@@ -1046,8 +1075,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    command_exit(result.map(|()| 0))
+}
+
+fn command_exit(result: Result<u8, String>) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
             ExitCode::FAILURE

@@ -369,19 +369,53 @@ fn review_runs_in_plan_from_the_git_root_and_keeps_findings_in_the_result() {
 #[test]
 fn sessions_rejects_print_mode_before_starting_a_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
-        .env("ORCLI_HOME", dir.path())
-        .env("ORCLI_LANG", "en")
-        .env_remove("ORCLI_PROFILE")
-        .args(["sessions", "list", "-p"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("sessions cannot be combined with -p"),
-        "{stderr}"
-    );
+    for args in [
+        ["sessions", "list"].as_slice(),
+        &["sessions", "wait", "desk-target"],
+        &["task", "wait", "desk-target"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .env("ORCLI_HOME", dir.path())
+            .env("ORCLI_LANG", "en")
+            .env_remove("ORCLI_PROFILE")
+            .args(args)
+            .arg("-p")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("sessions cannot be combined with -p"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn session_wait_aliases_require_an_already_running_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    for command in ["sessions", "task"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .env("ORCLI_HOME", dir.path())
+            .env("ORCLI_LANG", "en")
+            .env_remove("ORCLI_PROFILE")
+            .arg("--harness")
+            .arg(dir.path().join("unused-harness"))
+            .arg("--data")
+            .arg(&data)
+            .args([command, "wait", "desk-target", "--timeout", "1", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot connect to the shared daemon"),
+            "{stderr}"
+        );
+        assert!(!data.exists());
+    }
 }
 
 #[test]
