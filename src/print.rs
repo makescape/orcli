@@ -41,6 +41,7 @@ pub struct Request {
     pub effort: Option<String>,
     pub mode: String,
     pub placement: Option<String>,
+    pub workers: bool,
     pub format: Format,
     pub resume: Option<Resume>,
     pub output: Option<PathBuf>,
@@ -100,6 +101,13 @@ fn turn(
         "permissionMode": request.mode,
     });
     let call = |method: &str, params: Value| daemon.call(method, params);
+    if request.workers {
+        let status = call("harness_status", Value::Null)?;
+        if status["workersProtocol"].as_u64() != Some(1) {
+            return Err(crate::workers_unavailable().to_owned());
+        }
+        params["workers"] = json!(true);
+    }
     let (method, task, engine) = match &request.resume {
         Some(resume) => {
             let past = past_session(&call, resume, &request.folder)?;
@@ -639,7 +647,7 @@ fn past_session(
             "harness_journal",
             json!({ "limit": 1, "taskId": id, "kind": "task.created" }),
         )?;
-        Ok::<_, String>(sessions::read(&created, &Value::Null).pop())
+        Ok::<_, String>(sessions::read_with_workers(&created, &Value::Null).pop())
     };
     if let Resume::Id(id) = resume {
         return by_id(id)?.ok_or_else(|| {
@@ -671,7 +679,9 @@ fn past_session(
                 Some("turn.started") if seen.insert(id.to_owned()) => by_id(id)?,
                 _ => continue,
             };
-            if let Some(past) = past.filter(|past| sessions::same_folder(&past.repo, folder)) {
+            if let Some(past) = past.filter(|past| {
+                past.coordinator.is_none() && sessions::same_folder(&past.repo, folder)
+            }) {
                 return Ok(past);
             }
         }
