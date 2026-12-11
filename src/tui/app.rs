@@ -235,6 +235,15 @@ pub struct OwnFolder {
     used: bool,
 }
 
+/// The active engine's composer selection while a different one waits for admission.
+struct PreviousEngine {
+    id: String,
+    instance: Option<Option<String>>,
+    model: Option<String>,
+    effort: Option<String>,
+    fast: Option<bool>,
+}
+
 /// A call whose answer the interface reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
@@ -300,6 +309,7 @@ pub enum Call {
     /// A past session deleted from the resume screen.
     SessionDeleted(String),
     Send,
+    SwitchEngine(String, Box<Value>),
     Steer(String),
     UserShell(String),
     Stop,
@@ -895,6 +905,7 @@ pub struct App {
     /// so yet (`status` `closed`). A resume sent meanwhile waits here, else it is refused as
     /// still open.
     engine_switch: Option<Option<Value>>,
+    previous_engine: Option<PreviousEngine>,
     /// The `task.created` events read, waiting for the turns that title them.
     created: Option<Value>,
     /// The sessions the list shows, in its order: of this folder or of all, by last
@@ -1190,6 +1201,7 @@ impl App {
             shell_pending: None,
             shell_snap: false,
             engine_switch: None,
+            previous_engine: None,
             forcing: false,
             turn_started: None,
             turn_sent_ms: 0,
@@ -1735,6 +1747,7 @@ impl App {
     fn open_past(&mut self, past: Past) {
         self.cancel_range_send();
         self.engine_switch = None;
+        self.previous_engine = None;
         let current = self.task.as_deref();
         let current_parent = self
             .past
@@ -6151,14 +6164,34 @@ impl App {
                     self.drain();
                 }
             }
-            (Call::Send, Err(error)) => {
-                self.transcript.push(Item::Error(error));
-                self.restore_queue();
-                self.restore_sent();
-                if std::mem::take(&mut self.busy) {
-                    self.close_turn(Outcome::Failed);
+            (Call::SwitchEngine(task, params), result) if self.task.as_ref() == Some(&task) => {
+                let Some(previous) = self.previous_engine.take() else {
+                    return;
+                };
+                match result {
+                    Ok(_) => {
+                        if let Some(past) = &mut self.past {
+                            (past.account, past.instance) = (None, None);
+                        }
+                    }
+                    Err(error) if error == "this session has workers: close it, then resume it on the other engine" => {
+                        self.engine_switch = Some(Some(*params));
+                        self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+                    }
+                    Err(error) => {
+                        self.settings.engine = Some(previous.id.clone());
+                        self.task_instance = previous.instance;
+                        self.settings.model = previous.model;
+                        self.settings.effort = previous.effort;
+                        self.speed_fast = previous.fast;
+                        self.remember_engine(&previous.id);
+                        self.sync_models();
+                        self.load_catalog();
+                        self.refused_send(error);
+                    }
                 }
             }
+            (Call::Send, Err(error)) => self.refused_send(error),
             (Call::Apply, Err(error)) => self.transcript.push(Item::Error(error)),
             (Call::Stop, Err(error)) if catalog::unknown_method(&error) => {
                 if let Some(task) = &self.task {
@@ -6173,6 +6206,15 @@ impl App {
             }
             (Call::Stop | Call::Answer, Err(error)) => self.flash(error),
             _ => {}
+        }
+    }
+
+    fn refused_send(&mut self, error: String) {
+        self.transcript.push(Item::Error(error));
+        self.restore_queue();
+        self.restore_sent();
+        if std::mem::take(&mut self.busy) {
+            self.close_turn(Outcome::Failed);
         }
     }
 
@@ -7904,8 +7946,7 @@ impl App {
             && self.engine_switch.is_none()
     }
 
-    /// The session's task goes on another engine, already chosen: closed now if it is
-    /// open, reopened on that engine by the next message (`send_turn`).
+    /// The session's task goes on the chosen engine with the next message.
     fn select_engine(&mut self, engine: String) {
         self.set_engine(engine);
         self.sync_models();
@@ -7915,11 +7956,42 @@ impl App {
 
     fn set_engine(&mut self, engine: String) {
         let from = self.task.is_some().then(|| self.engine_name());
-        self.remember_engine(&engine);
-        self.settings.engine = Some(engine);
-        if let Some(from) = from {
-            self.switch_engine(&from);
+        if self.task.is_some()
+            && !self.closed
+            && self.supports("engineSwitchProtocol")
+            && !self.settings.workers
+            && self.settings.engine.as_deref() != Some("agy")
+            && engine != "agy"
+        {
+            let instance = self.instance_for(&engine);
+            if let Some(current) = &self.settings.engine {
+                let previous = self.previous_engine.get_or_insert_with(|| PreviousEngine {
+                    id: current.clone(),
+                    instance: self.task_instance.clone(),
+                    model: self.settings.model.clone(),
+                    effort: self.settings.effort.clone(),
+                    fast: self.speed_fast,
+                });
+                if previous.id == engine
+                    && previous.instance.as_ref().and_then(Option::as_ref) == instance.as_ref()
+                {
+                    self.previous_engine = None;
+                }
+            }
+            self.settings.engine = Some(engine.clone());
+            self.task_instance = Some(instance);
+            let name = self.engine_name();
+            self.flash(trf!(
+                "{name} will receive the next message",
+                "{name} recevra le prochain message"
+            ));
+        } else {
+            self.settings.engine = Some(engine.clone());
+            if let Some(from) = from {
+                self.switch_engine(&from);
+            }
         }
+        self.remember_engine(&engine);
         self.settings.model = None;
         self.settings.effort = None;
         self.recall_choice();
@@ -8536,6 +8608,9 @@ impl App {
         match &self.task {
             // A past task: the harness opens it again with this message.
             Some(_) if self.closed => {
+                if let (Some(_), Some(past)) = (self.previous_engine.take(), &mut self.past) {
+                    (past.account, past.instance) = (None, None);
+                }
                 params["taskId"] = json!(task);
                 params["engine"] = json!(engine);
                 if let Some(account) = self.past.as_ref().and_then(|past| past.account.as_ref()) {
@@ -8556,6 +8631,18 @@ impl App {
                     return;
                 }
                 self.call(Call::Resume, "harness_resume", params);
+            }
+            _ if self.previous_engine.is_some() => {
+                params["taskId"] = json!(task);
+                params["engine"] = json!(engine);
+                if let Some(instance) = self.instance() {
+                    params["instance"] = json!(instance);
+                }
+                self.call(
+                    Call::SwitchEngine(task, Box::new(params.clone())),
+                    "harness_send",
+                    params,
+                );
             }
             _ => {
                 params["taskId"] = json!(task);
@@ -10655,6 +10742,7 @@ impl App {
             "new" => {
                 self.cancel_range_send();
                 self.engine_switch = None;
+                self.previous_engine = None;
                 if let Some(task) = self.task.take() {
                     self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                     // Without a project, the new session gets a folder of its own too.
@@ -13112,6 +13200,31 @@ mod tests {
         assert!(resumed[0].get("account").is_none(), "{}", resumed[0]);
         assert!(!said(&app, "session fermée par le harness"));
         assert!(app.busy);
+    }
+
+    #[test]
+    fn a_live_engine_change_sends_to_the_target_and_restores_a_refused_draft() {
+        let mut app = claude_app();
+        account(&mut app, 1, Ok(json!({ "connected": true })));
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        app.status["engineSwitchProtocol"] = json!(1);
+        let task = running(&mut app);
+        idle(&mut app, &task);
+        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+        send_text(&mut app, "reprends");
+        assert!(calls_of(&app, "harness_close").is_empty());
+        assert!(calls_of(&app, "harness_resume").is_empty());
+        let params = calls_of(&app, "harness_send").pop().unwrap();
+        assert_eq!(params["taskId"], task);
+        assert_eq!(params["engine"], "codex");
+        assert_eq!(params["consigne"], "reprends");
+        app.update(Msg::Reply(
+            Call::SwitchEngine(task, Box::new(params)),
+            Err("destination unavailable".into()),
+        ));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+        assert_eq!(app.editor.text(), "reprends");
+        assert!(!app.closed && !app.busy);
     }
 
     /// A past session opened by `/resume` changes engine before its first message too: no
