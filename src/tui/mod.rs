@@ -25,7 +25,7 @@ mod custom;
 mod dialog;
 mod diff;
 mod editor;
-mod export;
+pub(crate) mod export;
 mod files;
 mod find;
 mod help;

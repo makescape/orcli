@@ -526,6 +526,16 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 
 ## Command line
 
+- **Session list** (`orcli sessions list [--all] [--json]`): lists the sessions of the current
+  folder, or every folder under the selected data directory with `--all`. JSON is an array
+  of objects with `id`, `folder`, `status` and `title`. Unavailable folders and titles are
+  `null`. Status comes from the harness snapshot, with `closed` for a durable session whose
+  runtime is absent. The Kernel listing excludes archived sessions.
+- **Session export** (`orcli sessions export <id> [path] [--json] [--force]`): reads a saved
+  transcript by ID from any folder, without opening a session or running a turn. It uses
+  the same Markdown and JSON as `/export`. The optional path (also `--output`) defaults to
+  `<id>.md` or `<id>.json` in the current folder. A file already there requires `--force`.
+  An unknown ID or a failed write reports an error on standard error and fails the command.
 - **Print** (`-p`): one turn outside the screen. `--continue` sends the prompt to the latest
   session of the current folder. `--session <id>` sends it to the named session of any folder.
   The session keeps its engine and account. A missing session is an error on standard error.

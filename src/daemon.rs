@@ -1146,15 +1146,30 @@ pub(crate) mod tests {
     /// Reads one byte to signal that the caller has started writing, then runs `body`.
     #[cfg(unix)]
     pub(crate) fn shell_daemon(data: &Path, body: &str) -> (Daemon, mpsc::Receiver<()>) {
+        let body = format!(
+            "dd bs=1 count=1 of=/dev/null 2>/dev/null || exit 1\n\
+             printf '%s\\n' '{{\"event\":true}}'\n{body}"
+        );
+        let (started, writing) = mpsc::channel();
+        let daemon = stdio_daemon(data, &body, move |_| {
+            let _ = started.send(());
+        });
+        (daemon, writing)
+    }
+
+    /// Runs a fake daemon speaking JSON lines directly on its standard streams.
+    #[cfg(unix)]
+    pub(crate) fn stdio_daemon(
+        data: &Path,
+        body: &str,
+        on_event: impl FnMut(Value) + Send + 'static,
+    ) -> Daemon {
         let log = data.join("orcharness-kerneld.log");
         // Execute the installed shell so a concurrent fork cannot hold its program open
         // for writing and cause ETXTBSY.
         let mut child = Command::new("/bin/sh")
             .arg("-c")
-            .arg(format!(
-                "dd bs=1 count=1 of=/dev/null 2>/dev/null || exit 1\n\
-                 printf '%s\\n' '{{\"event\":true}}'\n{body}"
-            ))
+            .arg(body)
             .arg("fake-daemon")
             .arg(data)
             .stdin(Stdio::piped())
@@ -1164,21 +1179,17 @@ pub(crate) mod tests {
             .unwrap();
         let client = Arc::new(Client::new(child.stdin.take().unwrap()));
         let output = child.stdout.take().unwrap();
-        let (started, writing) = mpsc::channel();
         let reader = Arc::clone(&client);
         std::thread::spawn(move || {
-            reader.read(output, |_| {
-                let _ = started.send(());
-            });
+            reader.read(output, on_event);
         });
-        let daemon = Daemon {
+        Daemon {
             link: Link::Stdio(Mutex::new(child)),
             client,
             log,
             data: data.to_owned(),
             started: false,
-        };
-        (daemon, writing)
+        }
     }
 
     /// A fake `orcharness-kerneld` of `script` (a shell script body), in `dir`.

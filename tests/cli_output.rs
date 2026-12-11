@@ -132,6 +132,24 @@ fn print_cli(dir: &Path) -> Command {
 }
 
 #[test]
+fn sessions_rejects_print_mode_before_starting_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+        .env("ORCLI_HOME", dir.path())
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_PROFILE")
+        .args(["sessions", "list", "-p"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("sessions cannot be combined with -p"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn profile_defaults_are_layered_before_the_turn_and_choose_the_language() {
     use serde_json::Value;
     let dir = tempfile::tempdir().unwrap();
