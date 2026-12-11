@@ -1,8 +1,8 @@
 // Exercise the exact archives staged by the job using the shipped installer.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -88,6 +88,57 @@ const env = {
   XDG_CONFIG_HOME: join(work, 'config'),
 }
 const options = { cwd: project, env }
+
+// A failed Windows handshake needs separate daemon stderr and a raw pipe check:
+// the normal CLI command writes the daemon's stderr into the disposable data directory.
+async function diagnoseWindowsStdio() {
+  const log = join(data, 'orcharness-kerneld.log')
+  console.error('Installed daemon log:', existsSync(log) ? text(log).slice(-4096).trim() : 'missing')
+  const program = join(home, 'harness', build, 'bin', 'orcharness-kerneld.exe')
+  const probe = join(work, 'pipe-probe')
+  mkdirSync(probe)
+  copyFileSync(join(data, 'flags.json'), join(probe, 'flags.json'))
+  const child = spawn(program, ['--stdio', '--data', probe], { ...options, stdio: 'pipe' })
+  const pending = new Set([1, 2])
+  let received = ''
+  child.stdin.on('error', () => {})
+  child.stderr.setEncoding('utf8').on('data', chunk => process.stderr.write(chunk))
+  child.stdout.setEncoding('utf8').on('data', chunk => {
+    received += chunk
+    const lines = received.split('\n')
+    received = lines.pop() ?? ''
+    for (const line of lines) {
+      try {
+        const reply = JSON.parse(line)
+        pending.delete(reply.id)
+        console.error('Direct daemon RPC reply', reply.id, {
+          version: reply.result?.version ?? (typeof reply.result === 'string' ? reply.result : undefined),
+          protocol: reply.result?.rpcProtocol,
+          available: reply.result?.available,
+          reason: reply.result?.reason ?? reply.error,
+        })
+      } catch {
+        console.error('Direct daemon non-RPC output:', line.slice(0, 512))
+      }
+    }
+    if (!pending.size) child.stdin.end()
+  })
+  const deadline = setTimeout(() => child.kill(), 15_000)
+  try {
+    await new Promise<void>(resolve => {
+      child.once('error', error => { console.error('Direct daemon spawn failed:', error.message); resolve() })
+      child.once('close', (code, signal) => {
+        console.error('Direct daemon exit:', { code, signal, pending: [...pending] })
+        resolve()
+      })
+      for (const [id, method] of [[1, 'server_version'], [2, 'harness_status']]) {
+        child.stdin.write(JSON.stringify({ id, method, params: null }) + '\n')
+      }
+    })
+  } finally {
+    clearTimeout(deadline)
+  }
+}
 try {
   mkdirSync(project)
   writeFileSync(releaseList, JSON.stringify([{
@@ -112,7 +163,13 @@ try {
   const cliVersion = run(cli, ['--version'], options).toString().trim()
   assert.equal(cliVersion, `orcli ${version('orcli')}`)
   assert.equal(text(join(home, 'harness', 'current')).trim(), build)
-  const status = JSON.parse(run(cli, ['--json', 'status'], options).toString())
+  let status: { available: boolean; rpcProtocol: number }
+  try {
+    status = JSON.parse(run(cli, ['--json', 'status'], options).toString())
+  } catch (error) {
+    if (windows) await diagnoseWindowsStdio()
+    throw error
+  }
   assert.equal(status.available, true, 'running daemon availability')
   assert.equal(status.rpcProtocol, manifest.rpcProtocol, 'running daemon RPC protocol')
   if (!windows) assert(statSync(join(data, 'orcharness-kerneld.sock')).isSocket(), 'Expected the native Unix socket')

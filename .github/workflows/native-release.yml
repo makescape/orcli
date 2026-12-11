@@ -69,7 +69,7 @@ jobs:
       - name: Verify source revisions
         env:
           ORCLI_SHA: ${{ inputs.orcli_sha || github.event.pull_request.head.sha }}
-          ORCHARNESS_SHA: ${{ inputs.orcharness_sha || '9671df9e39813c497a71d20f9ed66854d516efca' }}
+          ORCHARNESS_SHA: ${{ inputs.orcharness_sha || '5c7b04a2158790b344b1b29d73f3fcb6810fd7be' }}
         run: |
           for sha in "$ORCLI_SHA" "$ORCHARNESS_SHA"; do
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full lowercase commit SHA' >&2; exit 1; }
