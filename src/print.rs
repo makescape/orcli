@@ -2,6 +2,7 @@
 //! written to standard output as the engine writes it; what the turn spent goes to
 //! standard error, so a pipe receives the answer alone. With `--json`, one JSON object
 //! on standard output instead, or live JSON lines with `--json-stream`.
+//! With `--output-schema`, Codex's validated final answer is read from the journal.
 //!
 //! The daemon keeps its guarantees: a permission card is refused (no one is there to
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
@@ -45,6 +46,7 @@ pub struct Request<'a> {
     pub format: Format,
     pub resume: Option<Resume>,
     pub output: Option<PathBuf>,
+    pub output_schema: Option<Value>,
     pub review_scope: Option<&'a review::Scope>,
 }
 
@@ -97,6 +99,20 @@ fn turn(
         "permissionMode": request.mode,
     });
     let call = |method: &str, params: Value| daemon.call(method, params);
+    let structured = if let Some(schema) = request.output_schema {
+        let status = call("harness_status", Value::Null)?;
+        if status["outputSchemaProtocol"].as_u64() != Some(1) {
+            return Err(tr!(
+                "--output-schema requires a Kernel harness with outputSchemaProtocol 1. Update the harness or select a compatible package with --harness.",
+                "--output-schema exige un harness Kernel avec outputSchemaProtocol 1. Mets le harness à jour ou sélectionne un paquet compatible avec --harness."
+            )
+            .to_owned());
+        }
+        params["outputSchema"] = schema;
+        true
+    } else {
+        false
+    };
     if request.workers {
         let status = call("harness_status", Value::Null)?;
         if status["workersProtocol"].as_u64() != Some(1) {
@@ -162,6 +178,12 @@ fn turn(
             ("harness_start", crate::tui::new_task_id(), engine)
         }
     };
+    if structured && engine != "codex" {
+        return Err(trf!(
+            "--output-schema requires Codex (selected engine: {engine}). Use --engine codex or continue a Codex session.",
+            "--output-schema exige Codex (moteur sélectionné : {engine}). Utilise --engine codex ou reprends une session Codex."
+        ));
+    }
     if bash {
         let account = call("harness_account", json!({"provider": engine}))?;
         if account["connected"] != true {
@@ -213,6 +235,7 @@ fn turn(
     // Whether a message ended since the last text: the next one starts a paragraph.
     let mut new_message = false;
     let mut last_answer = None;
+    let mut structured_entry = None;
     let mut ran = false;
     let mut stdout = std::io::stdout();
     let mut tools = ToolEvents::default();
@@ -316,7 +339,7 @@ fn turn(
             continue;
         }
         match event["type"].as_str().unwrap_or_default() {
-            "delta" if event["kind"].as_str().unwrap_or("text") == "text" => {
+            "delta" if !structured && event["kind"].as_str().unwrap_or("text") == "text" => {
                 let text = event["text"].as_str().unwrap_or_default();
                 streamed = true;
                 let text = separated(&mut new_message, &outcome.text, text);
@@ -324,20 +347,28 @@ fn turn(
             }
             "entries" => {
                 let entries = &event["entries"];
-                let mut committed = false;
-                for text in assistant_text(entries) {
-                    // A message that was not streamed: its committed text, once.
-                    if !streamed {
-                        let shown = separated(&mut new_message, &outcome.text, &text);
-                        emit_text(&mut stdout, &mut outcome, request.format, &shown);
+                if structured {
+                    if let Some((seq, text)) =
+                        event["seq"].as_i64().zip(assistant_text(entries).last())
+                    {
+                        structured_entry = Some((seq, text));
                     }
-                    new_message = true;
-                    last_answer = Some(text);
-                    committed = true;
-                }
-                // The stream was that message's: the next one may come committed only.
-                if committed {
-                    streamed = false;
+                } else {
+                    let mut committed = false;
+                    for text in assistant_text(entries) {
+                        // A message that was not streamed: its committed text, once.
+                        if !streamed {
+                            let shown = separated(&mut new_message, &outcome.text, &text);
+                            emit_text(&mut stdout, &mut outcome, request.format, &shown);
+                        }
+                        new_message = true;
+                        last_answer = Some(text);
+                        committed = true;
+                    }
+                    // The stream was that message's: the next one may come committed only.
+                    if committed {
+                        streamed = false;
+                    }
                 }
                 if request.format == Format::JsonStream {
                     tools.emit(entries, crate::say);
@@ -364,6 +395,84 @@ fn turn(
         }
     }
     let took = started.elapsed();
+    if structured && !outcome.denied.is_empty() {
+        outcome.error.get_or_insert_with(|| {
+            tr!(
+                "The turn requested a permission that could not be granted",
+                "Le tour a demandé une autorisation qui n’a pas pu être accordée"
+            )
+            .to_owned()
+        });
+    }
+    let mut structured_reply = None;
+    if structured && outcome.error.is_none() {
+        // The transcript drops the source marker. Only the journal can identify the
+        // validated reply, and its turn must match the latest completion.
+        let reply = call(
+            "harness_journal",
+            json!({
+                "taskId": task, "limit": 2,
+                "kinds": ["turn.started", "turn.finished", "turn.failed", "engine.message"],
+            }),
+        )
+        .and_then(|events| {
+            let missing = || {
+                tr!(
+                    "--output-schema: the harness published no validated final reply for this turn",
+                    "--output-schema : le harness n’a publié aucune réponse finale validée pour ce tour"
+                )
+                .to_owned()
+            };
+            let events = events.as_array().map(Vec::as_slice).unwrap_or_default();
+            if let Some(failed) = events.first().filter(|event| event["kind"] == "turn.failed") {
+                return Err(failed["payload"]["error"]
+                    .as_str()
+                    .map_or_else(missing, str::to_owned));
+            }
+            let [finished, reply, ..] = events else {
+                return Err(missing());
+            };
+            if finished["kind"] != "turn.finished"
+                || !finished["turn"].is_u64()
+                || reply["turn"] != finished["turn"]
+                || reply["kind"] != "engine.message"
+            {
+                return Err(missing());
+            }
+            let payload = &reply["payload"];
+            let text = if payload["source"] == "outputSchema" && payload["final"] == true {
+                payload["text"].as_str()
+            } else {
+                // Journal views cap the payload at 4 KiB. Match the full committed text
+                // by sequence and confirm the truncated payload had the structured marker.
+                structured_entry
+                    .as_ref()
+                    .filter(|(seq, text)| {
+                        reply["seq"] == *seq && payload["truncated"].as_str().is_some_and(|prefix| {
+                            json!({"text": text, "final": true, "source": "outputSchema"})
+                                .to_string()
+                                .starts_with(prefix)
+                        })
+                    })
+                    .map(|(_, text)| text.as_str())
+            }
+            .ok_or_else(missing)?;
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| {
+                    tr!(
+                        "--output-schema: the validated final reply is not a JSON object",
+                        "--output-schema : la réponse finale validée n’est pas un objet JSON"
+                    )
+                    .to_owned()
+                })
+        });
+        match reply {
+            Ok(reply) => structured_reply = Some(reply),
+            Err(error) => outcome.error = Some(error),
+        }
+    }
     let mut usage_params = activity::params(&task);
     if let Some(kinds) = usage_params["kinds"].as_array_mut() {
         kinds.push(json!("turn.started"));
@@ -375,16 +484,23 @@ fn turn(
     let (model, usage) = turn_usage(&events);
     close(daemon, rx, &task);
     let worktree = worktree(&call, &task);
-    let saved = request.output.map_or(Ok(()), |path| {
-        let answer = last_answer.as_deref().unwrap_or(&outcome.text);
-        std::fs::write(&path, answer).map_err(|error| {
-            let path = path.display();
-            trf!(
-                "could not write the answer to {path}: {error}",
-                "impossible d’écrire la réponse dans {path} : {error}"
-            )
-        })
-    });
+    let saved = request
+        .output
+        .filter(|_| !structured || structured_reply.is_some())
+        .map_or(Ok(()), |path| {
+            let json = structured_reply.as_ref().map(Value::to_string);
+            let answer = json
+                .as_deref()
+                .or(last_answer.as_deref())
+                .unwrap_or(&outcome.text);
+            std::fs::write(&path, answer).map_err(|error| {
+                let path = path.display();
+                trf!(
+                    "could not write the answer to {path}: {error}",
+                    "impossible d’écrire la réponse dans {path} : {error}"
+                )
+            })
+        });
 
     if request.review_scope.is_some() && !outcome.denied.is_empty() {
         outcome.error.get_or_insert_with(|| {
@@ -397,7 +513,7 @@ fn turn(
     }
     if request.format != Format::Text {
         let mut answer = json!({
-            "result": outcome.text,
+            "result": if structured { structured_reply.unwrap_or(Value::Null) } else { json!(outcome.text) },
             "isError": outcome.error.is_some(),
             "error": outcome.error,
             "taskId": task,
@@ -424,7 +540,9 @@ fn turn(
         }
         crate::say(answer);
     } else {
-        if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
+        if let Some(reply) = structured_reply {
+            crate::say(reply);
+        } else if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
             crate::say("");
         }
         if let Some(error) = &outcome.error {
@@ -845,6 +963,91 @@ mod tests {
 
     use super::*;
     use crate::i18n::{with, Lang};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_structured_turn_uses_the_committed_reply_over_stdio() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = json!({"answer": "x".repeat(5_000)}).to_string();
+        let entries = json!([{
+            "role": "assistant", "content": [{"type": "text", "text": text}]
+        }]);
+        std::fs::write(dir.path().join("entries.json"), entries.to_string()).unwrap();
+        let payload = json!({"text": text, "final": true, "source": "outputSchema"}).to_string();
+        let journal = dir.path().join("journal.json");
+        let events = json!([
+            {"kind": "turn.finished", "turn": 1},
+            {"kind": "engine.message", "turn": 1, "seq": 15, "payload": {"truncated": &payload[..4096]}},
+        ]);
+        std::fs::write(&journal, events.to_string()).unwrap();
+        let program = crate::daemon::tests::script(
+            dir.path(),
+            r#"
+while IFS= read -r line; do
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    case "$line" in
+        *'"method":"harness_status"'*) result='{"outputSchemaProtocol":1}' ;;
+        *'"method":"subscribe"'*) result='{}' ;;
+        *'"method":"harness_provider_instances"'*) result='[]' ;;
+        *'"method":"harness_start"'*'"engine":"codex"'*'"outputSchema":{"additionalProperties":false,"properties":{"answer":{"type":"string"}},"required":["answer"],"type":"object"}'*)
+            task=${line#*'"taskId":"'}
+            task=${task%%'"'*}
+            printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+            printf '{"event":{"type":"delta","taskId":"%s","text":"unvalidated"}}\n' "$task"
+            printf '{"event":{"type":"entries","taskId":"%s","seq":15,"entries":%s}}\n' "$task" "$(cat "${0%/*}/entries.json")"
+            printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+            result='{}'
+            ;;
+        *'"method":"harness_journal"'*'"engine.message"'*)
+            result="$(cat "${0%/*}/journal.json")"
+            ;;
+        *'"method":"harness_journal"'*) result='[]' ;;
+        *'"method":"harness_close"'*)
+            printf '{"event":{"type":"status","taskId":"%s","state":"closed"}}\n' "$task"
+            result=null
+            ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#,
+        );
+        let (tx, rx) = channel();
+        let daemon = Daemon::spawn(&program, &dir.path().join("data"), move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        let answer = dir.path().join("answer.json");
+        let request = || Request {
+            prompt: "Return an answer".into(),
+            folder: dir.path().to_owned(),
+            engine: Some("codex".into()),
+            model: None,
+            effort: None,
+            mode: "auto".into(),
+            placement: None,
+            workers: false,
+            format: Format::Text,
+            resume: None,
+            output: Some(answer.clone()),
+            output_schema: Some(json!({
+                "type": "object", "properties": {"answer": {"type": "string"}},
+                "required": ["answer"], "additionalProperties": false,
+            })),
+            review_scope: None,
+        };
+        assert_eq!(turn(&daemon, &rx, request(), false), Ok(0));
+        assert_eq!(std::fs::read_to_string(&answer).unwrap(), text);
+
+        let failed = json!([
+            {"kind": "turn.failed", "turn": 2, "payload": {"error": "Structured final response is not valid JSON"}},
+            events[1].clone(),
+        ]);
+        std::fs::write(journal, failed.to_string()).unwrap();
+        assert_eq!(turn(&daemon, &rx, request(), false), Ok(1));
+        assert_eq!(std::fs::read_to_string(answer).unwrap(), text);
+    }
 
     #[test]
     fn a_print_resume_finds_the_latest_session_here_or_an_exact_id_anywhere() {
