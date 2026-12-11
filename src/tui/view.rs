@@ -473,7 +473,7 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
 }
 
 /// The mode's word on the composer's border, in its colour, and the border's tint, as
-/// Grok writes its mode: `ask`, its Normal, has no word and the plain `BORDER`.
+/// Auto keeps the plain `BORDER` and shows its colored label.
 fn mode_look(mode: &str, bash: bool) -> (Option<(String, Style)>, Color) {
     if bash {
         let (mode, style, border) = match mode {
@@ -499,7 +499,6 @@ fn mode_look(mode: &str, bash: bool) -> (Option<(String, Style)>, Color) {
             Some(("auto".to_owned(), theme::fg(theme::AUTO_REVIEW))),
             BORDER,
         ),
-        "ask" => (None, BORDER),
         other => (Some((other.to_owned(), theme::fg(MUTED))), BORDER),
     }
 }

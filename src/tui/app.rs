@@ -6654,7 +6654,7 @@ impl App {
         before.is_none_or(char::is_whitespace)
     }
 
-    /// Shift+tab: `plan`, or back to the mode used before it (`ask` at first). The next
+    /// Shift+tab: `plan`, or back to the mode used before it (`auto` at first). The next
     /// turn runs with it.
     fn toggle_plan(&mut self) {
         if self.settings.mode == PLAN {
@@ -10800,7 +10800,7 @@ mod tests {
                 folder: PathBuf::from("/projets/demo"),
                 engine: None,
                 model: None,
-                mode: "ask".into(),
+                mode: "auto".into(),
                 placement: Some("worktree".into()),
                 resume: None,
                 effort: None,
@@ -15172,7 +15172,7 @@ mod tests {
         assert_eq!(app.editor.text(), "/ai");
         app.editor.take();
         type_text(&mut app, "/mode ");
-        assert_eq!(shown(&app), ["ask", "auto", "plan", "yolo"]);
+        assert_eq!(shown(&app), ["plan", "auto", "yolo"]);
         assert_eq!(app.editor.text(), "/mode ");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
@@ -16851,7 +16851,7 @@ mod tests {
         type_text(&mut app, "/mode missing");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "/mode missing");
-        assert!(app.flash_text().unwrap().contains("ask, auto, plan, yolo"));
+        assert!(app.flash_text().unwrap().contains("plan, auto, yolo"));
 
         i18n::with(Lang::En, || {
             app.editor.set("/lang fr".into());
@@ -17050,7 +17050,7 @@ mod tests {
         send_text(&mut app, "propose");
         plan(&mut app);
         idle(&mut app);
-        assert_eq!(app.plan_offer, Some(1));
+        assert_eq!(app.plan_offer, Some(0));
         assert!(app.dialog.is_none());
         type_text(&mut app, "plus court");
         assert_eq!(app.plan_offer, None);
@@ -17060,7 +17060,7 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         plan(&mut app);
         idle(&mut app);
-        assert_eq!(app.plan_offer, Some(1));
+        assert_eq!(app.plan_offer, Some(0));
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.mode, BYPASS);
@@ -17240,16 +17240,16 @@ mod tests {
     fn shift_tab_switches_plan_and_back_to_the_last_other_mode() {
         let back_tab = |app: &mut App| press(app, KeyCode::BackTab, KeyModifiers::SHIFT);
         let mut app = app();
-        assert_eq!(app.settings.mode, "ask");
+        assert_eq!(app.settings.mode, "auto");
         back_tab(&mut app);
         assert_eq!(app.settings.mode, PLAN);
         assert!(app.flash_text().unwrap().starts_with("mode plan"));
         back_tab(&mut app);
-        assert_eq!(app.settings.mode, "ask");
+        assert_eq!(app.settings.mode, "auto");
         assert!(app
             .flash_text()
             .unwrap()
-            .starts_with("mode construction (ask)"));
+            .starts_with("mode construction (auto)"));
         // A mode chosen in the list is the one shift+tab comes back to; `--yolo`'s too.
         app.pick(PickerKind::Mode, Choice::new(BYPASS, BYPASS, ""));
         back_tab(&mut app);

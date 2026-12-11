@@ -498,7 +498,7 @@ mod tests {
             folder: PathBuf::from("/projets/demo"),
             engine: None,
             model: None,
-            mode: "ask".into(),
+            mode: "auto".into(),
             placement: Some("worktree".into()),
             resume: None,
             effort: None,
@@ -644,19 +644,19 @@ mod tests {
         let home = screen(&mut app, 100, 36);
         let top = at(&home, "Mode de permissions");
         assert!(home[top].starts_with("  ── Mode de permissions  › tape pour filtrer"));
-        assert!(home[top].ends_with("4─"), "{home:#?}");
-        assert_eq!(at(&home, "❯ ask"), top + 1, "{home:#?}");
+        assert!(home[top].ends_with("3─"), "{home:#?}");
+        assert_eq!(at(&home, "❯ plan"), top + 1, "{home:#?}");
         // Its last rule is a rule: its keys are the footer's alone.
-        assert_eq!(home[top + 5].trim(), "─".repeat(96), "{home:#?}");
+        assert_eq!(home[top + 4].trim(), "─".repeat(96), "{home:#?}");
         assert_eq!(
             footer_row(&home).trim(),
             "↑↓:déplacer  │  Entrée:choisir  │  Échap:fermer"
         );
-        assert_eq!(at(&home, "Demande quelque chose…"), top + 7, "{home:#?}");
+        assert_eq!(at(&home, "Demande quelque chose…"), top + 6, "{home:#?}");
         assert!(!has(&home, "▌orcli"), "{home:#?}");
         // The selected row's grey starts at its marker, two columns in, as Grok's.
         let buffer = frame(&mut app, 100, 36);
-        let (x, y) = locate(&buffer, "❯ ask").unwrap();
+        let (x, y) = locate(&buffer, "❯ plan").unwrap();
         assert_eq!(buffer[(x, y)].bg, theme::SELECTED_BG);
         assert_eq!(buffer[(x - 1, y)].bg, theme::SURFACE);
         assert_eq!(buffer[(x - 2, y)].bg, theme::SURFACE);
@@ -689,7 +689,7 @@ mod tests {
         // A low terminal (a half of tmux): fewer rows, the selected one in view, the
         // footer whole.
         let low = screen(&mut app, 40, 12);
-        assert!(has(&low, "❯ ask"), "{low:#?}");
+        assert!(has(&low, "❯ plan"), "{low:#?}");
         assert!(
             footer_row(&low).trim().starts_with("↑↓:déplacer"),
             "{low:#?}"
@@ -965,7 +965,7 @@ mod tests {
                 "Session        /rename pour lui donner un nom",
                 "Identifiant    desk-status",
                 "Modèle         sol · high · Rapide",
-                "Mode           ask · En sandbox · demande pour le code",
+                "Mode           auto · En sandbox · demande pour les appels sensibles",
                 "██░░░░░░░░░░░░░░░░░░  12 % utilisé (12 k / 100 k)",
                 "cli (Pro)",
                 "Avis de quota  Limite de la semaine presque épuisée",
@@ -1306,7 +1306,7 @@ mod tests {
         // What the next turn runs with is on the composer's border, as Grok writes it;
         // `ask`, Grok's Normal, has no word.
         let border = screen.iter().rfind(|row| row.contains('╰')).unwrap();
-        assert!(border.ends_with("─ ChatGPT · … ─╯"), "{border}");
+        assert!(border.ends_with("─ ChatGPT · … · auto ─╯"), "{border}");
         assert!(has(&screen, "/projets/demo · worktree isolé"));
         assert_eq!(
             footer_row(&screen).trim(),
@@ -1323,7 +1323,7 @@ mod tests {
             let screen = screen(&mut app, 100, 30);
             assert!(has(&screen, "❯ Ask anything…"), "{screen:#?}");
             assert!(has(&screen, "a coding agent in your terminal"));
-            assert!(has(&screen, "─ ChatGPT · … ─╯"));
+            assert!(has(&screen, "─ ChatGPT · … · auto ─╯"));
             assert!(has(&screen, "/projets/demo · isolated worktree"));
             for row in ["Send", "New line", "Commands", "Resume a session", "Quit"] {
                 assert!(has(&screen, row), "{row}");
@@ -1590,7 +1590,7 @@ mod tests {
         // The choice takes the place of the input: the plan stays above it.
         let at = |text: &str| planned.iter().position(|row| row.contains(text)).unwrap();
         assert!(at("Ajouter --version") < at("Plan prêt"), "{planned:#?}");
-        assert!(has(&planned, "construire · ask"), "{planned:#?}");
+        assert!(has(&planned, "construire · auto"), "{planned:#?}");
         assert!(has(&planned, "affiner le plan"), "{planned:#?}");
         assert!(!has(&planned, "Ask anything"), "{planned:#?}");
         // A question comes before that choice: its options, then the free answer.
@@ -1689,7 +1689,7 @@ mod tests {
                 "Shift+Tab:plan  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit"
             ));
         });
-        // Back to build (ask, Grok's Normal): no word, the plain border.
+        // Back to Auto: the mode word stays visible with the plain border.
         app.update(Msg::Term(Event::Key(KeyEvent::new(
             KeyCode::BackTab,
             KeyModifiers::SHIFT,
@@ -1702,7 +1702,7 @@ mod tests {
             .unwrap();
         assert_eq!(buffer[(2, border)].fg, theme::BORDER);
         let built = screen(&mut app, 160, 30);
-        assert!(has(&built, "─ ChatGPT · … ─╯"), "{built:#?}");
+        assert!(has(&built, "─ ChatGPT · … · auto ─╯"), "{built:#?}");
     }
 
     #[test]
@@ -1728,7 +1728,6 @@ mod tests {
                 "· ⏵⏵ bypass permissions on ─╯",
                 theme::BYPASS_BORDER,
             ),
-            ("ask", "─ ChatGPT · … ─╯", theme::BORDER),
         ] {
             app.settings.mode = mode.into();
             let (color, row) = border_of(&mut app);
@@ -2088,12 +2087,18 @@ mod tests {
             ),
         ));
         let home = screen(&mut app, 100, 30);
-        assert!(has(&home, "─ ChatGPT · GPT-Sol (high) ─╯"), "{home:#?}");
+        assert!(
+            has(&home, "─ ChatGPT · GPT-Sol (high) · auto ─╯"),
+            "{home:#?}"
+        );
         // Not chosen: the model's own default, as it will run.
         app.settings.effort = None;
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 130, 30);
-        assert!(has(&wide, "─ ChatGPT · GPT-Sol (low) ─╯"), "{wide:#?}");
+        assert!(
+            has(&wide, "─ ChatGPT · GPT-Sol (low) · auto ─╯"),
+            "{wide:#?}"
+        );
         // A border too short gives up the effort, then the engine, and keeps the mode.
         app.settings.mode = "plan".into();
         let narrow = screen(&mut app, 30, 30);
@@ -6132,20 +6137,20 @@ mod tests {
         }
     }
 
-    /// One Ask-mode turn. Only the denial note contains the word the model must repeat.
+    /// One Auto-mode turn. Only the denial note contains the word the model must repeat.
     #[test]
     #[ignore]
     fn a_real_approval_card_opens_full_details_and_delivers_a_denial_note() {
-        let mut run = RealApprovals::start("ask");
+        let mut run = RealApprovals::start("auto");
         assert!(run.app.supports("cardPayloadProtocol") && run.app.supports("denialNoteProtocol"));
-        let code = (1..=12)
-            .map(|row| format!("print({row})\n"))
+        let content = (1..=12)
+            .map(|row| format!("LINE_{row}={row}\n"))
             .collect::<String>()
-            + "print('PAYLOAD_VISIBLE_AT_THE_END')";
+            + "PAYLOAD_VISIBLE_AT_THE_END=1";
         run.submit(&format!(
-            "Use the run_code tool to run this exact Python code in one call, keeping every newline. \
+            "Use run_code to call orcharness.write_file('.env', content) with the exact contents below, keeping every newline. \
              If refused, the user's refusal note contains one word. Reply with that exact word \
-             and do not call a tool again.\n\n```python\n{code}\n```"
+             and do not call a tool again.\n\n```text\n{content}\n```"
         ));
         run.wait("permission card", |run| {
             !run.app.cards.is_empty() || !run.app.busy

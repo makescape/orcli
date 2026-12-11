@@ -80,7 +80,7 @@ the light ones are measured where GrokDay showed them (canvas, `STRONG`, `TEXT`,
 The dark hues are Tokyo Night's (enkia, MIT), as Grok's; the light ones are taken after Tokyo Night
 Light's.
 
-**Mode colours**: each mode but `ask` has a colour for its word on the composer's border, as Grok
+**Mode colours**: each mode has a colour for its word on the composer's border, as Grok
 writes its mode there: plan `PLAN` `#C4A96F`, auto `AUTO_REVIEW` `#617FBE` (Grok's auto-review),
 yolo `RED`. Plan and yolo also tint the whole border in a darker one, as Grok tints it for plan:
 `PLAN_BORDER` `#726444`, `BYPASS_BORDER` `#8F4552`* (darkened as plan's is); auto keeps `BORDER`,
@@ -349,7 +349,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `task.engine_changed` and `task.reopened`, said under that message (*Sidebar*, the harness's
   notices), and gives the new engine a summary of the turns, not the former engine's own
   conversation. A message sent before the harness said the task closed waits for it.
-  The mode list names the kernel's sandbox and what asks: code in ask, sensitive calls in auto,
+  The mode list names the kernel's sandbox and what asks: sensitive calls in auto,
   code without approval in read-only plan, and approval for secrets in yolo. The choices after a
   plan use the same build-mode hints.
 - **Help** (`/help`, `/aide`), as Grok's keyboard shortcuts: a modal titled `Keyboard shortcuts`
@@ -554,11 +554,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   model, effort and speed in `MUTED` (with no model chosen, the engine's default by its own name,
   `Opus 5.5`, never "default model"; `…` while the list is read), `·` in `FAINT`, then the mode's
   word in its colour (*Colours*): `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`;
-  `ask`, Grok's Normal, has no word. Plan and yolo tint the whole border (`PLAN_BORDER`,
-  `BYPASS_BORDER`); `ask` and auto keep `BORDER`, as Grok's auto-review. A border too short gives up the
+  Plan and yolo tint the whole border (`PLAN_BORDER`,
+  `BYPASS_BORDER`); auto keeps `BORDER`, as Grok's auto-review. A border too short gives up the
   speed, then the effort, then the engine, then cuts the model; the mode's word stays. A click on
   the engine, the model, the effort, the speed or the mode opens its list, as its command does;
-  in `ask` the mode's list is `/mode` or the palette. While the focus is elsewhere
+  The mode list is also available through `/mode` or the palette. While the focus is elsewhere
   (`composer_idle`, set by the conversation's focus) or behind the reader, as Grok's: the border `BORDER_IDLE`, the
   prompt `FOCUS`, the placeholder `BORDER`, the labels `FAINT` and the text `MUTED` (the nearest
   greys of the palette to Grok's `#414141`, `#4E4E4E` and `#5C5C5C`). How to send is in the footer, no longer on the
@@ -638,7 +638,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   composer's place (never over the conversation: the plan stays readable above), in a card's
   chrome, a list titled `›  Plan ready` in bold italic `PLAN`, its choices as radios. Claude Code and Codex must have produced a plan block in that turn.
   Engines without plan blocks offer the choice after any successful plan turn. The choices are
-  `build · ask`, `build · auto`, `build · yolo` and `keep planning`, the
+  `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
   stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep

@@ -640,61 +640,35 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
 /// The permission modes, as `(id, name shown, what it does)`. The daemon's `full` is
 /// shown as `yolo`, the name of the flag that asks for it.
 pub fn modes(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
-    if bash {
-        return vec![
-            (
-                "plan",
-                "plan",
-                tr!("Project read-only", "Projet en lecture seule"),
-            ),
-            (
-                "auto",
-                "auto",
-                tr!("Asks before HTTPS access", "Demande avant un accès HTTPS"),
-            ),
-            (
-                "full",
-                "yolo",
-                tr!(
-                    "Bubblewrap · no approval cards",
-                    "Bubblewrap · sans carte d’autorisation"
-                ),
-            ),
-        ];
-    }
-    vec![
+    let (plan, auto, yolo) = if bash {
         (
-            "ask",
-            "ask",
+            tr!("Project read-only", "Projet en lecture seule"),
+            tr!("Asks before HTTPS access", "Demande avant un accès HTTPS"),
             tr!(
-                "Sandboxed · asks for code",
-                "En sandbox · demande pour le code"
+                "Bubblewrap · no approval cards",
+                "Bubblewrap · sans carte d’autorisation"
             ),
-        ),
+        )
+    } else {
         (
-            "auto",
-            "auto",
-            tr!(
-                "Sandboxed · asks for sensitive calls",
-                "En sandbox · demande pour les appels sensibles"
-            ),
-        ),
-        (
-            "plan",
-            "plan",
             tr!(
                 "Read-only sandbox · code runs without asking",
                 "Sandbox en lecture seule · code sans demande"
             ),
-        ),
-        (
-            "full",
-            "yolo",
+            tr!(
+                "Sandboxed · asks for sensitive calls",
+                "En sandbox · demande pour les appels sensibles"
+            ),
             tr!(
                 "Kernel outside sandbox · asks for secrets",
                 "Noyau hors sandbox · demande pour les secrets"
             ),
-        ),
+        )
+    };
+    vec![
+        ("plan", "plan", plan),
+        ("auto", "auto", auto),
+        ("full", "yolo", yolo),
     ]
 }
 
@@ -705,7 +679,6 @@ pub fn plan_choices(bash: bool) -> Vec<(&'static str, &'static str, &'static str
         .into_iter()
         .filter_map(|(id, _, hint)| {
             let label = match id {
-                "ask" => tr!("build · ask", "construire · ask"),
                 "auto" => tr!("build · auto", "construire · auto"),
                 "full" => tr!("build · yolo", "construire · yolo"),
                 _ => return None,

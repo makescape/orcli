@@ -55,7 +55,7 @@ Session
   --engine <id>          Engine (default: the one last used, else the first announced)
   --model <id>           Model (default: last choice for the engine, else its own default)
   --effort <level>       Reasoning effort: minimal, low, medium, high, xhigh, max
-  --mode <mode>          Permissions: ask, auto (default), plan or full
+  --mode <mode>          Permissions: plan, auto (default), or full
   --yolo                 Alias for full mode. The Kernel harness runs its kernel outside the sandbox
   -c, --continue         Continue the latest session in this folder
   -s, --session <id>     Continue the session with this ID
@@ -101,7 +101,7 @@ Session
   --engine <id>          Moteur (défaut : le dernier utilisé, sinon le premier annoncé)
   --model <id>           Modèle (défaut : dernier choix pour le moteur, sinon son modèle par défaut)
   --effort <niveau>      Effort de raisonnement : minimal, low, medium, high, xhigh, max
-  --mode <mode>          Permissions : ask, auto (défaut), plan ou full
+  --mode <mode>          Permissions : plan, auto (défaut) ou full
   --yolo                 Alias du mode full. Le harness Kernel exécute son noyau hors sandbox
   -c, --continue         Reprendre la dernière session de ce dossier
   -s, --session <id>     Reprendre la session avec cet identifiant
@@ -138,7 +138,7 @@ fn configuration_location() -> String {
 }
 
 const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
-const MODES: [&str; 4] = ["ask", "auto", "plan", "full"];
+const MODES: [&str; 3] = ["plan", "auto", "full"];
 /// The mode of a session that names none: sensitive calls ask, the rest runs in the sandbox.
 const DEFAULT_MODE: &str = "auto";
 
@@ -936,8 +936,7 @@ mod tests {
             let options = parse(["--mode", mode].map(String::from)).unwrap();
             assert_eq!(session_mode(&options, Bash), Ok(mode.to_owned()));
         }
-        let options = parse(["--mode", "ask"].map(String::from)).unwrap();
-        assert!(session_mode(&options, Bash).is_err());
+        assert!(parse(["--mode", "ask"].map(String::from)).is_err());
         let options = parse(["--mode", "full"].map(String::from)).unwrap();
         assert_eq!(session_mode(&options, Bash), Ok("full".to_owned()));
         let options = Options {
