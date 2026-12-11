@@ -1029,6 +1029,9 @@ fn main() -> ExitCode {
         ["mcp", "logout", name] => mcp_auth(&options, name, true),
         ["completions", shell] => completions::script(shell).map(say),
         ["check-package", folder] => check_package(Path::new(folder)),
+        ["__install-release"] => install::home()
+            .and_then(|home| upgrade::install_release(&home))
+            .map(say),
         ["upgrade" | "update"] => upgrade(None),
         ["upgrade" | "update", version] => upgrade(Some(version)),
         ["harness", "update"] => install::home()
