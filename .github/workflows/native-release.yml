@@ -8,9 +8,6 @@ on:
       - .github/workflows/native-release.yml
       - .github/scripts/native-release*.ts
       - scripts/**
-      - src/**
-      - Cargo.toml
-      - Cargo.lock
   workflow_dispatch:
     inputs:
       orcli_sha:
@@ -72,7 +69,7 @@ jobs:
       - name: Verify source revisions
         env:
           ORCLI_SHA: ${{ inputs.orcli_sha || github.event.pull_request.head.sha }}
-          ORCHARNESS_SHA: ${{ inputs.orcharness_sha || '4beee1140c652f789e05a190e8bbbb4012992680' }}
+          ORCHARNESS_SHA: ${{ inputs.orcharness_sha || 'c6d38a9302949fde75bceb72a6175931b3b7d970' }}
         run: |
           for sha in "$ORCLI_SHA" "$ORCHARNESS_SHA"; do
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full lowercase commit SHA' >&2; exit 1; }
