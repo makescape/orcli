@@ -34,6 +34,8 @@ package, and its own update. It is a consumer of `makescape/orcharness`, never a
   `scripts/install.sh --skip-harness` (owner's standing request, 09/12/2026), then check
   `orcli --version` and `orcli status`. Never ask the owner to run it. If it refuses
   because the installed harness speaks another protocol, run `scripts/install.sh`.
+- After a merge, remove the clean task-owned Git worktree. Keep any
+  worktree with changes or commits whose integration is unverified.
 
 Validation:
 
