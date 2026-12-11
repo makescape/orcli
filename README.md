@@ -200,6 +200,13 @@ while `engine.sandbox` is on;
 `--harness <path>` (or `ORCLI_HARNESS`) runs a given `orcharness-kerneld` instead of the installed
 package; `--data <dir>` uses another data folder.
 
+For writing workers, start a Kernel session with `orcli --workers`. This selects
+a Git worktree for a new session and enables delegation in Auto or Full access.
+`/workers` lists the child tasks and lets you open a child's conversation or
+return to its coordinator. It also exposes pause, resume, and stop for a
+declared plan. An interrupted child can be reopened by its exact ID with
+`orcli -s <task-id>`. Bash sessions run solo.
+
 The interface speaks English by default; `--lang fr` (or `ORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Menus name slash commands the same in both languages (`/new`, `/status`); only their
 descriptions are translated, and a French name typed whole (`/nouveau`, `/reprendre`…) still runs its command. What the harness says is shown as it wrote it.

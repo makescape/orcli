@@ -23,6 +23,8 @@ pub enum Resume {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Past {
     pub id: String,
+    /// The coordinating task when this is a writing worker.
+    pub coordinator: Option<String>,
     pub repo: PathBuf,
     /// `task.created` names the instance; its engine when it names one.
     pub engine: String,
@@ -94,7 +96,7 @@ pub fn page(
             && !known.contains(id)
             && seen.insert(id)
         {
-            sessions.extend(task(id, &mut journal)?);
+            sessions.extend(task(id, &mut journal)?.filter(|past| past.coordinator.is_none()));
         }
     }
     let cursor = rows
@@ -149,7 +151,7 @@ pub fn task(
             turns.extend(batch.iter().cloned());
         }
     }
-    Ok(read(&Value::Array(created), &Value::Array(turns)).pop())
+    Ok(read_with_workers(&Value::Array(created), &Value::Array(turns)).pop())
 }
 
 pub fn titles(path: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -333,6 +335,13 @@ pub fn fill_fork_prompts(points: &mut [ForkPoint], entries: &Value) {
 /// events; `turns`: the `turn.started` ones. A worker's task is its coordinator's, not
 /// a session of its own.
 pub fn read(created: &Value, turns: &Value) -> Vec<Past> {
+    read_with_workers(created, turns)
+        .into_iter()
+        .filter(|past| past.coordinator.is_none())
+        .collect()
+}
+
+pub(crate) fn read_with_workers(created: &Value, turns: &Value) -> Vec<Past> {
     let turns = turns.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut sessions: Vec<Past> = Vec::new();
     for event in created.as_array().into_iter().flatten() {
@@ -340,7 +349,10 @@ pub fn read(created: &Value, turns: &Value) -> Vec<Past> {
         let (Some(id), Some(repo)) = (text(event, "taskId"), text(payload, "repo")) else {
             continue;
         };
-        if !payload["worker"].is_null() || sessions.iter().any(|past| past.id == id) {
+        let coordinator = text(&payload["worker"], "coordinator").map(str::to_owned);
+        if (!payload["worker"].is_null() && coordinator.is_none())
+            || sessions.iter().any(|past| past.id == id)
+        {
             continue;
         }
         let instance = text(payload, "instance");
@@ -358,6 +370,7 @@ pub fn read(created: &Value, turns: &Value) -> Vec<Past> {
         let last_turn = mine.first().and_then(|turn| turn["tsMs"].as_i64());
         sessions.push(Past {
             id: id.to_owned(),
+            coordinator,
             repo: PathBuf::from(repo),
             engine: engine.to_owned(),
             engine_named: text(payload, "engine").is_some(),

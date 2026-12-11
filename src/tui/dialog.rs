@@ -19,6 +19,7 @@ pub enum PickerKind {
     Session,
     Fork,
     Agents,
+    Workers,
     Rules,
     /// The language of the interface.
     Lang,
@@ -502,6 +503,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/agents",
         ),
         (
+            "workers",
+            tr!("Session workers", "Travailleurs de la session"),
+            "/workers",
+        ),
+        (
             "init",
             tr!(
                 "Write project instructions",
@@ -643,6 +649,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("plan", &["plan", "build", "construction"]),
     ("skills", &["skills", "competences", "compétences"]),
     ("agents", &["agents"]),
+    ("workers", &["workers", "travailleurs"]),
     ("init", &["init"]),
     ("review", &["review", "revue"]),
     ("apply", &["apply", "appliquer"]),
@@ -769,7 +776,7 @@ pub fn palette_section(id: &str) -> &'static str {
         "engine" | "model" | "effort" | "speed" | "mode" | "plan" => {
             tr!("Model & mode", "Modèle et mode")
         }
-        "skills" | "agents" | "init" | "review" => {
+        "skills" | "agents" | "workers" | "init" | "review" => {
             tr!("Skills & agents", "Compétences et agents")
         }
         _ if id.starts_with("custom:") => tr!("Custom commands", "Commandes personnalisées"),
@@ -951,10 +958,10 @@ mod tests {
             ids,
             [
                 "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
-                "model", "effort", "speed", "mode", "plan", "skills", "agents", "init", "review",
-                "apply", "details", "sidebar", "find", "copy", "export", "login", "lang", "theme",
-                "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps", "editor",
-                "help", "quit"
+                "model", "effort", "speed", "mode", "plan", "skills", "agents", "workers", "init",
+                "review", "apply", "details", "sidebar", "find", "copy", "export", "login", "lang",
+                "theme", "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps",
+                "editor", "help", "quit"
             ]
         );
         let hint = |lang, id| {
