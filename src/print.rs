@@ -2,18 +2,20 @@
 //! written to standard output as the engine writes it; what the turn spent goes to
 //! standard error, so a pipe receives the answer alone. With `--json`, one JSON object
 //! on standard output instead, or live JSON lines with `--json-stream`.
+//! With `--output-schema`, Codex's validated final answer is read from the journal.
 //!
 //! The daemon keeps its guarantees: a permission card is refused (no one is there to
 //! answer it) unless `--mode auto` or `--yolo` asked for fewer cards.
 //!
-//! The task is closed once its turn ends, so its kernel stops and `-c` or `-s` can reopen it
-//! (the daemon refuses to reopen a task still open). Ctrl+C stops the turn before orcli
-//! ends, never leaving it to run in the daemon with no one to see it.
+//! The task is closed once its turn ends. Ordinary tasks can then be reopened with `-c`
+//! or `-s`. With `--ephemeral`, the daemon discards the in-memory session on close.
+//! Ctrl+C stops the turn before orcli ends.
 use crate::choices;
 use crate::daemon::{Daemon, Endpoint, Incoming};
 use crate::tui::activity::{self, Activity};
 use crate::tui::sessions::{self, Past};
-use crate::{install::HarnessKind, review};
+use crate::{config, install::HarnessKind, review};
+use orcharness_rpc::session::SessionRetentionCapabilities;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -42,9 +44,11 @@ pub struct Request<'a> {
     pub mode: String,
     pub placement: Option<String>,
     pub workers: bool,
+    pub ephemeral: bool,
     pub format: Format,
     pub resume: Option<Resume>,
     pub output: Option<PathBuf>,
+    pub output_schema: Option<Value>,
     pub review_scope: Option<&'a review::Scope>,
 }
 
@@ -74,7 +78,13 @@ pub fn run(endpoint: &Endpoint, request: Request<'_>) -> Result<u8, String> {
     let daemon = endpoint.start(move |incoming| {
         let _ = tx.send(incoming);
     })?;
-    let ended = turn(&daemon, &rx, request, endpoint.kind() == HarnessKind::Bash);
+    let ended = turn(
+        &daemon,
+        &rx,
+        request,
+        endpoint.kind() == HarnessKind::Bash,
+        crate::interrupt::caught,
+    );
     // A daemon started for a run that failed (an unknown engine, a model the engine
     // refuses, a data folder mistyped) is not left behind. A working daemon refuses.
     if daemon.started() && ended != Ok(0) {
@@ -88,7 +98,24 @@ fn turn(
     rx: &Receiver<Incoming>,
     request: Request<'_>,
     bash: bool,
+    is_interrupted: impl Fn() -> bool,
 ) -> Result<u8, String> {
+    let call = |method: &str, params: Value| daemon.call(method, params);
+    let retention_status = if request.ephemeral {
+        let status = call("harness_status", Value::Null)?;
+        let retention: SessionRetentionCapabilities =
+            serde::Deserialize::deserialize(&status).unwrap_or_default();
+        if retention.ephemeral_session_protocol != Some(1) {
+            return Err(tr!(
+                "this harness does not support --ephemeral (requires ephemeralSessionProtocol: 1)",
+                "ce harness ne prend pas en charge --ephemeral (ephemeralSessionProtocol: 1 requis)"
+            )
+            .to_owned());
+        }
+        Some(status)
+    } else {
+        None
+    };
     daemon.call("subscribe", Value::Null)?;
     let kept = choices::read(choices::path().as_deref());
     let mut params = json!({
@@ -96,13 +123,37 @@ fn turn(
         "attachments": [],
         "permissionMode": request.mode,
     });
-    let call = |method: &str, params: Value| daemon.call(method, params);
-    if request.workers {
-        let status = call("harness_status", Value::Null)?;
-        if status["workersProtocol"].as_u64() != Some(1) {
-            return Err(crate::workers_unavailable().to_owned());
+    let structured = request.output_schema.is_some();
+    let system = if request.resume.is_none() {
+        config::project_system(&request.folder)?
+    } else {
+        None
+    };
+    if request.workers || system.is_some() || structured {
+        let status = match retention_status {
+            Some(status) => status,
+            None => call("harness_status", Value::Null)?,
+        };
+        if let Some(schema) = request.output_schema {
+            if status["outputSchemaProtocol"].as_u64() != Some(1) {
+                return Err(tr!(
+                    "--output-schema requires a Kernel harness with outputSchemaProtocol 1. Update the harness or select a compatible package with --harness.",
+                    "--output-schema exige un harness Kernel avec outputSchemaProtocol 1. Mets le harness à jour ou sélectionne un paquet compatible avec --harness."
+                )
+                .to_owned());
+            }
+            params["outputSchema"] = schema;
         }
-        params["workers"] = json!(true);
+        if let Some(system) = system {
+            config::ProjectSystem::require_support(&status)?;
+            system.put(&mut params);
+        }
+        if request.workers {
+            if status["workersProtocol"].as_u64() != Some(1) {
+                return Err(crate::workers_unavailable().to_owned());
+            }
+            params["workers"] = json!(true);
+        }
     }
     let (method, task, engine) = match &request.resume {
         Some(resume) => {
@@ -129,6 +180,9 @@ fn turn(
             ("harness_resume", past.id, engine)
         }
         None => {
+            if request.ephemeral {
+                params["ephemeral"] = json!(true);
+            }
             // Listed only when needed: to pick the engine, or a CLI's login below.
             let engines = match &request.engine {
                 Some(_) => None,
@@ -162,6 +216,12 @@ fn turn(
             ("harness_start", crate::tui::new_task_id(), engine)
         }
     };
+    if structured && engine != "codex" {
+        return Err(trf!(
+            "--output-schema requires Codex (selected engine: {engine}). Use --engine codex or continue a Codex session.",
+            "--output-schema exige Codex (moteur sélectionné : {engine}). Utilise --engine codex ou reprends une session Codex."
+        ));
+    }
     if bash {
         let account = call("harness_account", json!({"provider": engine}))?;
         if account["connected"] != true {
@@ -191,7 +251,7 @@ fn turn(
     }
     params["taskId"] = json!(task);
     params["engine"] = json!(engine);
-    if crate::interrupt::caught() {
+    if is_interrupted() {
         let error = stopped();
         if let (Format::Json, Some(scope)) = (request.format, request.review_scope) {
             review::write_status("failed", Some(scope), None, Some(&error));
@@ -213,6 +273,7 @@ fn turn(
     // Whether a message ended since the last text: the next one starts a paragraph.
     let mut new_message = false;
     let mut last_answer = None;
+    let mut structured_entry = None;
     let mut ran = false;
     let mut stdout = std::io::stdout();
     let mut tools = ToolEvents::default();
@@ -220,7 +281,7 @@ fn turn(
     // Whether the daemon takes a note with a refusal, asked at the first card.
     let mut notes = None;
     loop {
-        if crate::interrupt::caught() {
+        if is_interrupted() {
             let _ = daemon.call("harness_stop", json!({ "taskId": task }));
             outcome.error = Some(stopped());
             interrupted = true;
@@ -316,7 +377,7 @@ fn turn(
             continue;
         }
         match event["type"].as_str().unwrap_or_default() {
-            "delta" if event["kind"].as_str().unwrap_or("text") == "text" => {
+            "delta" if !structured && event["kind"].as_str().unwrap_or("text") == "text" => {
                 let text = event["text"].as_str().unwrap_or_default();
                 streamed = true;
                 let text = separated(&mut new_message, &outcome.text, text);
@@ -324,20 +385,28 @@ fn turn(
             }
             "entries" => {
                 let entries = &event["entries"];
-                let mut committed = false;
-                for text in assistant_text(entries) {
-                    // A message that was not streamed: its committed text, once.
-                    if !streamed {
-                        let shown = separated(&mut new_message, &outcome.text, &text);
-                        emit_text(&mut stdout, &mut outcome, request.format, &shown);
+                if structured {
+                    if let Some((seq, text)) =
+                        event["seq"].as_i64().zip(assistant_text(entries).last())
+                    {
+                        structured_entry = Some((seq, text));
                     }
-                    new_message = true;
-                    last_answer = Some(text);
-                    committed = true;
-                }
-                // The stream was that message's: the next one may come committed only.
-                if committed {
-                    streamed = false;
+                } else {
+                    let mut committed = false;
+                    for text in assistant_text(entries) {
+                        // A message that was not streamed: its committed text, once.
+                        if !streamed {
+                            let shown = separated(&mut new_message, &outcome.text, &text);
+                            emit_text(&mut stdout, &mut outcome, request.format, &shown);
+                        }
+                        new_message = true;
+                        last_answer = Some(text);
+                        committed = true;
+                    }
+                    // The stream was that message's: the next one may come committed only.
+                    if committed {
+                        streamed = false;
+                    }
                 }
                 if request.format == Format::JsonStream {
                     tools.emit(entries, crate::say);
@@ -364,6 +433,84 @@ fn turn(
         }
     }
     let took = started.elapsed();
+    if structured && !outcome.denied.is_empty() {
+        outcome.error.get_or_insert_with(|| {
+            tr!(
+                "The turn requested a permission that could not be granted",
+                "Le tour a demandé une autorisation qui n’a pas pu être accordée"
+            )
+            .to_owned()
+        });
+    }
+    let mut structured_reply = None;
+    if structured && outcome.error.is_none() {
+        // The transcript drops the source marker. Only the journal can identify the
+        // validated reply, and its turn must match the latest completion.
+        let reply = call(
+            "harness_journal",
+            json!({
+                "taskId": task, "limit": 2,
+                "kinds": ["turn.started", "turn.finished", "turn.failed", "engine.message"],
+            }),
+        )
+        .and_then(|events| {
+            let missing = || {
+                tr!(
+                    "--output-schema: the harness published no validated final reply for this turn",
+                    "--output-schema : le harness n’a publié aucune réponse finale validée pour ce tour"
+                )
+                .to_owned()
+            };
+            let events = events.as_array().map(Vec::as_slice).unwrap_or_default();
+            if let Some(failed) = events.first().filter(|event| event["kind"] == "turn.failed") {
+                return Err(failed["payload"]["error"]
+                    .as_str()
+                    .map_or_else(missing, str::to_owned));
+            }
+            let [finished, reply, ..] = events else {
+                return Err(missing());
+            };
+            if finished["kind"] != "turn.finished"
+                || !finished["turn"].is_u64()
+                || reply["turn"] != finished["turn"]
+                || reply["kind"] != "engine.message"
+            {
+                return Err(missing());
+            }
+            let payload = &reply["payload"];
+            let text = if payload["source"] == "outputSchema" && payload["final"] == true {
+                payload["text"].as_str()
+            } else {
+                // Journal views cap the payload at 4 KiB. Match the full committed text
+                // by sequence and confirm the truncated payload had the structured marker.
+                structured_entry
+                    .as_ref()
+                    .filter(|(seq, text)| {
+                        reply["seq"] == *seq && payload["truncated"].as_str().is_some_and(|prefix| {
+                            json!({"text": text, "final": true, "source": "outputSchema"})
+                                .to_string()
+                                .starts_with(prefix)
+                        })
+                    })
+                    .map(|(_, text)| text.as_str())
+            }
+            .ok_or_else(missing)?;
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or_else(|| {
+                    tr!(
+                        "--output-schema: the validated final reply is not a JSON object",
+                        "--output-schema : la réponse finale validée n’est pas un objet JSON"
+                    )
+                    .to_owned()
+                })
+        });
+        match reply {
+            Ok(reply) => structured_reply = Some(reply),
+            Err(error) => outcome.error = Some(error),
+        }
+    }
     let mut usage_params = activity::params(&task);
     if let Some(kinds) = usage_params["kinds"].as_array_mut() {
         kinds.push(json!("turn.started"));
@@ -373,18 +520,35 @@ fn turn(
         .unwrap_or_default();
     let spent = Activity::read(&events);
     let (model, usage) = turn_usage(&events);
-    close(daemon, rx, &task);
-    let worktree = worktree(&call, &task);
-    let saved = request.output.map_or(Ok(()), |path| {
-        let answer = last_answer.as_deref().unwrap_or(&outcome.text);
-        std::fs::write(&path, answer).map_err(|error| {
-            let path = path.display();
-            trf!(
-                "could not write the answer to {path}: {error}",
-                "impossible d’écrire la réponse dans {path} : {error}"
-            )
-        })
-    });
+    let worktree = if request.ephemeral {
+        // The close reply confirms cleanup. No closed status follows it, and the
+        // in-memory journal must be read before the daemon discards it.
+        let details = worktree(&call, &task);
+        if let Err(error) = call("harness_close", json!({ "taskId": task })) {
+            outcome.error.get_or_insert(error);
+        }
+        details
+    } else {
+        close(daemon, rx, &task);
+        worktree(&call, &task)
+    };
+    let saved = request
+        .output
+        .filter(|_| !structured || structured_reply.is_some())
+        .map_or(Ok(()), |path| {
+            let json = structured_reply.as_ref().map(Value::to_string);
+            let answer = json
+                .as_deref()
+                .or(last_answer.as_deref())
+                .unwrap_or(&outcome.text);
+            std::fs::write(&path, answer).map_err(|error| {
+                let path = path.display();
+                trf!(
+                    "could not write the answer to {path}: {error}",
+                    "impossible d’écrire la réponse dans {path} : {error}"
+                )
+            })
+        });
 
     if request.review_scope.is_some() && !outcome.denied.is_empty() {
         outcome.error.get_or_insert_with(|| {
@@ -397,7 +561,7 @@ fn turn(
     }
     if request.format != Format::Text {
         let mut answer = json!({
-            "result": outcome.text,
+            "result": if structured { structured_reply.unwrap_or(Value::Null) } else { json!(outcome.text) },
             "isError": outcome.error.is_some(),
             "error": outcome.error,
             "taskId": task,
@@ -424,7 +588,9 @@ fn turn(
         }
         crate::say(answer);
     } else {
-        if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
+        if let Some(reply) = structured_reply {
+            crate::say(reply);
+        } else if !outcome.text.is_empty() && !outcome.text.ends_with('\n') {
             crate::say("");
         }
         if let Some(error) = &outcome.error {
@@ -845,6 +1011,355 @@ mod tests {
 
     use super::*;
     use crate::i18n::{with, Lang};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_structured_turn_uses_the_committed_reply_over_stdio() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = json!({"answer": "x".repeat(5_000)}).to_string();
+        let entries = json!([{
+            "role": "assistant", "content": [{"type": "text", "text": text}]
+        }]);
+        std::fs::write(dir.path().join("entries.json"), entries.to_string()).unwrap();
+        let payload = json!({"text": text, "final": true, "source": "outputSchema"}).to_string();
+        let journal = dir.path().join("journal.json");
+        let events = json!([
+            {"kind": "turn.finished", "turn": 1},
+            {"kind": "engine.message", "turn": 1, "seq": 15, "payload": {"truncated": &payload[..4096]}},
+        ]);
+        std::fs::write(&journal, events.to_string()).unwrap();
+        let program = crate::daemon::tests::script(
+            dir.path(),
+            r#"
+while IFS= read -r line; do
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    case "$line" in
+        *'"method":"harness_status"'*) result='{"outputSchemaProtocol":1}' ;;
+        *'"method":"subscribe"'*) result='{}' ;;
+        *'"method":"harness_provider_instances"'*) result='[]' ;;
+        *'"method":"harness_start"'*'"engine":"codex"'*'"outputSchema":{"additionalProperties":false,"properties":{"answer":{"type":"string"}},"required":["answer"],"type":"object"}'*)
+            task=${line#*'"taskId":"'}
+            task=${task%%'"'*}
+            printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+            printf '{"event":{"type":"delta","taskId":"%s","text":"unvalidated"}}\n' "$task"
+            printf '{"event":{"type":"entries","taskId":"%s","seq":15,"entries":%s}}\n' "$task" "$(cat "${0%/*}/entries.json")"
+            printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+            result='{}'
+            ;;
+        *'"method":"harness_journal"'*'"engine.message"'*)
+            result="$(cat "${0%/*}/journal.json")"
+            ;;
+        *'"method":"harness_journal"'*) result='[]' ;;
+        *'"method":"harness_close"'*)
+            printf '{"event":{"type":"status","taskId":"%s","state":"closed"}}\n' "$task"
+            result=null
+            ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#,
+        );
+        let (tx, rx) = channel();
+        let daemon = Daemon::spawn(&program, &dir.path().join("data"), move |event| {
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        let answer = dir.path().join("answer.json");
+        let request = || Request {
+            prompt: "Return an answer".into(),
+            folder: dir.path().to_owned(),
+            engine: Some("codex".into()),
+            model: None,
+            effort: None,
+            mode: "auto".into(),
+            placement: None,
+            workers: false,
+            ephemeral: false,
+            format: Format::Text,
+            resume: None,
+            output: Some(answer.clone()),
+            output_schema: Some(json!({
+                "type": "object", "properties": {"answer": {"type": "string"}},
+                "required": ["answer"], "additionalProperties": false,
+            })),
+            review_scope: None,
+        };
+        assert_eq!(turn(&daemon, &rx, request(), false, || false), Ok(0));
+        assert_eq!(std::fs::read_to_string(&answer).unwrap(), text);
+
+        let failed = json!([
+            {"kind": "turn.failed", "turn": 2, "payload": {"error": "Structured final response is not valid JSON"}},
+            events[1].clone(),
+        ]);
+        std::fs::write(journal, failed.to_string()).unwrap();
+        assert_eq!(turn(&daemon, &rx, request(), false, || false), Ok(1));
+        assert_eq!(std::fs::read_to_string(answer).unwrap(), text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_system_on_print_start_is_exact_and_is_never_sent_on_resume() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("harness");
+        let calls = dir.path().join("calls.jsonl");
+        let capability = dir.path().join("supports-pin");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$3/calls.jsonl"
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    case "$line" in
+        *'"method":"subscribe"'*) reply='"result":{}' ;;
+        *'"method":"harness_status"'*)
+            if [ -f "$3/supports-pin" ]; then
+                reply='"result":{"systemDigestProtocol":1}'
+            else
+                reply='"result":{}'
+            fi ;;
+        *'"method":"harness_provider_instances"'*|*'"kind":"task.engine_changed"'*) reply='"result":[]' ;;
+        *'"kind":"task.created"'*) reply='"result":[{"kind":"task.created","taskId":"saved","payload":{"repo":"/saved","engine":"codex","system":{"id":"shared","digest":"saved-digest"}}}]' ;;
+        *'"method":"harness_start"'*|*'"method":"harness_resume"'*) reply='"error":"fixture admission refusal"' ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,%s}\n' "$id" "$reply"
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        let (_tx, rx) = channel();
+        let invoke = |folder, resume| {
+            fs::write(&calls, "").unwrap();
+            let request = Request {
+                prompt: "hello".into(),
+                folder,
+                engine: Some("codex".into()),
+                model: None,
+                effort: None,
+                mode: "auto".into(),
+                placement: None,
+                workers: false,
+                ephemeral: false,
+                format: Format::Text,
+                resume,
+                output: None,
+                output_schema: None,
+                review_scope: None,
+            };
+            let result = turn(&daemon, &rx, request, false, || false);
+            let calls = fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            (result, calls)
+        };
+        fs::write(&capability, "").unwrap();
+        for (name, digit) in [("older", "a"), ("newer", "b")] {
+            let project = dir.path().join(name);
+            let nested = project.join("src");
+            fs::create_dir_all(&nested).unwrap();
+            assert!(Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&project)
+                .status()
+                .unwrap()
+                .success());
+            fs::create_dir(project.join(".orcli")).unwrap();
+            let digest = digit.repeat(64);
+            fs::write(
+                project.join(".orcli/system.json"),
+                json!({ "id": "shared", "digest": digest }).to_string(),
+            )
+            .unwrap();
+
+            let (result, calls) = invoke(nested.clone(), None);
+            assert_eq!(result, Err("fixture admission refusal".into()));
+            let start = calls.last().unwrap();
+            assert_eq!(start["method"], "harness_start");
+            assert_eq!(start["params"]["system"], "shared");
+            assert_eq!(start["params"]["systemDigest"], digest);
+            assert_eq!(start["params"]["repo"], json!(nested));
+            assert_eq!(start["params"]["permissionMode"], "auto");
+        }
+
+        fs::remove_file(capability).unwrap();
+        let project = dir.path().join("older/src");
+        let (result, calls) = invoke(project.clone(), None);
+        assert!(result.unwrap_err().contains(".orcli/system.json"));
+        assert_eq!(calls.last().unwrap()["method"], "harness_status");
+
+        let (result, calls) = invoke(project, Some(Resume::Id("saved".into())));
+        assert_eq!(result, Err("fixture admission refusal".into()));
+        assert!(calls.iter().all(|call| call["method"] != "harness_status"));
+        let resume = calls.last().unwrap();
+        assert_eq!(resume["method"], "harness_resume");
+        assert_eq!(resume["params"]["taskId"], "saved");
+        assert!(resume["params"].get("system").is_none());
+        assert!(resume["params"].get("systemDigest").is_none());
+    }
+
+    #[cfg(unix)]
+    mod ephemeral {
+        use super::*;
+        use crate::daemon::tests::stdio_daemon;
+        use std::{cell::Cell, fs};
+
+        const DAEMON: &str = r#"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$1/calls"
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    method=${line#*'"method":"'}
+    method=${method%%'"'*}
+    case "$method" in
+        harness_status) result=$(cat "$1/status") ;;
+        subscribe) result='{}' ;;
+        harness_provider_instances|harness_journal) result='[]' ;;
+        harness_start)
+            task=${line#*'"taskId":"'}
+            task=${task%%'"'*}
+            printf '{"event":{"type":"status","taskId":"%s","state":"running"}}\n' "$task"
+            case $(cat "$1/ending") in
+                success)
+                    printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"fixture answer"}]}]}}\n' "$task"
+                    printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
+                    ;;
+                failure)
+                    printf '{"event":{"type":"status","taskId":"%s","state":"idle","error":"fixture engine failed"}}\n' "$task"
+                    ;;
+            esac
+            case "$line" in
+                *'"ephemeral":true'*) ephemeral=yes ;;
+            esac
+            result='{}'
+            ;;
+        harness_stop) result=true ;;
+        harness_close)
+            if [ "$ephemeral" != yes ]; then
+                printf '{"event":{"type":"status","taskId":"%s","state":"closed"}}\n' "$task"
+            fi
+            result=null
+            ;;
+        *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+        fn run(dir: &Path, status: Value, ending: &str, ephemeral: bool) -> Result<u8, String> {
+            fs::write(dir.join("status"), status.to_string()).unwrap();
+            fs::write(dir.join("ending"), ending).unwrap();
+            let (send, events) = channel();
+            let daemon = stdio_daemon(dir, DAEMON, move |event| {
+                let _ = send.send(Incoming::Event(event));
+            });
+            let checked = Cell::new(false);
+            turn(
+                &daemon,
+                &events,
+                Request {
+                    prompt: "fixture prompt".to_owned(),
+                    folder: dir.to_owned(),
+                    engine: Some("fixture".to_owned()),
+                    model: None,
+                    effort: None,
+                    mode: "auto".to_owned(),
+                    placement: Some("worktree".to_owned()),
+                    workers: false,
+                    ephemeral,
+                    format: Format::Json,
+                    resume: None,
+                    output: Some(dir.join("answer.txt")),
+                    output_schema: None,
+                    review_scope: None,
+                },
+                false,
+                || ending == "cancel" && checked.replace(true),
+            )
+        }
+
+        fn calls(dir: &Path) -> Vec<Value> {
+            fs::read_to_string(dir.join("calls"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn ephemeral_print_refuses_unsupported_daemons_before_sending_a_prompt() {
+            for status in [json!({}), json!({ "ephemeralSessionProtocol": 2 })] {
+                let dir = tempfile::tempdir().unwrap();
+                let error = run(dir.path(), status, "success", true).unwrap_err();
+                assert!(error.contains("ephemeralSessionProtocol: 1"), "{error}");
+                let calls = calls(dir.path());
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["method"], "harness_status");
+                assert_eq!(calls[0]["params"], Value::Null);
+            }
+        }
+
+        #[test]
+        fn ephemeral_print_reads_live_details_and_closes_after_each_outcome() {
+            for (ending, code) in [("success", 0), ("failure", 1), ("cancel", INTERRUPTED)] {
+                let dir = tempfile::tempdir().unwrap();
+                assert_eq!(
+                    run(
+                        dir.path(),
+                        json!({ "ephemeralSessionProtocol": 1 }),
+                        ending,
+                        true
+                    ),
+                    Ok(code)
+                );
+                let calls = calls(dir.path());
+                assert_eq!(calls[0]["method"], "harness_status");
+                let start = &calls[3];
+                assert_eq!(start["method"], "harness_start");
+                assert_eq!(start["params"]["ephemeral"], true);
+                for call in &calls[4..] {
+                    assert_eq!(call["params"]["taskId"], start["params"]["taskId"]);
+                }
+                let rest = &calls[4..];
+                if ending == "cancel" {
+                    assert_eq!(rest[0]["method"], "harness_stop");
+                }
+                let [usage, details, close] = &rest[usize::from(ending == "cancel")..] else {
+                    panic!("unexpected requests after start: {rest:?}");
+                };
+                assert_eq!(usage["method"], "harness_journal");
+                assert_eq!(details["method"], "harness_journal");
+                assert_eq!(details["params"]["kind"], "task.created");
+                assert_eq!(close["method"], "harness_close");
+                if ending == "success" {
+                    assert_eq!(
+                        fs::read_to_string(dir.path().join("answer.txt")).unwrap(),
+                        "fixture answer"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn ordinary_print_uses_the_same_start_without_requesting_ephemeral_retention() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(run(dir.path(), json!({}), "success", false), Ok(0));
+            let calls = calls(dir.path());
+            assert_eq!(calls[0]["method"], "subscribe");
+            assert_eq!(calls[2]["method"], "harness_start");
+            assert!(calls[2]["params"].get("ephemeral").is_none());
+            assert_eq!(calls[4]["method"], "harness_close");
+            assert_eq!(calls[5]["params"]["kind"], "task.created");
+        }
+    }
 
     #[test]
     fn a_print_resume_finds_the_latest_session_here_or_an_exact_id_anywhere() {

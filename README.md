@@ -136,6 +136,15 @@ session reports an error on stderr and exits nonzero. A `-p` run closes its sess
 ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
 the turn, and the commands it runs, before orcli exits with code 130.
 
+Use `orcli -p --ephemeral "summarize the changes"` for a fresh one-shot run on a local Kernel
+harness that advertises `ephemeralSessionProtocol: 1`. The prompt and transcript stay in the
+daemon's memory. The session is absent from session lists and cannot be resumed, including after
+failure or cancellation. `--continue`, `--session`, and `--workers` are incompatible with this
+option. Standard output, `--output`, and workspace writes follow their usual behavior.
+
+Engine and provider retention is separate from the Orcharness session store. Engine history,
+provider logs, daemon diagnostics, and orcli RPC debug logs follow their own settings.
+
 With `--placement worktree`, the turn works in a detached worktree of the data folder and nothing
 brings its changes back: `-p` names that worktree and its base commit on stderr, and `--json` gives
 them as `worktree` (`path`, `base`; null for a turn in the folder).
@@ -277,6 +286,35 @@ Use Auto for day-to-day work. A session works in the folder it opens on; on Linu
 specific SSH command when the harness shows its card. Use `orcli --placement worktree` for
 changes that should live in an isolated Git worktree. Continue with `orcli -c`. If more than one session matches the project, pick it with
 `/resume` in the terminal. Use `--yolo` in a disposable container or VM without host credentials.
+
+### Pin a project's orchestration package
+
+Set `orchestration.systems` to `true` in the daemon's `flags.json`. The
+data directory shown by `orcli status` contains that file. The daemon reads
+the setting when it starts.
+
+Put `.orcli/system.json` at the root of the Git worktree. Outside Git, orcli looks in
+the current folder.
+
+```json
+{
+  "id": "team-workflow",
+  "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Use the ID and full SHA-256 digest returned by Orcharness when you import the
+declarative package, for example with
+`orcli call harness_system_import '{"path":"/absolute/path/to/package"}'`.
+Approve the revision for the project through Orcharness's project trust flow.
+orcli sends the two values to Orcharness for new interactive and non-interactive
+sessions, including when launched from a subdirectory. A harness without exact
+digest support stops before the first turn. Orcharness checks the installed
+revision and project trust and reports any refusal.
+
+To select another revision, update the digest and open a fresh session (in the
+terminal, use `/new`). Resuming a saved session uses the revision in its journal.
+If the file is absent, session creation uses the regular harness defaults.
 
 ### Defaults and profiles
 
