@@ -83,19 +83,23 @@ impl FileRange {
             .take(end - start + 1)
             .collect::<Vec<_>>()
             .join("\n");
-        let longest = content
-            .split(|ch| ch != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or_default();
-        let fence = "`".repeat((longest + 1).max(3));
         let name = serde_json::to_string(path).expect("a string serializes as JSON");
         let label = trf!(
             "File {name}, lines {start}-{end}",
             "Fichier {name}, lignes {start}-{end}"
         );
-        Ok(format!("{label}\n{fence}\n{content}\n{fence}"))
+        Ok(text_block(&label, &content))
     }
+}
+
+pub fn text_block(label: &str, content: &str) -> String {
+    let longest = content
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{label}\n{fence}\n{content}\n{fence}")
 }
 
 #[cfg(test)]
