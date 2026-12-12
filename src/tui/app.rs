@@ -1,6 +1,7 @@
 //! The state of the interface and what changes it: a key, something the daemon pushed,
 //! the answer to a call. Calls to the daemon run on their own thread and answer with a
 //! message, so the screen never waits for the harness.
+pub(super) mod preferences;
 mod slash;
 
 use super::activity::{self, Activity};
@@ -235,6 +236,7 @@ struct PreviousEngine {
     model: Option<String>,
     effort: Option<String>,
     fast: Option<bool>,
+    context: Option<preferences::Context>,
 }
 
 /// A call whose answer the interface reads.
@@ -654,6 +656,7 @@ pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
     pub settings: Settings,
+    initial_model: preferences::InitialModel,
     pub keys: keymap::Keys,
     /// The user chose the placement: what the harness says of the folder does not replace it.
     placement_given: bool,
@@ -741,6 +744,7 @@ pub struct App {
     effort_kept: Option<String>,
     /// The speed chosen for this engine, with `None` before an explicit choice.
     speed_fast: Option<bool>,
+    model_preference: Option<preferences::Context>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
@@ -956,6 +960,8 @@ pub struct App {
     activity_events: Vec<Value>,
     /// A local model or engine choice can precede its first journal event.
     context_after: u64,
+    /// A meter always belongs to the model that produced it.
+    pub previous_context: Option<(String, u64, Option<u64>)>,
     /// A turn stopped on screen whose end the harness has not said yet: what it still
     /// sends is left out.
     pub(super) halting: bool,
@@ -1107,6 +1113,7 @@ impl App {
             own_folder: None,
             own_start: None,
             started: None,
+            initial_model: preferences::InitialModel::new(&settings),
             settings,
             bash_harness: false,
             keys,
@@ -1146,6 +1153,7 @@ impl App {
             model_kept: None,
             effort_kept: None,
             speed_fast: None,
+            model_preference: None,
             harness_version: None,
             task_instance: None,
             #[cfg(test)]
@@ -1217,6 +1225,7 @@ impl App {
             stop_asked: false,
             activity_events: Vec::new(),
             context_after: 0,
+            previous_context: None,
             halting: false,
             queued: VecDeque::new(),
             steering: None,
@@ -1894,6 +1903,7 @@ impl App {
         self.activity = Activity::default();
         self.activity_events.clear();
         self.context_after = 0;
+        self.previous_context = None;
         self.turn_seq = 0;
         self.turn_sent_ms = 0;
         self.reading = ReadingPosition::default();
@@ -1925,6 +1935,7 @@ impl App {
         self.settings.model = None;
         self.settings.effort = None;
         self.speed_fast = None;
+        self.model_preference = None;
         self.settings.placement = Some(past.placement.clone());
         self.worktree = None;
         self.worktree_reading = false;
@@ -3043,6 +3054,9 @@ impl App {
         }
         if self.bash_harness {
             return self.read_destination(engine);
+        }
+        if self.awaiting_model_settings() {
+            return Destination::Reading;
         }
         if self.task.is_some() && !self.closed {
             return Destination::Own;
@@ -4688,6 +4702,9 @@ impl App {
             self.settings.engine.as_deref(),
             &self.models,
         );
+        if self.activity.tokens.is_some() {
+            self.previous_context = None;
+        }
         if let Some(model) = self.running_claude_model() {
             self.transcript.update_turn_model(claude_model_name(model));
         }
@@ -4803,16 +4820,18 @@ impl App {
     /// What the harness says of the model in use. Without a model chosen, the engine's
     /// default is the first it lists.
     fn model_entry(&self) -> Option<&Value> {
-        match &self.settings.model {
-            Some(id) => self.models.iter().find(|model| model["id"] == id.as_str()),
-            None => self.models.first(),
-        }
+        self.entry_for(self.settings.model.as_deref())
     }
 
     /// The reasoning efforts the model takes, in the harness's order.
     pub fn efforts(&self) -> Vec<String> {
-        let entry = self.model_entry();
-        let listed = entry.and_then(|model| model["efforts"].as_array());
+        self.model_entry()
+            .map(Self::entry_efforts)
+            .unwrap_or_default()
+    }
+
+    fn entry_efforts(model: &Value) -> Vec<String> {
+        let listed = model["efforts"].as_array();
         listed
             .into_iter()
             .flatten()
@@ -4904,6 +4923,9 @@ impl App {
     }
 
     fn forget_context(&mut self) {
+        if let Some(tokens) = self.activity.tokens {
+            self.previous_context = Some((self.model_name(), tokens, self.activity.window));
+        }
         self.context_after = self.latest_activity_seq();
         self.activity.tokens = None;
         self.activity.window = None;
@@ -4912,19 +4934,36 @@ impl App {
 
     fn set_model(&mut self, model: String) {
         let model = Some(model).filter(|id| !id.is_empty());
-        if self.settings.model != model {
+        let effort = self.settings.effort.clone();
+        self.apply_model(model, effort, None);
+    }
+
+    fn apply_model(
+        &mut self,
+        model: Option<String>,
+        effort: Option<String>,
+        context: Option<preferences::Context>,
+    ) {
+        let current = self
+            .model_entry()
+            .and_then(|m| m["id"].as_str())
+            .or(self.settings.model.as_deref());
+        let next = self
+            .entry_for(model.as_deref())
+            .and_then(|m| m["id"].as_str())
+            .or(model.as_deref());
+        let next_window = self
+            .entry_for(model.as_deref())
+            .and_then(|entry| context.unwrap_or_default().window(entry));
+        if current != next || self.selected_window() != next_window {
             self.forget_context();
         }
+        self.model_kept = None;
+        self.effort_kept = None;
         self.settings.model = model;
+        self.model_preference = context;
         let efforts = self.efforts();
-        if self
-            .settings
-            .effort
-            .as_ref()
-            .is_some_and(|effort| !efforts.contains(effort))
-        {
-            self.settings.effort = None;
-        }
+        self.settings.effort = effort.filter(|value| efforts.contains(value));
         self.remember_choice();
     }
 
@@ -4991,11 +5030,22 @@ impl App {
 
     /// The list of the model's efforts; `None` when the model has none to choose.
     fn open_efforts(&mut self) -> bool {
-        let efforts = self.efforts();
-        if efforts.is_empty() {
+        let Some(picker) = self
+            .model_entry()
+            .and_then(|model| Self::effort_picker(model, self.settings.effort.as_deref()))
+        else {
             return false;
+        };
+        self.dialog = Some(Dialog::Picker(picker));
+        true
+    }
+
+    fn effort_picker(model: &Value, current: Option<&str>) -> Option<Picker> {
+        let efforts = Self::entry_efforts(model);
+        if efforts.is_empty() {
+            return None;
         }
-        let default = self.default_effort();
+        let default = model["defaultEffort"].as_str().map(str::to_owned);
         let first = match &default {
             Some(effort) => trf!("Model’s default ({effort})", "Défaut du modèle ({effort})"),
             None => tr!("Model’s default", "Défaut du modèle").to_owned(),
@@ -5014,14 +5064,10 @@ impl App {
             choices,
         );
         // The current one is where the list opens.
-        picker.selected = self
-            .settings
-            .effort
-            .as_ref()
+        picker.selected = current
             .and_then(|effort| efforts.iter().position(|known| known == effort))
             .map_or(0, |at| at + 1);
-        self.dialog = Some(Dialog::Picker(picker));
-        true
+        Some(picker)
     }
 
     fn catalog_model_name(entry: &Value) -> Option<&str> {
@@ -5692,6 +5738,9 @@ impl App {
     /// again when one of them changes, the previous one removed. Nothing is prepared for
     /// a session that has its task, resumes a past one, or on a harness that cannot.
     pub fn prepare_ahead(&mut self) {
+        if self.awaiting_model_settings() {
+            return;
+        }
         // Worker opt-in is checked with the actual first turn and its placement.
         if self.settings.workers || self.ssh_host().is_some() || !self.extra_directories.is_empty()
         {
@@ -5795,6 +5844,7 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
+        self.put_context(&mut params);
         if let Some(system) = system {
             system.put(&mut params);
         }
@@ -5837,7 +5887,7 @@ impl App {
         let Some(engine) = self.settings.engine.clone() else {
             return;
         };
-        if engine == OPENAI_COMPATIBLE {
+        if engine == OPENAI_COMPATIBLE || !self.settings.chrome.remember_models() {
             return;
         }
         let choice = json!({
@@ -5851,26 +5901,55 @@ impl App {
             if !kept["engines"].is_object() {
                 kept["engines"] = json!({});
             }
-            kept["engines"][engine] = choice;
+            kept["engines"][&engine] = choice;
+            if self.model_preference.is_some()
+                || self.settings.effort.is_some()
+                || kept["modelSettings"][&engine][self.settings.model.as_deref().unwrap_or("")]
+                    .is_object()
+            {
+                if !kept["modelSettings"].is_object() {
+                    kept["modelSettings"] = json!({})
+                }
+                if !kept["modelSettings"][&engine].is_object() {
+                    kept["modelSettings"][&engine] = json!({})
+                }
+                let id = self.settings.model.as_deref().unwrap_or("");
+                kept["modelSettings"][engine][id] =
+                    json!({"context":self.model_preference,"effort":self.settings.effort});
+            }
         });
     }
 
     /// Fill the missing model and effort from the engine's last choices. Use their
     /// names until the harness lists the models, if these are still the same choices.
     fn recall_choice(&mut self) {
+        self.model_preference = None;
+        self.speed_fast = None;
+        self.model_kept = None;
+        self.effort_kept = None;
+        if !self.settings.chrome.remember_models() {
+            return;
+        }
         let Some(engine) = self.settings.engine.clone() else {
             return;
         };
-        let kept = &self.kept()["engines"][engine];
+        let saved = self.kept();
+        let kept = &saved["engines"][engine];
         let text = |key: &str| kept[key].as_str().map(str::to_owned);
         if self.settings.model.is_none() {
             self.settings.model = text("model");
         }
+        let same_model = self.settings.model.as_deref() == kept["model"].as_str();
+        let preference = self.saved_preference(&saved, self.settings.model.as_deref());
+        self.model_preference = serde_json::from_value(preference["context"].clone()).ok();
         if self.settings.effort.is_none() {
-            self.settings.effort = text("effort");
+            self.settings.effort = if same_model {
+                text("effort")
+            } else {
+                preference["effort"].as_str().map(str::to_owned)
+            };
         }
         self.speed_fast = kept["speedFast"].as_bool();
-        let same_model = self.settings.model.as_deref() == kept["model"].as_str();
         let same_effort = self.settings.effort.as_deref() == kept["effort"].as_str();
         self.model_kept = same_model.then(|| text("name")).flatten();
         self.effort_kept = (same_model && same_effort)
@@ -6876,6 +6955,8 @@ impl App {
                     );
                 }
                 self.settle_engine();
+                self.initial_model
+                    .bind_engine(self.settings.engine.as_ref());
                 if self.models.is_empty() {
                     self.recall_choice();
                 }
@@ -7042,6 +7123,7 @@ impl App {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
                 self.models_answered = true;
+                self.reconcile_model_settings();
                 if self.activity.tokens.is_some()
                     && (self.activity.window.is_none() || self.activity.catalog_window)
                     && matches!(
@@ -7053,7 +7135,9 @@ impl App {
                 }
                 self.refresh_model_picker();
                 // The name shown next time, before the list comes.
-                self.remember_choice();
+                if self.past.is_none() {
+                    self.remember_choice();
+                }
                 self.release_pending();
             }
             // The models of an engine that is not signed in, or is off: the model list
@@ -7161,6 +7245,8 @@ impl App {
                 self.compacting_since = None;
                 if let Err(error) = answer {
                     self.flash(error);
+                } else {
+                    self.read_activity();
                 }
                 self.drain();
             }
@@ -7408,6 +7494,7 @@ impl App {
                         .filter(|live| live["seq"].as_u64().is_some_and(|seq| seq > last)),
                 );
                 self.activity_events = journal;
+                self.restore_session_model();
                 self.activity_read();
             }
             // The answer to an older request: the latest one stands.
@@ -7633,7 +7720,11 @@ impl App {
                         self.task_instance = previous.instance;
                         self.settings.model = previous.model;
                         self.settings.effort = previous.effort;
+                        self.model_preference = previous.context;
                         self.speed_fast = previous.fast;
+                        self.context_after = 0;
+                        self.previous_context = None;
+                        self.activity_read();
                         self.remember_engine(&previous.id);
                         self.sync_models();
                         self.load_catalog();
@@ -9420,6 +9511,9 @@ impl App {
     /// Leaves a list: one opened from the palette goes back to it, on the row it came
     /// from; any other closes.
     fn leave_picker(&mut self) {
+        if self.leave_setting() {
+            return;
+        }
         if let Some(Dialog::Picker(picker)) = &self.dialog {
             if matches!(
                 picker.kind,
@@ -9705,6 +9799,7 @@ impl App {
                     model: self.settings.model.clone(),
                     effort: self.settings.effort.clone(),
                     fast: self.speed_fast,
+                    context: self.model_preference,
                 });
                 if previous.id == engine
                     && previous.instance.as_ref().and_then(Option::as_ref) == instance.as_ref()
@@ -10361,6 +10456,7 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
+        self.put_context(&mut params);
         if let Some(speed_fast) = self.speed_fast {
             if let Some(tier) = self.fast_tier().filter(|_| speed_fast) {
                 params["fast"] = tier["id"].clone();
@@ -10592,6 +10688,7 @@ impl App {
         match kind {
             PickerKind::Engine | PickerKind::Login => self.engine_choices(),
             PickerKind::Model => self.model_choices(false),
+            PickerKind::Context | PickerKind::AutoCompact => self.context_choices(kind, None),
             PickerKind::Effort => self
                 .efforts()
                 .iter()
@@ -12574,6 +12671,7 @@ impl App {
         self.activity = Activity::default();
         self.activity_events.clear();
         self.context_after = 0;
+        self.previous_context = None;
         self.turn_seq = 0;
         self.turn_sent_ms = 0;
         self.reset_turn_edits();
@@ -12582,6 +12680,7 @@ impl App {
         // The input keeps its text and its images together for the new session.
         (self.past, self.closed) = (None, false);
         self.turns = 0;
+        self.clear_session_model();
         self.reading = ReadingPosition::default();
         self.find = None;
         // A new session: where it goes is read again, its model list follows.
@@ -12638,6 +12737,8 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
                 self.refresh_model_picker();
             }
+            "context" => self.open_context_control(PickerKind::Context, None),
+            "autocompact" => self.open_context_control(PickerKind::AutoCompact, None),
             "effort" => {
                 if !self.open_efforts() {
                     self.flash(tr!(
@@ -12742,7 +12843,10 @@ impl App {
                         "composer_context",
                         tr!("Composer context", "Contexte dans la saisie"),
                         hint,
-                    )],
+                    )]
+                    .into_iter()
+                    .chain(self.preference_rows())
+                    .collect(),
                 )));
             }
             "theme" => {
@@ -13059,7 +13163,7 @@ impl App {
                     return;
                 }
                 let title = picker.title;
-                let model_argument = picker.model_argument;
+                let draft = picker.model_draft.take();
                 let back = picker.back.take();
                 self.dialog = None;
                 if let Some(choice) = chosen {
@@ -13068,11 +13172,18 @@ impl App {
                     } else {
                         back
                     };
-                    if model_argument {
-                        self.set_model(choice.id);
+                    if let Some(draft) = draft {
+                        self.flash = None;
+                        self.pick_setting(kind, choice, draft);
+                        self.show_command_error(title);
                     } else if matches!(
                         kind,
-                        PickerKind::Config | PickerKind::Theme | PickerKind::Density
+                        PickerKind::Config
+                            | PickerKind::Theme
+                            | PickerKind::Density
+                            | PickerKind::DefaultCompact
+                            | PickerKind::AutoCompact
+                            | PickerKind::Context
                     ) {
                         self.flash = None;
                         self.pick(kind, choice);
@@ -13246,11 +13357,10 @@ impl App {
                 }
                 self.select_engine(choice.id);
             }
-            // The effort of the model follows, as Codex asks it.
-            PickerKind::Model => {
-                self.set_model(choice.id);
-                self.open_efforts();
-            }
+            PickerKind::Model => self.draft_model(choice.id),
+            PickerKind::ModelSettings => unreachable!("a model settings picker always has a draft"),
+            PickerKind::Context | PickerKind::AutoCompact => self.pick_context(kind, &choice),
+            PickerKind::DefaultCompact => self.pick_default(&choice.id),
             PickerKind::Effort => {
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
                 self.remember_choice();
@@ -13284,6 +13394,7 @@ impl App {
                 });
                 self.toast(tr!("Language: English", "Langue : français"));
             }
+            PickerKind::Config if choice.id != "composer_context" => self.pick_default(&choice.id),
             PickerKind::Config => {
                 let show = !self.settings.chrome.show_composer_context();
                 if let Some(user) = &self.settings.user {
@@ -13541,11 +13652,26 @@ impl App {
                 }
             }
             KeyCode::Enter if values => {
-                let bare_engine = matches!(kind, PickerKind::Engine | PickerKind::Login)
-                    && picker.filter.is_empty()
+                // Fuzzy completion is for discovery. A typed number must not
+                // silently pick a substring match (0% used to select 70%).
+                if matches!(kind, PickerKind::Context | PickerKind::AutoCompact)
+                    && picker.selected == 0
+                    && !picker.filter.is_empty()
+                {
+                    self.dialog = None;
+                    return self.submit();
+                }
+                let bare = matches!(
+                    kind,
+                    PickerKind::Engine
+                        | PickerKind::Login
+                        | PickerKind::Model
+                        | PickerKind::Context
+                        | PickerKind::AutoCompact
+                ) && picker.filter.is_empty()
                     && picker.selected == 0;
                 self.dialog = None;
-                if let Some(choice) = chosen.filter(|_| !bare_engine) {
+                if let Some(choice) = chosen.filter(|_| !bare) {
                     let line = self.editor.take();
                     if let Some(command) = dialog::command_of(dialog::slash_parts(&line).0) {
                         self.open_slash_command(command, &choice.id);
@@ -14330,7 +14456,10 @@ mod tests {
             Ok(models.clone()),
         ));
         app.pick(PickerKind::Model, Choice::new("sonnet", "Sonnet 5.5", ""));
-        app.pick(PickerKind::Effort, Choice::new("high", "high", ""));
+        assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+        pick_in_list(&mut app, "effort");
+        pick_in_list(&mut app, "high");
+        pick_in_list(&mut app, "apply");
         // Another engine has its own choice: none yet.
         app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
         assert_eq!(
@@ -14350,7 +14479,7 @@ mod tests {
         assert!(app.models.is_empty());
         assert_eq!(app.model_name(), "Sonnet 5.5");
         assert_eq!(app.effort_name().as_deref(), Some("high"));
-        // An explicit model wins over the kept one, with the effort still read.
+        // A different model must never inherit the previous model's effort.
         let mut app = open();
         app.settings.model = Some("opus".into());
         app.update(announced());
@@ -14359,7 +14488,7 @@ mod tests {
                 app.settings.model.as_deref(),
                 app.settings.effort.as_deref()
             ),
-            (Some("opus"), Some("high"))
+            (Some("opus"), None)
         );
         assert_eq!(app.model_name(), "opus");
     }
@@ -18981,6 +19110,221 @@ mod tests {
         press(app, KeyCode::Enter, KeyModifiers::NONE);
     }
 
+    fn grok_preferences(app: &mut App) {
+        app.settings.engine = Some("grok".into());
+        app.update(Msg::Reply(Call::Models(app.models_asked),Ok(json!([
+            {"id":"fast","efforts":["low","high","xhigh"],"defaultEffort":"high",
+                "contextWindow":256000,"contextWindows":[256000,500000],"autoCompact":"history"},
+            {"id":"regular","efforts":["low","medium"],"defaultEffort":"medium",
+                "contextWindow":256000,"contextWindows":[256000,500000],"autoCompact":"history"}
+        ]))));
+    }
+
+    fn preference_message(app: &App) -> Value {
+        app.message(&Outgoing {
+            text: "next".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn model_settings_are_atomic_even_when_cancelled_after_multiple_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.user = Some(dir.path().to_owned());
+        app.settings.last = Some(dir.path().join("last.json"));
+        app.settings.model = Some("fast".into());
+        app.settings.effort = Some("xhigh".into());
+        grok_preferences(&mut app);
+        let before = app.kept();
+        let initial = preference_message(&app);
+        for cancel in [true, false] {
+            app.open_slash_command("model", "regular");
+            let rows = &picker_of(&app).choices;
+            assert_eq!(
+                rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                [
+                    "model",
+                    "effort",
+                    "context",
+                    "autocompact",
+                    "remember",
+                    "apply"
+                ]
+            );
+            assert_eq!(rows[1].hint, "medium");
+            pick_in_list(&mut app, "effort");
+            assert!(picker_of(&app).choices.iter().all(|r| r.id != "xhigh"));
+            pick_in_list(&mut app, "low");
+            pick_in_list(&mut app, "context");
+            pick_in_list(&mut app, "500k");
+            pick_in_list(&mut app, "autocompact");
+            pick_in_list(&mut app, "80%");
+            pick_in_list(&mut app, "remember");
+            pick_in_list(&mut app, "context");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+            assert_eq!(picker_of(&app).choices[2].hint, "500k");
+            assert_eq!(app.kept(), before);
+            assert_eq!(preference_message(&app), initial);
+            assert!(!dir.path().join("config.json").exists());
+            if cancel {
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert!(app.dialog.is_none());
+                assert_eq!(preference_message(&app), initial);
+            } else {
+                pick_in_list(&mut app, "apply");
+            }
+        }
+        let next = preference_message(&app);
+        assert_eq!(next["model"], "regular");
+        assert_eq!(next["effort"], "low");
+        assert_eq!(
+            next["modelContext"],
+            json!({"window":500000,"autoCompact":{"percent":80}})
+        );
+        assert_eq!(app.kept(), before);
+        let (defaults, _) =
+            config::resolve(Some(&dir.path().join("config.json")), None, None).unwrap();
+        assert!(!defaults.chrome.remember_models());
+        app.new_session(false);
+        assert!(app.settings.effort.is_none() && app.settings.model.is_none());
+        assert!(preference_message(&app).get("modelContext").is_none());
+    }
+
+    #[test]
+    fn remembered_context_and_effort_are_per_model_and_filtered_by_the_next_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = dir.path().join("last.json");
+        let open = || {
+            let mut app = app();
+            app.settings.last = Some(last.clone());
+            app.settings.engine = Some("grok".into());
+            app.recall_choice();
+            grok_preferences(&mut app);
+            app
+        };
+        let mut first = open();
+        first.open_slash_command("model", "fast");
+        pick_in_list(&mut first, "effort");
+        pick_in_list(&mut first, "xhigh");
+        pick_in_list(&mut first, "apply");
+        for (command, value) in [("context", "500000"), ("autocompact", "83%")] {
+            first.open_slash_command(command, value);
+            press(&mut first, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        first.open_slash_command("model", "regular");
+        pick_in_list(&mut first, "effort");
+        pick_in_list(&mut first, "low");
+        pick_in_list(&mut first, "apply");
+        let mut second = open();
+        assert_eq!(second.settings.model.as_deref(), Some("regular"));
+        assert_eq!(second.settings.effort.as_deref(), Some("low"));
+        assert_eq!(second.selected_window(), Some(256000));
+        second.open_slash_command("model", "fast");
+        pick_in_list(&mut second, "apply");
+        let before = preference_message(&second);
+        assert_eq!(before["effort"], "xhigh");
+        assert_eq!(
+            before["modelContext"],
+            json!({"window":500000,"autoCompact":{"percent":83}})
+        );
+        let mut changed = open();
+        changed.update(Msg::Reply(
+            Call::Models(changed.models_asked),
+            Ok(json!([{"id":"fast","efforts":["medium"],"contextWindow":128000}])),
+        ));
+        let after = preference_message(&changed);
+        assert!(after.get("modelContext").is_none() && after.get("effort").is_none());
+        assert_eq!(changed.selected_window(), Some(128000));
+    }
+
+    #[test]
+    fn invalid_typed_context_values_do_not_accept_fuzzy_substring_matches() {
+        let mut app = app();
+        grok_preferences(&mut app);
+        let before = preference_message(&app);
+        for line in [
+            "/autocompact 0%",
+            "/context 0k",
+            "/contexte 444k",
+            "/compactage 101%",
+        ] {
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(app.dialog, Some(Dialog::Notice { .. })), "{line}");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(before, preference_message(&app));
+            assert!(app.editor.is_empty());
+        }
+    }
+
+    #[test]
+    fn context_commands_offer_only_supported_engine_controls_and_reject_bad_thresholds() {
+        let mut app = app();
+        app.models = vec![json!({"id":"opus","autoCompact":"sdk"})];
+        app.settings.model = Some("opus".into());
+        app.open_slash_command("autocompact", "500k");
+        let picker = picker_of(&app);
+        assert_eq!(picker.chosen().unwrap().id, "500k");
+        assert!(!picker.choices.iter().any(|c| c.id.ends_with('%')));
+        assert!(picker.choices.iter().any(|c| c.id == "off"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            preference_message(&app)["modelContext"]["autoCompact"],
+            json!({"tokens":500000})
+        );
+        app.open_slash_command("autocompact", "99999");
+        assert!(matches!(&app.dialog,Some(Dialog::Notice{message,..}) if message.contains("100k")));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.models = vec![
+            json!({"id":"codex","autoCompact":"thread","contextWindow":272000,
+            "effectiveContextWindowPercent":95,"contextWindows":[272000,872000]}),
+        ];
+        app.settings.model = Some("codex".into());
+        app.open_slash_command("autocompact", "260k");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.open_slash_command("autocompact", "");
+        let picker = picker_of(&app);
+        assert_eq!(picker.chosen().unwrap().id, "auto");
+        assert!(!picker.choices.iter().any(|c| c.id == "off"));
+        assert!(picker.choices.iter().any(|c| c.id == "80%"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.open_slash_command("context", "872k");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.selected_window(), Some(872000));
+    }
+
+    #[test]
+    fn global_model_defaults_apply_only_where_supported_and_keep_other_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, r#"{"timestamps":false}"#).unwrap();
+        let mut app = app();
+        app.settings.user = Some(dir.path().to_owned());
+        grok_preferences(&mut app);
+        app.command("config");
+        pick_in_list(&mut app, "window");
+        app.command("config");
+        pick_in_list(&mut app, "compact");
+        pick_in_list(&mut app, "90%");
+        let (defaults, _) = config::resolve(Some(&file), None, None).unwrap();
+        assert_eq!(defaults.chrome.timestamps, Some(false));
+        assert_eq!(defaults.chrome.prefer_largest_context, Some(true));
+        assert_eq!(
+            defaults.chrome.auto_compact,
+            Some(chrome::AutoCompact::Percent(90))
+        );
+        assert_eq!(
+            preference_message(&app)["modelContext"],
+            json!({"window":500000,"autoCompact":{"percent":90}})
+        );
+        app.models = vec![json!({"id":"fixed","contextWindow":12345})];
+        assert!(preference_message(&app).get("modelContext").is_none());
+    }
+
     #[test]
     fn speed_is_remembered_per_engine_and_sent_only_for_an_advertised_tier() {
         let dir = tempfile::tempdir().unwrap();
@@ -19018,8 +19362,9 @@ mod tests {
         assert!(app.speed_name().is_none());
         assert!(params(&app).get("fast").is_none());
         app.pick(PickerKind::Model, Choice::new("", "Default", ""));
+        assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+        pick_in_list(&mut app, "apply");
         app.editor.set("/speed".into());
-        app.dialog = None;
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(picker_of(&app).selected, 1);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -19091,6 +19436,9 @@ mod tests {
         app.editor.set("/model".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pick_in_list(&mut app, "gpt-sol");
+        assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let Some(Dialog::Picker(picker)) = &app.dialog else {
             panic!("no effort list after the model");
         };
@@ -19104,13 +19452,20 @@ mod tests {
         assert_eq!(picker.choices[0].label, "Défaut du modèle (low)");
         assert_eq!(picker.choices[1].hint, "défaut");
         pick_in_list(&mut app, "xhigh");
+        assert!(app.settings.model.is_none() && app.settings.effort.is_none());
+        pick_in_list(&mut app, "apply");
         assert_eq!(app.settings.model.as_deref(), Some("gpt-sol"));
         assert_eq!(app.settings.effort.as_deref(), Some("xhigh"));
-        // A model without that effort comes back to its own default; `échap` keeps it.
+        // Esc discards the new model and effort together. Apply accepts its default.
         app.editor.set("/modele".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pick_in_list(&mut app, "gpt-luna");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-sol"));
+        assert_eq!(app.settings.effort.as_deref(), Some("xhigh"));
+        app.open_slash_command("model", "gpt-luna");
+        pick_in_list(&mut app, "apply");
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
         assert_eq!(app.settings.effort, None);
         assert_eq!(app.effort_name().as_deref(), Some("medium"));
     }
@@ -22334,8 +22689,16 @@ mod tests {
             app.editor.set(line.into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             let expected = line.split_once(' ').unwrap().1;
-            assert_eq!(picker_of(&app).chosen().unwrap().id, expected);
-            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            if expected == "gpt-sol" {
+                assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+                assert_eq!(picker_of(&app).choices[0].hint, "GPT-Sol");
+                assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+                pick_in_list(&mut app, "apply");
+                assert_eq!(app.settings.model.as_deref(), Some(expected));
+            } else {
+                assert_eq!(picker_of(&app).chosen().unwrap().id, expected);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
             assert!(app.editor.is_empty() && app.dialog.is_none(), "{line}");
         }
         app.editor.set("/engine codex".into());
@@ -22346,8 +22709,9 @@ mod tests {
         app.editor.set("/model GPT-Luna".into());
         with_models(&mut app);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(picker_of(&app).chosen().unwrap().id, "gpt-luna");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).choices[0].hint, "GPT-Luna");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+        pick_in_list(&mut app, "apply");
         assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
         app.editor.set("/effort medium".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -22359,8 +22723,9 @@ mod tests {
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "/model gpt-luna");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(picker_of(&app).chosen().unwrap().id, "gpt-luna");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).choices[0].hint, "GPT-Luna");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+        pick_in_list(&mut app, "apply");
         assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
 
         type_text(&mut app, "/model missing");

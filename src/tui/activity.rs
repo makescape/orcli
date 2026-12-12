@@ -5,7 +5,7 @@
 use serde_json::{json, Value};
 
 /// The kinds of journal events the activity is read from.
-pub const KINDS: [&str; 15] = [
+pub const KINDS: [&str; 17] = [
     "budget.usage",
     "engine.codex.usage",
     "engine.claude.usage",
@@ -16,6 +16,8 @@ pub const KINDS: [&str; 15] = [
     "engine.claude.init",
     "engine.claude.model_ran",
     "task.engine_changed",
+    "task.model_selected",
+    "engine.codex.context_changed",
     "runtime.compacted",
     "engine.claude.compacted",
     "engine.codex.compacted",
@@ -63,6 +65,12 @@ pub fn params(task: &str, engine: Option<&str>) -> Value {
     // The host accepts at most sixteen kinds. Only the current engine can add
     // a compaction boundary or a measured ACP context after the last switch.
     let mut kinds = KINDS.to_vec();
+    // The total cost and tool count span engines. Usage and compaction
+    // boundaries belong only to the engine selected for this task.
+    kinds.retain(|kind| match engine {
+        Some(engine) => !kind.starts_with("engine.") || kind.split('.').nth(1) == Some(engine),
+        None => *kind != "task.model_selected",
+    });
     let extra;
     match engine {
         Some(id @ ("grok" | "openrouter" | "openai-compatible")) => {
@@ -124,6 +132,7 @@ fn context_counts(
         let payload = &event["payload"];
         match event["kind"].as_str().unwrap_or_default() {
             "task.engine_changed"
+            | "engine.codex.context_changed"
             | "runtime.compacted"
             | "engine.claude.compacted"
             | "engine.codex.compacted"

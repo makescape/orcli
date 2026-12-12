@@ -18,6 +18,9 @@ pub struct Settings {
     pub queue_during_turn: Option<bool>,
     pub vim: Option<bool>,
     pub composer_context: Option<bool>,
+    pub remember_model_settings: Option<bool>,
+    pub prefer_largest_context: Option<bool>,
+    pub auto_compact: Option<AutoCompact>,
     pub status_line: Option<Vec<StatusItem>>,
     /// `false`: the messages of the conversation do not show the time they were written.
     pub timestamps: Option<bool>,
@@ -177,7 +180,57 @@ impl Density {
     }
 }
 
+/// A session-scoped choice. The daemon owns the actual compaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoCompact {
+    #[default]
+    Auto,
+    Off,
+    Percent(u8),
+    Tokens(u64),
+}
+
+impl AutoCompact {
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        match text.as_str() {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => {
+                if let Some(percent) = text.strip_suffix('%') {
+                    return percent
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .map(Self::Percent);
+                }
+                let (digits, scale) = text
+                    .strip_suffix('k')
+                    .map_or((text.as_str(), 1), |s| (s, 1000));
+                let n = digits.trim().parse::<u64>().ok()?.checked_mul(scale)?;
+                (n > 0 && n <= i64::MAX as u64).then_some(Self::Tokens(n))
+            }
+        }
+    }
+
+    pub fn id(self) -> String {
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::Off => "off".to_owned(),
+            Self::Percent(n) => format!("{n}%"),
+            Self::Tokens(n) if n.is_multiple_of(1000) => format!("{}k", n / 1000),
+            Self::Tokens(n) => n.to_string(),
+        }
+    }
+}
+
 impl Settings {
+    pub fn remember_models(&self) -> bool {
+        self.remember_model_settings.unwrap_or(true)
+    }
+
     pub fn show_composer_context(&self) -> bool {
         self.composer_context.unwrap_or(true)
     }

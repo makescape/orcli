@@ -129,38 +129,74 @@ impl App {
     }
 
     fn select_argument(&mut self, value: &str) {
+        let normalized = self.context_argument(value);
+        let value = normalized.as_deref().unwrap_or(value);
         if let Some(Dialog::Picker(picker)) = &mut self.dialog {
             if picker.kind == PickerKind::Model {
                 picker.model_argument = true;
                 self.refresh_model_picker();
             }
         }
-        if let Some(Dialog::Picker(picker)) = &mut self.dialog {
-            // An identifier wins over a display name shared by several choices.
-            let selected = picker
-                .choices
-                .iter()
-                .position(|row| row.id.eq_ignore_ascii_case(value))
-                .or_else(|| {
-                    picker
-                        .choices
-                        .iter()
-                        .position(|row| row.label.to_lowercase() == value.to_lowercase())
-                });
-            if let Some(at) = selected {
-                // Enter already accepted this engine. Go straight to its own
-                // flow, preserving the same guards as a click in the picker.
-                if matches!(picker.kind, PickerKind::Engine | PickerKind::Login) {
-                    let (kind, choice) = (picker.kind, picker.choices[at].clone());
-                    self.dialog = None;
-                    self.pick(kind, choice);
-                    return;
-                }
-                picker.selected = at;
+        let Some(Dialog::Picker(picker)) = &self.dialog else {
+            return;
+        };
+        // An identifier wins over a display name shared by several choices.
+        let selected = picker
+            .choices
+            .iter()
+            .position(|row| row.id.eq_ignore_ascii_case(value))
+            .or_else(|| {
+                picker
+                    .choices
+                    .iter()
+                    .position(|row| row.label.to_lowercase() == value.to_lowercase())
+            });
+        if selected.is_none()
+            && matches!(picker.kind, PickerKind::Context | PickerKind::AutoCompact)
+        {
+            let message = if picker.kind == PickerKind::Context {
+                tr!(
+                    "Choose a listed context window or auto.",
+                    "Choisir une fenêtre proposée ou auto."
+                )
+            } else if self
+                .model_entry()
+                .is_some_and(|model| model["autoCompact"] == "sdk")
+            {
+                tr!(
+                    "Use auto, off or a token count from 100k to 1000k.",
+                    "Utiliser auto, off ou un nombre de jetons entre 100k et 1000k."
+                )
             } else {
-                picker.filter = value.to_owned();
-                picker.selected = 0;
+                tr!(
+                    "Choose a supported threshold within this model’s usable context.",
+                    "Choisir un seuil compatible avec le contexte utilisable du modèle."
+                )
+            };
+            self.dialog = Some(Dialog::Notice {
+                title: picker.title,
+                message: message.to_owned(),
+            });
+            return;
+        }
+        if let Some(at) = selected {
+            let row = &picker.choices[at];
+            // A model with controls opens its draft directly. A model
+            // without controls still gets a confirmation in the picker.
+            if matches!(picker.kind, PickerKind::Engine | PickerKind::Login)
+                || picker.kind == PickerKind::Model && self.has_model_controls(&row.id)
+            {
+                let (kind, choice) = (picker.kind, row.clone());
+                self.dialog = None;
+                self.pick(kind, choice);
+                return;
             }
+        }
+        if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+            if selected.is_none() {
+                picker.filter = value.to_owned();
+            }
+            picker.selected = selected.unwrap_or(0);
         }
     }
 
