@@ -4266,8 +4266,8 @@ fn sign_in_box(
                 let (url, code) = (&device.url, &device.code);
                 lines.extend(say(
                     &trf!(
-                        "Open {url} and type the code {code}",
-                        "Ouvre {url} et saisis le code {code}"
+                        "Open {url} and enter the code below.",
+                        "Ouvre {url} et saisis le code ci-dessous."
                     ),
                     TEXT,
                 ));

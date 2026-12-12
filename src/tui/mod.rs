@@ -4516,6 +4516,50 @@ mod tests {
     }
 
     #[test]
+    fn grok_first_device_code_is_shown_once_in_both_languages() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Fr] {
+            crate::i18n::with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.update(Msg::Reply(
+                    Call::Engines,
+                    Ok(json!([{
+                        "id": "grok", "name": "Grok", "accounts": true,
+                        "provider": "grok", "loginMethods": ["device"]
+                    }])),
+                ));
+                type_text(&mut app, "/connect grok");
+                press(&mut app, KeyCode::Enter);
+                app.update(Msg::Reply(
+                    Call::Account(0, app.logins["grok"].generation),
+                    Ok(json!({"connected":false})),
+                ));
+                app.update(Msg::Reply(
+                    Call::Instances(app.listing_generation),
+                    Ok(json!([])),
+                ));
+                let Some(dialog::Dialog::SignIn(open)) = &app.dialog else {
+                    panic!("expected Grok sign-in")
+                };
+                let attempt = open.attempt;
+                let device = json!({"url":"https://example.invalid/activate", "code":"MOCK-1843"});
+                for (width, height) in [(186, 50), (74, 20), (44, 13)] {
+                    app.update(Msg::Reply(
+                        Call::LoginDeviceCode(attempt),
+                        Ok(device.clone()),
+                    ));
+                    let rows = screen(&mut app, width, height).join("\n");
+                    assert_eq!(rows.matches("MOCK-1843").count(), 1);
+                    assert!(rows.contains("  MOCK-1843") && rows.contains("example.invalid"));
+                    assert!(rows.contains("ctrl+y"));
+                }
+                app.update(Msg::Reply(Call::LoginDeviceCode(attempt), Ok(json!(null))));
+                assert!(!has(&screen(&mut app, 74, 20), "MOCK-1843"));
+            });
+        }
+    }
+
+    #[test]
     fn a_device_code_sign_in_says_where_to_go_and_the_code_no_browser() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
@@ -4548,6 +4592,7 @@ mod tests {
             "{rows}"
         );
         assert!(rows.contains("  ABCD-1234"), "{rows}");
+        assert_eq!(rows.matches("ABCD-1234").count(), 1);
         assert!(rows.contains("ctrl+y copie le code"), "{rows}");
         assert!(!rows.contains("navigateur"), "{rows}");
         // Accepted: the code goes, the box says the sign-in goes on.
