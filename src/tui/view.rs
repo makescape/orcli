@@ -653,7 +653,9 @@ fn border_labels(
     if app.settings.chrome.show_composer_context() {
         // Keep a trailing space and one cell of the border before the model.
         let available = room.saturating_sub(label + 2);
-        if let Some([mut prefix, mut remaining]) = context_label(&app.activity, " ", available) {
+        if let Some([mut prefix, mut remaining]) =
+            context_label(&app.activity, " ", available).or_else(|| pending_window(app, available))
+        {
             prefix.style = dim(prefix.style);
             remaining.style = dim(remaining.style);
             let line = Line::from(vec![prefix, remaining, Span::raw(" ")]);
@@ -2110,6 +2112,21 @@ fn remaining_context(used: u64, catalog_window: bool) -> (u64, Color, String) {
 }
 
 /// The composer and the optional status item shorten or disappear as a unit.
+fn pending_window(app: &App, room: usize) -> Option<[Span<'static>; 2]> {
+    if app.activity.tokens.is_some() {
+        return None;
+    }
+    let size = short_count(app.selected_window()?);
+    let prefix = format!(" {} ", tr!("Context", "Contexte"));
+    let maximum = trf!("{size} max", "{size} max.");
+    (width(&prefix) + width(&maximum) <= room).then(|| {
+        [
+            Span::styled(prefix, theme::fg(TEXT)),
+            Span::styled(maximum, theme::fg(HINT)),
+        ]
+    })
+}
+
 fn context_label(
     activity: &activity::Activity,
     separator: &str,
@@ -2916,15 +2933,45 @@ fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
             Line::styled(counts, theme::fg(STRONG))
         });
     } else {
-        lines.push(match known.tokens {
+        let detail = match known.tokens {
             Some(tokens) => {
                 let count = activity::count(tokens);
                 let unit = tr!(" tokens · limit unknown", " jetons · limite inconnue");
                 let unit = truncate(unit, room.saturating_sub(width(&count)));
                 value(count, unit)
             }
-            None => Line::styled("…", theme::fg(HINT)),
-        });
+            None => {
+                if let Some(window) = app.selected_window() {
+                    let size = short_count(window);
+                    let limit = trf!("{size} max", "{size} max.");
+                    lines[0] = Line::from(vec![
+                        Span::styled(
+                            pad(title, room.saturating_sub(width(&limit))),
+                            theme::bold(TEXT),
+                        ),
+                        Span::styled(limit, theme::fg(BLUE)),
+                    ]);
+                }
+                Line::styled(
+                    tr!("Awaiting next message", "En attente du prochain message"),
+                    theme::fg(HINT),
+                )
+            }
+        };
+        lines.push(detail);
+        if known.tokens.is_none() {
+            if let Some((model, tokens, window)) = &app.previous_context {
+                let previous = trf!("Previous · {model}", "Précédent · {model}");
+                lines.push(Line::styled(truncate(&previous, room), theme::fg(MUTED)));
+                let count = activity::count(*tokens);
+                let counts =
+                    window.map_or(count.clone(), |w| format!("{count} / {}", short_count(w)));
+                lines.push(Line::styled(
+                    truncate(&trf!("{counts} tokens", "{counts} jetons"), room),
+                    theme::fg(MUTED),
+                ));
+            }
+        }
     }
     lines.extend([
         value(
@@ -3004,12 +3051,13 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             app.family().color(),
         ),
         pair(tr!("Model", "Modèle"), &session_model_name(app), room, BLUE),
-        pair(
-            "Effort",
-            &app.effort_name().unwrap_or_else(|| "…".to_owned()),
-            room,
-            BLUE,
-        ),
+    ]);
+    if let Some(effort) = app.effort_name().or_else(|| {
+        (!app.efforts().is_empty()).then(|| tr!("Model default", "Défaut du modèle").to_owned())
+    }) {
+        lines.push(pair("Effort", &effort, room, BLUE));
+    }
+    lines.extend([
         match app.settings.mode.as_str() {
             mode if app.bash_harness => {
                 let label = if mode == BYPASS { "yolo" } else { mode };
@@ -3622,12 +3670,17 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
             Ok(at) => (*at, visible[*at]),
         };
         let (at, choice) = choice;
-        let hint_room = if matches!(picker.kind, PickerKind::Mode | PickerKind::Config) {
+        let hint_room = if matches!(
+            picker.kind,
+            PickerKind::Mode | PickerKind::Config | PickerKind::ModelSettings
+        ) {
             room.saturating_sub(width(&choice.label) + 7)
         } else {
             room / 2
         };
-        let hint = if picker.kind == PickerKind::Config && width(&choice.hint) > hint_room {
+        let hint = if matches!(picker.kind, PickerKind::Config | PickerKind::ModelSettings)
+            && width(&choice.hint) > hint_room
+        {
             let state = choice.hint.split(" · ").next().unwrap_or_default();
             truncate(state, room / 2)
         } else {

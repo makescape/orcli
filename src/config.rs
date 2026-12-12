@@ -254,6 +254,7 @@ impl Defaults {
         prefer!(self.chrome, layer.chrome;
             alerts, notify, hooks, terminal_title, theme, reduced_motion, mouse, queue_during_turn, vim,
             composer_context, status_line, timestamps, density, snap_prompt_to_top, update, update_channel,
+            remember_model_settings, prefer_largest_context, auto_compact,
         );
         self.chrome.keys.extend(layer.chrome.keys);
     }
@@ -391,6 +392,25 @@ fn read_layer(
             "vim" => defaults.chrome.vim = Some(boolean(value, path, &key)?),
             "composer_context" => {
                 defaults.chrome.composer_context = Some(boolean(value, path, &key)?)
+            }
+            "remember_model_settings" => {
+                defaults.chrome.remember_model_settings = Some(boolean(value, path, &key)?)
+            }
+            "prefer_largest_context" => {
+                defaults.chrome.prefer_largest_context = Some(boolean(value, path, &key)?)
+            }
+            "auto_compact" => {
+                defaults.chrome.auto_compact =
+                    Some(chrome::AutoCompact::parse(text()?).ok_or_else(|| {
+                        invalid(
+                            path,
+                            &key,
+                            tr!(
+                                "expected auto, off, a percentage or a token count",
+                                "auto, off, un pourcentage ou un nombre de jetons attendu"
+                            ),
+                        )
+                    })?);
             }
             "status_line" => {
                 let items = value
@@ -593,6 +613,20 @@ mod tests {
             (r#"{"profiles": {}}"#, "profiles"),
             (r#"{"theme": true}"#, "theme"),
             (r#"{"composer_context": "on"}"#, "composer_context"),
+            (
+                r#"{"remember_model_settings":1}"#,
+                "remember_model_settings",
+            ),
+            (
+                r#"{"prefer_largest_context":"largest"}"#,
+                "prefer_largest_context",
+            ),
+            (r#"{"auto_compact":"0%"}"#, "auto_compact"),
+            (r#"{"auto_compact":"101%"}"#, "auto_compact"),
+            (
+                r#"{"auto_compact":"18446744073709551615k"}"#,
+                "auto_compact",
+            ),
             (r#"{"status_line": ["imaginary"]}"#, "status_line"),
         ] {
             std::fs::write(&project, input).unwrap();

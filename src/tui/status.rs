@@ -1160,6 +1160,18 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
             switch(chrome.composer_context, true),
         ),
         (
+            tr!("Remember per model", "Mémoriser par modèle").to_owned(),
+            switch(chrome.remember_model_settings, true),
+        ),
+        (
+            tr!("Prefer largest context", "Préférer la fenêtre maximale").to_owned(),
+            switch(chrome.prefer_largest_context, false),
+        ),
+        (
+            tr!("Default auto-compact", "Compactage par défaut").to_owned(),
+            said(chrome.auto_compact.unwrap_or_default().id(), TEXT),
+        ),
+        (
             tr!("Message times", "Heure des messages").to_owned(),
             switch(chrome.timestamps, true),
         ),

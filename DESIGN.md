@@ -242,7 +242,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   and `Tools Used  4`. In French, show `Contexte`, `95 % restants`,
   `12 547 / 258 k jetons utilisés`, `0,12 $ dépensés` and `Outils utilisés  4`.
   When only the token count is known, show `7,038 tokens · limit unknown` or
-  `7 038 jetons · limite inconnue`. With no reading, show `…`. Leave the gauge and
+  `7 038 jetons · limite inconnue`. Before the next measurement show the selected
+  window if known and a short waiting label. After a model or window change keep the
+  last count separately with its model name. Drop it on a new reading or session.
+  Hide the effort row when the model offers no effort and none is selected. Leave the gauge and
   percentage out until both counts are available. Use the latest request for this engine and
   model. Never divide cumulative spend by a model limit. Prefer a measured session window.
   Prefix the percentage with `≈` in the sidebar and composer when the limit comes from the
@@ -372,6 +375,16 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   loading and harness errors inside the frame, and its bottom row shows the favorite shortcut.
   Its reset choice is a single `Default (Opus 5.5)` row with the catalog's default model name
   when known, or `Default` when the catalog does not name it.
+  Choosing a model, including with `/model <id>`, opens its settings in the same modal
+  when the catalog offers choices. Show the model name, available reasoning effort,
+  context window and automatic compaction, then `Remember settings` and `Apply`.
+  Enter opens a value list or toggles a switch. Esc in a list returns to the draft.
+  Esc in the draft cancels the entire change. Only Apply changes the next message.
+  `/effort`, `/context` (`/contexte`) and `/autocompact` (`/compactage`) open the
+  corresponding control directly. Report unsupported settings inside the modal.
+  Window sizes come from the selected model. Automatic compaction offers only
+  the engine's supported defaults, thresholds and off switch. A Codex window or
+  native threshold change on an open thread warns that the next message uses a recap.
   Another engine may be chosen between turns. On daemons advertising `engineSwitchProtocol`, the
   next message names the target engine and its own instance in `harness_send` while the task stays
   open. The daemon prepares the context and reports `task.engine_changed`. A refusal returns the
@@ -839,10 +852,15 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Use the sidebar's remaining percentage and colours. Keep Shell or Vim first and
   preserve the model controls on the right. Shorten to `Context 95% left`, then
   `Ctx 95% left` when needed. Omit the whole label if it still does not fit.
-  Unknown or invalid measurements leave the border clear.
+  While waiting after a change, show the selected window if known, without a gauge
+  or a percentage from the previous model. Leave the border clear if it does not fit.
 - **Settings**. `/config` (`/réglages`) opens a modal. Select `Composer context`
   (`Contexte dans la saisie`) to toggle the label and save `composer_context` in the
-  user settings. It starts enabled and is independent of the sidebar.
+  user settings. It starts enabled and is independent of the sidebar. The modal also
+  sets the default window, auto-compaction and whether choices are remembered.
+  Remembering starts on. Keep choices by engine and model in `last.json`. With
+  remembering off, changing the model or its settings only affects this session.
+  Personal provider configuration files are never edited.
 - **Configurable status line**. A nonempty `status_line` adds items in display order.
   `engine`, `model`, `effort`, `mode`, `context`, `cost`, `branch`, `folder`,
   `quota` and `clock`. They follow the current turn state and notices, and use

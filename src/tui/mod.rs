@@ -1876,6 +1876,60 @@ mod tests {
     }
 
     #[test]
+    fn model_switch_keeps_the_previous_reading_separate_until_the_new_request_arrives() {
+        use crate::i18n::{with, Lang};
+        for (lang, old, count, waiting, maximum, latest) in [
+            (
+                Lang::En,
+                "Previous · grok-4.7-build-fast",
+                "4,750 / 256k tokens",
+                "Awaiting next message",
+                "Context 500k max",
+                "10,000 / 500k tokens used",
+            ),
+            (
+                Lang::Fr,
+                "Précédent · grok-4.7-build-fast",
+                "4 750 / 256 k jetons",
+                "En attente du prochain message",
+                "Contexte 500 k max.",
+                "10 000 / 500 k jetons utilisés",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("grok", "Grok"));
+                let task = app.task.clone().unwrap();
+                app.settings.model = Some("grok-4.7-build-fast".into());
+                app.models = vec![
+                    json!({"id":"grok-4.7-build-fast","contextWindow":256000}),
+                    json!({"id":"grok-4.7","contextWindow":256000,"contextWindows":[256000,500000],"autoCompact":"history"}),
+                ];
+                let usage = |seq: u64, id: &str, total: u64, window: u64| {
+                    Msg::Daemon(Incoming::Event(json!({
+                        "type":"activity","taskId":task,"kind":"engine.grok.usage","seq":seq,
+                        "payload":{"usage":{"model":id,"totalTokens":total,"contextWindow":window}}
+                    })))
+                };
+                app.update(usage(1, "grok-4.7-build-fast", 4750, 256000));
+                for text in ["/model grok-4.7", "context", "500k", "apply"] {
+                    type_text(&mut app, text);
+                    press(&mut app, KeyCode::Enter);
+                }
+                assert!(app.dialog.is_none());
+                let rows = screen(&mut app, 180, 44);
+                for expected in [old, count, waiting, maximum] {
+                    assert!(has(&rows, expected), "{expected} {rows:#?}");
+                }
+                assert!(!has(&rows, "Effort") && !has(&rows, "98%") && !has(&rows, "98 %"));
+                assert!(!has(&screen(&mut app, 54, 18), old));
+                app.update(usage(2, "grok-4.7", 10000, 500000));
+                let rows = screen(&mut app, 180, 44);
+                assert!(has(&rows, latest) && !has(&rows, old) && !has(&rows, count));
+            });
+        }
+    }
+
+    #[test]
     fn grok_context_shows_the_same_catalog_estimate_in_both_places() {
         use crate::i18n::{with, Lang};
         for (lang, remaining, detail, unknown) in [
@@ -4749,7 +4803,10 @@ mod tests {
             .iter()
             .position(|row| row.ends_with("Contexte"))
             .unwrap();
-        assert!(wide[heading + 1].ends_with("…"), "{wide:#?}");
+        assert!(
+            wide[heading + 1].ends_with("En attente du prochain message"),
+            "{wide:#?}"
+        );
         assert!(!has(&wide, "restants") && has(&wide, "0,00 $ dépensés"));
         assert!(has(&wide, "Outils utilisés  0"));
         // The turn ends: the journal says what it spent.

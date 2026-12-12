@@ -273,10 +273,26 @@ whose model, effort, speed and mode each open their list on a click.
 
 Press `ctrl+p` to open the command palette or type `/` in an empty composer to see suggestions.
 Tab completes a name or value. Enter opens the selected command in a dialog. For example,
-`/config` opens display settings, `/effort high` highlights `high` and `/rename First draft`
+`/config` opens settings, `/effort high` highlights `high` and `/rename First draft`
 lets you edit the title. Press Enter in the dialog to apply the choice. Actions such as
 `/new` and `/quit` wait for confirmation. Esc, the close button and a click outside dismiss
 the dialog or go back one level. With the composer active, Esc stops the running turn.
+
+Use `/model` to choose a model, or enter its ID directly with `/model grok-4.7`.
+When the catalog offers controls, the dialog shows the available reasoning efforts,
+context windows and auto-compaction choices for that model. Select **Apply** to use
+the draft on the next message. Esc in a list returns to the draft. Esc in the draft
+leaves the active model unchanged. Use `/effort`, `/context` or `/autocompact` to
+change one setting directly. Each opens a dialog, including with a value such as
+`/context 500k`, `/autocompact 80%` or `/autocompact 150k`.
+
+Grok can offer 256k and 500k as local history budgets. At 70% by default, the
+next turn keeps excerpts of recent messages and drops completed tool exchanges.
+Codex uses the account catalog. Changing its thread limits starts a new thread
+with a recap in the same task. The Claude Code SDK accepts a compaction window
+from 100k to 1M tokens without changing model capacity. `/autocompact auto`
+restores the engine default. `off` is available for Grok and the Claude SDK.
+Use `/compact` for a manual request on a supported idle session.
 
 `shift+tab` cycles through Plan, Auto and YOLO. `/plan` switches between Plan and the last build
 mode. `$` at the start of a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
@@ -444,6 +460,17 @@ to `Context 75% left`, then `Ctx 75% left`, and disappears if there is no room.
 Open `/config` and press Enter on **Composer context** to hide or show the label.
 This saves `"composer_context": false` or `true` (the default) in your user
 `config.json`. The sidebar gauge stays visible when the sidebar is open.
+Changing models leaves the previous token count under its original model.
+The new model gets a percentage after its first measurement.
+
+The other `/config` choices set defaults for the interactive client.
+`"remember_model_settings": true` stores choices by engine and model in
+`last.json`. Turn it off to make changes only for the current session.
+`"prefer_largest_context": true` selects the largest listed window when available
+instead of the usual model default. `"auto_compact": "auto"` also accepts
+`"off"`, a percentage such as `"80%"` or a token count such as `"150k"`.
+Only supported defaults apply. Saved model choices take priority over these
+defaults. Provider configuration files are never edited.
 
 Omit `status_line` or set it to `[]` for the default display. A nonempty array
 selects the items and their order. For example, `"status_line": ["branch", "context", "clock"]`

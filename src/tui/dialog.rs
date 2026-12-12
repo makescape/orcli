@@ -11,6 +11,10 @@ pub enum PickerKind {
     Command,
     Engine,
     Model,
+    ModelSettings,
+    Context,
+    AutoCompact,
+    DefaultCompact,
     /// The reasoning effort of the model, after it or with `/effort`.
     Effort,
     Speed,
@@ -153,8 +157,10 @@ pub struct Picker {
     /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
     /// where that character and what follows it stay as they filter the list.
     pub inline: bool,
-    /// An explicit /model value selects only the model, without the follow-up effort.
+    /// An explicit model value filters the catalog without the reset row.
     pub model_argument: bool,
+    /// Carried only while editing an uncommitted model selection.
+    pub model_draft: Option<Box<super::app::preferences::Draft>>,
     pub session_tree: bool,
 }
 
@@ -175,6 +181,7 @@ impl Picker {
             back: None,
             inline: false,
             model_argument: false,
+            model_draft: None,
             session_tree: false,
         }
     }
@@ -599,6 +606,16 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("model", tr!("Change model", "Changer de modèle"), "/model"),
         (
+            "context",
+            tr!("Context window", "Fenêtre de contexte"),
+            "/context",
+        ),
+        (
+            "autocompact",
+            tr!("Auto-compact", "Compactage automatique"),
+            "/autocompact",
+        ),
+        (
             "effort",
             tr!("Reasoning effort", "Effort de raisonnement"),
             "/effort",
@@ -804,6 +821,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
         &["logout", "deconnexion", "déconnexion", "signout"],
     ),
     ("model", &["model", "modele", "modèle", "models"]),
+    ("context", &["context", "contexte"]),
+    ("autocompact", &["autocompact", "compactage"]),
     ("effort", &["effort"]),
     ("speed", &["speed", "vitesse"]),
     ("plan", &["plan", "build", "construction"]),
@@ -941,6 +960,8 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
         "engine" | "login" => tr!("[engine]", "[moteur]"),
         "model" => tr!("[model]", "[modèle]"),
         "effort" => tr!("[effort]", "[effort]"),
+        "context" => tr!("[window]", "[fenêtre]"),
+        "autocompact" => tr!("[auto|off|percent|tokens]", "[auto|off|pourcentage|jetons]"),
         "lang" => tr!("[language]", "[langue]"),
         "rename" => tr!("[title]", "[titre]"),
         "btw" => tr!("<question>", "<question>"),
@@ -966,7 +987,8 @@ pub fn palette_section(id: &str) -> &'static str {
         | "diff" | "btw" => {
             tr!("Session", "Session")
         }
-        "engine" | "model" | "effort" | "speed" | "plan" | "place" | "add-dir" => {
+        "engine" | "model" | "effort" | "context" | "autocompact" | "speed" | "plan" | "place"
+        | "add-dir" => {
             tr!("Model & mode", "Modèle et mode")
         }
         "skills" | "agents" | "workers" | "init" | "review" => {
@@ -982,6 +1004,8 @@ pub fn value_kind(id: &str) -> Option<PickerKind> {
         "engine" => PickerKind::Engine,
         "login" => PickerKind::Login,
         "model" => PickerKind::Model,
+        "context" => PickerKind::Context,
+        "autocompact" => PickerKind::AutoCompact,
         "effort" => PickerKind::Effort,
         "lang" => PickerKind::Lang,
         _ => return None,
@@ -1161,12 +1185,54 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "fork", "undo", "redo", "compact", "rename", "goal", "btw",
-                "delete", "diff", "engine", "model", "effort", "speed", "plan", "place", "add-dir",
-                "skills", "agents", "workers", "init", "review", "apply", "details", "sidebar",
-                "find", "copy", "export", "login", "logout", "lang", "config", "theme", "vim",
-                "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps", "editor",
-                "help", "quit"
+                "new",
+                "resume",
+                "fork",
+                "undo",
+                "redo",
+                "compact",
+                "rename",
+                "goal",
+                "btw",
+                "delete",
+                "diff",
+                "engine",
+                "model",
+                "context",
+                "autocompact",
+                "effort",
+                "speed",
+                "plan",
+                "place",
+                "add-dir",
+                "skills",
+                "agents",
+                "workers",
+                "init",
+                "review",
+                "apply",
+                "details",
+                "sidebar",
+                "find",
+                "copy",
+                "export",
+                "login",
+                "logout",
+                "lang",
+                "config",
+                "theme",
+                "vim",
+                "density",
+                "doctor",
+                "status",
+                "update",
+                "mcp",
+                "mcps",
+                "rules",
+                "ps",
+                "editor",
+                "help",
+                "quit"
             ]
         );
         let hint = |lang, id| {
