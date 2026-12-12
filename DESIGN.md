@@ -165,7 +165,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   its own is asked for only when a task is prepared or started there, and one made but never
   started in is deleted when orcli leaves it (another session resumed, orcli quit).
   Quitting gives the harness two seconds for that, after the terminal is given back: a folder
-  a daemon that does not answer keeps stays in its data, swept by nothing. The
+  a daemon that does not answer keeps stays in its data, swept by nothing. A known
+  signed-out account without a connected CLI does not prepare a session. A new login
+  retires any unused preparation for that engine. Before the first message in a
+  prepared session without a project, ask the harness for that task's folder again.
+  The harness can remove it when preparation fails or expires. The
   input at the bottom, on the footer; the row above it is kept for a toast. Between them, centred
   in height, a card as Grok's (as wide as the screen less three columns on each side, a rounded
   `BORDER_DIM` border, a row and two columns of margin): Bloub (24 × 12 cells) on its left, then
@@ -405,8 +409,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   in the browser, then its link in `LINK`, cut at the width of the box: one link over every row it
   takes, underlined whole under the mouse, opened whole by `ctrl+click` and copied whole by `ctrl+y`;
   `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`TEXT`)
-  for the code its page may give. A ChatGPT sign-in by device code (Linux) shows instead one `TEXT`
-  sentence `Ouvre <page> et saisis le code <code>`, the code alone on its row in bold `STRONG`, and
+  for the code its page may give. A device sign-in for ChatGPT or Grok shows the page and
+  instructions in `TEXT`. The code appears exactly once, on its own row in bold `STRONG`, and
   `ctrl+y` copies the code; no browser opens. Until the code comes, `en attente du code de
   connexion…` in `FAINT`, and no page to click. Once ChatGPT accepts it the code goes and the box
   says `Code accepté : connexion en cours…`, unless the sign-in failed: its error then. An engine billed to the API (OpenRouter): its key in the same

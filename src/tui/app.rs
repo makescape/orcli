@@ -4605,6 +4605,11 @@ impl App {
                 });
                 // Use the check for this attempt before refreshing the accounts.
                 if let Some((engine, _)) = &connected {
+                    // A prepared task is bound to the previous login, even if
+                    // the engine and the default instance have the same names.
+                    if self.prepared.as_ref().is_some_and(|p| p.engine == *engine) {
+                        self.drop_prepared();
+                    }
                     self.reconnect_signed_out_cli(engine);
                 }
                 // A key changes the listing alone; a sign-in, the accounts.
@@ -5718,7 +5723,11 @@ impl App {
                 .engines
                 .iter()
                 .find(|one| one["id"] == engine.as_str())?;
-            if described["enabled"] == false {
+            if described["enabled"] == false
+                || (described["accounts"] == true
+                    && self.signed_in(&engine) == Some(false)
+                    && !self.via_cli(&engine))
+            {
                 return None;
             }
             Some((engine, self.instance()))
@@ -5766,7 +5775,9 @@ impl App {
                 path: Some(path),
                 ..
             }) => (task.clone(), json!(path)),
-            _ => (new_task_id(), json!(self.settings.folder)),
+            // Dropping another preparation also retires its session folder.
+            Some(_) => return self.ask_own_folder(),
+            None => (new_task_id(), json!(self.settings.folder)),
         };
         let mut params = json!({
             "taskId": task,
@@ -10302,7 +10313,16 @@ impl App {
         // One prepared for something else is removed, and none is asked for now:
         // a preparation sent beside its own first message would race it.
         let task = match self.prepared.take() {
-            Some(prepared) if prepared.is_for(&engine, &instance, &placement) => prepared.task,
+            Some(prepared) if prepared.is_for(&engine, &instance, &placement) => {
+                // A failed or expired preparation can disappear silently along
+                // with its folder. Ask the harness to ensure it exists again
+                // under the same task id before sending the first message.
+                if let Some(own) = &mut self.own_folder {
+                    own.path = None;
+                    own.asked = false;
+                }
+                prepared.task
+            }
             other => {
                 self.prepared = other;
                 self.drop_prepared();
@@ -15906,6 +15926,95 @@ mod tests {
             .unwrap();
         account(app, index, Ok(json!({"connected":connected})));
         listing(app, Ok(json!([])));
+    }
+
+    #[test]
+    fn grok_first_session_without_a_project_waits_for_a_usable_login() {
+        let mut app = with_grok(json!(["device"]));
+        app.settings.engine = Some("grok".into());
+        app.settings.model = Some("grok-4.7-build-fast".into());
+        app.work_alone("no project".into());
+        grok_account(&mut app, false);
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        assert!(calls_of(&app, "harness_session_folder").is_empty());
+        assert!(calls_of(&app, "harness_prepare").is_empty());
+
+        send_text(&mut app, "/connect grok");
+        grok_account(&mut app, false);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+        grok_account(&mut app, true);
+        let folders = calls_of(&app, "harness_session_folder");
+        assert_eq!(folders.len(), 1);
+        let task = folders[0]["taskId"].as_str().unwrap().to_owned();
+        let path = format!("/data/sessions/{task}");
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!(path)),
+        ));
+        let prepared = calls_of(&app, "harness_prepare");
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0]["repo"], path);
+        assert!(calls_of(&app, "harness_start").is_empty());
+        send_text(&mut app, "hello");
+        assert_eq!(calls_of(&app, "harness_session_folder").len(), 2);
+        assert!(calls_of(&app, "harness_start").is_empty());
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!(path)),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["taskId"], task);
+        assert_eq!(started[0]["repo"], path);
+        assert_eq!(started[0]["consigne"], "hello");
+        assert_eq!(started[0]["model"], "grok-4.7-build-fast");
+        assert!(calls_of(&app, "harness_send").is_empty());
+    }
+
+    #[test]
+    fn grok_first_message_renews_a_folder_the_harness_can_remove_after_preparation() {
+        let mut app = with_grok(json!(["device"]));
+        app.settings.engine = Some("grok".into());
+        app.work_alone("no project".into());
+        grok_account(&mut app, true);
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        let task = app.own_folder.as_ref().unwrap().task.clone();
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!("/old")),
+        ));
+        assert_eq!(calls_of(&app, "harness_prepare")[0]["repo"], "/old");
+        // The daemon can reap an unused task without announcing its closure.
+        send_text(&mut app, "hello");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(
+            calls_of(&app, "harness_session_folder"),
+            [json!({"taskId":task}), json!({"taskId":task})]
+        );
+        app.update(Msg::Reply(Call::SessionFolder(task), Ok(json!("/renewed"))));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["repo"], "/renewed");
+        assert_eq!(started[0]["consigne"], "hello");
+    }
+
+    #[test]
+    fn grok_first_message_never_reuses_a_preparation_from_before_reauthentication() {
+        let mut app = with_grok(json!(["device"]));
+        app.settings.engine = Some("grok".into());
+        grok_account(&mut app, true);
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        let old = app.prepared.as_ref().unwrap().task.clone();
+        send_text(&mut app, "/connect grok");
+        grok_account(&mut app, true);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+        assert_eq!(calls_of(&app, "harness_delete"), [json!({"taskId":old})]);
+        assert!(app.prepared.is_none());
+        assert!(calls_of(&app, "harness_start").is_empty());
+        grok_account(&mut app, true);
+        assert_eq!(calls_of(&app, "harness_prepare").len(), 2);
     }
 
     #[test]
