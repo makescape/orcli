@@ -3425,6 +3425,14 @@ impl App {
                         "limit": 1,
                     }),
                 ));
+                // A cache measurement belongs to the engine that produced it.
+                reads.push((
+                    StatusRead::Cache,
+                    "harness_journal",
+                    json!({
+                        "taskId": task, "kinds": ["cache.miss", "task.engine_changed"], "limit": 1,
+                    }),
+                ));
             }
         }
         self.dialog = Some(Dialog::Report(Report {
@@ -7131,6 +7139,12 @@ impl App {
                             StatusRead::Usage => status.usage = value,
                             StatusRead::Journal => status.journal = value,
                             StatusRead::Context => status.context = value,
+                            StatusRead::Cache => {
+                                let event = &value[0];
+                                if event["kind"] == "cache.miss" {
+                                    status.cache_drop = event["payload"]["missedTokens"].as_u64();
+                                }
+                            }
                         }
                     }
                 }
@@ -14659,7 +14673,7 @@ mod tests {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
             let sent = app.sent.borrow();
-            let calls = &sent[sent.len() - 4..];
+            let calls = &sent[sent.len() - 5..];
             assert_eq!(calls[0].0, "harness_usage_summary");
             let start = calls[0].1["sinceMs"].as_i64().unwrap();
             let end = calls[0].1["untilMs"].as_i64().unwrap();
@@ -14682,6 +14696,15 @@ mod tests {
             assert!(calls[3].1["kind"]
                 .as_str()
                 .is_some_and(|kind| kind.starts_with("engine.") && kind.ends_with(".context")));
+            assert_eq!(
+                calls[4],
+                (
+                    "harness_journal",
+                    json!({
+                        "taskId": "desk-existing", "kinds": ["cache.miss", "task.engine_changed"], "limit": 1,
+                    })
+                )
+            );
             drop(sent);
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
@@ -14694,7 +14717,7 @@ mod tests {
             panic!("status did not open");
         };
         let status = report.status.unwrap();
-        assert_eq!(status.pending, 4);
+        assert_eq!(status.pending, 5);
         assert!(status.account.is_null());
     }
 

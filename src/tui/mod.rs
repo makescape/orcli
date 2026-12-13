@@ -1161,16 +1161,20 @@ mod tests {
     }
 
     #[test]
-    fn projected_cache_and_unconfirmed_follow_up_notices_each_render_once() {
+    fn cache_diagnostics_move_to_usage_without_hiding_actionable_notices() {
         use crate::i18n::{with, Lang};
-        for (lang, cache) in [
-            (Lang::Fr, "Cache du prompt manqué : 31 000 jetons renvoyés sans cache (début du contexte modifié)"),
-            (Lang::En, "Prompt cache missed: 31,000 tokens sent again without the cache (the start of the context changed)"),
+        for (lang, reading) in [
+            (
+                Lang::Fr,
+                "Dernière baisse · 31 000 jetons réutilisés en moins",
+            ),
+            (Lang::En, "Last drop · 31,000 fewer tokens reused"),
         ] {
             with(lang, || {
                 let (tx, _) = channel();
                 let mut app = App::new(None, tx, settings());
                 app.task = Some("desk-notices".into());
+                app.update(engines());
                 let send = |app: &mut App, event| {
                     app.update(Msg::Daemon(crate::daemon::Incoming::Event(event)));
                 };
@@ -1185,13 +1189,34 @@ mod tests {
                     }]}));
                 }
                 let rows = screen(&mut app, 160, 44);
-                for text in [cache,
+                assert!(
+                    !has(&rows, "Prompt cache missed") && !has(&rows, "Cache du prompt manqué")
+                );
+                for text in [
                     "Changing model to Sonnet may resend about 31\u{202f}000 tokens without the cache.",
                     "Delivery unconfirmed for follow-up “Check the schema”. It will not be resent.",
                 ] {
                     assert_eq!(rows.iter().filter(|row| row.contains(text)).count(), 1, "{rows:#?}");
                 }
-                assert!(app.sent.borrow().iter().all(|(method, _)| *method != "harness_send"));
+                assert!(app
+                    .sent
+                    .borrow()
+                    .iter()
+                    .all(|(method, _)| *method != "harness_send"));
+                app.editor.set("/status".into());
+                press(&mut app, KeyCode::Enter);
+                app.update(Msg::Reply(
+                    Call::StatusReport(1, status::StatusRead::Cache),
+                    Ok(json!([{"kind":"cache.miss", "payload":{"missedTokens":31000}}])),
+                ));
+                press(&mut app, KeyCode::Right);
+                press(&mut app, KeyCode::Right);
+                let rows = screen(&mut app, 160, 44);
+                assert_eq!(
+                    rows.iter().filter(|row| row.contains(reading)).count(),
+                    1,
+                    "{rows:#?}"
+                );
             });
         }
     }

@@ -212,10 +212,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   columns), the status line says the notice in words in the same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
   is said in orcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
   on screen; with `--debug` it also says why the kernel restarted (`mode yolo : le noyau Python a
-  redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
-  cache (`cache.miss`) is said in the language of the interface:
-  `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`. The cache warning when changing model (`cache.model_change`) and the notice of an
+  redémarré hors sandbox, ses variables sont perdues`). A drop in cache reuse (`cache.miss`)
+  belongs in the Usage tab of `/status`. It never splits a streaming answer or appears as a
+  warning in a restored thread. The cache warning when changing model (`cache.model_change`) and the notice of an
   unconfirmed follow-up (`turn.steer_unconfirmed`) appear once each in the conversation with the
   harness's words. Three more are information rows in `MUTED`, in orcli's words, the raw text kept
   when it does not parse: a change of engine (`task.engine_changed`, `claude:cli>codex:default`)
@@ -531,7 +530,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
     read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
-    the session (estimated cost, context, tool calls); each quota window of the account
+    the session (estimated cost, context, tool calls and latest measured drop in prompt cache
+    reuse for this engine, when known), each quota window of the account
     by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when orcli
     does not know it), a gauge up to fifty cells as Grok's (`██████████░░░░░░░░░░`, filled in
     `MUTED`, `YELLOW` from 70% and `RED` from 90%, the rest `░` in `FAINT`), the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
