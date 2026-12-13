@@ -6640,11 +6640,11 @@ mod tests {
     }
 
     #[test]
-    fn slash_completion_hands_the_keyboard_to_a_modal_on_enter() {
+    fn bare_slash_commands_hand_the_keyboard_to_a_modal_on_enter() {
         let commands = dialog::slash_commands();
         for line in commands.iter().map(|(_, line, _)| line.as_str()).chain([
             "/réglages",
-            "/lang en",
+            "/langue",
             "/clear",
             "/exit",
             "/sessions",

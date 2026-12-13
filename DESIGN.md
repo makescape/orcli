@@ -360,9 +360,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
 - **Dialogs**. Completions stay against the composer while typing. The permission mode
-  control on the toolbar keeps its quick list above the input. Enter on a slash
-  command opens its modal. An engine already chosen inline or specified by name skips
-  the engine list. A picker, report or existing confirmation opens directly.
+  control on the toolbar keeps its quick list above the input. Enter on a command
+  alone opens its dialog. A valid argument or chosen suggestion applies the value
+  directly. A model with additional settings opens its draft for approval.
   Commands taking text open an editable field with any arguments already typed. An action
   such as `/new`, `/plan` or `/quit` waits for confirmation. An unavailable command explains
   why in a dismissible dialog. Esc cancels without running the action. Keyboard shortcuts
@@ -930,10 +930,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
   completes `/name `, `enter` opens the selected command's modal. With no command of that
   name, `enter` sends the line as a message. `/clear`, `/exit`, `/sessions` and `/models` are aliases.
-  A space after `/model`, `/effort`, `/engine`, `/connect` or `/lang` opens value completions,
-  filtered as the value is typed. Tab completes the highlighted value. Enter accepts an
-  engine choice once. Without an engine, show the picker. Unmatched text stays editable
-  in the picker. For other values Enter preselects the value and the next Enter applies it.
+  A space after `/model`, `/effort`, `/context`, `/autocompact`, `/engine`, `/connect` or
+  `/lang` opens value completions. Tab fills in the highlighted value without applying it.
+  Enter accepts the choice once. Validate typed numbers against the model even when
+  they partially match a suggestion. Invalid numbers show an error. Unmatched names
+  stay editable in the picker.
 - **Vim composer**: off by default. `/vim` toggles it, or set `"vim": true` in
   the configuration. The composer labels Insert and Normal. Esc from Insert changes
   mode without stopping a turn, and Esc from Normal keeps the existing stop binding.

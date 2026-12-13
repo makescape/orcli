@@ -13874,13 +13874,10 @@ impl App {
                     self.dialog = None;
                     return self.submit();
                 }
+                // A trailing space alone must not switch engines or models or start login.
                 let bare = matches!(
                     kind,
-                    PickerKind::Engine
-                        | PickerKind::Login
-                        | PickerKind::Model
-                        | PickerKind::Context
-                        | PickerKind::AutoCompact
+                    PickerKind::Engine | PickerKind::Login | PickerKind::Model
                 ) && picker.filter.is_empty()
                     && picker.selected == 0;
                 self.dialog = None;
@@ -19177,8 +19174,7 @@ mod tests {
             pick_in_list(&mut app, "Default");
             assert!(app.settings.model.is_none());
             app.open_slash_command("model", "default");
-            assert_eq!(picker_of(&app).chosen().unwrap().id, "default");
-            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.dialog.is_none());
             assert_eq!(app.settings.model.as_deref(), Some("default"));
 
             app.models[0]["description"] = json!("Recommended");
@@ -19573,7 +19569,7 @@ mod tests {
         pick_in_list(&mut first, "apply");
         for (command, value) in [("context", "500000"), ("autocompact", "83%")] {
             first.open_slash_command(command, value);
-            press(&mut first, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(first.dialog.is_none(), "{command} {value}");
         }
         first.open_slash_command("model", "regular");
         pick_in_list(&mut first, "effort");
@@ -19602,6 +19598,34 @@ mod tests {
     }
 
     #[test]
+    fn inline_context_selection_applies_once_and_tab_only_completes() {
+        let mut app = app();
+        grok_preferences(&mut app);
+        type_text(&mut app, "/context ");
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "500k");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.editor.is_empty());
+        assert_eq!(app.selected_window(), Some(500000));
+
+        type_text(&mut app, "/contexte 25");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/contexte 256k");
+        assert_eq!(app.selected_window(), Some(500000));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.editor.is_empty());
+        assert_eq!(app.selected_window(), Some(256000));
+        type_text(&mut app, "/context ");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "auto");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.current_context().window, None);
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert!(calls_of(&app, "harness_send").is_empty());
+    }
+
+    #[test]
     fn invalid_typed_context_values_do_not_accept_fuzzy_substring_matches() {
         let mut app = app();
         grok_preferences(&mut app);
@@ -19626,12 +19650,14 @@ mod tests {
         let mut app = app();
         app.models = vec![json!({"id":"opus","autoCompact":"sdk"})];
         app.settings.model = Some("opus".into());
-        app.open_slash_command("autocompact", "500k");
+        app.open_slash_command("autocompact", "");
         let picker = picker_of(&app);
-        assert_eq!(picker.chosen().unwrap().id, "500k");
         assert!(!picker.choices.iter().any(|c| c.id.ends_with('%')));
         assert!(picker.choices.iter().any(|c| c.id == "off"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        type_text(&mut app, "/autocompact 500k");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
         assert_eq!(
             preference_message(&app)["modelContext"]["autoCompact"],
             json!({"tokens":500000})
@@ -19653,9 +19679,14 @@ mod tests {
         assert!(!picker.choices.iter().any(|c| c.id == "off"));
         assert!(picker.choices.iter().any(|c| c.id == "80%"));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.task = Some("active".into());
         app.open_slash_command("context", "872k");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
         assert_eq!(app.selected_window(), Some(872000));
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("nouveau fil avec un résumé"));
     }
 
     #[test]
@@ -23043,7 +23074,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_values_preselect_the_modal_choice_and_tab_completes_in_the_menu() {
+    fn slash_values_apply_once_and_only_models_with_controls_open_a_draft() {
         let mut app = app();
         with_models(&mut app);
         for line in ["/modele gpt-sol", "/effort high"] {
@@ -23057,8 +23088,7 @@ mod tests {
                 pick_in_list(&mut app, "apply");
                 assert_eq!(app.settings.model.as_deref(), Some(expected));
             } else {
-                assert_eq!(picker_of(&app).chosen().unwrap().id, expected);
-                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert_eq!(app.settings.effort.as_deref(), Some(expected));
             }
             assert!(app.editor.is_empty() && app.dialog.is_none(), "{line}");
         }
@@ -23076,8 +23106,7 @@ mod tests {
         assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
         app.editor.set("/effort medium".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(picker_of(&app).chosen().unwrap().id, "medium");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
         assert_eq!(app.settings.effort.as_deref(), Some("medium"));
 
         type_text(&mut app, "/model gpt-lu");
@@ -23105,11 +23134,15 @@ mod tests {
             .any(|choice| choice.id == "gpt-sol"));
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
+        type_text(&mut app, "/model plain");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.settings.model.as_deref(), Some("plain"));
+
         i18n::with(Lang::En, || {
             app.editor.set("/lang fr".into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            assert_eq!(i18n::lang(), Lang::En);
-            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.dialog.is_none());
             assert_eq!(i18n::lang(), Lang::Fr);
         });
     }

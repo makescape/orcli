@@ -167,12 +167,12 @@ impl App {
         let selected = picker
             .choices
             .iter()
-            .position(|row| row.id.eq_ignore_ascii_case(value))
+            .find(|row| row.id.eq_ignore_ascii_case(value))
             .or_else(|| {
                 picker
                     .choices
                     .iter()
-                    .position(|row| row.label.to_lowercase() == value.to_lowercase())
+                    .find(|row| row.label.to_lowercase() == value.to_lowercase())
             });
         if selected.is_none()
             && matches!(picker.kind, PickerKind::Context | PickerKind::AutoCompact)
@@ -202,24 +202,28 @@ impl App {
             });
             return;
         }
-        if let Some(at) = selected {
-            let row = &picker.choices[at];
-            // A model with controls opens its draft directly. A model
-            // without controls still gets a confirmation in the picker.
-            if matches!(picker.kind, PickerKind::Engine | PickerKind::Login)
-                || picker.kind == PickerKind::Model && self.has_model_controls(&row.id)
-            {
-                let (kind, choice) = (picker.kind, row.clone());
-                self.dialog = None;
-                self.pick(kind, choice);
-                return;
+        if let Some(row) = selected {
+            // Use the same action as Enter in the picker. Models with controls
+            // still open their settings draft before applying the selection.
+            let (kind, choice) = (picker.kind, row.clone());
+            // Direct context changes skip the picker's new-thread warning.
+            let previous = (matches!(kind, PickerKind::Context | PickerKind::AutoCompact)
+                && self.task.is_some()
+                && self
+                    .model_entry()
+                    .is_some_and(|m| m["autoCompact"] == "thread"))
+            .then(|| self.current_context());
+            self.dialog = None;
+            self.pick(kind, choice);
+            if previous.is_some_and(|old| old != self.current_context()) {
+                self.flash(tr!(
+                    "The next message starts a new thread with a recap.",
+                    "Le prochain message ouvrira un nouveau fil avec un résumé."
+                ));
             }
-        }
-        if let Some(Dialog::Picker(picker)) = &mut self.dialog {
-            if selected.is_none() {
-                picker.filter = value.to_owned();
-            }
-            picker.selected = selected.unwrap_or(0);
+        } else if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+            picker.filter = value.to_owned();
+            picker.selected = 0;
         }
     }
 
