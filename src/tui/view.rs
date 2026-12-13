@@ -2318,10 +2318,7 @@ fn update_notice(app: &App) -> Option<(String, Color)> {
             CYAN,
         ),
         UpdateNotice::Installed(what) => (
-            trf!(
-                "{what} installed · restart orcli to use it",
-                "{what} installé · relance orcli pour l’utiliser"
-            ),
+            trf!("{what} installed · /restart", "{what} installé · /restart"),
             GREEN,
         ),
     })

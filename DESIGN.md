@@ -195,8 +195,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   a worktree's detached state, starting commit and source branch when the journal has them.
   Clicking the abbreviated worktree path copies the full path. Above the build, as OpenCode's
   update notice, the update the background check found (`update: orcli 0.2.0 · harness 0.3.1 ·
-  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart orcli to use
-  it` in `GREEN`; the footer says a new finding once (`update available: … (/update)`), and a failed
+  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… installed · /restart`
+  in `GREEN`. The footer says a new finding once (`update available: … (/update)`), and a failed
   install there (`update failed: …`), which drops the notice. Without the sidebar the notice stays:
   under the actions of the home card, and on the status line of a session under 110 columns. Its headings are bold `TEXT`,
   its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
@@ -212,10 +212,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   columns), the status line says the notice in words in the same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
   is said in orcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
   on screen; with `--debug` it also says why the kernel restarted (`mode yolo : le noyau Python a
-  redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
-  cache (`cache.miss`) is said in the language of the interface:
-  `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`. The cache warning when changing model (`cache.model_change`) and the notice of an
+  redémarré hors sandbox, ses variables sont perdues`). A drop in cache reuse (`cache.miss`)
+  belongs in the Usage tab of `/status`. It never splits a streaming answer or appears as a
+  warning in a restored thread. The cache warning when changing model (`cache.model_change`) and the notice of an
   unconfirmed follow-up (`turn.steer_unconfirmed`) appear once each in the conversation with the
   harness's words. Three more are information rows in `MUTED`, in orcli's words, the raw text kept
   when it does not parse: a change of engine (`task.engine_changed`, `claude:cli>codex:default`)
@@ -296,6 +295,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   at once. `/quit` asks for confirmation. Once closed on a session, the terminal keeps `▌orcli`
   (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue orcli -s
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
+- **Restart** (`/restart`, `/redémarrer`): confirm with Enter or cancel with Esc. Relaunch the
+  client in this terminal on the current session ID, or return to the opening screen when
+  no session has started. Leave other clients and the shared daemon running. A pending turn,
+  update or unsent draft gets an explanation in the dialog. A successful restart skips the
+  exit summary and never submits a message.
 - **Resume** (`orcli resume`): a screen of its own at startup. `/resume` opens the same controls
   in a modal over the current session, including while loading. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint
@@ -526,7 +530,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
     read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
-    the session (estimated cost, context, tool calls); each quota window of the account
+    the session (estimated cost, context, tool calls and latest measured drop in prompt cache
+    reuse for this engine, when known), each quota window of the account
     by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when orcli
     does not know it), a gauge up to fifty cells as Grok's (`██████████░░░░░░░░░░`, filled in
     `MUTED`, `YELLOW` from 70% and `RED` from 90%, the rest `░` in `FAINT`), the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
@@ -1099,14 +1104,23 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   line spins and counts its time. Once done, `◆` is `GREEN` for a command that
   succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT` for any other step, `RED` for one that
   failed. Steps of one row follow each other with no
-  blank row; a step that shows more than its row is parted from its neighbours by one. The tree of
-  guides (`├─ └─ │`) and the icons of the kinds (`⌘ ▤ ✎ ⌕ ◍ ⑂`) were left out: Grok's `◆` says a
-  step, its name says its kind. A Grok web step's name is bold `BLUE`. Code that calls a helper of
+  blank row. A step that shows more than its row is parted from its neighbours by one.
+  A Grok web step's name is bold `BLUE`. Code that calls a helper of
   the harness is a step named for it, with what it acts on: `skill operator-diagrams`, `write_file
-  src/main.rs`, `grep fn main`. Code that searches the web or fetches pages
+  src/main.rs`, `grep fn main`. A titled kernel cell keeps its title above the operations it
+  ran, including web searches and fetches. Untitled code that searches the web or fetches pages
   (`orcharness.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
   looks for or `fetch` with the hosts of its pages, and says what it brought back before its
   duration: `6 results · 20s`, `2 pages · 2.8s`.
+  - *Tool tree*. The root keeps its name, duration and status. A cell with nested calls shows
+    their count and a disclosure arrow. Child rows start on the root's marker column with
+    `├─` or `└─` in `FAINT`. A violet dot becomes a green check or a red cross on the same row.
+    A fetch shows the host and HTTP status. An HTTP 4xx or 5xx counts as a failed read even if
+    the tool delivered the response. A search shows its result count. No raw arguments,
+    URL paths or result bodies on these rows. Once a cell has more than four calls, keep the
+    three most recent below a count of the earlier ones, including failures. Click the root or
+    that count, or use `ctrl+o` for the whole branch and normal tool details. The branch stays visible in
+    grouped density. No call is inferred from source code or counted twice in the sidebar.
   - *A command* (a shell, a `Bash`, code that runs) opened, or *any step that failed*, stands
     behind a `┃` on all its rows, as Grok's: `RED` once failed, `GREEN` once it succeeded; what it
     runs in `STRONG` there, as Grok's `Ran <title>`. A command that runs is not barred: it keeps
@@ -1137,8 +1151,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - Any other step opened shows its input on a labelled code panel (Python for `run_code`,
     highlighted), its output on `PANEL`, its error in `RED`. Opened, a search lists what it found,
     one row each (rank in `FAINT`, title, host in `LINK`). The sub-agents of a `delegate` call are
-    rows under it, two columns in, each with its `◆` and its last step (`◆ Revue finished: …`);
-    opened, every step of each. Sub-agents without a call of the turn gather under a `◆
+    branches under it, each with its `◆` and its last step (`└─ ◆ Revue finished: …`).
+    Opened, each agent shows its steps one level deeper. A `│` connects remaining siblings.
+    Sub-agents without a call of the turn gather under a `◆
     sub-agents` step of their own.
 - **Session sub-agents** (`/agents`): a list of the current session's sub-agents with their
   name, engine, state and last step. Enter opens only that agent's steps and follows new

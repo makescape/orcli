@@ -383,6 +383,7 @@ pub enum Dialog {
 
 pub enum Confirmation {
     Command(&'static str),
+    Restart,
     Logout(super::logout::Target),
     RevokeRule {
         project: String,
@@ -773,6 +774,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Help and shortcuts", "Aide et raccourcis"),
             "/help",
         ),
+        (
+            "restart",
+            tr!("Restart orcli", "Redémarrer orcli"),
+            "/restart",
+        ),
         ("quit", tr!("Quit", "Quitter"), "/quit"),
     ]
 }
@@ -851,6 +857,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("ps", &["ps", "taches", "tâches"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
+    ("restart", &["restart", "redémarrer", "redemarrer"]),
     ("quit", &["quit", "quitter", "exit"]),
 ];
 
@@ -1119,6 +1126,9 @@ mod tests {
                     ("/signin", "login"),
                     ("/help", "help"),
                     ("/aide", "help"),
+                    ("/restart", "restart"),
+                    ("/redémarrer", "restart"),
+                    ("/redemarrer", "restart"),
                     ("/quit", "quit"),
                     ("/quitter", "quit"),
                     ("/exit", "quit"),
@@ -1232,6 +1242,7 @@ mod tests {
                 "ps",
                 "editor",
                 "help",
+                "restart",
                 "quit"
             ]
         );

@@ -346,6 +346,7 @@ pub enum Call {
     SessionArchive(bool),
     /// The conversation of a past task, for that task only.
     Transcript(String),
+    Subtools(String),
     Export(u32, super::export::Export),
     ReviewChoices(u64, PickerKind),
     Compactions(String),
@@ -929,6 +930,10 @@ pub struct App {
     pub focus_seek: bool,
     pub lost: bool,
     pub quit: bool,
+    /// Resolve once before the updater can replace this binary. On Linux a later
+    /// current_exe() could return a path ending in " (deleted)".
+    executable: Option<PathBuf>,
+    pub(super) restart: Option<PathBuf>,
     /// The past session this one continues; its task is in the journal.
     pub past: Option<Past>,
     /// The task is closed: the next message resumes it rather than sends to it.
@@ -1286,6 +1291,8 @@ impl App {
             focus_seek: false,
             lost: false,
             quit: false,
+            executable: std::env::current_exe().ok(),
+            restart: None,
             past: None,
             closed: false,
             created: None,
@@ -1388,6 +1395,23 @@ impl App {
                 "harness_journal",
                 activity::params(task, self.settings.engine.as_deref()),
             );
+        }
+    }
+
+    /// Fetch nested calls once on resume or after a turn edit. Live activities
+    /// update the same tree, without polling or changing the tool count.
+    fn read_subtools(&self) {
+        if self.transcript.has_cells() {
+            if let Some(task) = &self.task {
+                self.call(
+                    Call::Subtools(task.clone()),
+                    "harness_journal",
+                    json!({
+                        "taskId": task, "limit": 2000,
+                        "kinds": ["kernel.exec", "host.call", "host.result"]
+                    }),
+                );
+            }
         }
     }
 
@@ -1823,7 +1847,7 @@ impl App {
         let Some(task) = self.task.clone() else {
             return self.flash(tr!("No session to delete.", "Aucune session à supprimer."));
         };
-        if !self.can_delete_current() {
+        if !self.session_idle() {
             return self.flash(tr!(
                 "Wait for the current turn to finish before deleting the session.",
                 "Attends la fin du tour pour supprimer la session."
@@ -1838,7 +1862,7 @@ impl App {
         );
     }
 
-    fn can_delete_current(&self) -> bool {
+    fn session_idle(&self) -> bool {
         !self.busy
             && !self.halting
             && !self.goal_mutating
@@ -2300,6 +2324,73 @@ impl App {
             let result = crate::install::home()
                 .and_then(|home| crate::upgrade::upgrade(&home, None, channel));
             let _ = tx.send(Msg::Update(crate::upgrade::Event::Installed(result)));
+        });
+    }
+
+    /// The slash line and command palette both come here. Check again on Enter:
+    /// a turn or an automatic install can start while the dialog is open.
+    fn restart_client(&mut self, confirmed: bool) {
+        let title = dialog::command_title("restart");
+        let blocked = if matches!(self.update, Some(UpdateNotice::Installing(_))) {
+            tr!(
+                "Wait for the update to finish.",
+                "Attends la fin de la mise à jour."
+            )
+        } else if !self.editor.is_empty() {
+            tr!(
+                "Send or clear your draft before restarting.",
+                "Envoie ou efface ton brouillon avant de redémarrer."
+            )
+        } else if !self.session_idle()
+            || self.deleting_active()
+            || self.settings.resume.is_some()
+            || self.engine_switch.is_some()
+            || self.pending_send.is_some()
+            || !self.queued.is_empty()
+            || !self.cards.is_empty()
+            || !self.questions.is_empty()
+            || self.plan_offer.is_some()
+        {
+            tr!(
+                "Wait for the current operation to finish before restarting.",
+                "Attends la fin de l’opération en cours avant de redémarrer."
+            )
+        } else if !self
+            .executable
+            .as_deref()
+            .is_some_and(crate::install::is_executable)
+        {
+            tr!(
+                "The orcli executable is unavailable. This window will stay open.",
+                "L’exécutable orcli est indisponible. Cette fenêtre reste ouverte."
+            )
+        } else if confirmed {
+            self.restart = self.executable.take();
+            self.quit = true;
+            return;
+        } else {
+            let message = if self.task.is_some() {
+                tr!(
+                    "Restart orcli in this terminal and reopen this conversation?",
+                    "Redémarrer orcli dans ce terminal et rouvrir cette conversation ?"
+                )
+            } else {
+                tr!(
+                    "Restart orcli in this terminal?",
+                    "Redémarrer orcli dans ce terminal ?"
+                )
+            };
+            self.dialog = Some(Dialog::Confirm {
+                title,
+                message: message.to_owned(),
+                picker: None,
+                action: Confirmation::Restart,
+            });
+            return;
+        };
+        self.dialog = Some(Dialog::Notice {
+            title,
+            message: blocked.to_owned(),
         });
     }
 
@@ -3350,6 +3441,14 @@ impl App {
                         "taskId": task,
                         "kind": format!("engine.{engine}.context"),
                         "limit": 1,
+                    }),
+                ));
+                // A cache measurement belongs to the engine that produced it.
+                reads.push((
+                    StatusRead::Cache,
+                    "harness_journal",
+                    json!({
+                        "taskId": task, "kinds": ["cache.miss", "task.engine_changed"], "limit": 1,
                     }),
                 ));
             }
@@ -6202,6 +6301,15 @@ impl App {
             }
             // What the task uses and the tools it calls, live (harness 0.2.4+).
             "activity" if self.mine(event) => {
+                if matches!(
+                    event["kind"].as_str(),
+                    Some("kernel.exec" | "host.call" | "host.result")
+                ) {
+                    if !self.halting {
+                        self.transcript.cell_activity(event);
+                    }
+                    return;
+                }
                 self.plan_activity(event);
                 let seq = event["seq"].as_i64();
                 if !self
@@ -7058,6 +7166,12 @@ impl App {
                             StatusRead::Usage => status.usage = value,
                             StatusRead::Journal => status.journal = value,
                             StatusRead::Context => status.context = value,
+                            StatusRead::Cache => {
+                                let event = &value[0];
+                                if event["kind"] == "cache.miss" {
+                                    status.cache_drop = event["payload"]["missedTokens"].as_u64();
+                                }
+                            }
                         }
                     }
                 }
@@ -7155,6 +7269,7 @@ impl App {
                 Call::Changes(task, _)
                 | Call::Diff(task)
                 | Call::Transcript(task)
+                | Call::Subtools(task)
                 | Call::Compactions(task)
                 | Call::Activity(task),
                 _,
@@ -7353,6 +7468,7 @@ impl App {
                 };
                 self.transcript.history(&entries, Some(head));
                 self.transcript.append(typed);
+                self.read_subtools();
                 self.refresh_agents_picker();
                 if self
                     .transcript
@@ -7363,6 +7479,8 @@ impl App {
                     self.read_compactions();
                 }
             }
+            (Call::Subtools(_), Ok(events)) => self.transcript.restore_subtools(&events),
+            (Call::Subtools(_), Err(_)) => {} // The transcript is still usable on an older host.
             (Call::Compactions(_), Ok(events)) => self.transcript.update_compactions(&events),
             (Call::Transcript(_), Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
@@ -10966,6 +11084,7 @@ impl App {
             self.transcript = Transcript::default();
             self.transcript.set_mentions(self.mention_names());
             self.transcript.history(entries, Some(head));
+            self.read_subtools();
             self.turns = self
                 .transcript
                 .items
@@ -11217,6 +11336,7 @@ impl App {
         if action == Some(KeyAction::Submit) {
             match pending {
                 Confirmation::Command(id) => self.execute_slash(id),
+                Confirmation::Restart => self.restart_client(true),
                 Confirmation::Logout(target) => {
                     self.dialog = None;
                     if self.busy || self.halting || self.starting || self.signing_out {
@@ -11238,7 +11358,7 @@ impl App {
                     json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
                 ),
                 Confirmation::DeleteSession { task } => {
-                    if self.task.as_ref() == Some(&task) && !self.can_delete_current() {
+                    if self.task.as_ref() == Some(&task) && !self.session_idle() {
                         return self.flash(tr!(
                             "Wait for the current turn to finish before deleting the session.",
                             "Attends la fin du tour pour supprimer la session."
@@ -12917,6 +13037,7 @@ impl App {
                 self.export("");
             }
             "help" => self.dialog = Some(Dialog::Help(Default::default())),
+            "restart" => self.restart_client(false),
             "quit" => self.quit = true,
             _ => {}
         }
@@ -14584,7 +14705,7 @@ mod tests {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
             let sent = app.sent.borrow();
-            let calls = &sent[sent.len() - 4..];
+            let calls = &sent[sent.len() - 5..];
             assert_eq!(calls[0].0, "harness_usage_summary");
             let start = calls[0].1["sinceMs"].as_i64().unwrap();
             let end = calls[0].1["untilMs"].as_i64().unwrap();
@@ -14607,6 +14728,15 @@ mod tests {
             assert!(calls[3].1["kind"]
                 .as_str()
                 .is_some_and(|kind| kind.starts_with("engine.") && kind.ends_with(".context")));
+            assert_eq!(
+                calls[4],
+                (
+                    "harness_journal",
+                    json!({
+                        "taskId": "desk-existing", "kinds": ["cache.miss", "task.engine_changed"], "limit": 1,
+                    })
+                )
+            );
             drop(sent);
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
@@ -14619,7 +14749,7 @@ mod tests {
             panic!("status did not open");
         };
         let status = report.status.unwrap();
-        assert_eq!(status.pending, 4);
+        assert_eq!(status.pending, 5);
         assert!(status.account.is_null());
     }
 
@@ -22767,6 +22897,60 @@ mod tests {
         type_text(&mut app, "b");
         assert_eq!(app.editor.text(), "a\nb");
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn restart_requires_confirmation_without_sending_or_closing_a_turn() {
+        for line in ["/restart", "/redémarrer", "/redemarrer"] {
+            let mut app = app();
+            app.task = Some("desk-current".into());
+            app.sent.borrow_mut().clear();
+            app.editor.set(line.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(
+                app.dialog,
+                Some(Dialog::Confirm {
+                    action: Confirmation::Restart,
+                    ..
+                })
+            ));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(!app.quit && app.restart.is_none() && app.dialog.is_none());
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(!app.quit && app.restart.is_none());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.quit && app.restart.is_some(), "{line}");
+            assert_eq!(app.task.as_deref(), Some("desk-current"));
+            assert!(app
+                .sent
+                .borrow()
+                .iter()
+                .all(|(m, _)| *m == "harness_mcp_prompts"));
+        }
+    }
+
+    #[test]
+    fn restart_leaves_drafts_active_work_and_a_missing_executable_alone() {
+        let mut app = app();
+        app.editor.set("unfinished".into());
+        app.command("restart");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert_eq!(app.editor.take(), "unfinished");
+        app.busy = true;
+        app.command("restart");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        app.busy = false;
+        app.command("restart");
+        app.update = Some(UpdateNotice::Installing(None));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        app.update = None;
+        app.command("restart");
+        app.executable = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert!(!app.quit && app.restart.is_none());
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub enum StatusRead {
     Journal,
     /// The engine's last breakdown of its context (`engine.<id>.context`).
     Context,
+    Cache,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -79,6 +80,7 @@ pub struct StatusReport {
     pub usage: Value,
     pub journal: Value,
     pub context: Value,
+    pub cache_drop: Option<u64>,
     pub tab: Tab,
     pub period: Period,
 }
@@ -796,6 +798,19 @@ impl StatusReport {
             session.push((
                 tr!("Tool calls", "Appels d’outils").to_owned(),
                 said(tools.to_string(), TEXT),
+            ));
+        }
+        if let Some(tokens) = self.cache_drop.filter(|n| *n > 0) {
+            let tokens = activity::count(tokens);
+            session.push((
+                tr!("Prompt cache", "Cache du prompt").to_owned(),
+                said(
+                    trf!(
+                        "Last drop · {tokens} fewer tokens reused",
+                        "Dernière baisse · {tokens} jetons réutilisés en moins"
+                    ),
+                    MUTED,
+                ),
             ));
         }
         group(&mut lines, Some(tr!("Session", "Session")), fields(session));
