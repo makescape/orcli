@@ -624,6 +624,21 @@ impl App {
         let largest = self.settings.chrome.prefer_largest_context == Some(true);
         vec![
             Choice::new(
+                "queue_during_turn",
+                tr!("Follow-up messages", "Messages pendant un tour"),
+                if self.settings.chrome.queues_during_turn() {
+                    tr!(
+                        "Queue · Select to steer",
+                        "En file · Choisir pour orienter le tour"
+                    )
+                } else {
+                    tr!(
+                        "Steer · Select to queue",
+                        "Orienter le tour · Choisir pour mettre en file"
+                    )
+                },
+            ),
+            Choice::new(
                 "remember",
                 tr!(
                     "Remember model settings",
@@ -651,6 +666,24 @@ impl App {
     pub(super) fn pick_default(&mut self, id: &str) {
         let before = self.current_context();
         match id {
+            "queue_during_turn" => {
+                let queue = !self.settings.chrome.queues_during_turn();
+                if !self.set_preference(id, json!(queue)) {
+                    return;
+                }
+                self.settings.chrome.queue_during_turn = Some(queue);
+                return self.toast(if queue {
+                    tr!(
+                        "Follow-ups will wait in the queue",
+                        "Les prochains messages seront mis en file"
+                    )
+                } else {
+                    tr!(
+                        "Follow-ups will steer when possible",
+                        "Les prochains messages orienteront le tour si possible"
+                    )
+                });
+            }
             "remember" => {
                 if !self.choose_remember(!self.settings.chrome.remember_models()) {
                     return;

@@ -227,6 +227,10 @@ impl AutoCompact {
 }
 
 impl Settings {
+    pub fn queues_during_turn(&self) -> bool {
+        self.queue_during_turn.unwrap_or(true)
+    }
+
     pub fn remember_models(&self) -> bool {
         self.remember_model_settings.unwrap_or(true)
     }

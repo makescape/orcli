@@ -203,7 +203,7 @@ macro_rules! bindings {
 }
 
 bindings! {
-    "submit" => Submit, ["enter"], "Send, or queue during a turn", "Envoyer, ou mettre en file";
+    "submit" => Submit, ["enter"], "Send, queue or steer the turn", "Envoyer, mettre en file ou orienter le tour";
     "force" => Force, ["ctrl+enter", "ctrl+shift+enter"], "Interrupt and send now", "Interrompre et envoyer";
     "newline" => Newline, ["shift+enter", "alt+enter", "ctrl+j"], "Insert a new line", "Insérer une nouvelle ligne";
     "cancel" => Cancel, ["esc"], "Interrupt or close", "Interrompre ou fermer";

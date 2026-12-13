@@ -1196,7 +1196,7 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
                 "Mettre en file pendant un tour"
             )
             .to_owned(),
-            switch(chrome.queue_during_turn, false),
+            switch(chrome.queue_during_turn, true),
         ),
         (
             tr!("Composer context", "Contexte dans la saisie").to_owned(),

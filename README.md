@@ -286,6 +286,19 @@ Tab completes a partial value without applying it.
 `/new` and `/quit` wait for confirmation. Esc, the close button and a click outside dismiss
 the dialog or go back one level. With the composer active, Esc stops the running turn.
 
+While a turn runs, **Enter** queues your message by default. Each queued message starts its own turn
+in order. With the composer empty, **↑** brings the last queued message back for editing.
+Press **Enter** on an empty composer to offer the first queued message to the running turn
+without stopping it. **Ctrl+Enter** stops the turn and sends your draft first, or the first
+queued message if the composer is empty. This shortcut needs a terminal that sends
+Ctrl+Enter separately from Enter.
+
+In `/config`, select **Follow-up messages** to switch between **Queue** (the default,
+`"queue_during_turn": true`) and **Steer** (`false`). Steer sends new plain text to
+the running turn when the engine supports it and the queue is empty. Attachments,
+file ranges and messages the engine cannot accept wait in line. The hint above
+the composer shows when you can steer the first queued message.
+
 Use `/restart` (also `/redémarrer`) after an update to relaunch the client in the
 same terminal. Enter confirms and Esc cancels. The client reopens the current
 conversation by ID or returns to the home screen if you have not sent a message.

@@ -280,7 +280,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     ↑↓:scroll` (`w:wrap` once wrapping is off, `r:rendered` once raw); while its search is
     typed, `Enter:next match  │  Esc:end search`;
   - a draft: `Enter:send  │  Shift+Enter:new line  │  Ctrl+g:editor  │  Ctrl+p:commands`;
-  - a turn running: `Esc:interrupt`, with a draft `Enter:steer turn` (or `queue`) and
+  - a turn running: `Esc:interrupt`, with a draft `Enter:queue` (or `steer turn`) and
     `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
   - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; the sign-in:
     `Esc:close`; a modal that says its own keys on its last row (the palette and its lists, help,
@@ -556,7 +556,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
     mouse, queuing during a turn, composer context, message times, tool density, prompt to the top on send,
     remapped keys), `(default)` in `FAINT` after one the file does not set, then the path of
-    `config.json`. This tab is read-only. Use `/config` to change the composer context setting.
+    `config.json`. This tab is read-only. Use `/config` to change composer context and follow-ups.
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
     read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
@@ -772,9 +772,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   engine, and a model becomes recent when a turn is sent with it.
   `shift+tab` cycles through Plan, Auto and YOLO for the next turn. `/plan` switches
   between Plan and the last build mode (`auto` at first). A toast names the resulting mode.
-  During an active turn on an engine the harness lists for steering, Enter sends a text follow-up
-  into that turn and the conversation displays the harness's projected message. The footer
-  says `Enter:steer turn` or `Enter:queue` during the turn. Attachments and file ranges wait in the queue.
+  During an active turn, Enter queues a follow-up by default. With an empty composer, press
+  Enter to offer the first queued message to the running turn without stopping it. In Steer mode,
+  Enter offers a new draft directly when the queue is empty. The footer shows what Enter will do.
+  Only plain text can steer a turn the harness identifies as active on a supported engine.
+  Attachments and file ranges wait in line. Nothing jumps ahead of an ineligible first message.
+  The conversation displays the harness's projected message when it accepts the follow-up.
   If the harness reports busy, unsupported, unavailable or rejected, the follow-up waits in
   the queue and the footer says so. Uncertain delivery is reported without retrying the message.
   The sign-in last read for each engine is kept in `last.json` (`signIn`: the CLI instance it ran
@@ -799,8 +802,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   once that engine's sign-in is known (as it is chosen when it already is), and its model list
   too when a speed is kept for it, so that Fast goes with it. A command's prompt (`/review`, the plan's next step) is
   not held: it is not in the input, so the footer says why and the command is run again.
-  Set `"queue_during_turn": true` in `config.json` to always queue. Ctrl+Enter still stops the
-  turn to send a new one.
+  In either mode Ctrl+Enter stops the turn to send a new one.
   When the harness supports user shell commands, typing `!` first on an empty draft enters
   shell mode. The prompt becomes `!` and the border's left says `! Shell`, both bold `YELLOW`,
   the footer `Enter:run  │  Esc:leave shell`, and Enter runs the command in the
@@ -850,8 +852,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   opens a short optional note with Enter to send and Esc to return to the choices. Esc on the
   choices dismisses the card. Only Enter sends a decision for the proposal's identifier. The
   footer and sidebar switch to Auto after the daemon accepts approval.
-  It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
-  queues the message instead of refusing it: the queue is sent one message per turn as each ends.
+  It grows with the text up to 8 rows. Messages queued during a turn or while it is stopping
+  go in order, one per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
   first; `esc` stops it and puts the queue back in the composer, before what is typed; `↑` on an
   empty composer takes the last queued message back to edit.
@@ -891,7 +893,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   or a percentage from the previous model. Leave the border clear if it does not fit.
 - **Settings**. `/config` (`/réglages`) opens a modal. Select `Composer context`
   (`Contexte dans la saisie`) to toggle the label and save `composer_context` in the
-  user settings. It starts enabled and is independent of the sidebar. The modal also
+  user settings. It starts enabled and is independent of the sidebar.
+  Select `Follow-up messages` (`Messages pendant un tour`) to switch between Queue
+  (`queue_during_turn` true, the default) and Steer (false). The choice applies to new
+  drafts immediately and leaves messages already in line alone. The modal also
   sets the default window, auto-compaction and whether choices are remembered.
   Remembering starts on. Keep choices by engine and model in `last.json`. With
   remembering off, changing the model or its settings only affects this session.
@@ -903,8 +908,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   list keeps the default display. Only an explicit `context` adds a copy on this line.
   The clock uses local time.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
-  (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │
-  ↑:edit`). The status line of a
+  (`… n more` after them), then their keys as a hint bar. With an empty composer,
+  show `Enter:steer first` when the running turn can take the first message, followed by
+  `Ctrl+Enter:interrupt and send now  │  ↑:edit`. The status line of a
   running turn adds `· n queued`. On Linux and macOS orcli asks the terminal to report
   Ctrl+Enter apart from Enter; a terminal that cannot sends it as Ctrl+J, a new line.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
