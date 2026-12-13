@@ -6123,10 +6123,14 @@ mod tests {
         // the first row dimmed.
         assert!(frame_marks(&buffer, 1).is_empty() && frame_marks(&buffer, 98).is_empty());
         let (x, y) = locate(&buffer, "… · auto ─╯").expect("the composer behind");
-        assert_eq!(buffer[(x, y)].fg, theme::FAINT);
-        assert_eq!(buffer[(2, y)].fg, theme::BORDER_IDLE);
+        use ratatui::style::Color::Rgb;
+        assert_eq!(buffer[(x, y)].fg, Rgb(36, 36, 36));
+        assert_eq!(buffer[(2, y)].fg, Rgb(20, 20, 21));
         let (x, y) = locate(&buffer, "/projets/demo").unwrap();
-        assert_eq!(buffer[(x, y)].fg, theme::FAINT);
+        assert_eq!(buffer[(x, y)].fg, Rgb(82, 82, 82));
+        let keys = locate(&buffer, "Échap:fermer").unwrap();
+        assert_eq!(buffer[keys].fg, theme::TEXT);
+        assert_eq!(buffer[keys].bg, theme::CANVAS);
         assert_eq!(unpainted(&buffer), Vec::new());
         assert_eq!(
             footer_row(&shown).trim(),
@@ -6710,6 +6714,44 @@ mod tests {
         assert!(help::rows(&app)
             .iter()
             .any(|row| matches!(row, help::Row::Key { .. })));
+    }
+
+    #[test]
+    fn update_confirmation_dims_the_session_and_sidebar_until_escape() {
+        use ratatui::style::Color;
+        for (palette, shade) in [
+            (theme::Preference::Dark, Color::Rgb(8, 8, 8)),
+            (theme::Preference::Light, Color::Rgb(98, 98, 98)),
+        ] {
+            let mut app = a_turn(("codex", "Codex"));
+            app.settings.chrome.theme = Some(palette.clone());
+            let before = frame(&mut app, 150, 40);
+            let prompt = locate(&before, "vérifie").unwrap();
+            let sidebar = locate(&before, "Session").unwrap();
+            app.editor.set("/update".into());
+            press(&mut app, KeyCode::Enter);
+            let open = frame(&mut app, 150, 40);
+            let title = locate(&open, "Mettre à jour le client").unwrap();
+            assert_eq!(open[title].bg, app_canvas(&palette));
+            assert_eq!(
+                open[title].fg,
+                theme::with(palette_of(&palette), || theme::color(theme::STRONG))
+            );
+            assert_eq!(open[(0, 0)].bg, shade);
+            assert_eq!(open[sidebar].bg, shade);
+            for pos in [prompt, sidebar] {
+                assert_eq!(open[pos].symbol(), before[pos].symbol());
+                assert_ne!(open[pos].fg, before[pos].fg);
+            }
+            assert_eq!(frame(&mut app, 150, 40)[prompt], open[prompt]);
+            press(&mut app, KeyCode::Esc);
+            let closed = frame(&mut app, 150, 40);
+            for pos in [prompt, sidebar] {
+                assert_eq!(closed[pos], before[pos]);
+            }
+            type_text(&mut app, "/mo");
+            assert_eq!(frame(&mut app, 150, 40)[sidebar], before[sidebar]);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::keymap::{Action as KeyAction, Keys};
 use super::theme::{self, FAINT, HINT, STRONG, TEXT};
 use super::wrap::{truncate, width};
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
@@ -30,6 +30,32 @@ pub fn remember_bounds(rect: Rect) {
 
 pub fn take_bounds() -> Option<Rect> {
     BOUNDS.take()
+}
+
+/// Approximate a translucent black layer in the terminal's final cell colours.
+/// Keep half the original saturation so links and diff lines remain distinguishable.
+pub fn backdrop(frame: &mut Frame, dialog: Rect, controls: Rect) {
+    fn shade(color: Color, fallback: Color) -> Color {
+        let Color::Rgb(r, g, b) = color else {
+            // Terminal palette indices have no portable RGB values.
+            return fallback;
+        };
+        let grey = (u32::from(r) + u32::from(g) + u32::from(b)) / 3;
+        let channel = |value: u8| ((u32::from(value) + grey) * (255 - 150) / (2 * 255)) as u8;
+        Color::Rgb(channel(r), channel(g), channel(b))
+    }
+
+    let faint = theme::color(FAINT);
+    let canvas = theme::color(theme::CANVAS);
+    let buffer = frame.buffer_mut();
+    for pos in buffer.area.positions() {
+        if dialog.contains(pos) || controls.contains(pos) {
+            continue;
+        }
+        let cell = &mut buffer[pos];
+        cell.fg = shade(cell.fg, faint);
+        cell.bg = shade(cell.bg, canvas);
+    }
 }
 
 /// A key and what it does, as a keys row or a hint bar says them.
