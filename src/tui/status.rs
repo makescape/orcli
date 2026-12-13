@@ -170,7 +170,7 @@ pub(super) fn gauge(percent: f64, cells: usize, color: Color) -> Spans {
 }
 
 /// The sidebar and /status follow the attached task, even when the next
-/// session's preference differs. Only the detailed view adds the runtime.
+/// session's preference differs. Only the sidebar uses the status dots.
 pub(super) fn code_mode_label(app: &App, detailed: bool) -> Option<(&'static str, Color)> {
     if app.status["codeModeProtocol"] != 1 {
         return app
@@ -179,14 +179,17 @@ pub(super) fn code_mode_label(app: &App, detailed: bool) -> Option<(&'static str
             .then_some((tr!("Unavailable", "Indisponible"), YELLOW));
     }
     if !app.code_mode() {
-        return Some((tr!("Off", "Désactivé"), MUTED));
+        return Some(if detailed {
+            (tr!("Off", "Désactivé"), MUTED)
+        } else {
+            (tr!("○ OFF", "○ DÉSACTIVÉ"), TEXT)
+        });
     }
-    let label = if !detailed {
-        tr!("On", "Activé")
-    } else if app.bash_harness {
-        tr!("On · JavaScript", "Activé · JavaScript")
-    } else {
-        tr!("On · Python", "Activé · Python")
+    let label = match (detailed, app.bash_harness) {
+        (true, true) => tr!("On · JavaScript", "Activé · JavaScript"),
+        (true, false) => tr!("On · Python", "Activé · Python"),
+        (false, true) => tr!("● ON · JavaScript", "● ACTIVÉ · JavaScript"),
+        (false, false) => tr!("● ON · Python", "● ACTIVÉ · Python"),
     };
     Some((label, GREEN))
 }

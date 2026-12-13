@@ -2013,13 +2013,13 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_shows_live_code_mode_beside_session_without_displacing_the_gauge() {
+    fn sidebar_shows_live_code_mode_below_mode_and_keeps_the_gauge() {
         use crate::i18n::{with, Lang};
         for (lang, on, off, unavailable, remaining, detail) in [
             (
                 Lang::En,
                 "On",
-                "Off",
+                "○ OFF",
                 "Unavailable",
                 "≈97% left",
                 "8,014 / 256k tokens used",
@@ -2027,7 +2027,7 @@ mod tests {
             (
                 Lang::Fr,
                 "Activé",
-                "Désactivé",
+                "○ DÉSACTIVÉ",
                 "Indisponible",
                 "≈97 % restants",
                 "8 014 / 256 k jetons utilisés",
@@ -2045,20 +2045,26 @@ mod tests {
                         "engine":"orcharness-grok","tokens":15604,"added":{"tokens":8014}}}
                 ]))));
                 let rows = screen(&mut app, 110, 30);
-                let heading = rows
-                    .iter()
-                    .position(|row| row.contains("│  Session"))
-                    .unwrap();
                 assert!(
-                    rows[heading].ends_with(&format!("Code Mode  {off}")),
+                    rows.iter().any(|row| row.ends_with("│  Session")),
                     "{rows:#?}"
+                );
+                let mode = rows
+                    .iter()
+                    .position(|row| row.contains("│  Mode        auto"))
+                    .unwrap();
+                assert!(rows[mode + 1].ends_with(&format!("│  Code Mode   {off}")));
+                assert!(rows[mode + 2].contains(tr!("│  Place       ", "│  Lieu        ")));
+                assert_eq!(
+                    rows.iter().filter(|row| row.contains("Code Mode")).count(),
+                    1
                 );
                 assert!(has(&rows, remaining) && has(&rows, detail));
                 assert!(has(&rows, &format!("{}░", "█".repeat(35))));
-                assert_eq!(
-                    status::code_mode_label(&app, false),
-                    Some((off, theme::MUTED))
-                );
+                let buffer = frame(&mut app, 110, 30);
+                let (x, y) = locate(&buffer, off).unwrap();
+                assert_eq!(buffer[(x, y)].fg, theme::TEXT);
+                assert_eq!(buffer[(x + 2, y)].fg, theme::TEXT);
                 app.update(Msg::Reply(
                     Call::Subscribe,
                     Ok(json!({
@@ -2068,10 +2074,15 @@ mod tests {
                 for (bash, runtime) in [(false, "Python"), (true, "JavaScript")] {
                     app.bash_harness = bash;
                     let rows = screen(&mut app, 110, 30);
+                    let active = format!("● {} · {runtime}", on.to_uppercase());
                     assert!(
-                        rows[heading].ends_with(&format!("Code Mode  {on}")),
+                        rows[mode + 1].ends_with(&format!("│  Code Mode   {active}")),
                         "{rows:#?}"
                     );
+                    let buffer = frame(&mut app, 110, 30);
+                    assert_eq!(locate(&buffer, &active), Some((x, y)));
+                    assert_eq!(buffer[(x, y)].fg, theme::GREEN);
+                    assert_eq!(buffer[(x + 2, y)].fg, theme::GREEN);
                     assert_eq!(
                         status::code_mode_label(&app, true).unwrap().0,
                         format!("{on} · {runtime}")
@@ -2082,7 +2093,7 @@ mod tests {
                 app.sidebar_overlay = true;
                 let narrow = screen(&mut app, 28, 30);
                 assert!(
-                    has(&narrow, &format!("Code Mode  {unavailable}")),
+                    has(&narrow, &format!("Code Mode   {unavailable}")),
                     "{narrow:#?}"
                 );
             });
@@ -2443,6 +2454,17 @@ mod tests {
         app.transcript.push(Item::User("salut".into()));
         let wide = screen(&mut app, 130, 30);
         assert!(has(&wide, "Mode     bypass"), "{wide:#?}");
+        app.update(Msg::Reply(Call::Status, Ok(json!({"codeModeProtocol":1}))));
+        for (lang, warning) in [
+            (crate::i18n::Lang::En, "bypass · no sandbox"),
+            (crate::i18n::Lang::Fr, "bypass · hors sandbox"),
+        ] {
+            crate::i18n::with(lang, || {
+                let buffer = frame(&mut app, 130, 30);
+                let (x, y) = locate(&buffer, warning).unwrap();
+                assert_eq!(buffer[(x, y)].fg, theme::RED);
+            });
+        }
     }
 
     #[test]
@@ -4844,6 +4866,11 @@ mod tests {
         crate::i18n::with(crate::i18n::Lang::En, || {
             let rows = screen(&mut app, 130, 32);
             assert!(has(&rows, "isolated worktree, detached"));
+            app.update(Msg::Reply(Call::Status, Ok(json!({"codeModeProtocol":1}))));
+            app.worktree.as_mut().unwrap().branch = Some("feature/a-long-branch-name".into());
+            let rows = screen(&mut app, 130, 32);
+            assert!(has(&rows, "Place       detached worktree"));
+            assert!(has(&rows, "… @ 925cea3"));
         });
         let area = app.drawn.borrow().worktree_path.as_ref().unwrap().0;
         click(&mut app, area.x, area.y);
