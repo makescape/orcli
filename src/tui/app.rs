@@ -7855,6 +7855,7 @@ impl App {
                         self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                     }
                     Err(error) => {
+                        let target = self.engine_name();
                         if previous.id == OPENAI_COMPATIBLE {
                             self.custom_instance = previous.instance.clone().flatten();
                         }
@@ -7870,7 +7871,25 @@ impl App {
                         self.remember_engine(&previous.id);
                         self.sync_models();
                         self.load_catalog();
+                        let current = self.engine_name();
+                        let reason = error.to_lowercase();
+                        let names_engine = |name: &str| {
+                            reason.match_indices(&name.to_lowercase()).any(|(at, name)| {
+                                !reason[..at].ends_with(char::is_alphanumeric)
+                                    && !reason[at + name.len()..].starts_with(char::is_alphanumeric)
+                            })
+                        };
+                        let names_both = (names_engine(&target)
+                            || params["engine"].as_str().is_some_and(names_engine))
+                            && (names_engine(&current) || names_engine(&previous.id));
+                        self.flash = None;
                         self.refused_send(error);
+                        if target != current && !names_both {
+                            self.transcript.push(Item::Info(trf!(
+                                "Switch to {target} failed. Session still on {current}.",
+                                "Passage à {target} refusé. La session reste sur {current}."
+                            )));
+                        }
                     }
                 }
             }
@@ -15949,27 +15968,74 @@ mod tests {
 
     #[test]
     fn a_live_engine_change_sends_to_the_target_and_restores_a_refused_draft() {
-        let mut app = claude_app();
-        account(&mut app, 1, Ok(json!({ "connected": true })));
-        account(&mut app, 2, Ok(json!({ "connected": true })));
-        app.status["engineSwitchProtocol"] = json!(1);
-        let task = running(&mut app);
-        idle(&mut app, &task);
-        app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
-        send_text(&mut app, "reprends");
-        assert!(calls_of(&app, "harness_close").is_empty());
-        assert!(calls_of(&app, "harness_resume").is_empty());
-        let params = calls_of(&app, "harness_send").pop().unwrap();
-        assert_eq!(params["taskId"], task);
-        assert_eq!(params["engine"], "codex");
-        assert_eq!(params["consigne"], "reprends");
-        app.update(Msg::Reply(
-            Call::SwitchEngine(task, Box::new(params)),
-            Err("destination unavailable".into()),
-        ));
-        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
-        assert_eq!(app.editor.text(), "reprends");
-        assert!(!app.closed && !app.busy);
+        let context_refusal = "engine: The conversation does not fit the target model's context. Compact it before switching. Your message was not sent.";
+        for (lang, reason, notice) in [
+            (
+                Lang::Fr,
+                context_refusal,
+                Some("Passage à ChatGPT refusé. La session reste sur Claude."),
+            ),
+            (
+                Lang::En,
+                context_refusal,
+                Some("Switch to ChatGPT failed. Session still on Claude."),
+            ),
+            (
+                Lang::En,
+                "engine: Switch from Claude to Codex failed. Session still on Claude.",
+                None,
+            ),
+        ] {
+            i18n::with(lang, || {
+                let mut app = claude_app();
+                account(&mut app, 1, Ok(json!({ "connected": true })));
+                account(&mut app, 2, Ok(json!({ "connected": true })));
+                app.status["engineSwitchProtocol"] = json!(1);
+                let task = running(&mut app);
+                idle(&mut app, &task);
+                app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
+                let image = Image::Png(vec![1].into());
+                app.editor.insert_image(image.clone());
+                send_text(&mut app, " reprends");
+                let params = calls_of(&app, "harness_send").pop().unwrap();
+                assert_eq!(params["taskId"], task);
+                assert_eq!(params["engine"], "codex");
+                assert_eq!(params["consigne"], "[Image #1] reprends");
+                assert_eq!(params["images"].as_array().unwrap().len(), 1);
+                let before_reply = app.transcript.items.len();
+                app.update(Msg::Reply(
+                    Call::SwitchEngine(task, Box::new(params)),
+                    Err(reason.into()),
+                ));
+                assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+                assert_eq!(app.editor.text(), "[Image #1] reprends");
+                assert_eq!(app.editor.images(), [image]);
+                assert!(app.flash_text().is_none(), "stale switch announcement");
+                assert!(!app.closed && !app.busy);
+                assert!(calls_of(&app, "harness_close").is_empty());
+                assert!(calls_of(&app, "harness_resume").is_empty());
+                assert_eq!(calls_of(&app, "harness_send").len(), 1);
+                let reply = &app.transcript.items[before_reply..];
+                assert_eq!(
+                    reply
+                        .iter()
+                        .filter(|item| matches!(item, Item::Error(text) if text == reason))
+                        .count(),
+                    1
+                );
+                let notices: Vec<_> = reply
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Info(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(notices, notice.as_slice());
+                assert!(reply.iter().any(
+                    |item| matches!(item, Item::Footer(footer) if footer.outcome == Outcome::Failed)
+                ));
+            });
+        }
     }
 
     /// A past session opened by `/resume` changes engine before its first message too: no

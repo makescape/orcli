@@ -403,9 +403,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Another engine may be chosen between turns. On daemons advertising `engineSwitchProtocol`, the
   next message names the target engine and its own instance in `harness_send` while the task stays
   open. The daemon prepares the context and reports `task.engine_changed`. A refusal returns the
-  prompt to the composer and restores the previous engine selection. An older daemon or a Kernel
-  session with writing workers uses `harness_close` and `harness_resume` instead, waiting for the
-  close before sending the new message. A closed session resumes directly on the selected engine.
+  prompt to the composer and restores the previous engine selection. The conversation keeps the
+  daemon's reason and says which engine the session is still on when the reason omits either name.
+  An older daemon or a Kernel session with writing workers uses `harness_close` and `harness_resume`
+  instead, waiting for the close before sending the new message. A closed session resumes directly
+  on the selected engine.
   The mode list names the kernel's sandbox and what asks: sensitive calls in auto,
   code without approval in read-only plan, and approval for secrets in yolo. The choices after a
   plan use the same build-mode hints.
