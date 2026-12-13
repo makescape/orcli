@@ -201,6 +201,7 @@ pub enum Item {
     Agents(Vec<AgentStep>),
     /// Something the harness says about the turn (refusal, limit, failed turn).
     Notice(String),
+    PythonRestored(PythonRestore),
     Compacted {
         seq: Option<i64>,
         summary: String,
@@ -639,6 +640,93 @@ fn engine_change_line(said: &str) -> Option<String> {
         "engine changed: {from} → {to}",
         "moteur changé : {from} → {to}"
     ))
+}
+
+/// A successful `kernel.started` notice. The transcript carries only the first
+/// 30 names and the number of additional variables.
+#[derive(Debug, PartialEq)]
+pub struct PythonRestore {
+    turn: u32,
+    names: String,
+    count: usize,
+}
+
+impl PythonRestore {
+    const LISTED: usize = 30;
+
+    fn parse(text: &str) -> Option<Self> {
+        let (turn, list) = text
+            .strip_prefix("Python variables restored (end of turn ")?
+            .strip_suffix('.')?
+            .split_once("): ")?;
+        let (names, more) = match list.rsplit_once(" and ") {
+            Some((names, tail)) => {
+                let more = tail
+                    .strip_suffix(" more")?
+                    .parse::<std::num::NonZeroUsize>()
+                    .ok()?;
+                (names, more.get())
+            }
+            None => (list, 0),
+        };
+        // A partial restore appends a warning to the same sentence. Only fold
+        // a list of identifiers, including names shortened by the harness.
+        let mut listed = 0;
+        for name in names.split(", ") {
+            let name = name.strip_suffix('…').unwrap_or(name);
+            if name.is_empty()
+                || name.starts_with(char::is_numeric)
+                || !name.chars().all(|c| c == '_' || c.is_alphanumeric())
+            {
+                return None;
+            }
+            listed += 1;
+        }
+        if listed > Self::LISTED || (more > 0 && listed != Self::LISTED) {
+            return None;
+        }
+        Some(Self {
+            turn: turn.parse().ok()?,
+            names: names.to_owned(),
+            count: more.checked_add(listed)?,
+        })
+    }
+
+    fn detail(&self) -> String {
+        let (turn, names) = (self.turn, &self.names);
+        let mut detail = trf!(
+            "End of turn {turn} · {names}",
+            "Fin du tour {turn} · {names}"
+        );
+        if self.count > Self::LISTED {
+            let more = self.count - Self::LISTED;
+            detail.push_str(&trf!(" and {more} more", " et {more} de plus"));
+        }
+        detail
+    }
+
+    fn heading(&self, width: usize, open: bool) -> Line<'static> {
+        let count = self.count;
+        let variables = if count == 1 {
+            tr!("1 variable", "1 variable").to_owned()
+        } else {
+            trf!("{count} variables", "{count} variables")
+        };
+        let title = tr!("Python session restored", "Session Python restaurée");
+        let arrow = if open { " ▾" } else { " ›" };
+        let room = width.saturating_sub(text_width(arrow));
+        let mut label = format!("   ↻ {title} · {variables}");
+        if text_width(&label) > room {
+            label = format!("   ↻ Python · {variables}");
+        }
+        fit(
+            vec![
+                Span::styled(truncate(&label, room), theme::fg(MUTED)),
+                Span::styled(arrow, theme::fg(FAINT)),
+            ],
+            width,
+        )
+    }
 }
 
 /// `skills.loaded` in one line: how many skills the engine got, then each one left out
@@ -1842,6 +1930,13 @@ impl Transcript {
                 ),
                 now,
             ),
+            ("notice", _) if block["kind"] == "kernel.started" => {
+                let said = text("text");
+                let item = PythonRestore::parse(&said)
+                    .map(Item::PythonRestored)
+                    .unwrap_or(Item::Notice(said));
+                self.add(item, now);
+            }
             ("notice", _) if text("kind") == "skills.loaded" => {
                 let said = text("text");
                 match skills_line(&said) {
@@ -2025,6 +2120,12 @@ impl Transcript {
             | Item::Error(text)
             | Item::Info(text)
             | Item::Plan(text) => (text.len() as u64, 0, 0, 0),
+            Item::PythonRestored(state) => (
+                state.names.len() as u64,
+                state.count as u64,
+                u64::from(state.turn),
+                0,
+            ),
             Item::Compacted {
                 summary,
                 before,
@@ -2262,7 +2363,10 @@ impl Transcript {
             let step = self.items[at].is_step();
             let opens = step
                 || matches!(&self.items[at], Item::Reasoning(r) if !r.thinking())
-                || matches!(&self.items[at], Item::Compacted { .. });
+                || matches!(
+                    &self.items[at],
+                    Item::Compacted { .. } | Item::PythonRestored(_)
+                );
             let from = first.saturating_sub(body);
             let to = end.saturating_sub(body).min(drawn.lines.len());
             if from < to && drawn.more_output.is_some() {
@@ -2325,6 +2429,7 @@ impl Transcript {
                 | Item::Reasoning(_)
                 | Item::Tool(_)
                 | Item::Agents(_)
+                | Item::PythonRestored(_)
                 | Item::Compacted { .. } => true,
                 Item::Assistant { text, .. } => !text.trim().is_empty(),
                 _ => false,
@@ -2369,6 +2474,7 @@ impl Transcript {
                 true => tool.name.clone(),
                 false => format!("{} {}", tool.name, tool.target),
             },
+            (_, Item::PythonRestored(state)) => state.detail(),
             (_, Item::Compacted { summary, .. }) => summary.clone(),
             _ => return None,
         };
@@ -3502,6 +3608,19 @@ fn item_lines(
             agent_rows(steps, STEP, look, lines);
         }
         Item::Notice(text) => excerpt(text, "   ! ", width, EXPANDED, theme::fg(YELLOW), lines),
+        Item::PythonRestored(state) => {
+            lines.push(state.heading(width, look.open));
+            if look.open {
+                excerpt(
+                    &state.detail(),
+                    "     │ ",
+                    width,
+                    usize::MAX,
+                    theme::fg(MUTED),
+                    lines,
+                );
+            }
+        }
         Item::Compacted {
             summary,
             before,
@@ -4198,6 +4317,114 @@ mod tests {
             );
             assert_eq!(skills_line("not skills"), None);
         });
+    }
+
+    #[test]
+    fn python_restore_has_one_muted_row_and_can_be_opened_live_and_in_history() {
+        let names = "hits, i, idx, idx2, j, jobs, k, key, links, low, m, marker, n, name, needles, page, q, queries, r, re, res, results, sn, start, t, targets, text, u, url, urls";
+        let notice = json!([{"role":"system","content":[{
+            "type":"notice","kind":"kernel.started",
+            "text":format!("Python variables restored (end of turn 2): {names}.")
+        }]}]);
+        for history in [false, true] {
+            let mut transcript = Transcript::default();
+            if history {
+                transcript.history(&notice, None);
+            } else {
+                transcript.entries(&notice);
+            }
+            with(Lang::En, || {
+                let closed = "   ↻ Python session restored · 30 variables ›";
+                assert_eq!(rows(&transcript, 80, false), [closed]);
+                let layout = transcript.rows(80, false);
+                let window = transcript.window(&layout, 0, 10);
+                assert_eq!(window.lines[0].spans[0].style.fg, theme::fg(MUTED).fg);
+                assert_eq!(window.actions, [Some(Action::Item(0))]);
+                let target = transcript.units(&layout)[0].target;
+                transcript.act(window.actions[0].unwrap());
+                let open = rows(&transcript, 220, false);
+                assert!(open[0].ends_with("30 variables ▾"));
+                assert!(open[1].contains(&format!("End of turn 2 · {names}")));
+                transcript.toggle_target(target);
+                assert_eq!(rows(&transcript, 80, false), [closed]);
+                assert_eq!(rows(&transcript, 220, true), open);
+            });
+            let french = rows(&transcript, 80, true);
+            assert_eq!(french[0], "   ↻ Session Python restaurée · 30 variables ▾");
+            assert!(french[1].contains("Fin du tour 2 · hits, i, idx"));
+            assert!(french.last().unwrap().ends_with("urls"));
+        }
+    }
+
+    #[test]
+    fn python_restore_counts_names_beyond_the_preview_and_keeps_the_arrow() {
+        let names = (0..30)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut transcript = Transcript::default();
+        transcript.entries(&json!([{"role":"system","content":[{
+            "type":"notice","kind":"kernel.started",
+            "text":format!("Python variables restored (end of turn 12): {names} and 7 more.")
+        }]}]));
+        assert_eq!(
+            rows(&transcript, 32, false),
+            ["   ↻ Python · 37 variables ›"]
+        );
+        let opened = rows(&transcript, 32, true);
+        assert!(opened.last().unwrap().ends_with("7 de plus"));
+        let layout = transcript.rows(32, true);
+        assert_eq!(
+            transcript.quoted(Target::Item(0), &layout),
+            Some(format!("Fin du tour 12 · {names} et 7 de plus"))
+        );
+        with(Lang::En, || {
+            let single =
+                PythonRestore::parse("Python variables restored (end of turn 1): coût….").unwrap();
+            assert_eq!(
+                plain(&[single.heading(80, false)]),
+                ["   ↻ Python session restored · 1 variable ›"]
+            );
+            assert_eq!(single.detail(), "End of turn 1 · coût…");
+            assert!(rows(&transcript, 200, true)[1].ends_with("v29 and 7 more"));
+        });
+    }
+
+    #[test]
+    fn python_restore_keeps_partial_refused_and_unrecognized_notices_visible() {
+        for (kind, text) in [
+            (
+                "kernel.started",
+                "Python variables restored (end of turn 2): x. Not restored: y.",
+            ),
+            (
+                "kernel.started",
+                "Saved Python variables not restored: the file is damaged.",
+            ),
+            (
+                "kernel.started",
+                "Python variables restored (end of turn 2): x. New warning.",
+            ),
+            (
+                "kernel.started",
+                "Python variables restored (end of turn ?): x.",
+            ),
+            (
+                "kernel.started",
+                "Python variables restored (end of turn 2): x and 4 more.",
+            ),
+            ("other", "Python variables restored (end of turn 2): x."),
+        ] {
+            let mut transcript = Transcript::default();
+            transcript.entries(&json!([{"role":"system","content":[
+                {"type":"notice","kind":kind,"text":text}
+            ]}]));
+            let layout = transcript.rows(120, false);
+            let window = transcript.window(&layout, 0, 10);
+            assert_eq!(plain(&window.lines), [format!("   ! {text}")]);
+            assert_eq!(window.lines[0].spans[1].style.fg, theme::fg(YELLOW).fg);
+            assert_eq!(window.actions, [None]);
+        }
     }
 
     #[test]
