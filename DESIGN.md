@@ -1113,8 +1113,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   (orcli #167), so that a call that ends does not flash; nothing of a step moves, the status
   line spins and counts its time. Once done, `◆` is `GREEN` for a command that
   succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT` for any other step, `RED` for one that
-  failed. Steps of one row follow each other with no
-  blank row. A step that shows more than its row is parted from its neighbours by one.
+  failed. Consecutive steps and their folded tool trees follow each other without a
+  blank row. Keep one blank row around expanded details, diffs and failure reports.
+  Empty stream heartbeats create no message or spacing.
   A Grok web step's name is bold `BLUE`. Code that calls a helper of
   the harness is a step named for it, with what it acts on: `skill operator-diagrams`, `write_file
   src/main.rs`, `grep fn main`. A titled kernel cell keeps its title above the operations it

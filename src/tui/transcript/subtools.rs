@@ -183,6 +183,11 @@ impl Branch {
         }
     }
 
+    pub(super) fn folded_rows(&self) -> usize {
+        let hidden = self.hidden();
+        self.calls.len() - hidden + usize::from(hidden > 0)
+    }
+
     pub(super) fn summary(&self, open: bool) -> String {
         let n = self.calls.len();
         let count = if n == 1 {

@@ -1320,6 +1320,10 @@ impl Transcript {
     }
 
     pub fn delta_at(&mut self, kind: &str, text: &str, now: Instant) {
+        // A provider heartbeat carries no content. Whitespace in real chunks matters.
+        if text.is_empty() {
+            return;
+        }
         let reasoning = kind == "reasoning";
         let live = match self.items.last() {
             Some(Item::Reasoning(Reasoning { live: true, .. })) => reasoning,
@@ -2158,16 +2162,23 @@ impl Transcript {
         for (at, item) in self.items.iter().enumerate() {
             let start = rows.total;
             let previous = at.checked_sub(1).map(|before| &self.items[before]);
-            // Steps in a row follow each other, unless one of them shows more than its row.
-            let tall = |at: usize| {
-                cache[at]
-                    .as_ref()
-                    .is_some_and(|drawn| drawn.lines.len() > 1)
+            // Folded child calls belong to the step's summary. Only extra
+            // details such as an open command or a diff need a separator.
+            let has_details = |at: usize| {
+                cache[at].as_ref().is_some_and(|drawn| {
+                    let children = match &self.items[at] {
+                        Item::Tool(tool) if !drawn.key.open => {
+                            tool.branch().map_or(0, subtools::Branch::folded_rows)
+                        }
+                        _ => 0,
+                    };
+                    drawn.lines.len() > 1 + children
+                })
             };
             let blank = separated(previous, item)
                 || (item.is_step()
                     && previous.is_some_and(Item::is_step)
-                    && (tall(at) || tall(at - 1)));
+                    && (has_details(at) || has_details(at - 1)));
             let mut exploration = None;
             let mut hidden_by = collapsed;
             if at >= group_end {
@@ -4465,6 +4476,66 @@ mod tests {
         assert!(
             matches!(&transcript.items[3], Item::Tool(tool) if tool.status.as_deref() == Some("no_result"))
         );
+    }
+
+    #[test]
+    fn consecutive_tool_trees_stay_together_across_heartbeats_and_replay() {
+        let open = |seq, id: &str, title: &str| {
+            json!({"seq":seq,"role":"assistant","content":[
+                {"type":"tool_use","id":id,"name":"run_code","input":{"title":title,"code":"print(1)"}}
+            ]})
+        };
+        let close = |seq, id: &str| {
+            json!({"seq":seq,"role":"tool","content":[
+                {"type":"tool_result","toolUseId":id,"status":"ok","output":"ok"}
+            ]})
+        };
+        let entries = [
+            open(10, "a", "Search"),
+            close(14, "a"),
+            open(20, "b", "Read pages"),
+            close(24, "b"),
+        ];
+        let events = [
+            json!({"seq":11,"kind":"kernel.exec","payload":{"toolId":"a","requestSeq":10}}),
+            json!({"seq":12,"kind":"host.call","payload":{"method":"web.search"}}),
+            json!({"seq":13,"kind":"host.result","payload":{"method":"web.search","ok":true,"summary":{"count":8}}}),
+            json!({"seq":21,"kind":"kernel.exec","payload":{"toolId":"b","requestSeq":20}}),
+            json!({"seq":22,"kind":"host.call","payload":{"method":"web.fetch"}}),
+            json!({"seq":23,"kind":"host.result","payload":{"method":"web.fetch","ok":true,"summary":{"status":403}}}),
+        ];
+        let mut live = Transcript::default();
+        live.entries(&json!([entries[0]]));
+        for event in &events[..3] {
+            live.cell_activity(event);
+        }
+        live.entries(&json!([entries[1]]));
+        live.delta("text", "");
+        live.delta("text", "");
+        live.entries(&json!([entries[2]]));
+        for event in &events[3..] {
+            live.cell_activity(event);
+        }
+        let running = rows(&live, 80, false);
+        assert!(running[2].contains("◆ Read pages"), "{running:#?}");
+        live.entries(&json!([entries[3]]));
+        let mut replay = Transcript::default();
+        replay.history(&json!(entries), None);
+        replay.restore_subtools(&json!(events));
+        for transcript in [&mut live, &mut replay] {
+            let shown = rows(transcript, 80, false);
+            assert_eq!(shown.len(), 4, "{shown:#?}");
+            assert_eq!(shown[1], "   └─ ✓ Recherche web · 8 résultats");
+            assert_eq!(shown[3], "   └─ ✗ Lecture web · HTTP 403");
+            let expanded = rows(transcript, 80, true);
+            let second = expanded
+                .iter()
+                .position(|row| row.contains("◆ Read pages"))
+                .unwrap();
+            assert_eq!(expanded[second - 1], "");
+        }
+        live.entries(&json!([{"role":"assistant","content":[{"type":"text","text":"Done"}]}]));
+        assert_eq!(rows(&live, 80, false)[4..], ["", "   Done"]);
     }
 
     #[test]
