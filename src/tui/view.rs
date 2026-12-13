@@ -251,7 +251,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
                 find_modal(frame, area, find, &app.keys);
             }
         }
-        // Only the permission control on the composer's border has a quick list.
+        // Focused quick lists fall back to a dialog on short terminals.
         Some(Dialog::Picker(picker)) => match INPUT_SLOT.get().filter(|_| against_composer(picker))
         {
             Some(slot) => {
@@ -693,11 +693,6 @@ fn border_labels(
 const MENU_ROWS: usize = 8;
 /// Rows a description of a menu wraps to at most, the last one ending with `…`.
 const MENU_HINT_ROWS: usize = 3;
-
-/// Permission mode is a toolbar control. Every slash command opens a modal.
-fn quick(kind: PickerKind) -> bool {
-    kind == PickerKind::Mode
-}
 
 /// A row of a menu as wide as `room`, on `style`'s background to its end.
 fn filled(mut spans: Vec<Span<'static>>, room: usize, style: Style) -> Line<'static> {
@@ -2775,7 +2770,7 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
     // The MCP panel takes it away too: beside the panel, its sides would show.
     let menu_open = matches!(
         &app.dialog,
-        Some(Dialog::Picker(picker)) if picker.inline || quick(picker.kind)
+        Some(Dialog::Picker(picker)) if picker.inline || picker.quick
     ) || matches!(app.dialog, Some(Dialog::Mcp));
     if !menu_open {
         card(frame, Rect::new(area.x, area.y + 1, area.width, above), app);
@@ -3381,7 +3376,7 @@ fn says_its_keys(app: &App) -> bool {
 /// A quick list the screen leaves room for above the composer (its two rules and a row):
 /// drawn there, else as a modal.
 fn against_composer(picker: &Picker) -> bool {
-    quick(picker.kind) && INPUT_SLOT.get().is_some_and(|slot| slot.y >= 3)
+    picker.quick && INPUT_SLOT.get().is_some_and(|slot| slot.y >= 3)
 }
 
 /// The keys the footer offers, by what the screen is in: a menu or a dialog, a card, a

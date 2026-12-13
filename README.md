@@ -278,8 +278,10 @@ until it is answered. The composer shows the message's images and `$names` as ch
 whose model, effort, speed and mode each open their list on a click.
 
 Press `ctrl+p` to open the command palette or type `/` in an empty composer to see suggestions.
-Tab completes a name or value without applying it. Enter on `/config` opens settings,
-and `/rename First draft` lets you edit the title. Enter on `/effort high` or
+Enter or Tab opens a dialog directly for `/config`, `/model`, `/engine`, `/connect`,
+`/resume`, `/theme` and `/status`. Use Space to type a model or engine name instead.
+Tab completes a partial value without applying it.
+`/rename First draft` lets you edit the title. Enter on `/effort high` or
 `/lang fr` applies the value immediately. Actions such as
 `/new` and `/quit` wait for confirmation. Esc, the close button and a click outside dismiss
 the dialog or go back one level. With the composer active, Esc stops the running turn.
@@ -299,8 +301,8 @@ Use `/model` to choose a model, or enter its ID directly with `/model grok-4.7`.
 When the catalog offers controls, the dialog shows the available reasoning efforts,
 context windows and auto-compaction choices for that model. Select **Apply** to use
 the draft on the next message. Esc in a list returns to the draft. Esc in the draft
-leaves the active model unchanged. Use `/effort`, `/context` or `/autocompact` to
-change one setting directly. Press Enter on the command alone to open its picker.
+leaves the active model unchanged. Enter or Tab on `/effort`, `/context`,
+`/autocompact` or `/lang` shows a quick list above the composer.
 Choose a suggestion above the composer or type a supported value such as
 `/context 500k`, `/autocompact 80%` or `/autocompact 150k` and press Enter once.
 

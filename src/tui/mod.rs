@@ -6640,7 +6640,71 @@ mod tests {
     }
 
     #[test]
-    fn bare_slash_commands_hand_the_keyboard_to_a_modal_on_enter() {
+    fn slash_dialogs_open_directly_and_quick_settings_stay_above_the_composer() {
+        for key in [KeyCode::Enter, KeyCode::Tab] {
+            for name in [
+                "/config",
+                "/model",
+                "/engine",
+                "/connect",
+                "/resume",
+                "/theme",
+                "/status",
+                "/réglages",
+                "/modèle",
+                "/moteur",
+                "/connexion",
+                "/reprendre",
+                "/thème",
+                "/état",
+            ] {
+                let mut app = App::new(None, channel().0, settings());
+                app.update(engines());
+                type_text(&mut app, name);
+                press(&mut app, key);
+                let rows = screen(&mut app, 120, 35);
+                assert!(
+                    has(&rows, "[✗]") && !app.typing(),
+                    "{name} {key:?}: {rows:#?}"
+                );
+                assert!(app.editor.is_empty());
+                press(&mut app, KeyCode::Esc);
+                assert!(app.dialog.is_none() && !app.quit);
+            }
+            for name in [
+                "/context",
+                "/effort",
+                "/autocompact",
+                "/lang",
+                "/contexte",
+                "/compactage",
+                "/langue",
+            ] {
+                let mut app = App::new(None, channel().0, settings());
+                app.update(engines());
+                app.update(Msg::Reply(
+                    Call::Models(app.models_asked),
+                    Ok(json!([{
+                        "id":"one","efforts":["low","high"],"contextWindow":256000,
+                        "contextWindows":[256000,500000],"autoCompact":"history"
+                    }])),
+                ));
+                type_text(&mut app, name);
+                press(&mut app, key);
+                let rows = screen(&mut app, 120, 35);
+                assert!(
+                    !has(&rows, "[✗]") && has(&rows, "choisir"),
+                    "{name} {key:?}: {rows:#?}"
+                );
+                assert!(matches!(app.dialog, Some(dialog::Dialog::Picker(_))));
+                press(&mut app, KeyCode::Esc);
+                assert!(app.dialog.is_none() && !app.quit);
+            }
+        }
+    }
+
+    #[test]
+    fn bare_slash_commands_hand_the_keyboard_to_a_dialog_or_quick_list_on_enter() {
         let commands = dialog::slash_commands();
         for line in commands.iter().map(|(_, line, _)| line.as_str()).chain([
             "/réglages",
@@ -6657,7 +6721,15 @@ mod tests {
             assert!(!has(&screen(&mut app, 120, 32), "[✗]"), "{line}");
             press(&mut app, KeyCode::Enter);
             let modal = screen(&mut app, 120, 32);
-            assert!(!app.typing() && has(&modal, "[✗]"), "{line}: {modal:#?}");
+            assert!(!app.typing(), "{line}");
+            if matches!(line, "/lang" | "/langue") {
+                assert!(
+                    !has(&modal, "[✗]") && has(&modal, "Français"),
+                    "{line}: {modal:#?}"
+                );
+            } else {
+                assert!(has(&modal, "[✗]"), "{line}: {modal:#?}");
+            }
             assert!(!app.quit && app.editor.is_empty(), "{line}");
             assert!(
                 !app.sent.borrow().iter().any(|(name, _)| matches!(

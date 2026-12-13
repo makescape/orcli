@@ -8881,6 +8881,7 @@ impl App {
                 self.editor.insert('#');
             }
             Some(ReopenMention) if !self.shell_mode => self.reopen_mention(),
+            Some(Complete) if !self.shell_mode => self.complete_dialog_argument(),
             Some(CycleMode) => self.cycle_mode(),
             Some(Commands) => self.open_commands(String::new()),
             Some(Details) => self.expanded = !self.expanded,
@@ -10911,10 +10912,7 @@ impl App {
         }
     }
 
-    fn open_values(&mut self, name: &str) {
-        let Some(kind) = dialog::command_of(name).and_then(dialog::value_kind) else {
-            return;
-        };
+    fn value_picker(&self, kind: PickerKind) -> Picker {
         let choices = self
             .value_choices(kind)
             .into_iter()
@@ -10928,9 +10926,45 @@ impl App {
                 Choice::new(&choice.id, &choice.id, hint)
             })
             .collect();
-        let mut picker = Picker::new(kind, tr!("Values", "Valeurs"), choices);
+        Picker::new(kind, tr!("Values", "Valeurs"), choices)
+    }
+
+    fn open_values(&mut self, name: &str) {
+        let Some(kind) = dialog::command_of(name)
+            .filter(|id| !dialog::direct_dialog(id))
+            .and_then(dialog::value_kind)
+        else {
+            return;
+        };
+        let mut picker = self.value_picker(kind);
         picker.inline = true;
         self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    /// Space leaves a model or engine name in the draft. Tab can still complete it
+    /// without showing a second picker or applying a partial name.
+    fn complete_dialog_argument(&mut self) {
+        let (line, after) = self.editor.split();
+        if !line.starts_with('/') || !after.is_empty() || line.contains('\n') {
+            return;
+        }
+        let (name, args) = dialog::slash_parts(line);
+        let Some(id) = dialog::command_of(name).filter(|id| dialog::direct_dialog(id)) else {
+            return;
+        };
+        let Some(value) = args.filter(|s| !s.is_empty()) else {
+            return self.submit();
+        };
+        if let Some(kind) = dialog::value_kind(id) {
+            let mut picker = self.value_picker(kind);
+            picker.filter = value.to_owned();
+            if let Some(choice) = picker.chosen() {
+                for _ in 0..picker.filter.chars().count() {
+                    self.editor.backspace();
+                }
+                self.editor.insert_str(&choice.id);
+            }
+        }
     }
 
     fn open_diff(&mut self, path: Option<String>) {
@@ -13850,6 +13884,9 @@ impl App {
                     }
                     self.dialog = None;
                     erase(self);
+                    if dialog::direct_dialog(&choice.id) {
+                        return self.open_slash_choice(&choice);
+                    }
                     self.editor.insert_str(&format!("{} ", choice.label));
                     self.open_values(&choice.label);
                 }
@@ -13874,14 +13911,8 @@ impl App {
                     self.dialog = None;
                     return self.submit();
                 }
-                // A trailing space alone must not switch engines or models or start login.
-                let bare = matches!(
-                    kind,
-                    PickerKind::Engine | PickerKind::Login | PickerKind::Model
-                ) && picker.filter.is_empty()
-                    && picker.selected == 0;
                 self.dialog = None;
-                if let Some(choice) = chosen.filter(|_| !bare) {
+                if let Some(choice) = chosen {
                     let line = self.editor.take();
                     if let Some(command) = dialog::command_of(dialog::slash_parts(&line).0) {
                         self.open_slash_command(command, &choice.id);
@@ -16516,7 +16547,8 @@ mod tests {
                 app.update(Msg::Term(Event::Paste("/moteur Grok".into())));
             } else {
                 type_text(&mut app, "/engine grok");
-                assert!(picker_of(&app).inline);
+                assert!(app.dialog.is_none());
+                assert_eq!(app.editor.text(), "/engine grok");
             }
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(app.editor.is_empty());
@@ -21146,16 +21178,12 @@ mod tests {
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 4));
-        // Tab completes the name selected, to be run by Enter.
+        // Tab opens the selected model dialog directly.
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-        assert!(matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.inline));
-        assert_eq!(app.editor.text(), "/model ");
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
-            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model)
+            matches!(&app.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Model && !picker.inline)
         );
         assert!(app.editor.is_empty());
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);

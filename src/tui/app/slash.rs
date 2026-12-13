@@ -144,8 +144,12 @@ impl App {
                     self.sessions_modal = true;
                     self.dialog = Some(Dialog::LoadingSessions);
                 }
-                if !args.is_empty() && dialog::value_kind(id).is_some() {
-                    self.select_argument(args);
+                if dialog::value_kind(id).is_some() {
+                    if !args.is_empty() {
+                        self.select_argument(args);
+                    } else if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                        picker.quick = !dialog::direct_dialog(id);
+                    }
                 }
             }
         }
