@@ -234,7 +234,12 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the earlier turns`; the skills loaded (`skills.loaded`, its list and one `warning:` row per skill
   left out) are one row, `skills: 34 loaded · left out: audit (lien hors des dossiers de skills de
   l'utilisateur, non suivi)`, each skill left out by its folder's name with the harness's reason,
-  one left out for a homonym that is loaded not said. A failed turn's notice (`turn.failed`) is
+  one left out for a homonym that is loaded not said.
+  A successful Python restore (`kernel.started`) takes one `MUTED` row,
+  `↻ Python session restored · 30 variables ›`. A click, Enter on the focused row, or
+  `ctrl+o` reveals the saved turn and the variable names, including the count of any further
+  names the harness omitted. Partial restores, refusals and unrecognized notices keep the
+  original warning in `YELLOW`. A failed turn's notice (`turn.failed`) is
   an error, `✗` in `RED` with the harness's text as received, and the `status` error that ends
   the turn adds nothing when the turn already shows that text: one line per failure. Any other notice of the harness is a `! `
   row in `YELLOW`. Under the
@@ -1207,7 +1212,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   composer with no menu, list or card open (`focus_conversation`, remappable; Tab keeps
   completing in a menu and switching tabs in `/status`) gives the focus to the conversation,
   on the last item whose top is on screen. The items are the user's messages, the answers,
-  plans, reasonings, steps, a context compaction, and a group's `◈` row (its steps one by one
+  plans, reasonings, steps, a Python restore, a context compaction, and a group's `◈` row (its steps one by one
   once it is open). The focused one is framed one column outside the conversation, Grok's way:
   `┌` `┐` on the row above it, `└` `┘` on the row under it, `│` beside its rows, all in `FOCUS`;
   it is scrolled into view with its frame, from its top when taller than the screen. The
