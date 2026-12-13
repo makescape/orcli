@@ -157,6 +157,8 @@ pub struct Picker {
     /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
     /// where that character and what follows it stay as they filter the list.
     pub inline: bool,
+    /// A focused list above the composer. Its filter belongs to the list, not the draft.
+    pub quick: bool,
     /// An explicit model value filters the catalog without the reset row.
     pub model_argument: bool,
     /// Carried only while editing an uncommitted model selection.
@@ -180,6 +182,7 @@ impl Picker {
             frontier: Vec::new(),
             back: None,
             inline: false,
+            quick: kind == PickerKind::Mode,
             model_argument: false,
             model_draft: None,
             session_tree: false,
@@ -1011,6 +1014,13 @@ pub fn palette_section(id: &str) -> &'static str {
         _ if id.starts_with("custom:") => tr!("Custom commands", "Commandes personnalisées"),
         _ => tr!("Tools", "Outils"),
     }
+}
+
+pub fn direct_dialog(id: &str) -> bool {
+    matches!(
+        id,
+        "config" | "model" | "engine" | "login" | "resume" | "theme" | "status"
+    )
 }
 
 pub fn value_kind(id: &str) -> Option<PickerKind> {

@@ -360,8 +360,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
 - **Dialogs**. Completions stay against the composer while typing. The permission mode
-  control on the toolbar keeps its quick list above the input. Enter on a command
-  alone opens its dialog. A valid argument or chosen suggestion applies the value
+  control on the toolbar keeps its quick list above the input. Enter or Tab on
+  `/config`, `/model`, `/engine`, `/connect`, `/resume`, `/theme` or `/status` opens
+  its dialog directly. The four quick settings listed below open above the input.
+  A valid argument or chosen suggestion applies the value
   directly. A model with additional settings opens its draft for approval.
   Commands taking text open an editable field with any arguments already typed. An action
   such as `/new`, `/plan` or `/quit` waits for confirmation. An unavailable command explains
@@ -404,8 +406,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   context window and automatic compaction, then `Remember settings` and `Apply`.
   Enter opens a value list or toggles a switch. Esc in a list returns to the draft.
   Esc in the draft cancels the entire change. Only Apply changes the next message.
-  `/effort`, `/context` (`/contexte`) and `/autocompact` (`/compactage`) open the
-  corresponding control directly. Report unsupported settings inside the modal.
+  `/effort`, `/context` (`/contexte`), `/autocompact` (`/compactage`) and `/lang` open
+  quick lists above the composer. Keep the settings inside the model dialog when
+  editing a draft. Report unsupported settings inside a dialog.
   Window sizes come from the selected model. Automatic compaction offers only
   the engine's supported defaults, thresholds and off switch. A Codex window or
   native threshold change on an open thread warns that the next message uses a recap.
@@ -927,11 +930,13 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   typed whole first, then the names that start so, then a word of a description. `↑` `↓` choose,
   `esc` closes and leaves the text, a space ends the name and closes, Backspace over the character
   closes. `/` opens the commands at the start of an empty message, each by its slash name in the
-  language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
-  completes `/name `, `enter` opens the selected command's modal. With no command of that
+  language of the interface (a command the palette shows with its key by its id: `/plan`).
+  Outside the direct dialogs above, Tab completes `/name `. Enter opens the selected
+  command. With no command of that
   name, `enter` sends the line as a message. `/clear`, `/exit`, `/sessions` and `/models` are aliases.
-  A space after `/model`, `/effort`, `/context`, `/autocompact`, `/engine`, `/connect` or
-  `/lang` opens value completions. Tab fills in the highlighted value without applying it.
+  A space after a quick setting opens value completions. A space after `/model`,
+  `/engine` or `/connect` lets the user type an argument in the composer without a list.
+  Tab completes a value without applying it.
   Enter accepts the choice once. Validate typed numbers against the model even when
   they partially match a suggestion. Invalid numbers show an error. Unmatched names
   stay editable in the picker.
