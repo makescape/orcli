@@ -114,8 +114,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.render_widget(Block::new().style(theme::on_canvas(TEXT)), area);
         modal::take_close();
         modal::take_bounds();
-        draw_screen(frame, app, area);
-        app.drawn.borrow_mut().dialog = modal::take_bounds().map(|rect| Area {
+        let footer = draw_screen(frame, app, area);
+        let bounds = modal::take_bounds();
+        // Shade once, behind the frontmost dialog. Inline menus share the hit testing.
+        if let Some(rect) = bounds {
+            match &app.dialog {
+                Some(Dialog::Reader(_) | Dialog::SignIn(_)) => modal::backdrop(frame, rect, footer),
+                Some(Dialog::Find) => {} // Keep search matches readable.
+                _ if says_its_keys(app) => modal::backdrop(frame, rect, Rect::default()),
+                _ => {}
+            }
+        }
+        app.drawn.borrow_mut().dialog = bounds.map(|rect| Area {
             x: rect.x,
             y: rect.y,
             width: rect.width,
@@ -131,7 +141,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     });
 }
 
-fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
+/// Return the footer so dialogs that show their controls there can keep them bright.
+fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) -> Rect {
     INPUT_SLOT.set(None);
     ASKED_HINTS.take();
     let custom_theme = app.custom_theme();
@@ -142,7 +153,8 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     if !app.sessions_modal {
         match &app.dialog {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
-                return sessions_screen(frame, area, app, picker);
+                sessions_screen(frame, area, app, picker);
+                return Rect::default();
             }
             Some(Dialog::Rename {
                 picker: Some(picker),
@@ -160,7 +172,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
                     tr!("Rename session", "Renommer la session"),
                     tr!("save", "enregistrer"),
                 );
-                return;
+                return Rect::default();
             }
             _ => {}
         }
@@ -204,7 +216,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             .collect();
         let bar = hint_bar(&close, usize::from(bottom.width.saturating_sub(1)));
         frame.render_widget(Paragraph::new(bar).right_aligned(), bottom);
-        return;
+        return bottom;
     }
     footer(frame, bottom, app);
     match &app.dialog {
@@ -352,20 +364,8 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         // Drawn below: it keeps its scroll within its rows.
         Some(Dialog::Help(_)) | Some(Dialog::Reader(_)) | None => {}
     }
-    // The reader, as Grok's: over the screen from under the first row to the composer's
-    // last row, three columns in on each side; the first row behind it dimmed, the composer
-    // idle, and what is behind showing through its margins.
+    // The reader leaves a margin for the conversation and the idle composer.
     if let Some(Dialog::Reader(reader)) = &mut app.dialog {
-        let header = Rect {
-            height: main.height.min(1),
-            ..main
-        };
-        let buffer = frame.buffer_mut();
-        for x in header.left()..header.right() {
-            for y in header.top()..header.bottom() {
-                buffer[(x, y)].set_fg(theme::color(FAINT));
-            }
-        }
         let over = Rect {
             x: main.x + (SIDE + 1).min(main.width / 2),
             y: main.y + 1,
@@ -381,6 +381,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
         viewer.page = usize::from(area.height.saturating_sub(area.height / 5 + 9)).max(1);
     }
+    bottom
 }
 
 /// Rows from which the screen keeps Grok's blank rows: above the first row, under it,

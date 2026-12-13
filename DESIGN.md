@@ -367,6 +367,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   such as `/new`, `/plan` or `/quit` waits for confirmation. An unavailable command explains
   why in a dismissible dialog. Esc cancels without running the action. Keyboard shortcuts
   outside a slash command keep their direct actions.
+  - *Modal backdrop*. Dim the conversation, sidebar and composer once behind the frontmost
+    dialog. Blend their RGB colours with 150/255 black and mute the hues. Keep the dialog
+    and its active footer at full contrast. Esc restores the underlying colours on the next
+    frame. Inline menus and session search leave the conversation readable.
   - *Modals*: the palette, the lists it opens, settings, help,
     `/status`, diagnosis, the MCP servers, the reports of `/ps` `/rules`, the task changes, sign-in, a
     sub-agent, confirmations, rename, a denial note, full details, the reader, which says its keys
@@ -1231,8 +1235,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Reader**, as Grok's message reader: a modal with rounded corners and no title, only `[✗]`,
   from under the first row down to the composer's middle row, three columns in from the screen's
   edges, with the message alone in it, two columns from its frame: an answer or a plan drawn as
-  the conversation draws it, wrapped to the reader's width, a message in `STRONG`. Behind
-  it, as Grok's: the first row in `FAINT`, the composer idle (*Composer*) with its sides and its
+  the conversation draws it, wrapped to the reader's width, a message in `STRONG`. The
+  backdrop covers the first row and the idle composer (*Composer*) with its sides and its
   bottom border showing under the reader, and the conversation through its margins (not the focus
   frame). Its keys are in the footer, as Grok's: the arrows,
   the page keys, `Home`, `End` and the wheel scroll; `/` (`reader_search`) searches it, case
