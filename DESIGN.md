@@ -22,6 +22,13 @@ its own icon, its sidebar and its two languages. This file is the reference for 
 - **Bash sessions identify Bubblewrap.** The composer and sidebar show the current mode with the
   sandbox. The picker offers Plan, Auto and YOLO. Plan reads the project, Auto can ask to open an
   HTTPS connection, and YOLO runs with the default sandbox limits and no cards.
+- **Code Mode** is experimental and off by default. Use `--code-mode` in the terminal or with
+  `-p`. Before the first message of a new or closed session, `/codemode` (`/modecode`) asks
+  whether to toggle it. An explicit `on` or `off` selects that state. It has its own row in
+  Status beside the permission mode. It uses Python job diagnostics in Kernel and JavaScript
+  with sandboxed commands in Bash. Changing the option retires a stale preparation. A running
+  session keeps its selection. A client reattaching reads it from the subscription. An older
+  harness cannot receive a prompt with the option enabled. No preference file is changed.
 - **Nothing moves without a reason.** The screen is redrawn when something changes. Time alone redraws
   it only while a turn runs (spinner, seconds) or while a footer message waits, at 250 ms, and while
   text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn.

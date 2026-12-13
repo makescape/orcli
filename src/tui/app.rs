@@ -88,6 +88,8 @@ pub struct Settings {
     /// the user chose.
     pub placement: Option<String>,
     pub workers: bool,
+    /// Experimental command output selection. Never copied into saved preferences.
+    pub code_mode: bool,
     /// A past session to open instead of a new one (`orcli resume`).
     pub resume: Option<Resume>,
     /// Where the messages sent are kept across sessions; `None`: this session only.
@@ -959,6 +961,8 @@ pub struct App {
     /// The state of each task this daemon has open, as it last said it: a past task that
     /// is still open takes messages, a closed one is resumed.
     states: HashMap<String, String>,
+    /// Choices reported by the host for live tasks, including other clients' sessions.
+    live_code_modes: HashMap<String, bool>,
     /// What the task spent, as its journal and the live `activity` updates said.
     pub activity: Activity,
     /// The task's journal events the activity is counted from, live ones included.
@@ -1076,10 +1080,15 @@ impl PartialEq<&str> for Outgoing {
 
 /// `desk-…`, as the harness names the tasks of a client.
 pub(crate) fn new_task_id() -> String {
+    // A replacement preparation can be requested while the previous id is
+    // still being retired, even within the same clock tick.
+    static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
-    format!("desk-cli-{millis:x}-{:x}", std::process::id())
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = millis.max(*last + 1);
+    format!("desk-cli-{:x}-{:x}", *last, std::process::id())
 }
 
 impl App {
@@ -1302,6 +1311,7 @@ impl App {
             sessions_modal: false,
             sessions_by_created: false,
             states: HashMap::new(),
+            live_code_modes: HashMap::new(),
             activity: Activity::default(),
             catalog: Catalog::default(),
             catalog_from_journal: false,
@@ -1351,6 +1361,7 @@ impl App {
             "compact" => self.supports("compactionProtocol"),
             "rules" => self.supports("projectRuleProtocol"),
             "workers" => self.supports("workersProtocol"),
+            "codemode" => self.settings.code_mode || self.status["codeModeProtocol"] == 1,
             "goal" => self.supports("goalProtocol"),
             "btw" => self.supports("sideQuestionProtocol"),
             "place" => !self.bash_harness && self.ssh_host().is_none() && self.task.is_none(),
@@ -5837,6 +5848,10 @@ impl App {
     /// again when one of them changes, the previous one removed. Nothing is prepared for
     /// a session that has its task, resumes a past one, or on a harness that cannot.
     pub fn prepare_ahead(&mut self) {
+        if self.settings.code_mode && self.status["codeModeProtocol"] != 1 {
+            self.drop_prepared();
+            return;
+        }
         if self.awaiting_model_settings() {
             return;
         }
@@ -5946,6 +5961,9 @@ impl App {
         self.put_context(&mut params);
         if let Some(system) = system {
             system.put(&mut params);
+        }
+        if crate::code_mode_option(&self.status, self.settings.code_mode, &mut params).is_err() {
+            return;
         }
         self.call(Call::Prepare(task.clone()), "harness_prepare", params);
         self.prepared = Some(Prepared {
@@ -6753,6 +6771,8 @@ impl App {
                         self.states
                             .entry(id.to_owned())
                             .or_insert_with(|| state.to_owned());
+                        self.live_code_modes
+                            .insert(id.to_owned(), task["codeMode"] == true);
                         if self.daemon_session_metadata() {
                             let metadata = self
                                 .session_metadata
@@ -7827,6 +7847,10 @@ impl App {
                         }
                     }
                     Err(error) if error == "this session has workers: close it, then resume it on the other engine" => {
+                        let mut params = params;
+                        if self.code_mode() {
+                            params["codeMode"] = json!(true);
+                        }
                         self.engine_switch = Some(Some(*params));
                         self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                     }
@@ -9080,6 +9104,44 @@ impl App {
         self.announce_mode();
     }
 
+    fn attached_code_mode(&self) -> Option<bool> {
+        if self.closed {
+            return None;
+        }
+        self.live_code_modes.get(self.task.as_ref()?).copied()
+    }
+
+    pub(super) fn code_mode(&self) -> bool {
+        self.attached_code_mode().unwrap_or(self.settings.code_mode)
+    }
+
+    fn set_code_mode(&mut self, enabled: bool) {
+        if self.busy || self.halting {
+            return self.flash(busy());
+        }
+        if self.task.is_some() && !self.closed && enabled != self.code_mode() {
+            return self.flash(tr!(
+                "This session is already open. Use /new to change Code Mode before the first message.",
+                "Cette session est déjà ouverte. Utilise /nouveau pour changer Code Mode avant le premier message."
+            ));
+        }
+        if enabled {
+            if let Err(error) = crate::require_code_mode(&self.status) {
+                return self.flash(error);
+            }
+        }
+        if self.settings.code_mode != enabled {
+            self.drop_prepared();
+            self.settings.code_mode = enabled;
+            self.prepare_ahead();
+        }
+        self.toast(if enabled {
+            tr!("Code Mode enabled", "Code Mode activé")
+        } else {
+            tr!("Code Mode disabled", "Code Mode désactivé")
+        });
+    }
+
     fn set_mode(&mut self, mode: String) {
         if mode != PLAN {
             self.build_mode.clone_from(&mode);
@@ -9946,6 +10008,7 @@ impl App {
             return;
         };
         if !self.closed {
+            self.settings.code_mode = self.code_mode();
             self.call(Call::Close, "harness_close", json!({ "taskId": task }));
             self.engine_switch = Some(None);
             self.closed = true;
@@ -10419,6 +10482,14 @@ impl App {
             }
         }
         let mut params = self.message(&message)?;
+        if self.task.is_none() || self.closed {
+            crate::code_mode_option(&self.status, self.settings.code_mode, &mut params)?;
+        } else if self.settings.code_mode && self.attached_code_mode() == Some(false) {
+            return Err(tr!(
+                "This open session has Code Mode off. Use /codemode off to join it or /new to enable it.",
+                "Code Mode est désactivé dans cette session ouverte. Utilise /modecode off pour la rejoindre ou /nouveau pour l’activer."
+            ).to_owned());
+        }
         if let Some(system) = system {
             system.put(&mut params);
         }
@@ -10597,6 +10668,7 @@ impl App {
         match &self.task {
             // A past task: the harness opens it again with this message.
             Some(_) if self.closed => {
+                self.live_code_modes.remove(&task);
                 if let (Some(_), Some(past)) = (self.previous_engine.take(), &mut self.past) {
                     (past.account, past.instance) = (None, None);
                 }
@@ -12944,6 +13016,7 @@ impl App {
                 });
             }
             "skills" => self.open_skills(None),
+            "codemode" => self.set_code_mode(!self.code_mode()),
             "agents" => self.open_agents(),
             "workers" => self.open_workers(),
             "rules" => self.open_rules(),
@@ -14142,6 +14215,7 @@ mod tests {
                 mode: "auto".into(),
                 placement: Some("worktree".into()),
                 workers: false,
+                code_mode: false,
                 resume: None,
                 effort: None,
                 history: None,
@@ -14437,6 +14511,97 @@ mod tests {
         assert_eq!(app.extra_directories, ["/recorded"]);
         app.new_session(false);
         assert!(app.extra_directories.is_empty());
+    }
+
+    #[test]
+    fn code_mode_slash_choices_are_explicit_and_never_sent_as_a_prompt() {
+        let mut app = app();
+        app.update(Msg::Reply(Call::Status, Ok(json!({"codeModeProtocol":1}))));
+        send_text(&mut app, "/modecode on");
+        assert!(app.code_mode());
+        send_text(&mut app, "/codemode on");
+        assert!(app.code_mode());
+        send_text(&mut app, "/codemode off");
+        assert!(!app.code_mode());
+        send_text(&mut app, "/codemode");
+        confirm_command(&mut app, "codemode");
+        assert!(app.code_mode());
+        send_text(&mut app, "/modecode unknown");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert!(app.code_mode());
+        assert!(calls_of(&app, "harness_start").is_empty());
+    }
+
+    #[test]
+    fn code_mode_replaces_a_preparation_and_preserves_permission_mode() {
+        let mut app = app();
+        app.settings.mode = PLAN.into();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({"prepareProtocol":1, "codeModeProtocol":1})),
+        ));
+        assert!(calls_of(&app, "harness_prepare")[0]
+            .get("codeMode")
+            .is_none());
+        app.open_slash_command("codemode", "on");
+        assert!(app.code_mode());
+        assert_eq!(calls_of(&app, "harness_delete").len(), 1);
+        let prepares = calls_of(&app, "harness_prepare");
+        assert_eq!(prepares.len(), 2);
+        assert_ne!(prepares[0]["taskId"], prepares[1]["taskId"]);
+        assert_eq!(prepares[1]["codeMode"], true);
+        send_text(&mut app, "diagnostics");
+        let start = &calls_of(&app, "harness_start")[0];
+        assert_eq!(start["taskId"], prepares[1]["taskId"]);
+        assert_eq!(start["codeMode"], true);
+        assert_eq!(start["permissionMode"], "plan");
+        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
+        app.busy = false;
+        app.set_code_mode(false);
+        assert!(
+            app.code_mode(),
+            "an already open session must not change its tools"
+        );
+        send_text(&mut app, "next");
+        assert!(calls_of(&app, "harness_send")[0].get("codeMode").is_none());
+    }
+
+    #[test]
+    fn code_mode_prevents_preparation_and_first_send_on_an_old_host() {
+        let mut app = app();
+        app.settings.code_mode = true;
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        send_text(&mut app, "hold this");
+        assert!(calls_of(&app, "harness_prepare").is_empty());
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert!(app
+            .flash
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Code Mode")));
+        app.open_slash_command("codemode", "off");
+        assert!(!app.settings.code_mode);
+        assert!(calls_of(&app, "harness_prepare")[0]
+            .get("codeMode")
+            .is_none());
+    }
+
+    #[test]
+    fn code_mode_uses_the_live_selection_and_reselects_on_resume() {
+        let mut app = app();
+        app.task = Some("desk-existing".into());
+        app.update(Msg::Reply(Call::Status, Ok(json!({"codeModeProtocol":1}))));
+        app.update(Msg::Reply(
+            Call::Subscribe,
+            Ok(json!({
+                "tasks":[{"taskId":"desk-existing","state":"idle","codeMode":true}]
+            })),
+        ));
+        assert!(app.code_mode());
+        app.closed = true;
+        assert!(!app.code_mode());
+        app.open_slash_command("codemode", "on");
+        send_text(&mut app, "resume");
+        assert_eq!(calls_of(&app, "harness_resume")[0]["codeMode"], true);
     }
 
     #[test]
@@ -23641,6 +23806,7 @@ mod tests {
                 mode: PLAN.into(),
                 placement: None,
                 workers: false,
+                code_mode: false,
                 resume: None,
                 effort: None,
                 history: None,

@@ -27,6 +27,9 @@ pub(super) fn command(program: &Path, options: &Options, app: &App) -> Command {
     if app.settings.workers {
         next.arg("--workers");
     }
+    if app.code_mode() {
+        next.arg("--code-mode");
+    }
     next.args(["--lang", tr!("en", "fr")]);
     next.arg("--mode").arg(&app.settings.mode);
     if let Some(id) = &app.task {

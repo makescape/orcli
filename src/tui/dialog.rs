@@ -624,6 +624,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ("speed", tr!("Speed", "Vitesse"), "/speed"),
         ("plan", tr!("Plan / build", "Plan / construction"), "/plan"),
         (
+            "codemode",
+            tr!("Code Mode (experimental)", "Code Mode (expérimental)"),
+            "/codemode",
+        ),
+        (
             "place",
             tr!(
                 "Choose where the session works",
@@ -832,6 +837,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("effort", &["effort"]),
     ("speed", &["speed", "vitesse"]),
     ("plan", &["plan", "build", "construction"]),
+    ("codemode", &["codemode", "modecode", "code-mode"]),
     ("skills", &["skills", "competences", "compétences"]),
     ("agents", &["agents"]),
     ("workers", &["workers", "travailleurs"]),
@@ -968,6 +974,7 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
         "model" => tr!("[model]", "[modèle]"),
         "effort" => tr!("[effort]", "[effort]"),
         "context" => tr!("[window]", "[fenêtre]"),
+        "codemode" => tr!("[on|off]", "[on|off]"),
         "autocompact" => tr!("[auto|off|percent|tokens]", "[auto|off|pourcentage|jetons]"),
         "lang" => tr!("[language]", "[langue]"),
         "rename" => tr!("[title]", "[titre]"),
@@ -995,7 +1002,7 @@ pub fn palette_section(id: &str) -> &'static str {
             tr!("Session", "Session")
         }
         "engine" | "model" | "effort" | "context" | "autocompact" | "speed" | "plan" | "place"
-        | "add-dir" => {
+        | "add-dir" | "codemode" => {
             tr!("Model & mode", "Modèle et mode")
         }
         "skills" | "agents" | "workers" | "init" | "review" => {
@@ -1080,6 +1087,8 @@ mod tests {
     #[test]
     fn a_slash_line_names_its_command() {
         assert_eq!(command_of("/appliquer"), Some("apply"));
+        assert_eq!(command_of("/modecode"), Some("codemode"));
+        assert_eq!(command_of("/codemode"), Some("codemode"));
         assert_eq!(command_of("/new"), Some("new"));
         assert_eq!(command_of("/details"), Some("details"));
         assert_eq!(command_of("/tmp/fichier"), None);
@@ -1213,6 +1222,7 @@ mod tests {
                 "effort",
                 "speed",
                 "plan",
+                "codemode",
                 "place",
                 "add-dir",
                 "skills",

@@ -89,6 +89,7 @@ Session
   --all                  Show every folder's sessions in resume or sessions list
   --placement <place>    worktree or folder (default: folder, in place)
   --workers              Enable writing workers in a Kernel worktree session
+  --code-mode            Select command results in Python (Kernel) or JavaScript (Bash), experimental
   --add-dir <folder>     Request access to an extra folder for a new Kernel session (repeatable)
 
 Options
@@ -172,6 +173,7 @@ Session
   --all                  Affiche les sessions de tous les dossiers avec resume ou sessions list
   --placement <lieu>     worktree ou folder (défaut : folder, sur place)
   --workers              Active les travailleurs sur un worktree Kernel
+  --code-mode            Filtre les résultats en Python (Kernel) ou JavaScript (Bash), expérimental
   --add-dir <dossier>    Demande l’accès à un dossier supplémentaire pour une nouvelle session Kernel (répétable)
 
 Options
@@ -234,6 +236,7 @@ struct Options {
     mode_from_profile: bool,
     placement: Option<String>,
     workers: bool,
+    code_mode: bool,
     lang: Option<i18n::Lang>,
     chrome: tui::chrome::Settings,
     config_origins: config::Origins,
@@ -371,6 +374,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--mode" => options.mode = one_of(&arg, value()?, &MODES)?,
             "--placement" => options.placement = one_of(&arg, value()?, &["worktree", "folder"])?,
             "--workers" => options.workers = true,
+            "--code-mode" => options.code_mode = true,
             "--lang" => options.lang = Some(lang_of(&arg, &value()?)?),
             // Read early for localized errors and kept for an interactive restart.
             "--profile" => options.profile = Some(value()?),
@@ -873,6 +877,25 @@ fn session_mode(options: &Options, kind: install::HarnessKind) -> Result<String,
     Ok(mode.to_owned())
 }
 
+fn require_code_mode(status: &Value) -> Result<(), &'static str> {
+    if status["codeModeProtocol"].as_u64() != Some(1) {
+        return Err(tr!(
+            "Code Mode is unavailable on this harness. Use a compatible harness, omit --code-mode or enter /codemode off.",
+            "Code Mode est indisponible sur ce harness. Utilise un harness compatible, retire --code-mode ou saisis /modecode off."
+        ));
+    }
+    Ok(())
+}
+
+/// Older daemons ignore an unknown field, so check before sending an opted-in prompt.
+fn code_mode_option(status: &Value, enabled: bool, params: &mut Value) -> Result<(), &'static str> {
+    if enabled {
+        require_code_mode(status)?;
+        params["codeMode"] = serde_json::json!(true);
+    }
+    Ok(())
+}
+
 pub(crate) fn workers_unavailable() -> &'static str {
     tr!(
         "Writing workers are unavailable on the selected harness",
@@ -1282,6 +1305,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
         tui::Settings {
             placement: options.placement.clone(),
             workers: options.workers,
+            code_mode: options.code_mode,
             folder,
             engine,
             model: options.model.clone(),
@@ -1435,6 +1459,7 @@ fn run_turn(
             mode,
             placement: options.placement.clone(),
             workers: options.workers,
+            code_mode: options.code_mode,
             ephemeral: options.ephemeral,
             archived: options.archived,
             fork: options.fork,
@@ -1717,6 +1742,25 @@ fn command_exit(result: Result<u8, String>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_mode_is_optional_in_both_harnesses_and_refuses_an_old_daemon() {
+        use serde_json::json;
+        let mut params = json!({"permissionMode":"plan"});
+        let default = parse(["-p", "prompt"].map(String::from)).unwrap();
+        code_mode_option(&json!({}), default.code_mode, &mut params).unwrap();
+        assert_eq!(params, json!({"permissionMode":"plan"}));
+        for args in [
+            vec!["--code-mode"],
+            vec!["-p", "--harness", "bash", "--code-mode", "prompt"],
+        ] {
+            let opt = parse(args.into_iter().map(String::from)).unwrap();
+            assert!(opt.code_mode);
+            assert!(code_mode_option(&json!({}), opt.code_mode, &mut params).is_err());
+            code_mode_option(&json!({"codeModeProtocol":1}), opt.code_mode, &mut params).unwrap();
+            assert_eq!(params, json!({"permissionMode":"plan","codeMode":true}));
+        }
+    }
 
     #[test]
     fn review_is_still_literal_prompt_text_in_print_mode() {

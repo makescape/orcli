@@ -568,6 +568,7 @@ mod tests {
             mode: "auto".into(),
             placement: Some("worktree".into()),
             workers: false,
+            code_mode: false,
             resume: None,
             effort: None,
             history: None,
@@ -608,6 +609,7 @@ mod tests {
         let mut app = App::new(None, tx, settings());
         app.task = Some("desk-current".into());
         app.settings.mode = "plan".into();
+        app.settings.code_mode = true;
         app.extra_directories.push("other folder".into());
         let options = crate::parse(
             [
@@ -637,6 +639,7 @@ mod tests {
         assert_eq!(next.harness, options.harness);
         assert_eq!(next.profile, options.profile);
         assert_eq!(next.mode.as_deref(), Some("plan"));
+        assert!(next.code_mode);
         assert!(next.debug && next.folder.is_none() && !next.fork && !next.last);
         assert!(next.extra_directories.is_empty());
         let remote = crate::parse(["--ssh", "example", "--last"].map(String::from)).unwrap();

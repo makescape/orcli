@@ -687,6 +687,18 @@ impl StatusReport {
             permissions.extend(said(format!(" · {}", mode.2), MUTED));
         }
         engine.push((tr!("Mode", "Mode").to_owned(), permissions));
+        if app.status["codeModeProtocol"] == 1 || app.settings.code_mode {
+            let state = if app.status["codeModeProtocol"] != 1 {
+                tr!("Unavailable", "Indisponible")
+            } else if !app.code_mode() {
+                tr!("Off", "Désactivé")
+            } else if app.bash_harness {
+                tr!("On · JavaScript", "Activé · JavaScript")
+            } else {
+                tr!("On · Python", "Activé · Python")
+            };
+            engine.push((tr!("Code Mode", "Code Mode").to_owned(), said(state, TEXT)));
+        }
         if let Some(used) = app.activity.percent() {
             let mut context = bar(used as f64, 20);
             let detail = match (app.activity.tokens, app.activity.window) {

@@ -52,10 +52,25 @@ impl App {
     pub(super) fn open_slash_command(&mut self, id: &'static str, args: &str) {
         let args = args.trim_end();
         self.flash = None;
-        if (self.deleting_active() && id != "quit") || !self.command_available(id) {
+        let explicit_code_mode = id == "codemode" && !args.is_empty();
+        if (self.deleting_active() && id != "quit")
+            || (!self.command_available(id) && !explicit_code_mode)
+            || (id == "codemode" && args.is_empty() && self.task.is_some() && !self.closed)
+        {
             return self.execute_slash(id);
         }
         match id {
+            "codemode" if !args.is_empty() => {
+                match args.to_ascii_lowercase().as_str() {
+                    "on" => self.set_code_mode(true),
+                    "off" => self.set_code_mode(false),
+                    _ => self.flash(tr!(
+                        "Use /codemode on or /codemode off",
+                        "Utilise /modecode on ou /modecode off"
+                    )),
+                }
+                self.show_command_error(dialog::command_title(id));
+            }
             "add-dir" | "btw" | "goal" | "export" => {
                 self.open_arguments(id.to_owned(), args);
             }
@@ -82,9 +97,17 @@ impl App {
                 self.execute_slash(id);
             }
             "new" | "undo" | "redo" | "compact" | "plan" | "init" | "apply" | "details"
-            | "sidebar" | "vim" | "update" | "editor" | "quit" => {
+            | "sidebar" | "vim" | "codemode" | "update" | "editor" | "quit" => {
                 let title = dialog::command_title(id);
                 let message = match id {
+                    "codemode" if self.code_mode() => tr!(
+                        "Turn off Code Mode for the next session?",
+                        "Désactiver Code Mode pour la prochaine session ?"
+                    ).to_owned(),
+                    "codemode" => tr!(
+                        "Enable Code Mode to filter command output before it reaches the model? Permissions stay the same.",
+                        "Activer Code Mode pour filtrer les résultats avant leur envoi au modèle ? Les permissions restent identiques."
+                    ).to_owned(),
                     "plan" if self.settings.mode == super::PLAN => tr!(
                         "Leave plan mode and allow changes on the next turn?",
                         "Quitter le mode plan et autoriser les changements au prochain tour ?"

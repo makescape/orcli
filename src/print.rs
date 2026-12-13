@@ -44,6 +44,7 @@ pub struct Request<'a> {
     pub mode: String,
     pub placement: Option<String>,
     pub workers: bool,
+    pub code_mode: bool,
     pub ephemeral: bool,
     pub archived: bool,
     pub fork: bool,
@@ -161,6 +162,7 @@ fn turn(
         None
     };
     if request.workers
+        || request.code_mode
         || system.is_some()
         || structured
         || request.limits.active()
@@ -170,6 +172,14 @@ fn turn(
             Some(status) => status,
             None => call("harness_status", Value::Null)?,
         };
+        if let Err(error) = crate::code_mode_option(&status, request.code_mode, &mut params) {
+            return report_capability_error(
+                request.format,
+                request.engine.as_deref(),
+                structured,
+                error,
+            );
+        }
         if let Some(schema) = request.output_schema {
             if status["outputSchemaProtocol"].as_u64() != Some(1) {
                 return Err(tr!(
@@ -1324,6 +1334,7 @@ done
             mode: "auto".into(),
             placement: None,
             workers: false,
+            code_mode: false,
             ephemeral: false,
             archived: false,
             fork: false,
@@ -1400,6 +1411,7 @@ done
                 mode: "auto".into(),
                 placement: None,
                 workers: false,
+                code_mode: false,
                 ephemeral: false,
                 archived: false,
                 fork: false,
@@ -1534,6 +1546,7 @@ done
                     mode: "auto".to_owned(),
                     placement: Some("worktree".to_owned()),
                     workers: false,
+                    code_mode: false,
                     ephemeral,
                     archived: false,
                     fork: false,

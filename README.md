@@ -34,6 +34,12 @@ changing engines within the same task.
 - **Permission cards** before a command or a write: allow once, for the turn, or deny with a note.
 - **Modes**: `plan`, `auto` (default), and `full` (`--yolo`, outside the sandbox, at your own risk).
 - **One-shot mode** for scripts: `orcli -p "<prompt>"`, with `--json` or `--json-stream` output.
+- **Experimental Code Mode** filters command output in persistent Python on Kernel or
+  QuickJS on Bash. Use `orcli --code-mode` or `orcli --harness bash --code-mode`.
+  The flag also works with `-p`. Before the first message, `/codemode on` and
+  `/codemode off` change the selection. Check `/status` for the current choice.
+  An open session keeps its tools. Select the option again when reopening a closed
+  session. The default is off. A compatible harness must advertise `codeModeProtocol: 1`.
 - **Sessions** to resume, in this folder (`-c`) or any (`resume --all`).
 - **Engine handoff** with `/engine`, keeping the conversation and working directory within the same task.
 - **MCP servers** from your own configuration (`orcli mcp list`, `mcp add`, `mcp auth`).
