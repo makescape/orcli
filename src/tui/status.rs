@@ -169,6 +169,28 @@ pub(super) fn gauge(percent: f64, cells: usize, color: Color) -> Spans {
     ]
 }
 
+/// The sidebar and /status follow the attached task, even when the next
+/// session's preference differs. Only the detailed view adds the runtime.
+pub(super) fn code_mode_label(app: &App, detailed: bool) -> Option<(&'static str, Color)> {
+    if app.status["codeModeProtocol"] != 1 {
+        return app
+            .settings
+            .code_mode
+            .then_some((tr!("Unavailable", "Indisponible"), YELLOW));
+    }
+    if !app.code_mode() {
+        return Some((tr!("Off", "Désactivé"), MUTED));
+    }
+    let label = if !detailed {
+        tr!("On", "Activé")
+    } else if app.bash_harness {
+        tr!("On · JavaScript", "Activé · JavaScript")
+    } else {
+        tr!("On · Python", "Activé · Python")
+    };
+    Some((label, GREEN))
+}
+
 /// `1.2k`, `3.4M`, `5.6B`: a count in three figures.
 fn short(value: u64) -> String {
     let (scaled, unit) = match value {
@@ -687,16 +709,7 @@ impl StatusReport {
             permissions.extend(said(format!(" · {}", mode.2), MUTED));
         }
         engine.push((tr!("Mode", "Mode").to_owned(), permissions));
-        if app.status["codeModeProtocol"] == 1 || app.settings.code_mode {
-            let state = if app.status["codeModeProtocol"] != 1 {
-                tr!("Unavailable", "Indisponible")
-            } else if !app.code_mode() {
-                tr!("Off", "Désactivé")
-            } else if app.bash_harness {
-                tr!("On · JavaScript", "Activé · JavaScript")
-            } else {
-                tr!("On · Python", "Activé · Python")
-            };
+        if let Some((state, _)) = code_mode_label(app, true) {
             engine.push((tr!("Code Mode", "Code Mode").to_owned(), said(state, TEXT)));
         }
         if let Some(used) = app.activity.percent() {

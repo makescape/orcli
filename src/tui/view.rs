@@ -3037,9 +3037,22 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         Some(_) => (tr!("folder", "dossier"), STRONG),
         None => ("…", STRONG),
     };
+    lines.push(Line::default());
+    let mut session = heading("Session");
+    if let Some((state, color)) = super::status::code_mode_label(app, false) {
+        let label = tr!("Code Mode  ", "Code Mode  ");
+        let start = room.saturating_sub(width(label) + width(state));
+        if start > session.width() {
+            session.push_span(" ".repeat(start - session.width()));
+        } else {
+            lines.push(session);
+            session = Line::default();
+        }
+        session.push_span(Span::styled(label, theme::fg(HINT)));
+        session.push_span(Span::styled(state, theme::bold(color)));
+    }
     lines.extend([
-        Line::default(),
-        heading("Session"),
+        session,
         pair(tr!("Folder", "Dossier"), &folder, room, STRONG),
         pair(
             tr!("Engine", "Moteur"),
