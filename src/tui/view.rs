@@ -2890,14 +2890,6 @@ fn card(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inside);
 }
 
-/// A label in `HINT` and its value in `color`.
-fn pair(label: &str, value: &str, room: usize, color: Color) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(pad(label, 9), theme::fg(HINT)),
-        Span::styled(truncate(value, room.saturating_sub(9)), theme::fg(color)),
-    ])
-}
-
 /// The sidebar gauge shows space left. The count below it is what the request used.
 fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
     let known = &app.activity;
@@ -2976,7 +2968,6 @@ fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
             tr!(" spent", " dépensés").to_owned(),
         ),
         Line::from(vec![
-            // Longer than the 9 columns of the other labels: two spaces, then the count.
             Span::styled(
                 format!("{}  ", tr!("Tools Used", "Outils utilisés")),
                 theme::fg(HINT),
@@ -3027,90 +3018,97 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         (_, _, true) => (tr!("running", "en cours"), CYAN),
         _ => (tr!("ready", "prêt"), GREEN),
     };
+    let code_mode = super::status::code_mode_label(app, false);
+    let label_width = if code_mode.is_some() { 12 } else { 9 };
+    let value_room = room.saturating_sub(label_width);
+    let pair = |label: &str, value: &str, style: Style| {
+        Line::from(vec![
+            Span::styled(pad(label, label_width), theme::fg(HINT)),
+            Span::styled(truncate(value, value_room), style),
+        ])
+    };
+    let fitting = |full: &'static str, short: &'static str| {
+        if width(full) <= value_room {
+            full
+        } else {
+            short
+        }
+    };
     let (place, place_color) = match app.settings.placement.as_deref() {
         _ if app.own_folder.is_some() => (tr!("no project", "sans projet"), STRONG),
         Some("worktree") if app.worktree.is_some() => (
-            tr!("isolated worktree, detached", "worktree isolé, détaché"),
+            fitting(
+                tr!("isolated worktree, detached", "worktree isolé, détaché"),
+                tr!("detached worktree", "worktree détaché"),
+            ),
             GREEN,
         ),
         Some("worktree") => (tr!("isolated worktree", "worktree isolé"), GREEN),
         Some(_) => (tr!("folder", "dossier"), STRONG),
         None => ("…", STRONG),
     };
-    lines.push(Line::default());
-    let mut session = heading("Session");
-    if let Some((state, color)) = super::status::code_mode_label(app, false) {
-        let label = tr!("Code Mode  ", "Code Mode  ");
-        let start = room.saturating_sub(width(label) + width(state));
-        if start > session.width() {
-            session.push_span(" ".repeat(start - session.width()));
-        } else {
-            lines.push(session);
-            session = Line::default();
-        }
-        session.push_span(Span::styled(label, theme::fg(HINT)));
-        session.push_span(Span::styled(state, theme::bold(color)));
-    }
     lines.extend([
-        session,
-        pair(tr!("Folder", "Dossier"), &folder, room, STRONG),
+        Line::default(),
+        heading("Session"),
+        pair(tr!("Folder", "Dossier"), &folder, theme::fg(STRONG)),
         pair(
             tr!("Engine", "Moteur"),
             &app.engine_name(),
-            room,
-            app.family().color(),
+            theme::fg(app.family().color()),
         ),
-        pair(tr!("Model", "Modèle"), &session_model_name(app), room, BLUE),
+        pair(
+            tr!("Model", "Modèle"),
+            &session_model_name(app),
+            theme::fg(BLUE),
+        ),
     ]);
     if let Some(effort) = app.effort_name().or_else(|| {
         (!app.efforts().is_empty()).then(|| tr!("Model default", "Défaut du modèle").to_owned())
     }) {
-        lines.push(pair("Effort", &effort, room, BLUE));
+        lines.push(pair("Effort", &effort, theme::fg(BLUE)));
+    }
+    lines.push(match app.settings.mode.as_str() {
+        mode if app.bash_harness => {
+            let label = if mode == BYPASS { "yolo" } else { mode };
+            pair(
+                "Mode",
+                &format!("{label} · Bubblewrap"),
+                theme::fg(theme::AUTO_REVIEW),
+            )
+        }
+        BYPASS => pair(
+            "Mode",
+            fitting(
+                tr!("bypass (kernel unsandboxed)", "bypass (noyau hors sandbox)"),
+                tr!("bypass · no sandbox", "bypass · hors sandbox"),
+            ),
+            theme::bold(RED),
+        ),
+        PLAN => pair("Mode", tr!("plan", "plan"), theme::fg(theme::PLAN)),
+        "auto" => pair("Mode", "auto", theme::fg(theme::AUTO_REVIEW)),
+        mode => pair("Mode", mode, theme::fg(STRONG)),
+    });
+    if let Some((state, color)) = code_mode {
+        lines.push(pair(
+            tr!("Code Mode", "Code Mode"),
+            state,
+            theme::bold(color),
+        ));
     }
     lines.extend([
-        match app.settings.mode.as_str() {
-            mode if app.bash_harness => {
-                let label = if mode == BYPASS { "yolo" } else { mode };
-                pair(
-                    "Mode",
-                    &format!("{label} · Bubblewrap"),
-                    room,
-                    theme::AUTO_REVIEW,
-                )
-            }
-            BYPASS => Line::from(vec![
-                Span::styled(pad("Mode", 9), theme::fg(HINT)),
-                Span::styled(
-                    truncate(
-                        tr!("bypass (kernel unsandboxed)", "bypass (noyau hors sandbox)"),
-                        room.saturating_sub(9),
-                    ),
-                    theme::bold(RED),
-                ),
-            ]),
-            PLAN => Line::from(vec![
-                Span::styled(pad("Mode", 9), theme::fg(HINT)),
-                Span::styled(
-                    truncate(tr!("plan", "plan"), room.saturating_sub(9)),
-                    theme::fg(theme::PLAN),
-                ),
-            ]),
-            "auto" => pair("Mode", "auto", room, theme::AUTO_REVIEW),
-            mode => pair("Mode", mode, room, STRONG),
-        },
-        pair(tr!("Place", "Lieu"), place, room, place_color),
-        pair(tr!("State", "État"), state, room, state_color),
+        pair(tr!("Place", "Lieu"), place, theme::fg(place_color)),
+        pair(tr!("State", "État"), state, theme::fg(state_color)),
     ]);
     if let Some(tree) = &app.worktree {
         let base: String = tree.base.chars().take(7).collect();
         let base = match tree.branch.as_deref() {
             Some(branch) => {
-                let branch = truncate(branch, room.saturating_sub(12 + width(&base)));
+                let branch = truncate(branch, value_room.saturating_sub(3 + width(&base)));
                 format!("{branch} @ {base}")
             }
             None => base,
         };
-        lines.push(pair("Base", &base, room, STRONG));
+        lines.push(pair("Base", &base, theme::fg(STRONG)));
         if lines.len() + 2 < usize::from(inner.height) {
             let path = truncate(&short_folder(&tree.path), room);
             app.drawn.borrow_mut().worktree_path = Some((
@@ -3143,7 +3141,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
     if let Some((objective, state)) = app.goal_summary() {
-        lines.push(pair(tr!("Goal", "Objectif"), state, room, BLUE));
+        lines.push(pair(tr!("Goal", "Objectif"), state, theme::fg(BLUE)));
         lines.extend(
             wrap(objective, room)
                 .into_iter()

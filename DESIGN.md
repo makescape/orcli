@@ -24,10 +24,11 @@ its own icon, its sidebar and its two languages. This file is the reference for 
   HTTPS connection, and YOLO runs with the default sandbox limits and no cards.
 - **Code Mode** is experimental and off by default. Use `--code-mode` in the terminal or with
   `-p`. Before the first message of a new or closed session, `/codemode` (`/modecode`) asks
-  whether to toggle it. An explicit `on` or `off` selects that state. The sidebar shows
-  `Code Mode` in `HINT` at the right of the Session heading, followed by `On` (`Activé`) in
-  `GREEN` or `Off` (`Désactivé`) in `MUTED`. Status adds the language beside the permission
-  mode. An unsupported request reads `Unavailable` (`Indisponible`) in both places.
+  whether to toggle it. An explicit `on` or `off` selects that state. The sidebar gives
+  `Code Mode` its own row below `Mode`, aligned with the other session values. Show
+  `● ON · Python` for Kernel or `● ON · JavaScript` for Bash in bold `GREEN`, and
+  `○ OFF` in bold `TEXT` when disabled (`● ACTIVÉ` and `○ DÉSACTIVÉ` in French).
+  An unsupported request reads `Unavailable` (`Indisponible`) here and in Status.
   It uses Python job diagnostics in Kernel and JavaScript
   with sandboxed commands in Bash. Changing the option retires a stale preparation. A running
   session keeps its selection. A client reattaching reads it from the subscription. An older
@@ -200,7 +201,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   for what is new below or a toast, then the composer or a permission card in its place. From 110
   columns, a 40-column sidebar on the canvas, the screen's whole height, behind a `BORDER_DIM`
   edge, its title on the first row's: the session's title in
-  bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context,
+  bold `STRONG`, the session (folder, engine, model, effort, mode, Code Mode, place, state), its context,
   the files it changed, and the harness build at the bottom in `FAINT`. The placement shows
   a worktree's detached state, starting commit and source branch when the journal has them.
   Clicking the abbreviated worktree path copies the full path. Above the build, as OpenCode's
