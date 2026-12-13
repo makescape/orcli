@@ -1317,7 +1317,7 @@ mod tests {
             &[
                 "Langue                          Français",
                 "Thème                           auto (par défaut)",
-                "Mettre en file pendant un tour  non (par défaut)",
+                "Mettre en file pendant un tour  oui (par défaut)",
                 "config.json, puis relance orcli.",
             ],
         );
@@ -1763,7 +1763,7 @@ mod tests {
                 "┌─ Keyboard shortcuts ─",
                 "/ to search",
                 "▾ Essentials",
-                "◆ Send, or queue during a turn",
+                "◆ Send, queue or steer the turn",
                 "Shift+Enter / Alt+Enter / Ctrl+j",
                 "› Input (",
                 "› Conversation (",
@@ -1787,7 +1787,7 @@ mod tests {
             // ← closes the group of the row selected, → opens the group selected.
             press(&mut app, KeyCode::Left);
             let closed = screen(&mut app, 100, 40);
-            assert!(has(&closed, "› Essentials (") && !has(&closed, "Send, or queue"));
+            assert!(has(&closed, "› Essentials (") && !has(&closed, "Send, queue or steer"));
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Right);
             let opened = screen(&mut app, 100, 40);
@@ -7897,7 +7897,7 @@ mod tests {
         assert!(!run.app.shell_mode);
     }
 
-    /// Send after the first live model activity, while the journaled turn is still active.
+    /// Queue during live model activity, then explicitly steer the same journaled turn.
     #[test]
     #[ignore]
     fn a_real_approval_follow_up_steers_the_running_turn() {
@@ -7918,15 +7918,19 @@ mod tests {
                     If a follow-up asks you to stop, honour it and reply to it.",
         );
         run.wait("active turn with engine output", |run| {
-            !run.app.busy || (run.model_spoke && run.app.composer_steers())
+            !run.app.busy || (run.model_spoke && run.app.transcript.live_user_turn.is_some())
         });
         assert!(
-            run.app.busy && run.app.composer_steers(),
+            run.app.busy && run.app.transcript.live_user_turn.is_some(),
             "{:?}",
             run.app.transcript.items
         );
         let message = "Stop the list now and reply exactly ORCLI_LIVE_STEERING.";
         type_text(&mut run.app, message);
+        assert!(!run.app.composer_steers());
+        press(&mut run.app, KeyCode::Enter);
+        assert_eq!(run.app.queued, [message]);
+        assert!(run.app.queued_steering_target().is_some());
         press(&mut run.app, KeyCode::Enter);
         run.wait("steering response", |run| run.steer.is_some());
         let result = run.steer.as_ref().unwrap();

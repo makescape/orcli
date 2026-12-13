@@ -1046,6 +1046,12 @@ pub struct Outgoing {
     files: Vec<super::editor::JoinedFile>,
 }
 
+impl Outgoing {
+    fn can_steer(&self) -> bool {
+        self.files.is_empty() && self.images.is_empty() && App::steerable(&self.text)
+    }
+}
+
 /// The input when Enter was pressed before where it goes was known, and the session it was
 /// for: it goes by itself only while all of it is still the same.
 #[derive(Debug, Clone, PartialEq)]
@@ -8989,6 +8995,13 @@ impl App {
             }
             Some(DeleteWord) => self.editor.delete_word(),
             Some(Force) if !self.shell_mode => self.force(),
+            Some(Submit)
+                if !self.shell_mode && self.editor.is_empty() && !self.queued.is_empty() =>
+            {
+                if key.kind == KeyEventKind::Press {
+                    self.steer_first_queued();
+                }
+            }
             Some(Submit) => self.submit(),
             Some(Backspace) => self.editor.backspace(),
             Some(Delete) => self.editor.delete(),
@@ -9946,31 +9959,20 @@ impl App {
             return self.flash(tr!("loading the session…", "session en chargement…"));
         }
         let message = self.outgoing();
-        if let Some((task, turn)) = self.steering_target().filter(|_| {
-            message.files.is_empty() && message.images.is_empty() && Self::steerable(&message.text)
-        }) {
-            let task = task.to_owned();
-            let params = json!({ "taskId": task, "expectedTurn": turn, "text": message.text });
-            self.steering = Some(Steering {
-                message,
-                force_first: false,
-            });
+        if let Some((task, turn)) = self.draft_steering_target().filter(|_| message.can_steer()) {
+            self.steer(task.to_owned(), turn, message);
             self.take_input();
             self.history_at = None;
             self.draft = None;
-            self.call(Call::Steer(task), "harness_steer", params);
             return;
         }
-        // It waits in line with its images.
+        // The queue and its count show the current state even when the turn ends at once.
         if self.busy || self.halting || self.steering.is_some() || self.shell_pending.is_some() {
             self.take_input();
             self.history_at = None;
             self.draft = None;
             self.queued.push_back(message);
-            return self.flash(tr!(
-                "message queued: it goes when the turn ends",
-                "message en file : il part à la fin du tour"
-            ));
+            return;
         }
         match self.send_with_ranges(message, Some(self.editor.revision)) {
             Ok(true) => self.take_input(),
@@ -9979,12 +9981,59 @@ impl App {
         }
     }
 
+    fn steer(&mut self, task: String, turn: u64, message: Outgoing) {
+        let params = json!({ "taskId": task, "expectedTurn": turn, "text": message.text });
+        self.steering = Some(Steering {
+            message,
+            force_first: false,
+        });
+        self.call(Call::Steer(task), "harness_steer", params);
+    }
+
+    fn draft_steering_target(&self) -> Option<(&str, u64)> {
+        if self.settings.chrome.queues_during_turn() || !self.queued.is_empty() {
+            return None;
+        }
+        self.steering_target()
+    }
+
+    /// An explicit request can promote the head, never skip it or interrupt the turn.
+    pub(super) fn queued_steering_target(&self) -> Option<(&str, u64)> {
+        if !self.editor.is_empty()
+            || self.shell_mode
+            || !self.typing()
+            || self.composer_idle
+            || self.screen_selection.is_some()
+            || self.find.is_some()
+            || !self.cards.is_empty()
+            || !self.questions.is_empty()
+        {
+            return None;
+        }
+        self.steering_target()
+            .filter(|_| self.queued.front().is_some_and(Outgoing::can_steer))
+    }
+
+    fn steer_first_queued(&mut self) {
+        let Some((task, turn)) = self.queued_steering_target() else {
+            return self.flash(tr!(
+                "The first message must wait in the queue.",
+                "Le premier message doit rester en file."
+            ));
+        };
+        let task = task.to_owned();
+        let message = self.queued.pop_front().expect("checked the first message");
+        self.flash = None;
+        self.steer(task, turn, message);
+    }
+
     fn steering_target(&self) -> Option<(&str, u64)> {
         if !self.busy
             || self.halting
+            || self.lost
+            || self.settings.resume.is_some()
+            || self.deleting_active()
             || self.steering.is_some()
-            || !self.queued.is_empty()
-            || self.settings.chrome.queue_during_turn == Some(true)
             || !self.supports("steerProtocol")
         {
             return None;
@@ -10173,7 +10222,7 @@ impl App {
     }
 
     pub fn composer_steers(&self) -> bool {
-        self.steering_target().is_some()
+        self.draft_steering_target().is_some()
             && !self.editor.has_files()
             && self.editor.image_ranges().next().is_none()
             && Self::steerable(&self.editor.expanded())
@@ -20197,6 +20246,7 @@ mod tests {
         idle(&mut app, &task);
         assert_eq!(users(&app), ["premier", "deux", "trois"]);
         assert!(app.queued.is_empty());
+        assert!(app.flash_text().is_none());
     }
 
     #[test]
@@ -20510,8 +20560,7 @@ mod tests {
         assert_eq!(app.queued, ["deux"]);
     }
 
-    #[test]
-    fn steering_uses_the_journal_turn_and_queues_only_known_refusals() {
+    fn steerable_turn() -> (App, String) {
         let mut app = app();
         app.settings.engine = Some("codex".into());
         app.update(Msg::Reply(
@@ -20520,18 +20569,102 @@ mod tests {
                 "steerProtocol": 1, "steeringEngines": ["codex"]
             })),
         ));
-        send_text(&mut app, "premier");
-        let task = app.task.clone().unwrap();
-        pushed(
-            &mut app,
-            json!({ "type": "status", "taskId": task, "state": "running" }),
-        );
+        let task = running(&mut app);
         pushed(
             &mut app,
             json!({ "type": "entries", "taskId": task, "entries": [
             { "seq": 91, "role": "user", "turn": 42, "content": [{ "type": "text", "text": "premier" }] }
         ] }),
         );
+        (app, task)
+    }
+
+    #[test]
+    fn empty_enter_steers_only_the_first_queued_message_without_stopping() {
+        let (mut app, task) = steerable_turn();
+        send_text(&mut app, "deux");
+        send_text(&mut app, "trois");
+        app.update(Msg::Term(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))));
+        assert_eq!(app.queued, ["deux", "trois"]);
+        assert!(calls_of(&app, "harness_steer").is_empty());
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_steer"),
+            [json!({"taskId": task, "expectedTurn": 42, "text": "deux"})]
+        );
+        assert!(app.busy && !app.halting && calls_of(&app, "harness_stop").is_empty());
+        assert_eq!(app.queued, ["trois"]);
+        app.update(Msg::Reply(
+            Call::Steer(task.clone()),
+            Ok(json!({"status": "steered"})),
+        ));
+        idle(&mut app, &task);
+        assert_eq!(users(&app), ["premier", "trois"]);
+        assert!(app.queued.is_empty());
+    }
+
+    #[test]
+    fn changing_follow_up_mode_preserves_the_queue_and_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, r#"{"timestamps":false}"#).unwrap();
+        let (mut app, _) = steerable_turn();
+        app.settings.user = Some(dir.path().to_owned());
+        send_text(&mut app, "deux");
+        app.command("config");
+        pick_in_list(&mut app, "queue_during_turn");
+        let (settings, _) = config::resolve(Some(&file), None, None).unwrap();
+        assert_eq!(settings.chrome.queue_during_turn, Some(false));
+        assert_eq!(settings.chrome.timestamps, Some(false));
+        assert_eq!(app.settings.chrome.queue_during_turn, Some(false));
+        send_text(&mut app, "trois");
+        assert_eq!(app.queued, ["deux", "trois"]);
+        assert!(calls_of(&app, "harness_steer").is_empty());
+
+        app.command("config");
+        pick_in_list(&mut app, "queue_during_turn");
+        let (settings, _) = config::resolve(Some(&file), None, None).unwrap();
+        assert_eq!(settings.chrome.queue_during_turn, Some(true));
+        std::fs::write(&file, "invalid").unwrap();
+        app.command("config");
+        pick_in_list(&mut app, "queue_during_turn");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert_eq!(app.settings.chrome.queue_during_turn, Some(true));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
+    }
+
+    #[test]
+    fn empty_enter_keeps_a_refused_or_ineligible_message_first() {
+        let (mut app, task) = steerable_turn();
+        app.settings.chrome.queue_during_turn = Some(true);
+        send_text(&mut app, "deux");
+        send_text(&mut app, "trois");
+        assert!(calls_of(&app, "harness_steer").is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_steer").len(), 1);
+        app.update(Msg::Reply(Call::Steer(task), Ok(json!({"status": "busy"}))));
+        assert_eq!(app.queued, ["deux", "trois"]);
+        app.queued[0].text = "voir @a.rs#2-3".into();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.queued, ["voir @a.rs#2-3", "trois"]);
+        app.status = Value::Null;
+        app.queued[0].text = "deux".into();
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.queued, ["deux", "trois"]);
+        assert_eq!(calls_of(&app, "harness_steer").len(), 1);
+        assert!(calls_of(&app, "harness_stop").is_empty());
+    }
+
+    #[test]
+    fn steering_uses_the_journal_turn_and_queues_only_known_refusals() {
+        let (mut app, task) = steerable_turn();
+        app.settings.chrome.queue_during_turn = Some(false);
         assert!(app.composer_steers());
         send_text(&mut app, "plus précis");
         assert_eq!(

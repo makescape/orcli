@@ -1931,6 +1931,13 @@ fn queue_lines(app: &App, room: usize) -> Vec<Line<'static>> {
         ));
     }
     let hints: Vec<Hint> = [
+        app.queued_steering_target().and_then(|_| {
+            hint(
+                &app.keys,
+                KeyAction::Submit,
+                tr!("steer first", "orienter avec le premier"),
+            )
+        }),
         hint(
             &app.keys,
             KeyAction::Force,
