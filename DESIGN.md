@@ -24,8 +24,11 @@ its own icon, its sidebar and its two languages. This file is the reference for 
   HTTPS connection, and YOLO runs with the default sandbox limits and no cards.
 - **Code Mode** is experimental and off by default. Use `--code-mode` in the terminal or with
   `-p`. Before the first message of a new or closed session, `/codemode` (`/modecode`) asks
-  whether to toggle it. An explicit `on` or `off` selects that state. It has its own row in
-  Status beside the permission mode. It uses Python job diagnostics in Kernel and JavaScript
+  whether to toggle it. An explicit `on` or `off` selects that state. The sidebar shows
+  `Code Mode` in `HINT` at the right of the Session heading, followed by `On` (`Activé`) in
+  `GREEN` or `Off` (`Désactivé`) in `MUTED`. Status adds the language beside the permission
+  mode. An unsupported request reads `Unavailable` (`Indisponible`) in both places.
+  It uses Python job diagnostics in Kernel and JavaScript
   with sandboxed commands in Bash. Changing the option retires a stale preparation. A running
   session keeps its selection. A client reattaching reads it from the subscription. An older
   harness cannot receive a prompt with the option enabled. No preference file is changed.

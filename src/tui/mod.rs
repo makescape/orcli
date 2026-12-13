@@ -2013,6 +2013,83 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_shows_live_code_mode_beside_session_without_displacing_the_gauge() {
+        use crate::i18n::{with, Lang};
+        for (lang, on, off, unavailable, remaining, detail) in [
+            (
+                Lang::En,
+                "On",
+                "Off",
+                "Unavailable",
+                "≈97% left",
+                "8,014 / 256k tokens used",
+            ),
+            (
+                Lang::Fr,
+                "Activé",
+                "Désactivé",
+                "Indisponible",
+                "≈97 % restants",
+                "8 014 / 256 k jetons utilisés",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("grok", "Grok"));
+                let task = app.task.clone().unwrap();
+                app.settings.model = Some("grok-4.7-build-fast".into());
+                app.update(Msg::Reply(Call::Status, Ok(json!({"codeModeProtocol":1}))));
+                app.update(Msg::Reply(Call::Activity(task.clone()), Ok(json!([
+                    {"seq":1069,"turn":2,"kind":"engine.grok.usage","payload":{"usage":{
+                        "model":"grok-4.7-build-fast","totalTokens":8014,"contextWindow":256000}}},
+                    {"seq":1068,"turn":2,"kind":"budget.usage","payload":{
+                        "engine":"orcharness-grok","tokens":15604,"added":{"tokens":8014}}}
+                ]))));
+                let rows = screen(&mut app, 110, 30);
+                let heading = rows
+                    .iter()
+                    .position(|row| row.contains("│  Session"))
+                    .unwrap();
+                assert!(
+                    rows[heading].ends_with(&format!("Code Mode  {off}")),
+                    "{rows:#?}"
+                );
+                assert!(has(&rows, remaining) && has(&rows, detail));
+                assert!(has(&rows, &format!("{}░", "█".repeat(35))));
+                assert_eq!(
+                    status::code_mode_label(&app, false),
+                    Some((off, theme::MUTED))
+                );
+                app.update(Msg::Reply(
+                    Call::Subscribe,
+                    Ok(json!({
+                        "tasks":[{"taskId":task,"state":"idle","codeMode":true}]
+                    })),
+                ));
+                for (bash, runtime) in [(false, "Python"), (true, "JavaScript")] {
+                    app.bash_harness = bash;
+                    let rows = screen(&mut app, 110, 30);
+                    assert!(
+                        rows[heading].ends_with(&format!("Code Mode  {on}")),
+                        "{rows:#?}"
+                    );
+                    assert_eq!(
+                        status::code_mode_label(&app, true).unwrap().0,
+                        format!("{on} · {runtime}")
+                    );
+                }
+                app.settings.code_mode = true;
+                app.update(Msg::Reply(Call::Status, Ok(json!({}))));
+                app.sidebar_overlay = true;
+                let narrow = screen(&mut app, 28, 30);
+                assert!(
+                    has(&narrow, &format!("Code Mode  {unavailable}")),
+                    "{narrow:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn grok_context_shows_the_same_catalog_estimate_in_both_places() {
         use crate::i18n::{with, Lang};
         for (lang, remaining, detail, unknown) in [
