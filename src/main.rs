@@ -221,6 +221,7 @@ const DEFAULT_MODE: &str = "auto";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
+    profile: Option<String>,
     harness: Option<PathBuf>,
     data: Option<PathBuf>,
     folder: Option<PathBuf>,
@@ -371,8 +372,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--placement" => options.placement = one_of(&arg, value()?, &["worktree", "folder"])?,
             "--workers" => options.workers = true,
             "--lang" => options.lang = Some(lang_of(&arg, &value()?)?),
-            // Read before parsing so the profile can supply the language of errors and help.
-            "--profile" => drop(value()?),
+            // Read early for localized errors and kept for an interactive restart.
+            "--profile" => options.profile = Some(value()?),
             // As Codex names it, too.
             "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => options.yolo = true,
             "-c" | "--continue" | "--last" => options.last = true,
@@ -1293,8 +1294,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
             user: install::user().ok(),
             chrome: options.chrome.clone(),
         },
-        options.initial_prompt.as_deref(),
-        options.fork,
+        options,
         extra_directories,
     )
 }

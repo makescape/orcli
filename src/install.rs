@@ -158,7 +158,7 @@ fn executable_bash(program: PathBuf, option: &str) -> Result<PathBuf, String> {
     ))
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

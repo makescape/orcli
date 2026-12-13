@@ -43,6 +43,7 @@ mod prompts;
 mod ranges;
 mod reader;
 mod reports;
+mod restart;
 pub(crate) mod sessions;
 mod shrink;
 mod status;
@@ -85,8 +86,7 @@ const TICK: Duration = Duration::from_millis(250);
 pub fn run(
     endpoint: &Endpoint,
     mut settings: Settings,
-    draft: Option<&str>,
-    fork: bool,
+    options: &crate::Options,
     extra_directories: Vec<String>,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -99,7 +99,7 @@ pub fn run(
     let (tx, rx) = channel();
     let events = tx.clone();
     let bash = endpoint.kind() == crate::install::HarnessKind::Bash;
-    if fork && bash {
+    if options.fork && bash {
         return Err(crate::print::fork_unavailable());
     }
     // The interface opens once the daemon has said its protocol; until then, a line says why
@@ -118,7 +118,7 @@ pub fn run(
             )
         },
     )?);
-    if fork {
+    if options.fork {
         let (resume, folder) = match settings.resume.take() {
             Some(Resume::Id(id)) => (crate::print::Resume::Id(id), None),
             Some(Resume::Last { all }) => (
@@ -138,8 +138,8 @@ pub fn run(
     }
     let mut app = App::new(Some(daemon), tx.clone(), settings);
     app.set_extra_directories(extra_directories);
-    if let Some(draft) = draft {
-        app.editor.set(draft.to_owned());
+    if let Some(draft) = &options.initial_prompt {
+        app.editor.set(draft.clone());
     }
     app.bash_harness = bash;
 
@@ -176,7 +176,7 @@ pub fn run(
     let (pause, requested) = channel::<PauseInput>();
     // What waits is read with what came first: a paste that arrives as keys (Windows)
     // is one burst, told apart from typing, and its chunks are waited for.
-    std::thread::spawn(move || {
+    let input = std::thread::spawn(move || {
         loop {
             match requested.try_recv() {
                 Ok(request) => {
@@ -235,6 +235,13 @@ pub fn run(
     disable_input(enhanced, mouse);
     ratatui::restore();
     app.leave();
+    let outcome = if let Some(program) = app.restart.take() {
+        // Release stdin before the new client asks the terminal for its capabilities.
+        let _ = input.join();
+        restart::launch(restart::command(&program, options, &app))
+    } else {
+        outcome
+    };
     if let Some(epilogue) = epilogue(&app) {
         println!("{epilogue}");
     }
@@ -399,7 +406,7 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
             true => app.hover != hover,
             false => moves,
         };
-        if app.external_editor.is_some() || app.external_login.is_some() {
+        if app.restart.is_some() || app.external_editor.is_some() || app.external_login.is_some() {
             break;
         }
     }
@@ -593,6 +600,54 @@ mod tests {
     /// The footer: the last row that says something (Grok leaves a blank row under it).
     fn footer_row(rows: &[String]) -> &str {
         rows.iter().rev().find(|row| !row.is_empty()).unwrap()
+    }
+
+    #[test]
+    fn restart_reopens_the_current_id_without_replaying_the_launch_request() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-current".into());
+        app.settings.mode = "plan".into();
+        app.extra_directories.push("other folder".into());
+        let options = crate::parse(
+            [
+                "--profile",
+                "work",
+                "--harness",
+                "bash",
+                "--data",
+                "data dir",
+                "--cd",
+                "nested",
+                "--debug",
+                "--session",
+                "desk-original",
+                "--fork",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let parse_next = |app: &App, options| {
+            let cmd = restart::command(std::path::Path::new("orcli"), options, app);
+            crate::parse(cmd.get_args().map(|arg| arg.to_str().unwrap().to_owned())).unwrap()
+        };
+        let next = parse_next(&app, &options);
+        assert_eq!(next.resume_id.as_deref(), Some("desk-current"));
+        assert_eq!(next.data, options.data);
+        assert_eq!(next.harness, options.harness);
+        assert_eq!(next.profile, options.profile);
+        assert_eq!(next.mode.as_deref(), Some("plan"));
+        assert!(next.debug && next.folder.is_none() && !next.fork && !next.last);
+        assert!(next.extra_directories.is_empty());
+        let remote = crate::parse(["--ssh", "example", "--last"].map(String::from)).unwrap();
+        let next = parse_next(&app, &remote);
+        assert_eq!(next.ssh, remote.ssh);
+        assert_eq!(next.resume_id, app.task);
+        app.task = None;
+        let fresh = crate::parse(["--", "already sent"].map(String::from)).unwrap();
+        let next = parse_next(&app, &fresh);
+        assert!(next.initial_prompt.is_none() && next.resume_id.is_none());
+        assert_eq!(next.extra_directories, [PathBuf::from("other folder")]);
     }
 
     #[test]
@@ -3868,13 +3923,19 @@ mod tests {
                 app.update(Msg::Tick);
             }
             let shown = screen(&mut app, 100, 30);
-            assert!(has(&shown, "restart orcli to use it"), "{shown:#?}");
+            assert!(
+                has(&shown, "harness 0.3.1+abc installed · /restart"),
+                "{shown:#?}"
+            );
             // In a session under 110 columns, no sidebar: the status line says it.
             type_text(&mut app, "ajoute un test");
             press(&mut app, KeyCode::Enter);
             app.busy = false;
             let shown = screen(&mut app, 100, 30);
-            assert!(has(&shown, "restart orcli to use it"), "{shown:#?}");
+            assert!(
+                has(&shown, "harness 0.3.1+abc installed · /restart"),
+                "{shown:#?}"
+            );
         });
     }
 
@@ -3899,9 +3960,11 @@ mod tests {
                 },
             ))));
             let shown = screen(&mut app, 140, 40);
-            // In the sidebar's 40 columns, over two rows; the toast says what the install did.
-            assert!(has(&shown, "orcli 0.2.0 installed · restart"), "{shown:#?}");
-            assert!(has(&shown, "orcli to use it"), "{shown:#?}");
+            // The action now fits on one row alongside the installed version.
+            assert!(
+                has(&shown, "orcli 0.2.0 installed · /restart"),
+                "{shown:#?}"
+            );
             assert!(has(&shown, "✓ orcli 0.1.0 → 0.2.0"), "{shown:#?}");
             // An update that installed nothing (a source build told to rebuild) keeps no
             // restart reminder.
@@ -3912,7 +3975,7 @@ mod tests {
                 },
             ))));
             let shown = screen(&mut app, 140, 40);
-            assert!(!has(&shown, "installed · restart"), "{shown:#?}");
+            assert!(!has(&shown, "installed · /restart"), "{shown:#?}");
             assert!(
                 has(&shown, "✓ orcli 0.1.0 is built from the sources"),
                 "{shown:#?}"
@@ -3921,7 +3984,7 @@ mod tests {
             app.update(Msg::Update(Event::Installed(Err("offline".into()))));
             let shown = screen(&mut app, 140, 40);
             assert!(has(&shown, "update failed: offline"), "{shown:#?}");
-            assert!(!has(&shown, "installed · restart"), "{shown:#?}");
+            assert!(!has(&shown, "installed · /restart"), "{shown:#?}");
         });
     }
 

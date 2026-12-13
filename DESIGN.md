@@ -195,8 +195,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   a worktree's detached state, starting commit and source branch when the journal has them.
   Clicking the abbreviated worktree path copies the full path. Above the build, as OpenCode's
   update notice, the update the background check found (`update: orcli 0.2.0 · harness 0.3.1 ·
-  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart orcli to use
-  it` in `GREEN`; the footer says a new finding once (`update available: … (/update)`), and a failed
+  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… installed · /restart`
+  in `GREEN`. The footer says a new finding once (`update available: … (/update)`), and a failed
   install there (`update failed: …`), which drops the notice. Without the sidebar the notice stays:
   under the actions of the home card, and on the status line of a session under 110 columns. Its headings are bold `TEXT`,
   its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
@@ -296,6 +296,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   at once. `/quit` asks for confirmation. Once closed on a session, the terminal keeps `▌orcli`
   (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue orcli -s
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
+- **Restart** (`/restart`, `/redémarrer`): confirm with Enter or cancel with Esc. Relaunch the
+  client in this terminal on the current session ID, or return to the opening screen when
+  no session has started. Leave other clients and the shared daemon running. A pending turn,
+  update or unsent draft gets an explanation in the dialog. A successful restart skips the
+  exit summary and never submits a message.
 - **Resume** (`orcli resume`): a screen of its own at startup. `/resume` opens the same controls
   in a modal over the current session, including while loading. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint

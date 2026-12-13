@@ -278,6 +278,12 @@ lets you edit the title. Press Enter in the dialog to apply the choice. Actions 
 `/new` and `/quit` wait for confirmation. Esc, the close button and a click outside dismiss
 the dialog or go back one level. With the composer active, Esc stops the running turn.
 
+Use `/restart` (also `/redémarrer`) after an update to relaunch the client in the
+same terminal. Enter confirms and Esc cancels. The client reopens the current
+conversation by ID or returns to the home screen if you have not sent a message.
+It leaves the shared daemon and other windows running. Finish any pending turn
+or update and send or clear your draft first.
+
 Use `/model` to choose a model, or enter its ID directly with `/model grok-4.7`.
 When the catalog offers controls, the dialog shows the available reasoning efforts,
 context windows and auto-compaction choices for that model. Select **Apply** to use
