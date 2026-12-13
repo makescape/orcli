@@ -308,7 +308,10 @@ Choose a suggestion above the composer or type a supported value such as
 
 Grok can offer 256k and 500k as local history budgets. At 70% by default, the
 next turn keeps excerpts of recent messages and drops completed tool exchanges.
-Codex uses the account catalog. Changing its thread limits starts a new thread
+Codex refreshes the account list on `/model` and `/effort`. For all providers,
+the picker hides models older than four months when the harness supplies dates. Undated
+models stay visible, and older sessions keep their settings. Use `/effort persistent`
+when the model offers it. Changing Codex thread limits starts a new thread
 with a recap in the same task. The Claude Code SDK accepts a compaction window
 from 100k to 1M tokens without changing model capacity. `/autocompact auto`
 restores the engine default. `off` is available for Grok and the Claude SDK.

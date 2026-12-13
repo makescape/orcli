@@ -1001,8 +1001,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "orcharness-rpc"
-version = "0.5.0"
-source = "git+https://github.com/makescape/orcharness.git?rev=2a38e0a100848c5c4c1805b260116a05c86ece28#2a38e0a100848c5c4c1805b260116a05c86ece28"
+version = "0.5.3"
+source = "git+https://github.com/makescape/orcharness.git?rev=293b8dd1aed9f9b86a6f28733d6567942d68dade#293b8dd1aed9f9b86a6f28733d6567942d68dade"
 dependencies = [
  "serde",
  "serde_json",

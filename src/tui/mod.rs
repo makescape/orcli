@@ -6727,6 +6727,11 @@ mod tests {
                     !has(&modal, "[✗]") && has(&modal, "Français"),
                     "{line}: {modal:#?}"
                 );
+            } else if line == "/effort" {
+                assert!(
+                    !has(&modal, "[✗]") && has(&modal, "Chargement des modèles…"),
+                    "{line}: {modal:#?}"
+                );
             } else {
                 assert!(has(&modal, "[✗]"), "{line}: {modal:#?}");
             }
@@ -8126,6 +8131,17 @@ mod tests {
         let task = first.task.clone().expect("a task");
         // `/nouveau` closes the task, as leaving orcli does; resumed once it is closed.
         type_text(&mut first, "/nouveau");
+        press(&mut first, KeyCode::Enter);
+        assert!(
+            matches!(
+                &first.dialog,
+                Some(dialog::Dialog::Confirm {
+                    action: dialog::Confirmation::Command("new"),
+                    ..
+                })
+            ),
+            "expected confirmation for /nouveau"
+        );
         press(&mut first, KeyCode::Enter);
         drop(first);
         let closed = |message: &Msg| {
