@@ -6727,6 +6727,11 @@ mod tests {
                     !has(&modal, "[✗]") && has(&modal, "Français"),
                     "{line}: {modal:#?}"
                 );
+            } else if line == "/effort" {
+                assert!(
+                    !has(&modal, "[✗]") && has(&modal, "Chargement des modèles…"),
+                    "{line}: {modal:#?}"
+                );
             } else {
                 assert!(has(&modal, "[✗]"), "{line}: {modal:#?}");
             }

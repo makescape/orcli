@@ -401,6 +401,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   loading and harness errors inside the frame, and its bottom row shows the favorite shortcut.
   Its reset choice is a single `Default (Opus 5.5)` row with the catalog's default model name
   when known, or `Default` when the catalog does not name it.
+  For Codex, refresh the account catalog on opening the model or effort list.
+  For every provider, hide models released more than four calendar months ago
+  from suggestions, the model dialog, OpenRouter and endpoint selection. Keep undated entries visible while release data catches up.
+  Older sessions still resolve their settings against the full catalog. Distinguish
+  a pending or missing catalog entry from a model without effort controls.
   Choosing a model, including with `/model <id>`, opens its settings in the same modal
   when the catalog offers choices. Show the model name, available reasoning effort,
   context window and automatic compaction, then `Remember settings` and `Apply`.

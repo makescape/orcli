@@ -3816,11 +3816,12 @@ impl App {
             Ok(preview) => preview,
             Err(error) => return self.openrouter_retry(None, error),
         };
+        let visible = Self::recent_models();
         let mut choices: Vec<_> = preview["models"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|model| model["compatible"] == true)
+            .filter(|model| model["compatible"] == true && visible(model))
             .filter_map(|model| {
                 let slug = model["id"].as_str().filter(|id| !id.ends_with(":batch"))?;
                 let id = format!("{OPENROUTER}/{slug}");
@@ -3836,8 +3837,8 @@ impl App {
             return self.openrouter_retry(
                 None,
                 tr!(
-                    "The catalog has no compatible OpenRouter models.",
-                    "Le catalogue ne contient aucun modèle OpenRouter compatible."
+                    "The catalog has no recent compatible OpenRouter models.",
+                    "Le catalogue ne contient aucun modèle OpenRouter récent compatible."
                 )
                 .to_owned(),
             );
@@ -4206,8 +4207,10 @@ impl App {
         }
         let response = result.and_then(|models| {
             let models = models.as_array().cloned().unwrap_or_default();
+            let visible = Self::recent_models();
             let choices = models
                 .iter()
+                .filter(|model| visible(model))
                 .filter_map(|model| {
                     let id = model["id"].as_str().filter(|id| !id.is_empty())?;
                     Some(Choice::new(id, model["name"].as_str().unwrap_or(id), id))
@@ -4215,8 +4218,8 @@ impl App {
                 .collect::<Vec<_>>();
             if choices.is_empty() {
                 return Err(tr!(
-                    "The endpoint returned no models.",
-                    "L’endpoint n’a renvoyé aucun modèle."
+                    "No recent models available from this endpoint.",
+                    "Aucun modèle récent disponible sur cet endpoint."
                 )
                 .to_owned());
             }
@@ -4970,34 +4973,59 @@ impl App {
             .map(|_| tier)
     }
 
+    // A new release may reach the account before the public catalog. Old
+    // daemons also omit dates. Keep the full list for resumed sessions.
+    fn recent_models() -> impl Fn(&Value) -> bool {
+        let cutoff = chrono::Utc::now().date_naive() - chrono::Months::new(4);
+        move |model| {
+            model["releaseDate"]
+                .as_str()
+                .and_then(|date| date.parse::<chrono::NaiveDate>().ok())
+                .is_none_or(|date| date >= cutoff)
+        }
+    }
+
     fn model_choices(&self, modal: bool) -> Vec<Choice> {
         let order = self
             .settings
             .engine
             .as_deref()
             .and_then(|id| self.model_order.get(id));
+        let visible = Self::recent_models();
         let mut choices = Vec::new();
         if modal {
-            let label = match self.models.first().and_then(Self::catalog_model_name) {
+            let label = match self
+                .models
+                .first()
+                .filter(|row| visible(row))
+                .and_then(Self::catalog_model_name)
+            {
                 Some(name) => trf!("Default ({name})", "Par défaut ({name})"),
                 None => tr!("Default", "Par défaut").to_owned(),
             };
             choices.push(Choice::new("", &label, ""));
         }
-        choices.extend(self.models.iter().filter_map(|model| {
-            let id = model["id"].as_str().unwrap_or_default();
-            if (modal
-                && id == "default"
-                && self.settings.engine.as_deref() != Some(OPENAI_COMPATIBLE))
-                || (self.settings.engine.as_deref() == Some(OPENROUTER) && id.ends_with(":batch"))
-            {
-                return None;
-            }
-            let mut choice = Choice::new(id, model["name"].as_str().unwrap_or_default(), id);
-            choice.favorite =
-                order.is_some_and(|order| order.favorites.iter().any(|favorite| favorite == id));
-            Some(choice)
-        }));
+        choices.extend(
+            self.models
+                .iter()
+                .filter(|row| visible(row))
+                .filter_map(|model| {
+                    let id = model["id"].as_str().unwrap_or_default();
+                    if (modal
+                        && id == "default"
+                        && self.settings.engine.as_deref() != Some(OPENAI_COMPATIBLE))
+                        || (self.settings.engine.as_deref() == Some(OPENROUTER)
+                            && id.ends_with(":batch"))
+                    {
+                        return None;
+                    }
+                    let mut choice =
+                        Choice::new(id, model["name"].as_str().unwrap_or_default(), id);
+                    choice.favorite = order
+                        .is_some_and(|order| order.favorites.iter().any(|favorite| favorite == id));
+                    Some(choice)
+                }),
+        );
         choices.sort_by_key(|choice| {
             let recent =
                 order.and_then(|order| order.recent.iter().position(|id| id == &choice.id));
@@ -5010,6 +5038,22 @@ impl App {
         let Some(Dialog::Picker(picker)) = &self.dialog else {
             return;
         };
+        if picker.kind == PickerKind::Effort && picker.model_draft.is_none() {
+            if picker.inline {
+                self.refresh_picker_choices(self.value_picker(PickerKind::Effort).choices);
+            } else if let Some(updated) = self
+                .model_entry()
+                .and_then(|m| Self::effort_picker(m, self.settings.effort.as_deref()))
+            {
+                self.refresh_picker_choices(updated.choices);
+            } else if self.models_answered {
+                self.dialog = Some(Dialog::Notice {
+                    title: picker.title,
+                    message: self.effort_unavailable(),
+                });
+            }
+            return;
+        }
         if picker.kind != PickerKind::Model || picker.inline {
             return;
         }
@@ -5102,13 +5146,32 @@ impl App {
         });
     }
 
+    fn effort_unavailable(&self) -> String {
+        if let Some(error) = &self.models_error {
+            return error.clone();
+        }
+        if self.model_entry().is_none() {
+            return if self.models_answered {
+                tr!(
+                    "Model missing from the account catalog. Check /model.",
+                    "Modèle absent du catalogue du compte. Consulte /model."
+                )
+            } else {
+                tr!("Loading models…", "Chargement des modèles…")
+            }
+            .to_owned();
+        }
+        tr!(
+            "this model has no reasoning effort to choose",
+            "ce modèle n’a pas d’effort de raisonnement à choisir"
+        )
+        .to_owned()
+    }
+
     fn cycle_effort(&mut self) {
         let efforts = self.efforts();
         if efforts.is_empty() {
-            return self.flash(tr!(
-                "this model has no reasoning effort to choose",
-                "ce modèle n’a pas d’effort de raisonnement à choisir"
-            ));
+            return self.flash(self.effort_unavailable());
         }
         let at = self
             .effort_name()
@@ -5140,6 +5203,17 @@ impl App {
 
     /// The list of the model's efforts; `None` when the model has none to choose.
     fn open_efforts(&mut self) -> bool {
+        self.refresh_codex_models();
+        if self.model_entry().is_none() && self.settings.engine.is_some() && !self.models_answered {
+            let mut picker = Picker::new(
+                PickerKind::Effort,
+                tr!("Reasoning effort", "Effort de raisonnement"),
+                Vec::new(),
+            );
+            picker.empty = Some(tr!("Loading models…", "Chargement des modèles…"));
+            self.dialog = Some(Dialog::Picker(picker));
+            return true;
+        }
         let Some(picker) = self
             .model_entry()
             .and_then(|model| Self::effort_picker(model, self.settings.effort.as_deref()))
@@ -7933,6 +8007,18 @@ impl App {
     /// Asks the model list of the engine in use, through the instance it runs on.
     fn load_models(&mut self) {
         self.models.clear();
+        self.request_models();
+    }
+
+    // Codex can update its account cache while this window is open. Keep the
+    // current choices usable during the read and share any in-flight request.
+    fn refresh_codex_models(&mut self) {
+        if self.settings.engine.as_deref() == Some("codex") && self.models_settled() {
+            self.request_models();
+        }
+    }
+
+    fn request_models(&mut self) {
         self.models_error = None;
         // Whatever an earlier request answers now is for another engine or instance.
         self.models_asked += 1;
@@ -10936,6 +11022,9 @@ impl App {
         else {
             return;
         };
+        if kind == PickerKind::Effort {
+            self.refresh_codex_models();
+        }
         let mut picker = self.value_picker(kind);
         picker.inline = true;
         self.dialog = Some(Dialog::Picker(picker));
@@ -12977,6 +13066,7 @@ impl App {
                 self.open_openrouter();
             }
             "model" => {
+                self.refresh_codex_models();
                 let mut picker = Picker::new(PickerKind::Model, tr!("Model", "Modèle"), Vec::new());
                 picker.empty = Some(tr!("Loading models…", "Chargement des modèles…"));
                 self.dialog = Some(Dialog::Picker(picker));
@@ -12986,10 +13076,7 @@ impl App {
             "autocompact" => self.open_context_control(PickerKind::AutoCompact, None),
             "effort" => {
                 if !self.open_efforts() {
-                    self.flash(tr!(
-                        "this model has no reasoning effort to choose",
-                        "ce modèle n’a pas d’effort de raisonnement à choisir"
-                    ));
+                    self.flash(self.effort_unavailable());
                 }
             }
             "speed" => {
@@ -17716,10 +17803,12 @@ mod tests {
         app.update(Msg::Reply(
             Call::EndpointModels(attempt),
             Ok(json!([
+                { "id": "vendor/old", "releaseDate": "2020-01-01" },
                 { "id": "vendor/model", "name": "Configured model", "efforts": [] }
             ])),
         ));
         assert_eq!(picker_of(&app).kind, PickerKind::EndpointModels);
+        assert_eq!(picker_of(&app).choices.len(), 1);
         assert_eq!(app.settings.engine.as_deref(), Some("codex"));
         app.pending_send = Some(app.pending_input());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -17893,10 +17982,11 @@ mod tests {
                     { "id": "anthropic/claude-sonnet-5.5", "compatible": true },
                     { "id": "google/gemini-4-neon", "compatible": true },
                     { "id": "google/gemini-4-carbon", "compatible": true },
-                    { "id": "vendor/older-model:batch", "compatible": true }
+                    { "id": "vendor/older-model:batch", "compatible": true },
+                    { "id": "vendor/old", "compatible": true, "releaseDate":"2020-01-01" }
                 ],
                 "frontier": [
-                    "anthropic/claude-fable-5.2", "anthropic/claude-fable-5.2:batch",
+                    "vendor/old", "anthropic/claude-fable-5.2", "anthropic/claude-fable-5.2:batch",
                     "google/gemini-4-neon", "anthropic/claude-fable-5.2:beta",
                     "google/gemini-4-carbon", "anthropic/claude-opus-5.5",
                     "anthropic/claude-sonnet-5.5"
@@ -19813,6 +19903,87 @@ mod tests {
             );
         }
         assert_eq!(app.editor.text(), "bonjour");
+    }
+
+    #[test]
+    fn all_providers_use_calendar_months_for_suggestions_but_keeps_session_settings() {
+        let mut app = app();
+        let cutoff = chrono::Utc::now().date_naive() - chrono::Months::new(4);
+        app.update(Msg::Reply(Call::Models(app.models_asked),Ok(json!([
+            {"id":"old","name":"Old","releaseDate":cutoff.pred_opt().unwrap().to_string(),"efforts":["high"]},
+            {"id":"boundary","releaseDate":cutoff.to_string()},
+            {"id":"new"}
+        ]))));
+        app.settings.model = Some("old".into());
+        app.toggle_favorite("codex", "old");
+        assert_eq!(app.efforts(), ["high"]);
+        let ids = |app: &App, modal| {
+            app.model_choices(modal)
+                .into_iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&app, true), ["", "boundary", "new"]);
+        assert_eq!(ids(&app, false), ["boundary", "new"]);
+        assert_eq!(app.model_choices(true)[0].label, "Par défaut");
+        for engine in ["claude", "grok", OPENAI_COMPATIBLE, OPENROUTER] {
+            app.settings.engine = Some(engine.into());
+            assert_eq!(ids(&app, false), ["boundary", "new"]);
+        }
+    }
+
+    #[test]
+    fn a_missing_codex_model_recovers_its_efforts_in_the_open_picker() {
+        let mut app = app();
+        app.load_models();
+        with_models(&mut app);
+        app.settings.model = Some("gpt-6.3-astra".into());
+        let previous = app.models_asked;
+        app.open_slash_command("effort", "");
+        assert_eq!(app.models_asked, previous + 1);
+        assert!(picker_of(&app).quick && picker_of(&app).choices.is_empty());
+        app.update(Msg::Reply(Call::Models(previous), Ok(json!([]))));
+        assert!(picker_of(&app).choices.is_empty());
+        app.update(Msg::Reply(Call::Models(app.models_asked),Ok(json!([
+            {"id":"gpt-6.3-astra","defaultEffort":"medium","efforts":["medium","max","persistent"]}
+        ]))));
+        assert_eq!(app.effort_name().as_deref(), Some("medium"));
+        pick_in_list(&mut app, "persistent");
+        assert_eq!(preference_message(&app)["effort"], "persistent");
+        app.command("model");
+        assert_eq!(app.models_asked, previous + 2);
+        with_models(&mut app);
+        assert!(picker_of(&app)
+            .choices
+            .iter()
+            .any(|row| row.id == "gpt-sol"));
+    }
+
+    #[test]
+    fn effort_can_open_while_the_destination_is_still_being_read() {
+        let mut app = app();
+        app.models_key = None;
+        app.open_slash_command("effort", "");
+        assert!(picker_of(&app).quick);
+        app.load_models();
+        with_models(&mut app);
+        assert!(picker_of(&app).choices.iter().any(|row| row.id == "xhigh"));
+    }
+
+    #[test]
+    fn missing_models_and_catalog_errors_are_not_unsupported_efforts() {
+        let mut app = app();
+        app.load_models();
+        app.settings.model = Some("missing".into());
+        app.open_slash_command("effort", "");
+        with_models(&mut app);
+        dismiss_notice(&mut app, "absent du catalogue");
+        app.open_slash_command("effort", "");
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Err("offline".into()),
+        ));
+        dismiss_notice(&mut app, "offline");
     }
 
     #[test]
