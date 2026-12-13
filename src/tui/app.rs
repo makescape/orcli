@@ -346,6 +346,7 @@ pub enum Call {
     SessionArchive(bool),
     /// The conversation of a past task, for that task only.
     Transcript(String),
+    Subtools(String),
     Export(u32, super::export::Export),
     ReviewChoices(u64, PickerKind),
     Compactions(String),
@@ -1394,6 +1395,23 @@ impl App {
                 "harness_journal",
                 activity::params(task, self.settings.engine.as_deref()),
             );
+        }
+    }
+
+    /// Fetch nested calls once on resume or after a turn edit. Live activities
+    /// update the same tree, without polling or changing the tool count.
+    fn read_subtools(&self) {
+        if self.transcript.has_cells() {
+            if let Some(task) = &self.task {
+                self.call(
+                    Call::Subtools(task.clone()),
+                    "harness_journal",
+                    json!({
+                        "taskId": task, "limit": 2000,
+                        "kinds": ["kernel.exec", "host.call", "host.result"]
+                    }),
+                );
+            }
         }
     }
 
@@ -6283,6 +6301,15 @@ impl App {
             }
             // What the task uses and the tools it calls, live (harness 0.2.4+).
             "activity" if self.mine(event) => {
+                if matches!(
+                    event["kind"].as_str(),
+                    Some("kernel.exec" | "host.call" | "host.result")
+                ) {
+                    if !self.halting {
+                        self.transcript.cell_activity(event);
+                    }
+                    return;
+                }
                 self.plan_activity(event);
                 let seq = event["seq"].as_i64();
                 if !self
@@ -7242,6 +7269,7 @@ impl App {
                 Call::Changes(task, _)
                 | Call::Diff(task)
                 | Call::Transcript(task)
+                | Call::Subtools(task)
                 | Call::Compactions(task)
                 | Call::Activity(task),
                 _,
@@ -7440,6 +7468,7 @@ impl App {
                 };
                 self.transcript.history(&entries, Some(head));
                 self.transcript.append(typed);
+                self.read_subtools();
                 self.refresh_agents_picker();
                 if self
                     .transcript
@@ -7450,6 +7479,8 @@ impl App {
                     self.read_compactions();
                 }
             }
+            (Call::Subtools(_), Ok(events)) => self.transcript.restore_subtools(&events),
+            (Call::Subtools(_), Err(_)) => {} // The transcript is still usable on an older host.
             (Call::Compactions(_), Ok(events)) => self.transcript.update_compactions(&events),
             (Call::Transcript(_), Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
@@ -11053,6 +11084,7 @@ impl App {
             self.transcript = Transcript::default();
             self.transcript.set_mentions(self.mention_names());
             self.transcript.history(entries, Some(head));
+            self.read_subtools();
             self.turns = self
                 .transcript
                 .items

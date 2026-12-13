@@ -284,6 +284,11 @@ conversation by ID or returns to the home screen if you have not sent a message.
 It leaves the shared daemon and other windows running. Finish any pending turn
 or update and send or clear your draft first.
 
+The thread shows the operations inside a Python cell as a tree. Click the
+parent or the earlier call count, or use `ctrl+o` to see details. A web fetch shows the
+host and HTTP status when available. Open `/status` and switch to **Usage**
+for the latest drop in prompt cache reuse. It does not indicate a full context.
+
 Use `/model` to choose a model, or enter its ID directly with `/model grok-4.7`.
 When the catalog offers controls, the dialog shows the available reasoning efforts,
 context windows and auto-compaction choices for that model. Select **Apply** to use

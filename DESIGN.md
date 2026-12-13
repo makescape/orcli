@@ -1104,14 +1104,23 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   line spins and counts its time. Once done, `◆` is `GREEN` for a command that
   succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT` for any other step, `RED` for one that
   failed. Steps of one row follow each other with no
-  blank row; a step that shows more than its row is parted from its neighbours by one. The tree of
-  guides (`├─ └─ │`) and the icons of the kinds (`⌘ ▤ ✎ ⌕ ◍ ⑂`) were left out: Grok's `◆` says a
-  step, its name says its kind. A Grok web step's name is bold `BLUE`. Code that calls a helper of
+  blank row. A step that shows more than its row is parted from its neighbours by one.
+  A Grok web step's name is bold `BLUE`. Code that calls a helper of
   the harness is a step named for it, with what it acts on: `skill operator-diagrams`, `write_file
-  src/main.rs`, `grep fn main`. Code that searches the web or fetches pages
+  src/main.rs`, `grep fn main`. A titled kernel cell keeps its title above the operations it
+  ran, including web searches and fetches. Untitled code that searches the web or fetches pages
   (`orcharness.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
   looks for or `fetch` with the hosts of its pages, and says what it brought back before its
   duration: `6 results · 20s`, `2 pages · 2.8s`.
+  - *Tool tree*. The root keeps its name, duration and status. A cell with nested calls shows
+    their count and a disclosure arrow. Child rows start on the root's marker column with
+    `├─` or `└─` in `FAINT`. A violet dot becomes a green check or a red cross on the same row.
+    A fetch shows the host and HTTP status. An HTTP 4xx or 5xx counts as a failed read even if
+    the tool delivered the response. A search shows its result count. No raw arguments,
+    URL paths or result bodies on these rows. Once a cell has more than four calls, keep the
+    three most recent below a count of the earlier ones, including failures. Click the root or
+    that count, or use `ctrl+o` for the whole branch and normal tool details. The branch stays visible in
+    grouped density. No call is inferred from source code or counted twice in the sidebar.
   - *A command* (a shell, a `Bash`, code that runs) opened, or *any step that failed*, stands
     behind a `┃` on all its rows, as Grok's: `RED` once failed, `GREEN` once it succeeded; what it
     runs in `STRONG` there, as Grok's `Ran <title>`. A command that runs is not barred: it keeps
@@ -1142,8 +1151,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - Any other step opened shows its input on a labelled code panel (Python for `run_code`,
     highlighted), its output on `PANEL`, its error in `RED`. Opened, a search lists what it found,
     one row each (rank in `FAINT`, title, host in `LINK`). The sub-agents of a `delegate` call are
-    rows under it, two columns in, each with its `◆` and its last step (`◆ Revue finished: …`);
-    opened, every step of each. Sub-agents without a call of the turn gather under a `◆
+    branches under it, each with its `◆` and its last step (`└─ ◆ Revue finished: …`).
+    Opened, each agent shows its steps one level deeper. A `│` connects remaining siblings.
+    Sub-agents without a call of the turn gather under a `◆
     sub-agents` step of their own.
 - **Session sub-agents** (`/agents`): a list of the current session's sub-agents with their
   name, engine, state and last step. Enter opens only that agent's steps and follows new

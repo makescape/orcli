@@ -12,6 +12,7 @@
 //! come in: a live item keeps all the text received and shows a part of it that grows each
 //! frame (see [`Transcript::advance`]). Each item's lines are kept until it changes, so a
 //! frame wraps only the text that moved.
+mod subtools;
 use super::chrome::Density;
 use super::find::{Cells, Hit, Matcher};
 use super::markdown::{self, Button, Link, MEASURE};
@@ -129,6 +130,8 @@ pub struct Tool {
     pub took: Option<Duration>,
     /// The sub-agents it delegated to, their steps in order.
     pub agents: Vec<AgentStep>,
+    /// Only kernel cells with a journal sequence can own nested calls.
+    cell: Option<Box<subtools::Branch>>,
     /// Drawn in blue: a web step of an engine that searches the web (Grok).
     pub web: bool,
     /// The task list it sets (`TodoWrite`), drawn as a list rather than as its input.
@@ -378,6 +381,8 @@ impl Rows {
 #[derive(Default)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    /// The latest kernel execution's sequence and parent item, if on screen.
+    active_cell: Option<(u64, usize)>,
     reveals: Vec<Reveal>,
     /// The last frame that revealed text.
     stepped: Option<Instant>,
@@ -569,13 +574,17 @@ fn search_results(output: &str) -> Vec<(String, String)> {
     }
 }
 
-/// The host of an address, without `www.`.
+/// The host of an address, without credentials or `www.`.
 fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let end = rest
         .find(['/', '\'', '"', ')', ',', ' ', '?', '#'])
         .unwrap_or(rest.len());
-    rest[..end].trim_start_matches("www.")
+    let authority = &rest[..end];
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .trim_start_matches("www.")
 }
 
 /// The addresses written in `code`.
@@ -881,7 +890,7 @@ impl Group {
         {
             return false;
         }
-        if tool.web || !tool.agents.is_empty() {
+        if tool.web || !tool.agents.is_empty() || tool.branch().is_some() {
             if any && !running {
                 self.others += 1;
             }
@@ -1119,6 +1128,7 @@ impl Transcript {
     /// its turn still running.
     pub fn append(&mut self, later: Transcript) {
         let from = self.items.len();
+        self.active_cell = later.active_cell.map(|(seq, at)| (seq, from + at));
         self.items.extend(later.items);
         self.stamps
             .extend(later.stamps.into_iter().map(|(at, ms)| (from + at, ms)));
@@ -1704,11 +1714,21 @@ impl Transcript {
                 // Code that searches the web, fetches pages or calls one helper of the
                 // harness is a step named for it; any other code says its telling line.
                 let code = input["code"].as_str();
-                // What the model says the cell does comes before what its code lets guess;
-                // a web step keeps its name, which its count of results goes with.
+                // A titled cell owns its heading. Keep the web step's type for
+                // its clickable results, even when the heading is a title.
                 let title = input["title"].as_str().map(str::trim).unwrap_or_default();
+                let cell = (name == RUN_CODE)
+                    .then(|| subtools::Branch::new(entry, !title.is_empty()))
+                    .flatten();
                 let (name, target) = match (code.and_then(code_call), title) {
-                    (Some((web @ ("web_search" | "fetch"), target)), _) => (web.to_owned(), target),
+                    (Some((web @ ("web_search" | "fetch"), target)), _) => {
+                        let label = if cell.as_ref().is_some_and(|c| c.titled) {
+                            title.to_owned()
+                        } else {
+                            target
+                        };
+                        (web.to_owned(), label)
+                    }
                     (Some((name, target)), "") => (name.to_owned(), target),
                     (None, "") => (name, code.map_or_else(|| target_of(input), code_line)),
                     (_, title) => (name, title.to_owned()),
@@ -1727,6 +1747,7 @@ impl Transcript {
                         started: Some(now),
                         took: None,
                         agents: Vec::new(),
+                        cell,
                         web,
                         todos,
                     }),
@@ -1752,6 +1773,7 @@ impl Transcript {
                                 started: None,
                                 took: None,
                                 agents: Vec::new(),
+                                cell: None,
                                 web: false,
                                 todos: Vec::new(),
                             }),
@@ -1772,6 +1794,9 @@ impl Transcript {
                     tool.took = tool
                         .started
                         .map(|started| now.saturating_duration_since(started));
+                    if let Some(cell) = &mut tool.cell {
+                        cell.finish(entry, &mut tool.took);
+                    }
                 }
                 self.changed(at);
             }
@@ -1963,6 +1988,7 @@ impl Transcript {
     /// tool without a result did not return. What was written goes on being revealed at
     /// its pace: a burst that came just before the end does not appear at once.
     pub fn settle(&mut self) {
+        self.active_cell = None;
         self.close_thinking(Instant::now());
         self.head = None;
         self.cache.get_mut().clear();
@@ -2232,7 +2258,12 @@ impl Transcript {
                 window.more_output = Some(at);
             }
             for (row, line) in drawn.lines.iter().enumerate().take(to).skip(from) {
-                let action = if opens && row == 0 {
+                let earlier_calls = row == 1
+                    && !drawn.key.open
+                    && matches!(
+                        &self.items[at], Item::Tool(tool) if tool.branch().is_some_and(|b| b.hidden() > 0)
+                    );
+                let action = if (opens && row == 0) || earlier_calls {
                     Some(Action::Item(at))
                 } else if drawn.more_output == Some(row) {
                     Some(Action::Output(at))
@@ -2662,7 +2693,9 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
             ids.push(&step.id);
         }
     }
-    for id in ids {
+    let total = ids.len();
+    for (i, id) in ids.into_iter().enumerate() {
+        let last_agent = i + 1 == total;
         let own: Vec<&AgentStep> = steps.iter().filter(|step| step.id == id).collect();
         let finished = own.iter().find(|step| step.step == "finished");
         let mark = mark_color(
@@ -2675,24 +2708,28 @@ fn agent_rows(steps: &[AgentStep], indent: usize, look: &Look, lines: &mut Vec<L
             .first()
             .map(|step| step.name.as_str())
             .unwrap_or_default();
-        lines.push(step_row(
-            indent,
+        let mut row = step_row(
+            0,
             mark,
             (name, theme::fg(TEXT)),
             (&last, theme::fg(MUTED)),
             "",
-            look.width,
-        ));
+            look.width.saturating_sub(indent + 3),
+        );
+        row.spans.insert(0, subtools::guide(indent, last_agent));
+        lines.push(fit(row.spans, look.width));
         if look.open {
-            for step in &own {
-                lines.push(Line::from(vec![
-                    Span::raw(" ".repeat(indent + 2)),
-                    Span::styled("· ", theme::fg(FAINT)),
-                    Span::styled(
-                        truncate(&step_said(step), look.width.saturating_sub(indent + 4)),
-                        theme::fg(MUTED),
-                    ),
-                ]));
+            let continuation = if last_agent { "   " } else { "│  " };
+            for (j, step) in own.iter().enumerate() {
+                lines.push(fit(
+                    vec![
+                        Span::raw(" ".repeat(indent)),
+                        Span::styled(continuation, theme::fg(FAINT)),
+                        subtools::guide(0, j + 1 == own.len()),
+                        Span::styled(step_said(step), theme::fg(MUTED)),
+                    ],
+                    look.width,
+                ));
             }
         }
     }
@@ -3035,7 +3072,12 @@ fn tool_lines(
         false if tool.name == USER_SHELL => (tr!("Shell", "Shell"), tool.target.clone()),
         // A cell is named by what it does; its tool's name says nothing to the reader
         // (#193). One with no code yet says its language.
-        false if cell && !tool.target.is_empty() => (tool.target.as_str(), String::new()),
+        false
+            if tool.cell.as_ref().is_some_and(|c| c.titled)
+                || (cell && !tool.target.is_empty()) =>
+        {
+            (tool.target.as_str(), String::new())
+        }
         false if cell => ("python", String::new()),
         false => (tool.name.as_str(), tool.target.clone()),
     };
@@ -3052,6 +3094,7 @@ fn tool_lines(
         && !look.open
         && !todo_list
         && tool.agents.is_empty()
+        && tool.branch().is_none()
         && !matches!(kind, Kind::Run | Kind::Write);
     let name_style = match (tool.web, quiet) {
         (true, _) => theme::bold(BLUE),
@@ -3067,9 +3110,11 @@ fn tool_lines(
     };
     let mark = mark_color(running, ok, kind);
     // A cell named by what it does says `python` before its time.
-    let note = match cell && !tool.target.is_empty() {
-        true => "python".to_owned(),
-        false => web_note(tool),
+    let note = match (cell && !tool.target.is_empty(), tool.branch()) {
+        (true, Some(branch)) => format!("python · {}", branch.summary(look.open)),
+        (false, Some(branch)) => branch.summary(look.open),
+        (true, None) => "python".to_owned(),
+        (false, None) => web_note(tool),
     };
     let tail = step_tail(&note, tool.took);
     let width = look.width;
@@ -3092,7 +3137,10 @@ fn tool_lines(
             mentions: look.mentions,
             time: None,
         };
-        agent_rows(&tool.agents, 2, &narrower, &mut block);
+        if let Some(branch) = tool.branch() {
+            branch.rows(0, running, &narrower, &mut block);
+        }
+        agent_rows(&tool.agents, 0, &narrower, &mut block);
         let more = command_rows(tool, kind, ok, &narrower, inner, &mut block);
         let bar = match (ok, running) {
             (false, _) => RED,
@@ -3114,7 +3162,10 @@ fn tool_lines(
         &tail,
         width,
     ));
-    agent_rows(&tool.agents, STEP + 2, look, lines);
+    if let Some(branch) = tool.branch() {
+        branch.rows(STEP, running, look, lines);
+    }
+    agent_rows(&tool.agents, STEP, look, lines);
     // A task list is shown as such, open or not: its input says nothing more.
     if todo_list {
         lines.extend(
@@ -3437,7 +3488,7 @@ fn item_lines(
                 "",
                 width,
             ));
-            agent_rows(steps, STEP + 2, look, lines);
+            agent_rows(steps, STEP, look, lines);
         }
         Item::Notice(text) => excerpt(text, "   ! ", width, EXPANDED, theme::fg(YELLOW), lines),
         Item::Compacted {
@@ -4417,6 +4468,108 @@ mod tests {
     }
 
     #[test]
+    fn tool_tree_live_and_replayed_calls_follow_their_exact_cell_once() {
+        let open = |seq| {
+            json!({"seq":seq,"role":"assistant","tsMs":1000,"content":[
+                {"type":"tool_use","id":"same","name":"run_code","input":{"title":"Research","code":"print(1)"}}
+            ]})
+        };
+        let close = |seq| {
+            json!({"seq":seq,"role":"tool","tsMs":3200,"content":[
+                {"type":"tool_result","toolUseId":"same","status":"ok","output":"ok"}
+            ]})
+        };
+        let nested = [
+            json!({"seq":11,"kind":"kernel.exec","payload":{"toolId":"same","requestSeq":10}}),
+            json!({"seq":12,"kind":"host.call","payload":{"method":"web.fetch","params":{"url":"https://example.org/path?hidden=1"}}}),
+            json!({"seq":13,"kind":"host.result","payload":{"method":"web.fetch","ok":true,"summary":{"status":200}}}),
+            json!({"seq":14,"kind":"host.call","payload":{"method":"web.search"}}),
+            json!({"seq":15,"kind":"host.result","payload":{"method":"web.search","ok":false,"error":"hidden"}}),
+        ];
+        let mut live = Transcript::default();
+        live.entries(&json!([open(10)]));
+        for event in &nested[..2] {
+            live.cell_activity(event);
+        }
+        assert_eq!(rows(&live, 64, false)[1], "   └─ ● Lecture web example.org");
+        for event in &nested[2..] {
+            live.cell_activity(event);
+        }
+        live.entries(&json!([close(16), open(20), close(22)]));
+        let visible = rows(&live, 64, false);
+        assert!(visible[0].contains("2 appels ›") && visible[0].ends_with("2,2 s"));
+        assert_eq!(visible[1], "   ├─ ✓ Lecture web example.org · HTTP 200");
+        assert_eq!(visible[2], "   └─ ✗ Recherche web · échec");
+        assert!(!visible.join(" ").contains("hidden"));
+        assert_eq!(live.tools(), 2);
+
+        let mut saved = Transcript::default();
+        saved.history(&json!([open(10), close(16), open(20), close(22)]), None);
+        let mut journal = nested.to_vec();
+        journal.push(json!({"seq":17,"kind":"host.call","payload":{"method":"orphan"}}));
+        journal.push(
+            json!({"seq":21,"kind":"kernel.exec","payload":{"toolId":"same","requestSeq":19}}),
+        );
+        journal.push(json!({"seq":23,"kind":"host.call","payload":{"method":"orphan"}}));
+        journal.reverse();
+        for t in [&mut live, &mut saved] {
+            t.restore_subtools(&json!(journal));
+            t.restore_subtools(&json!(journal));
+            assert_eq!(rows(t, 64, false), visible);
+        }
+    }
+
+    #[test]
+    fn tool_tree_collapses_earlier_siblings_without_hiding_failure_counts() {
+        let mut t = Transcript::default();
+        t.entries(&json!([{"seq":1,"role":"assistant","content":[
+            {"type":"tool_use","id":"cell","name":"run_code","input":{"title":"Lookup","code":"orcharness.fetch('https://site0.example.com/private')"}}
+        ]}]));
+        t.cell_activity(
+            &json!({"seq":2,"kind":"kernel.exec","payload":{"toolId":"cell","requestSeq":1}}),
+        );
+        for i in 0..6 {
+            t.cell_activity(
+                &json!({"seq":3+2*i,"kind":"host.call","payload":{"method":"web.fetch",
+                "params":{"url":format!("https://site{i}.example.com/private")}}}),
+            );
+            let status = match i {
+                1 => 403,
+                5 => 503,
+                _ => 200,
+            };
+            t.cell_activity(&json!({"seq":4+2*i,"kind":"host.result","payload":{
+                "method":"web.fetch","ok":i!=0, "summary":{"status":status}}}));
+        }
+        let closed = rows(&t, 64, false);
+        assert!(closed[0].starts_with("   ◆ Lookup ") && !closed[0].contains("example.com"));
+        assert_eq!(closed.len(), 5);
+        assert_eq!(closed[1], "   ├─ … 3 appels précédents · 2 en échec");
+        assert_eq!(
+            closed[4],
+            "   └─ ✗ Lecture web site5.example.com · HTTP 503"
+        );
+        let layout = t.rows(64, false);
+        let action = t.window(&layout, 0, 1).actions[0].unwrap();
+        assert_eq!(t.window(&layout, 1, 1).actions[0], Some(action));
+        t.act(action);
+        let opened = rows(&t, 64, false);
+        assert_eq!(
+            opened
+                .iter()
+                .filter(|s| s.contains("Lecture web site"))
+                .count(),
+            6
+        );
+        assert!(opened[1].contains("├─ ✗ Lecture web site0.example.com"));
+        assert!(opened[2].contains("├─ ✗ Lecture web site1.example.com · HTTP 403"));
+        assert!(opened[3].contains("├─ ✓ Lecture web site2.example.com · HTTP 200"));
+        t.act(action);
+        assert!(rows(&t, 22, false).iter().all(|s| text_width(s) <= 22));
+        assert_eq!(rows(&t, 64, false), closed);
+    }
+
+    #[test]
     fn sub_agents_are_grouped_under_their_delegation() {
         let mut transcript = Transcript::default();
         transcript.push(Item::User("relis".into()));
@@ -4435,8 +4588,8 @@ mod tests {
         assert_eq!(transcript.items.len(), 2);
         let shown = rows(&transcript, 60, false);
         assert_eq!(shown[4], "   ◆ delegate Revue", "{shown:#?}");
-        assert_eq!(shown[5], "     ◆ Revue cellule: print(1)");
-        assert_eq!(shown[6], "     ◆ Tests démarré: Lance");
+        assert_eq!(shown[5], "   ├─ ◆ Revue cellule: print(1)");
+        assert_eq!(shown[6], "   └─ ◆ Tests démarré: Lance");
         transcript.entries(&json!([
             { "role": "system", "content": [
                 { "type": "agent", "agentId": "a1", "step": "finished", "title": "Revue", "text": "RAS", "ok": true },
@@ -4448,8 +4601,8 @@ mod tests {
         ]));
         let lines = transcript.lines(60, false);
         let shown = rows(&transcript, 60, false);
-        assert_eq!(shown[5], "     ◆ Revue terminé: RAS");
-        assert_eq!(shown[6], "     ◆ Tests terminé: Tests");
+        assert_eq!(shown[5], "   ├─ ◆ Revue terminé: RAS");
+        assert_eq!(shown[6], "   └─ ◆ Tests terminé: Tests");
         assert_eq!(colour_of(&lines[5], "◆"), Some(HINT));
         assert_eq!(colour_of(&lines[6], "◆"), Some(RED));
         // Opened: every step of each agent.
@@ -4458,10 +4611,10 @@ mod tests {
         assert_eq!(
             open[5..9],
             [
-                "     ◆ Revue terminé: RAS",
-                "       · démarré: Relis tout",
-                "       · cellule: print(1)",
-                "       · terminé: RAS"
+                "   ├─ ◆ Revue terminé: RAS",
+                "   │  ├─ démarré: Relis tout",
+                "   │  ├─ cellule: print(1)",
+                "   │  └─ terminé: RAS"
             ]
         );
         // Without a delegation, they gather in a step of their own.
@@ -4475,7 +4628,7 @@ mod tests {
             rows(&alone, 40, false),
             [
                 "   ◆ sous-agents Vérifier",
-                "     ◆ Vérifier terminé: Vérifier",
+                "   └─ ◆ Vérifier terminé: Vérifier",
                 "",
                 "   · fin"
             ]
