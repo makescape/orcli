@@ -161,7 +161,7 @@ pub fn check(home: &Path, channel: Channel) -> Result<String, String> {
         "Installed: orcli {version}, harness {installed}",
         "Installation actuelle : orcli {version}, harness {installed}"
     );
-    let (found, errors) = discover(&Sources::from_env(), update::target()?, channel);
+    let (found, errors) = discover(&Sources::from_env(), update::target()?, channel, true);
     let available = match found.notice(home, &own) {
         Some(available) => trf!(
             "Update available: {available}",
@@ -229,7 +229,12 @@ impl Available {
     }
 }
 
-fn discover(sources: &Sources, target: &str, channel: Channel) -> (Available, Vec<String>) {
+fn discover(
+    sources: &Sources,
+    target: &str,
+    channel: Channel,
+    check_harness: bool,
+) -> (Available, Vec<String>) {
     let work = match tempfile::tempdir() {
         Ok(work) => work,
         Err(error) => return (Available::default(), vec![error.to_string()]),
@@ -243,12 +248,16 @@ fn discover(sources: &Sources, target: &str, channel: Channel) -> (Available, Ve
         }
     };
     let orcli = tried(released(sources, target, work.path(), channel));
-    let harness = tried(update::latest(
-        &sources.harness,
-        target,
-        work.path(),
-        channel,
-    ));
+    let harness = if check_harness {
+        tried(update::latest(
+            &sources.harness,
+            target,
+            work.path(),
+            channel,
+        ))
+    } else {
+        None
+    };
     (Available { orcli, harness }, errors)
 }
 
@@ -259,7 +268,7 @@ fn check_from(
     target: &str,
     own: &Own,
 ) -> Result<Option<String>, String> {
-    let (found, errors) = discover(sources, target, Channel::Stable);
+    let (found, errors) = discover(sources, target, Channel::Stable, true);
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }
@@ -300,7 +309,7 @@ pub fn watch(policy: Policy, channel: Channel, send: impl Fn(Event) -> bool) {
     let cache = cache::Cache::new(&home, &sources, target, channel);
     let mut known = None;
     loop {
-        let found = cache.refresh(|| discover(&sources, target, channel).0);
+        let found = cache.refresh(|harness| discover(&sources, target, channel, harness).0);
         if let Some(what) = found
             .notice(&home, &own)
             .filter(|what| known.as_ref() != Some(what))
@@ -326,7 +335,7 @@ pub fn watch(policy: Policy, channel: Channel, send: impl Fn(Event) -> bool) {
                 return;
             }
         }
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::thread::sleep(cache.next_poll(&found));
     }
 }
 

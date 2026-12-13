@@ -540,9 +540,13 @@ by the harness when available.
 
 ### Updates
 
-An open session checks orcli and compatible harness releases in the background. Sessions
-sharing an installation make at most one automatic check per hour for the same channel,
-target and release sources. `status` and `doctor` show the selected channel and the installed
+An open interactive session checks GitHub Releases for orcli every five minutes and
+for a compatible harness once an hour. Sessions sharing an installation, channel,
+target and release sources share these checks. A published release needs the archive
+for your platform and `SHA256SUMS`. Pushing a tag alone does not trigger a notice.
+If a check fails, orcli keeps the last known versions until the next scheduled check.
+
+`status` and `doctor` show the selected channel and the installed
 and available versions for the local installation. Available versions come from the local
 cache and may be unknown until a check succeeds. Their JSON output includes an `updates`
 object. Run `orcli update --check` to check the release metadata immediately without writing

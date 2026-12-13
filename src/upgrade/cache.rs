@@ -4,13 +4,22 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CHECK_INTERVAL_SECS: u64 = 3600;
+const CLI_INTERVAL_SECS: u64 = 5 * 60;
+const HARNESS_INTERVAL_SECS: u64 = 60 * 60;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct Entry {
     attempted_at: Option<u64>,
+    harness_attempted_at: Option<u64>,
     checked_at: Option<u64>,
     #[serde(default)]
     auto_attempted_at: Option<u64>,
@@ -79,19 +88,30 @@ impl Cache {
         self.path.parent().expect("update cache folder")
     }
 
-    pub(super) fn refresh(&self, fetch: impl FnOnce() -> Available) -> Available {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.refresh_at(now, fetch)
+    pub(super) fn refresh(&self, fetch: impl FnOnce(bool) -> Available) -> Available {
+        self.refresh_at(now_secs(), fetch)
     }
 
-    fn refresh_at(&self, now: u64, fetch: impl FnOnce() -> Available) -> Available {
+    // Keep reading the shared cache at least once a minute, but wake at the actual
+    // deadline even when this session started partway through another session's cycle.
+    pub(super) fn next_poll(&self, seen: &Available) -> Duration {
+        let entry = self.read();
+        let now = now_secs();
+        let elapsed = now.abs_diff(entry.attempted_at.unwrap_or_default());
+        if &entry.available != seen
+            || (entry.checked_at != entry.attempted_at && elapsed < 60 && self.try_lock().is_none())
+        {
+            // Another session is fetching or just published a result. Read it promptly.
+            return Duration::from_secs(1);
+        }
+        Duration::from_secs(CLI_INTERVAL_SECS.saturating_sub(elapsed).clamp(1, 60))
+    }
+
+    fn refresh_at(&self, now: u64, fetch: impl FnOnce(bool) -> Available) -> Available {
         let due = |entry: &Entry| {
             entry
                 .attempted_at
-                .is_none_or(|last| now.abs_diff(last) >= CHECK_INTERVAL_SECS)
+                .is_none_or(|last| now.abs_diff(last) >= CLI_INTERVAL_SECS)
         };
         let entry = self.read();
         if !due(&entry) {
@@ -105,12 +125,21 @@ impl Cache {
         if !due(&entry) {
             return entry.available;
         }
-        // Count offline failures and interrupted attempts toward the same hourly limit.
+        // Older caches checked both packages together. Record attempts before I/O
+        // so offline and interrupted checks follow the same limits as successful ones.
+        let last_harness = entry.harness_attempted_at.or(entry.attempted_at);
+        let check_harness =
+            last_harness.is_none_or(|last| now.abs_diff(last) >= HARNESS_INTERVAL_SECS);
+        entry.harness_attempted_at = if check_harness {
+            Some(now)
+        } else {
+            last_harness
+        };
         entry.attempted_at = Some(now);
         if self.write(self.parent(), &entry).is_err() {
             return entry.available;
         }
-        let fresh = fetch();
+        let fresh = fetch(check_harness);
         if fresh.orcli.is_some() || fresh.harness.is_some() {
             entry.checked_at = Some(now);
             entry.available.orcli = fresh.orcli.or(entry.available.orcli);
@@ -229,7 +258,8 @@ mod tests {
         let (entered, waiting) = mpsc::channel();
         let (finish, release) = mpsc::channel();
         let first = std::thread::spawn(move || {
-            session.refresh_at(100, || {
+            session.refresh_at(100, |harness| {
+                assert!(harness);
                 entered.send(()).unwrap();
                 release.recv().unwrap();
                 preview()
@@ -238,14 +268,20 @@ mod tests {
         waiting.recv().unwrap();
         assert_eq!(other.read().available, Available::default());
         assert_eq!(
-            other.refresh_at(101, || panic!("duplicate simultaneous metadata lookup")),
+            other.refresh_at(101, |_| panic!("duplicate simultaneous metadata lookup")),
             Available::default()
         );
         assert!(!other.claim_auto());
         finish.send(()).unwrap();
         assert_eq!(first.join().unwrap(), preview());
         assert_eq!(
-            other.refresh_at(3699, || panic!("duplicate metadata lookup within the hour")),
+            other.next_poll(&Available::default()),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            other.refresh_at(399, |_| panic!(
+                "duplicate metadata lookup within five minutes"
+            )),
             preview()
         );
         assert!(other.claim_auto());
@@ -257,14 +293,54 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_hourly_check_keeps_cached_metadata_without_retrying() {
+    fn an_open_session_sees_a_new_release_after_five_minutes() {
         let home = tempfile::tempdir().unwrap();
         let session = cache(home.path(), Channel::Latest);
-        assert_eq!(session.refresh_at(100, preview), preview());
-        assert_eq!(session.refresh_at(3700, Available::default), preview());
+        session.refresh_at(100, |_| preview());
+        let release = Available {
+            orcli: Some("2.0.0".into()),
+            harness: None,
+        };
+        assert_eq!(
+            session.refresh_at(400, |harness| {
+                assert!(!harness);
+                release.clone()
+            }),
+            Available {
+                orcli: release.orcli,
+                ..preview()
+            }
+        );
+    }
+
+    #[test]
+    fn cli_checks_do_not_postpone_or_repeat_the_hourly_harness_lookup() {
+        let home = tempfile::tempdir().unwrap();
+        let session = cache(home.path(), Channel::Stable);
+        for minute in (0..=60).step_by(5) {
+            session.refresh_at(100 + minute * 60, |harness| {
+                assert_eq!(harness, minute == 0 || minute == 60);
+                Available::default()
+            });
+            assert_eq!(session.read().attempted_at, Some(100 + minute * 60));
+        }
+    }
+
+    #[test]
+    fn a_failed_check_keeps_cached_metadata_without_retrying() {
+        let home = tempfile::tempdir().unwrap();
+        let session = cache(home.path(), Channel::Latest);
+        assert_eq!(session.refresh_at(100, |_| preview()), preview());
+        assert_eq!(
+            session.refresh_at(3700, |harness| {
+                assert!(harness);
+                Available::default()
+            }),
+            preview()
+        );
         assert_eq!(session.read().checked_at, Some(100));
         assert_eq!(
-            session.refresh_at(7299, || panic!("offline startup retried too soon")),
+            session.refresh_at(3999, |_| panic!("offline startup retried too soon")),
             preview()
         );
         assert!(!session.claim_auto());
@@ -272,7 +348,13 @@ mod tests {
             orcli: Some("2.0.0".into()),
             ..preview()
         };
-        assert_eq!(session.refresh_at(7300, || next.clone()), next);
+        assert_eq!(
+            session.refresh_at(7300, |harness| {
+                assert!(harness);
+                next.clone()
+            }),
+            next
+        );
         assert_eq!(session.read().checked_at, Some(7300));
         assert!(session.claim_auto());
     }
