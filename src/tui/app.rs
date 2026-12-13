@@ -914,6 +914,8 @@ pub struct App {
     pub expanded: bool,
     pub tick: usize,
     flash: Option<(String, usize)>,
+    /// Only feedback about a waiting message expires when it leaves the queue.
+    queue_notice: bool,
     /// The update the sidebar names: what is newer, being installed, or installed for the next
     /// start, as OpenCode's update notice.
     pub update: Option<UpdateNotice>,
@@ -1298,6 +1300,7 @@ impl App {
             expanded: false,
             tick: 0,
             flash: None,
+            queue_notice: false,
             toast: false,
             update: None,
             quit_armed: None,
@@ -2414,6 +2417,19 @@ impl App {
     pub fn flash(&mut self, text: impl Into<String>) {
         self.flash = Some((text.into(), self.tick + FLASH_TICKS));
         self.toast = false;
+        self.queue_notice = false;
+    }
+
+    fn flash_queued(&mut self, text: &str) {
+        self.flash(text);
+        self.queue_notice = true;
+    }
+
+    fn clear_queue_notice(&mut self) {
+        if self.queue_notice {
+            self.flash = None;
+            self.queue_notice = false;
+        }
     }
 
     /// A confirmation, for as long as a footer message stays: `✓ text` above the composer.
@@ -7863,7 +7879,7 @@ impl App {
                         Some("busy" | "unsupported" | "unavailable" | "rejected") => {
                             let at = usize::from(force_first && !self.queued.is_empty());
                             self.queued.insert(at, message);
-                            self.flash(tr!(
+                            self.flash_queued(tr!(
                                 "The turn could not take the message. Message queued.",
                                 "Le tour n’a pas pu recevoir le message. Message mis en file."
                             ));
@@ -9016,6 +9032,9 @@ impl App {
             // The last message in line comes back to be edited.
             Some(Up) if !self.shell_mode && self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
+                    if self.queued.is_empty() {
+                        self.clear_queue_notice();
+                    }
                     self.insert_outgoing(message);
                 }
             }
@@ -10016,14 +10035,14 @@ impl App {
 
     fn steer_first_queued(&mut self) {
         let Some((task, turn)) = self.queued_steering_target() else {
-            return self.flash(tr!(
+            return self.flash_queued(tr!(
                 "The first message must wait in the queue.",
                 "Le premier message doit rester en file."
             ));
         };
         let task = task.to_owned();
         let message = self.queued.pop_front().expect("checked the first message");
-        self.flash = None;
+        self.clear_queue_notice();
         self.steer(task, turn, message);
     }
 
@@ -10292,6 +10311,7 @@ impl App {
         let Some(message) = self.queued.pop_front() else {
             return;
         };
+        self.clear_queue_notice();
         if let Err(error) = self.send_with_ranges(message.clone(), None) {
             self.queued.push_front(message);
             self.restore_queue();
@@ -10470,6 +10490,7 @@ impl App {
 
     /// The messages in line go back to the input, before what is typed, to be sent again.
     fn restore_queue(&mut self) {
+        self.clear_queue_notice();
         let messages: Vec<Outgoing> = self.queued.drain(..).collect();
         self.put_back(messages);
     }
@@ -20637,6 +20658,48 @@ mod tests {
         assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
         assert_eq!(app.settings.chrome.queue_during_turn, Some(true));
         assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
+    }
+
+    #[test]
+    fn a_queue_notice_ends_when_the_message_leaves_the_queue() {
+        let mut app = app();
+        let task = running(&mut app);
+        send_text(&mut app, "deux");
+        send_text(&mut app, "trois");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.flash_text().unwrap().contains("rester en file"));
+        idle(&mut app, &task);
+        assert_eq!(app.queued, ["trois"]);
+        assert!(app.flash_text().is_none());
+
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.flash_text().unwrap().contains("rester en file"));
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert!(app.queued.is_empty() && app.flash_text().is_none());
+        assert_eq!(app.editor.text(), "trois");
+    }
+
+    #[test]
+    fn automatic_delivery_clears_a_refusal_but_preserves_an_uncertain_delivery_warning() {
+        for status in ["rejected", "uncertain"] {
+            let (mut app, task) = steerable_turn();
+            send_text(&mut app, "deux");
+            send_text(&mut app, "trois");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            app.update(Msg::Reply(
+                Call::Steer(task.clone()),
+                Ok(json!({"status": status})),
+            ));
+            assert!(app.flash_text().is_some());
+            idle(&mut app, &task);
+            if status == "rejected" {
+                assert_eq!(users(&app), ["premier", "deux"]);
+                assert!(app.flash_text().is_none());
+            } else {
+                assert_eq!(users(&app), ["premier", "trois"]);
+                assert!(app.flash_text().unwrap().contains("Envoi incertain"));
+            }
+        }
     }
 
     #[test]

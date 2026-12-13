@@ -913,6 +913,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `Ctrl+Enter:interrupt and send now  │  ↑:edit`. The status line of a
   running turn adds `· n queued`. On Linux and macOS orcli asks the terminal to report
   Ctrl+Enter apart from Enter; a terminal that cannot sends it as Ctrl+J, a new line.
+  A notice that a message must wait clears when it leaves the queue. An uncertain
+  delivery warning stays visible even if the queue is empty.
 - **Streaming**: the model's text is revealed at a steady pace, not in the jumps its deltas come in.
   The live item keeps all the text received and shows a part that grows each frame (about 60 a second,
   only while text waits): a share of what waits, so that a steady stream shows about 150 ms after it
