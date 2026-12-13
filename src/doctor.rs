@@ -68,6 +68,7 @@ pub fn via_cli(engine: &str) -> &'static str {
     match engine {
         "claude" => tr!("signed in via Claude Code", "connecté via Claude Code"),
         "codex" => tr!("signed in via the Codex CLI", "connecté via le CLI Codex"),
+        "grok" => tr!("signed in via the Grok CLI", "connecté via le CLI Grok"),
         _ => tr!("signed in via its CLI", "connecté via son CLI"),
     }
 }
@@ -331,13 +332,30 @@ fn runtime_line(runtime: &Value) -> String {
 pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     // Every label padded to the same column, in either language.
     let row = |label: &str, value: String| {
-        let pad = 15usize.saturating_sub(label.chars().count());
+        let pad = 15usize.saturating_sub(label.chars().count()).max(1);
         format!("{label}{}{value}", " ".repeat(pad))
     };
     let indented = |label: &str, value: String| format!("  {}", row(label, value));
     let mut lines = vec![row("orcli", env!("CARGO_PKG_VERSION").to_owned())];
     lines.push(row("harness", said(&report["version"], text)));
     lines.extend(head.iter().map(|(label, value)| row(label, value.clone())));
+    let configuration = &report["configuration"];
+    for (key, label) in [
+        ("user", "configuration"),
+        ("project", tr!("project config", "config. projet")),
+        ("profile", tr!("profile", "profil")),
+    ] {
+        if let Some(value) = configuration[key].as_str() {
+            lines.push(row(label, value.to_owned()));
+        }
+    }
+    if let Some(settings) = configuration["settings"].as_object() {
+        for (key, path) in settings {
+            if let Some(path) = path.as_str() {
+                lines.push(indented(key, path.to_owned()));
+            }
+        }
+    }
     let status = &report["status"];
     lines.push(row("sandbox", said(status, sandbox_line)));
     // Why it confines partially, or not at all, as the harness said it.

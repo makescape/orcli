@@ -2,16 +2,26 @@
 use super::{keymap, theme};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use std::io::{self, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub alerts: Option<Alerts>,
+    pub notify: Option<Vec<String>>,
+    pub hooks: Option<Hooks>,
     pub terminal_title: Option<bool>,
     pub theme: Option<theme::Preference>,
     pub reduced_motion: Option<bool>,
     pub mouse: Option<bool>,
     pub queue_during_turn: Option<bool>,
+    pub vim: Option<bool>,
+    pub composer_context: Option<bool>,
+    pub remember_model_settings: Option<bool>,
+    pub prefer_largest_context: Option<bool>,
+    pub auto_compact: Option<AutoCompact>,
+    pub status_line: Option<Vec<StatusItem>>,
     /// `false`: the messages of the conversation do not show the time they were written.
     pub timestamps: Option<bool>,
     /// How many of a turn's steps the conversation shows on their own row (`/density`).
@@ -21,6 +31,98 @@ pub struct Settings {
     pub keys: keymap::Overrides,
     /// When orcli looks for updates (`update`: notify, auto, disable).
     pub update: Option<crate::upgrade::Policy>,
+    pub update_channel: Option<crate::update::Channel>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hooks {
+    pub session_start: Option<Vec<String>>,
+    pub turn_end: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExternalCommand {
+    Notify,
+    SessionStart,
+    TurnEnd,
+}
+
+pub fn run_external(
+    argv: &[String],
+    folder: &Path,
+    payload: &serde_json::Value,
+    limit: Duration,
+) -> io::Result<()> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| io::Error::other("external command is empty"))?;
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let bytes = payload.to_string() + "\n";
+    let (sent, written) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(stdin.write_all(bytes.as_bytes()));
+    });
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return written
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "external command input timed out")
+                    })?;
+            }
+            return Err(io::Error::other("external command failed"));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "external command timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusItem {
+    Engine,
+    Model,
+    Effort,
+    Mode,
+    Context,
+    Cost,
+    Branch,
+    Folder,
+    Quota,
+    Clock,
+}
+
+impl StatusItem {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "engine" => Self::Engine,
+            "model" => Self::Model,
+            "effort" => Self::Effort,
+            "mode" => Self::Mode,
+            "context" => Self::Context,
+            "cost" => Self::Cost,
+            "branch" => Self::Branch,
+            "folder" => Self::Folder,
+            "quota" => Self::Quota,
+            "clock" => Self::Clock,
+            _ => return None,
+        })
+    }
 }
 
 /// How the conversation shows a turn's steps (tool calls), as Grok's `/density` does.
@@ -78,7 +180,61 @@ impl Density {
     }
 }
 
+/// A session-scoped choice. The daemon owns the actual compaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoCompact {
+    #[default]
+    Auto,
+    Off,
+    Percent(u8),
+    Tokens(u64),
+}
+
+impl AutoCompact {
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        match text.as_str() {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => {
+                if let Some(percent) = text.strip_suffix('%') {
+                    return percent
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .map(Self::Percent);
+                }
+                let (digits, scale) = text
+                    .strip_suffix('k')
+                    .map_or((text.as_str(), 1), |s| (s, 1000));
+                let n = digits.trim().parse::<u64>().ok()?.checked_mul(scale)?;
+                (n > 0 && n <= i64::MAX as u64).then_some(Self::Tokens(n))
+            }
+        }
+    }
+
+    pub fn id(self) -> String {
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::Off => "off".to_owned(),
+            Self::Percent(n) => format!("{n}%"),
+            Self::Tokens(n) if n.is_multiple_of(1000) => format!("{}k", n / 1000),
+            Self::Tokens(n) => n.to_string(),
+        }
+    }
+}
+
 impl Settings {
+    pub fn remember_models(&self) -> bool {
+        self.remember_model_settings.unwrap_or(true)
+    }
+
+    pub fn show_composer_context(&self) -> bool {
+        self.composer_context.unwrap_or(true)
+    }
+
     pub fn motion_reduced(&self) -> bool {
         self.reduced_motion == Some(true)
             || std::env::var_os("NO_MOTION").is_some()
@@ -209,6 +365,28 @@ pub enum Alert {
     Plan,
 }
 
+impl Alert {
+    pub fn event(self) -> &'static str {
+        match self {
+            Self::Done => "turn_finished",
+            Self::Failed => "turn_failed",
+            Self::Permission => "permission_waiting",
+            Self::Question => "question_waiting",
+            Self::Plan => "plan_waiting",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Done => tr!("Turn complete", "Tour terminé"),
+            Self::Failed => tr!("Turn failed", "Échec du tour"),
+            Self::Permission => tr!("Permission requested", "Permission demandée"),
+            Self::Question => tr!("Answer requested", "Réponse demandée"),
+            Self::Plan => tr!("Plan ready for a decision", "Plan prêt pour une décision"),
+        }
+    }
+}
+
 pub fn unfocused(focus: Option<bool>, turn: Option<Duration>) -> bool {
     match focus {
         Some(focused) => !focused,
@@ -278,13 +456,7 @@ pub fn write_alert(
         Alerts::Bell => out.write_all(b"\x07")?,
         Alerts::Desktop => {
             let title = if title.is_empty() { "orcli" } else { title };
-            let message = match alert {
-                Alert::Done => tr!("Turn complete", "Tour terminé"),
-                Alert::Failed => tr!("Turn failed", "Échec du tour"),
-                Alert::Permission => tr!("Permission requested", "Permission demandée"),
-                Alert::Question => tr!("Answer requested", "Réponse demandée"),
-                Alert::Plan => tr!("Plan ready for a decision", "Plan prêt pour une décision"),
-            };
+            let message = alert.message();
             if matches!(
                 std::env::var("TERM_PROGRAM").as_deref(),
                 Ok("WezTerm" | "foot")
@@ -304,6 +476,39 @@ pub fn write_alert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn external_notifications_deliver_json_and_report_command_failures() {
+        use serde_json::json;
+        let folder = tempfile::tempdir().unwrap();
+        let argv = |script: &str| vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let limit = Duration::from_secs(2);
+        for alert in [Alert::Done, Alert::Permission] {
+            let event = alert.event();
+            let payload = json!({
+                "event": event, "session": "fixture",
+                "folder": "/example", "title": "test", "message": alert.message(),
+            });
+            run_external(&argv("cat > payload.json"), folder.path(), &payload, limit).unwrap();
+            let actual: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(folder.path().join("payload.json")).unwrap())
+                    .unwrap();
+            assert_eq!(actual, payload);
+        }
+        assert!(run_external(&argv("exit 7"), folder.path(), &json!({}), limit).is_err());
+        assert_eq!(
+            run_external(
+                &argv("while :; do :; done"),
+                folder.path(),
+                &json!({}),
+                Duration::ZERO
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn focus_events_take_precedence_over_the_turn_duration() {

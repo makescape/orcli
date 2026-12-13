@@ -70,15 +70,68 @@ fn run_install(dir: &Path, home: &Path) -> Output {
     install(dir).arg("--home").arg(home).output().unwrap()
 }
 
+#[test]
+fn update_check_uses_release_metadata_without_creating_or_modifying_the_installation() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("not-installed");
+    harness_release(dir.path(), orcharness_rpc::PROTOCOL_VERSION);
+    let latest = dir.path().join("latest.json");
+    std::fs::write(&latest, r#"{"tag_name":"v9.0.0"}"#).unwrap();
+    let check = |command: &str, lang: &str| {
+        Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .args([command, "--check"])
+            .env("ORCLI_LANG", lang)
+            .env("ORCLI_HOME", &home)
+            .env_remove("ORCLI_PROFILE")
+            .env(
+                "ORCLI_RELEASES_LATEST",
+                format!("file://{}", latest.display()),
+            )
+            .env(
+                "ORCLI_HARNESS_RELEASES",
+                format!("file://{}", dir.path().join("releases.json").display()),
+            )
+            .output()
+            .unwrap()
+    };
+    let output = check("update", "en");
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("harness not installed"), "{shown}");
+    assert!(shown.contains("Update available: orcli 9.0.0"), "{shown}");
+    assert!(shown.contains("harness 1.0.0+0000001"), "{shown}");
+    assert!(!home.exists());
+
+    std::fs::create_dir_all(home.join("harness")).unwrap();
+    std::fs::write(home.join("harness/current"), "2.0.0+0000002\n").unwrap();
+    std::fs::write(&latest, r#"{"tag_name":"v0.0.0"}"#).unwrap();
+    let output = check("upgrade", "fr");
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("harness 2.0.0+0000002"), "{shown}");
+    assert!(shown.contains("Déjà à jour."), "{shown}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("harness/current")).unwrap(),
+        "2.0.0+0000002\n"
+    );
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(home.join("harness")).unwrap().count(), 1);
+}
+
 fn harness_release(dir: &Path, protocol: u32) {
-    let build = "1.0.0+0000001";
+    harness_release_program(
+        dir,
+        "v1.0.0",
+        "1.0.0+0000001",
+        &format!("#!/bin/sh\n[ \"$1\" = --rpc-protocol ] || exit 3\necho {protocol}\n"),
+    );
+}
+
+fn harness_release_program(dir: &Path, tag: &str, build: &str, body: &str) {
     let package = dir.join("package");
     std::fs::create_dir_all(package.join("bin")).unwrap();
     let program = "bin/orcharness-kerneld";
-    executable(
-        &package.join(program),
-        &format!("#!/bin/sh\n[ \"$1\" = --rpc-protocol ] || exit 3\necho {protocol}\n"),
-    );
+    executable(&package.join(program), body);
     let digest = Command::new("sha256sum")
         .arg(package.join(program))
         .output()
@@ -114,11 +167,110 @@ fn harness_release(dir: &Path, protocol: u32) {
     std::fs::write(
         dir.join("releases.json"),
         serde_json::json!([{
-            "tag_name": "v1.0.0", "assets": files,
+            "tag_name": tag, "assets": files,
         }])
         .to_string(),
     )
     .unwrap();
+}
+
+#[test]
+fn first_launch_installs_and_failed_update_starts_the_previous_daemon_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let protocol = orcharness_rpc::PROTOCOL_VERSION;
+    let healthy = format!("#!/usr/bin/env python3\nprotocol = {protocol}\n")
+        + r#"
+import json, pathlib, socket, sys, time
+if sys.argv[1] == "--rpc-protocol":
+    print(protocol)
+    raise SystemExit(0)
+path = pathlib.Path(sys.argv[2]) / "orcharness-kerneld.sock"
+server = socket.socket(socket.AF_UNIX)
+server.bind(str(path))
+server.listen()
+end = time.monotonic() + 10
+server.settimeout(0.25)
+try:
+    while time.monotonic() < end:
+        try:
+            peer, _ = server.accept()
+        except TimeoutError:
+            continue
+        with peer, peer.makefile("rb") as stream:
+            for line in stream:
+                request = json.loads(line)
+                method = request["method"]
+                result = {"rpcProtocol": protocol, "available": True} if method == "harness_status" else "1.0.0+0000001"
+                if method.startswith("server_shutdown"):
+                    result = None
+                peer.sendall(json.dumps({"id": request["id"], "result": result}).encode() + b"\n")
+                if method.startswith("server_shutdown"):
+                    raise SystemExit(0)
+finally:
+    server.close()
+    path.unlink(missing_ok=True)
+"#;
+    harness_release_program(dir.path(), "v1.0.0", "1.0.0+0000001", &healthy);
+    let releases = dir.path().join("releases.json");
+    let cli = |catalog: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .args(args)
+            .arg("--data")
+            .arg(&data)
+            .env("ORCLI_HOME", &home)
+            .env("ORCLI_LANG", "en")
+            .env_remove("ORCLI_HARNESS")
+            .env_remove("ORCLI_PROFILE")
+            .env(
+                "ORCLI_HARNESS_RELEASES",
+                format!("file://{}", catalog.display()),
+            )
+            .output()
+            .unwrap()
+    };
+    let current = || std::fs::read_to_string(home.join("harness/current")).unwrap();
+    let output = cli(&releases, &["call", "server_version"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("Installing the compatible stable harness"));
+    assert_eq!(current(), "1.0.0+0000001\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "\"1.0.0+0000001\""
+    );
+    let stop = || {
+        assert!(cli(&releases, &["call", "server_shutdown"])
+            .status
+            .success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while data.join("orcharness-kerneld.sock").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    stop();
+
+    let candidate = format!("#!/bin/sh\n[ \"$1\" = --rpc-protocol ] && {{ echo {protocol}; exit 0; }}\necho injected-startup-failure >&2\nexit 3\n");
+    harness_release_program(dir.path(), "v2.0.0", "2.0.0+0000002", &candidate);
+    let updated = cli(&releases, &["harness", "update"]);
+    assert!(updated.status.success(), "{updated:?}");
+    assert_eq!(current(), "2.0.0+0000002\n");
+    let output = cli(&dir.path().join("offline"), &["call", "server_version"]);
+    assert!(output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("injected-startup-failure")
+            && error.contains("Restored harness 1.0.0+0000001"),
+        "{error}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "\"1.0.0+0000001\""
+    );
+    assert_eq!(current(), "1.0.0+0000001\n");
+    stop();
 }
 
 #[test]
@@ -322,4 +474,66 @@ chmod +x "$base/$FIXTURE_PROGRAM"
     assert!(!rejected.status.success(), "{rejected:?}");
     assert!(String::from_utf8_lossy(&rejected.stderr)
         .contains("missing orcli-aarch64-apple-darwin.tar.gz"));
+}
+
+#[test]
+fn a_preview_requires_opt_in_and_switching_back_does_not_downgrade() {
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stable = dir.path().join("stable");
+    let preview = dir.path().join("preview");
+    let home = dir.path().join("home");
+    let protocol = orcharness_rpc::PROTOCOL_VERSION;
+    let program = format!("#!/bin/sh\n[ \"$1\" = --rpc-protocol ] || exit 3\necho {protocol}\n");
+    harness_release_program(&stable, "v1.0.0", "1.0.0+0000001", &program);
+    harness_release_program(
+        &preview,
+        "v2.0.0-beta.10",
+        "2.0.0-beta.10+0000002",
+        &program,
+    );
+    let read = |folder: &Path| {
+        let releases: Value =
+            serde_json::from_slice(&std::fs::read(folder.join("releases.json")).unwrap()).unwrap();
+        releases[0].clone()
+    };
+    let mut preview = read(&preview);
+    preview["prerelease"] = Value::Bool(true);
+    let release_list = dir.path().join("releases.json");
+    std::fs::write(
+        &release_list,
+        serde_json::json!([preview, read(&stable)]).to_string(),
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .args(args)
+            .env("HOME", dir.path())
+            .env("ORCLI_HOME", &home)
+            .env_remove("ORCLI_PROFILE")
+            .env(
+                "ORCLI_HARNESS_RELEASES",
+                format!("file://{}", release_list.display()),
+            )
+            .env("ORCLI_LANG", "en")
+            .output()
+            .unwrap()
+    };
+    let current = || std::fs::read_to_string(home.join("harness/current")).unwrap();
+    let installed = cli(&["upgrade", "harness"]);
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    assert_eq!(current().trim(), "1.0.0+0000001");
+    assert!(cli(&["upgrade", "harness", "--channel", "latest"])
+        .status
+        .success());
+    assert_eq!(current().trim(), "2.0.0-beta.10+0000002");
+    assert!(cli(&["upgrade", "harness", "--channel", "stable"])
+        .status
+        .success());
+    assert_eq!(current().trim(), "2.0.0-beta.10+0000002");
 }

@@ -8,6 +8,7 @@ pub struct Custom {
     body: String,
     description: String,
     project: bool,
+    plugin: Option<String>,
 }
 
 pub fn commands(user: Option<&Path>, folder: Option<&Path>) -> BTreeMap<String, Custom> {
@@ -46,6 +47,7 @@ pub fn commands(user: Option<&Path>, folder: Option<&Path>) -> BTreeMap<String, 
                     body: body.to_owned(),
                     description: description.to_owned(),
                     project,
+                    plugin: None,
                 },
             );
         }
@@ -91,13 +93,29 @@ fn prompt(text: &str) -> (&str, &str) {
 }
 
 impl Custom {
+    pub fn from_plugin(plugin: &str, text: &str) -> Self {
+        let (body, description) = prompt(text);
+        Self {
+            body: body.to_owned(),
+            description: description.to_owned(),
+            project: false,
+            plugin: Some(plugin.to_owned()),
+        }
+    }
+
     pub fn choice(&self, name: &str) -> Choice {
         let mut hint = self.description.clone();
         for note in [
-            self.project.then_some(tr!("project", "projet")),
+            self.project
+                .then_some(tr!("project", "projet"))
+                .map(str::to_owned),
+            self.plugin
+                .as_deref()
+                .map(|name| trf!("plugin {name}", "plugin {name}")),
             command_of(name)
                 .is_some()
-                .then_some(tr!("built-in name reserved", "nom intégré réservé")),
+                .then_some(tr!("built-in name reserved", "nom intégré réservé"))
+                .map(str::to_owned),
         ]
         .into_iter()
         .flatten()
@@ -105,7 +123,7 @@ impl Custom {
             if !hint.is_empty() {
                 hint.push_str(" · ");
             }
-            hint.push_str(note);
+            hint.push_str(&note);
         }
         Choice::new(&format!("custom:{name}"), &format!("/{name}"), &hint)
     }
@@ -166,4 +184,40 @@ pub fn words(text: &str) -> Result<Vec<String>, &'static str> {
     }
     words.extend(word);
     Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{self, Lang};
+
+    #[test]
+    fn expands_complete_argument_names_and_indexes() {
+        for (body, arguments, expected) in [
+            ("$1:$2:$0", "", "::"),
+            (
+                "$ARGUMENTS<$1><$2>",
+                "'one two' \"\"",
+                "'one two' \"\"<one two><>",
+            ),
+            ("$10/$1/$11", "a b c d e f g h i j", "j/a/"),
+            ("$ARGUMENTS_X $", "one", "$ARGUMENTS_X $"),
+        ] {
+            let custom = Custom {
+                body: body.into(),
+                description: String::new(),
+                project: false,
+                plugin: None,
+            };
+            assert_eq!(custom.expand(arguments).unwrap(), expected, "{body}");
+        }
+        let malformed = "---\ndescription: hidden\nbody";
+        assert_eq!(prompt(malformed), (malformed, "---"));
+        for (lang, expected) in [
+            (Lang::Fr, "ferme l’argument entre guillemets"),
+            (Lang::En, "close the quoted argument"),
+        ] {
+            i18n::with(lang, || assert_eq!(words("'not closed"), Err(expected)));
+        }
+    }
 }

@@ -14,6 +14,13 @@ pub enum Image {
     Png(std::sync::Arc<[u8]>),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct JoinedImage {
+    pub range: Range<usize>,
+    pub image: Image,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Clipboard {
     Png(Vec<u8>),
     Text(String),
@@ -31,62 +38,62 @@ fn clipboard_output(program: &str, args: &[&str]) -> Option<Vec<u8>> {
 }
 
 pub fn clipboard() -> Option<Clipboard> {
+    clipboard_from(std::env::consts::OS, clipboard_output)
+}
+
+fn clipboard_from(
+    os: &str,
+    mut run: impl FnMut(&str, &[&str]) -> Option<Vec<u8>>,
+) -> Option<Clipboard> {
     let png = |bytes: Vec<u8>| bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes);
     let text = |bytes| String::from_utf8(bytes).ok().map(Clipboard::Text);
 
-    #[cfg(target_os = "linux")]
-    {
-        clipboard_output("wl-paste", &["--type", "image/png"])
+    match os {
+        "linux" => run("wl-paste", &["--type", "image/png"])
             .and_then(png)
             .or_else(|| {
-                clipboard_output(
+                run(
                     "xclip",
                     &["-selection", "clipboard", "-out", "-t", "image/png"],
                 )
                 .and_then(png)
             })
             .map(Clipboard::Png)
-            .or_else(|| {
-                clipboard_output("wl-paste", &["--no-newline", "--type", "text"]).and_then(text)
-            })
-            .or_else(|| {
-                clipboard_output("xclip", &["-selection", "clipboard", "-out"]).and_then(text)
-            })
-    }
+            .or_else(|| run("wl-paste", &["--no-newline", "--type", "text"]).and_then(text))
+            .or_else(|| run("xclip", &["-selection", "clipboard", "-out"]).and_then(text)),
 
-    #[cfg(target_os = "macos")]
-    {
-        // AppleScript exposes a PNG clipboard flavor as a hexadecimal data literal.
-        let apple_png = || {
-            let bytes = clipboard_output("osascript", &["-e", "the clipboard as «class PNGf»"])?;
-            let quoted = std::str::from_utf8(&bytes).ok()?.trim();
-            let hex = quoted.strip_prefix("«data PNGf")?.strip_suffix('»')?;
-            if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
-                return None;
-            }
-            (0..hex.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
-                .collect::<Option<Vec<_>>>()
+        "macos" => {
+            // AppleScript exposes a PNG clipboard flavor as a hexadecimal data literal.
+            let apple_png = |bytes: Vec<u8>| {
+                let quoted = std::str::from_utf8(&bytes).ok()?.trim();
+                let hex = quoted.strip_prefix("«data PNGf")?.strip_suffix('»')?;
+                if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+                    return None;
+                }
+                (0..hex.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(png)
+            };
+            run("pngpaste", &["-"])
                 .and_then(png)
-        };
-        clipboard_output("pngpaste", &["-"])
-            .and_then(png)
-            .or_else(apple_png)
-            .map(Clipboard::Png)
-            .or_else(|| clipboard_output("pbpaste", &[]).and_then(text))
-    }
+                .or_else(|| {
+                    run("osascript", &["-e", "the clipboard as «class PNGf»"]).and_then(apple_png)
+                })
+                .map(Clipboard::Png)
+                .or_else(|| run("pbpaste", &[]).and_then(text))
+        }
 
-    #[cfg(windows)]
-    {
-        // Windows Forms needs an STA thread. Write binary PNG directly to stdout.
-        let powershell = |script| {
-            clipboard_output(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
-            )
-        };
-        powershell(concat!(
+        "windows" => {
+            // Windows Forms needs an STA thread. Write binary PNG directly to stdout.
+            let mut powershell = |script| {
+                run(
+                    "powershell.exe",
+                    &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                )
+            };
+            powershell(concat!(
             "Add-Type -AssemblyName System.Windows.Forms; ",
             "$image = [Windows.Forms.Clipboard]::GetImage(); ",
             "if ($null -ne $image) { ",
@@ -100,6 +107,8 @@ pub fn clipboard() -> Option<Clipboard> {
             powershell("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Write((Get-Clipboard -Raw))")
                 .and_then(text)
         })
+        }
+        _ => None,
     }
 }
 
@@ -429,46 +438,23 @@ pub fn may_name_image(text: &str) -> bool {
 /// The paste as it goes into the message: each word naming an image file becomes
 /// `[Image #N]`, numbered after `first`, and each other file reference its plain path.
 /// Returns the text and the images in their order.
-pub fn resolve(text: &str, first: usize) -> (String, Vec<PathBuf>) {
+pub fn resolve(text: &str, first: usize) -> (String, Vec<JoinedImage>) {
     resolve_words(text, first, false)
 }
 
 /// The images that `text` names, made `[Image #N]`; every other word is left as it is.
 /// For what was typed, or pasted in pieces the terminal did not mark as a paste.
-pub fn resolve_images(text: &str, first: usize) -> (String, Vec<PathBuf>) {
+pub fn resolve_images(text: &str, first: usize) -> (String, Vec<JoinedImage>) {
     resolve_words(text, first, true)
 }
 
-/// Stands for the space of a placeholder while a paste is split into words.
-const KEPT_SPACE: char = '\u{E000}';
-
-fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<PathBuf>) {
+fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<JoinedImage>) {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut images = Vec::new();
     let mut out = String::with_capacity(text.len());
-    // The space inside `[Image #N]` is not between two words.
-    let mut protected = text.clone();
-    for (range, _) in placeholders(&text).into_iter().rev() {
-        let inside = text[range.clone()].replace(' ', &KEPT_SPACE.to_string());
-        protected.replace_range(range, &inside);
-    }
-    for (space, word) in words(&protected) {
-        let word = word.replace(KEPT_SPACE, " ");
+    for (space, word) in words(&text) {
         if space || (images_only && !may_name_image(&word)) {
             out.push_str(&word);
-            continue;
-        }
-        // `[Image #1]C:\b.png`: a path pasted right after a placeholder is a word of its own.
-        let mut rest = word.as_str();
-        while let Some((range, _)) = placeholders(rest).first().filter(|(r, _)| r.start == 0) {
-            out.push_str(&rest[..range.end]);
-            rest = &rest[range.end..];
-            if !rest.is_empty() {
-                out.push(' ');
-            }
-        }
-        let word = rest.to_owned();
-        if word.is_empty() {
             continue;
         }
         let unescaped = if cfg!(windows) {
@@ -479,8 +465,12 @@ fn resolve_words(text: &str, first: usize, images_only: bool) -> (String, Vec<Pa
         let found = path_of(&unescaped).filter(|path| path.exists());
         match found {
             Some(path) if path.is_file() && image_type(&path).is_some() => {
-                images.push(path);
-                out.push_str(&format!("[Image #{}]", first + images.len()));
+                let start = out.len();
+                out.push_str(&format!("[Image #{}]", first + images.len() + 1));
+                images.push(JoinedImage {
+                    range: start..out.len(),
+                    image: Image::Path(path),
+                });
             }
             Some(path) if !images_only => out.push_str(&path.display().to_string()),
             _ => out.push_str(&word),
@@ -716,7 +706,13 @@ mod tests {
                 note.display()
             )
         );
-        assert_eq!(images, [image]);
+        assert_eq!(
+            images,
+            [JoinedImage {
+                range: 0..10,
+                image: Image::Path(image),
+            }]
+        );
         // A path that names nothing stays as it was pasted.
         assert_eq!(resolve("C:\\nulle\\part.png", 0).0, "C:\\nulle\\part.png");
     }
@@ -743,13 +739,19 @@ mod tests {
     }
 
     #[test]
-    fn a_path_glued_to_a_placeholder_is_read_apart() {
+    fn a_literal_placeholder_does_not_create_an_image_range() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("b.png");
         std::fs::write(&image, b"png").unwrap();
-        let (text, images) = resolve_images(&format!("[Image #1]{}", image.display()), 1);
+        let (text, images) = resolve_images(&format!("[Image #1] {}", image.display()), 1);
         assert_eq!(text, "[Image #1] [Image #2]");
-        assert_eq!(images, [image]);
+        assert_eq!(
+            images,
+            [JoinedImage {
+                range: 11..21,
+                image: Image::Path(image)
+            }]
+        );
     }
 
     #[test]
@@ -760,4 +762,41 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foob"), "Zm9vYg==");
     }
+}
+#[test]
+fn clipboard_probes_preserve_platform_arguments_and_fall_back_to_text() {
+    let png = b"\x89PNG\r\n\x1a\nfixture";
+    assert_eq!(
+        clipboard_from("linux", |program, args| {
+            assert_eq!((program, args), ("wl-paste", &["--type", "image/png"][..]));
+            Some(png.to_vec())
+        }),
+        Some(Clipboard::Png(png.to_vec()))
+    );
+    for (os, expected) in [
+        ("linux", vec!["wl-paste", "xclip", "wl-paste", "xclip"]),
+        ("macos", vec!["pngpaste", "osascript", "pbpaste"]),
+        ("windows", vec!["powershell.exe", "powershell.exe"]),
+    ] {
+        let mut programs = Vec::new();
+        let content = clipboard_from(os, |program, args| {
+            programs.push(program.to_owned());
+            match (program, args) {
+                ("xclip", ["-selection", "clipboard", "-out"]) | ("pbpaste", []) => {
+                    Some(b"fixture text".to_vec())
+                }
+                (
+                    "powershell.exe",
+                    ["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                ) if script.contains("Get-Clipboard") => Some(b"fixture text".to_vec()),
+                ("osascript", ["-e", "the clipboard as «class PNGf»"]) => {
+                    Some(b"not PNG".to_vec())
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(programs, expected);
+        assert_eq!(content, Some(Clipboard::Text("fixture text".into())));
+    }
+    assert_eq!(clipboard_from("linux", |_, _| None), None);
 }

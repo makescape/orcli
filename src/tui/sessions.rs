@@ -2,11 +2,11 @@
 //! `task.created` names a task, its folder and the instance it ran on; its first
 //! `turn.started` gives its title. A past task is closed: a message resumes it.
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Events read from the journal for each list (the harness caps one read at 500).
+/// Events per unfiltered or single-kind journal page (the harness caps each read at 500).
 pub const JOURNAL_LIMIT: u32 = 500;
 
 /// Which past session `orcli resume` opens.
@@ -25,6 +25,7 @@ pub struct Past {
     pub id: String,
     /// The coordinating task when this is a writing worker.
     pub coordinator: Option<String>,
+    pub origin: Option<ForkOrigin>,
     pub repo: PathBuf,
     /// The last engine change, or the engine or instance named at creation.
     pub engine: String,
@@ -40,6 +41,65 @@ pub struct Past {
     pub created_ms: i64,
     pub title: String,
     pub turns: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForkOrigin {
+    pub task: String,
+    pub turn: Option<u64>,
+}
+
+pub struct Worktree {
+    pub path: PathBuf,
+    pub base: String,
+    pub branch: Option<String>,
+}
+
+impl Worktree {
+    pub fn from_journal(events: &Value) -> Option<Self> {
+        let payload = &events.as_array()?.first()?["payload"];
+        Some(Self {
+            path: text(payload, "worktree")?.into(),
+            base: text(payload, "base")?.to_owned(),
+            branch: text(payload, "branch").map(str::to_owned),
+        })
+    }
+}
+
+/// Visible roots and descendants, preserving the existing sort order within each group.
+pub fn tree(sessions: &[Past]) -> Vec<(&Past, usize)> {
+    let rows: HashMap<_, _> = sessions
+        .iter()
+        .map(|past| (past.id.as_str(), past))
+        .collect();
+    let mut children: HashMap<&str, Vec<&Past>> = HashMap::new();
+    let roots = sessions
+        .iter()
+        .filter(|past| {
+            let parent = past.origin.as_ref().map(|origin| origin.task.as_str());
+            match parent.filter(|parent| rows.contains_key(parent)) {
+                Some(parent) => {
+                    children.entry(parent).or_default().push(past);
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    for root in roots.into_iter().chain(sessions) {
+        let mut pending = vec![(root, 0_usize)];
+        while let Some((past, depth)) = pending.pop() {
+            if seen.insert(past.id.as_str()) {
+                ordered.push((past, depth));
+                if let Some(children) = children.get(past.id.as_str()) {
+                    pending.extend(children.iter().rev().map(|past| (*past, depth + 1)));
+                }
+            }
+        }
+    }
+    ordered
 }
 
 pub struct Page {
@@ -183,6 +243,17 @@ pub fn titles(path: &Path) -> io::Result<BTreeMap<String, String>> {
 }
 
 pub fn rename(path: &Path, id: &str, title: &str) -> io::Result<()> {
+    rename_with_publish(path, id, title, |pending, path| {
+        std::fs::rename(pending, path)
+    })
+}
+
+fn rename_with_publish(
+    path: &Path,
+    id: &str,
+    title: &str,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Write;
     super::history::with_lock(&path.with_extension("lock"), || {
         let mut kept = titles(path)?;
@@ -201,7 +272,7 @@ pub fn rename(path: &Path, id: &str, title: &str) -> io::Result<()> {
             file.write_all(b"\n")?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&pending, path)
+            publish(&pending, path)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(pending);
@@ -394,6 +465,10 @@ pub(crate) fn read_with_workers(created: &Value, activity: &Value) -> Vec<Past> 
         let mut past = Past {
             id: id.to_owned(),
             coordinator,
+            origin: text(&payload["forkedFrom"], "task").map(|task| ForkOrigin {
+                task: task.to_owned(),
+                turn: payload["forkedFrom"]["turn"].as_u64(),
+            }),
             repo: PathBuf::from(repo),
             engine: engine.to_owned(),
             engine_named: text(payload, "engine").is_some(),
@@ -490,6 +565,54 @@ mod tests {
         assert_eq!(said("rien de joint"), "rien de joint");
     }
     #[test]
+    fn simultaneous_title_updates_preserve_both_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("titles.json");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (id, title) in [("desk-one", "First"), ("desk-two", "Second")] {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    rename(path, id, title).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            titles(&path).unwrap(),
+            BTreeMap::from([
+                ("desk-one".into(), "First".into()),
+                ("desk-two".into(), "Second".into())
+            ])
+        );
+    }
+
+    #[test]
+    fn corrupt_titles_and_failed_publication_leave_the_existing_file_intact() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("titles.json");
+        let corrupt = b"{ \"unfinished\": ";
+        std::fs::write(&path, corrupt).unwrap();
+        assert_eq!(
+            rename(&path, "desk-one", "First").unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        let original = b"{  \"desk-one\": \"First\" }\n";
+        std::fs::write(&path, original).unwrap();
+        let error = rename_with_publish(&path, "desk-two", "Second", |pending, destination| {
+            assert_eq!(titles(pending).unwrap().len(), 2);
+            assert_eq!(destination, path);
+            Err(io::Error::other("fixture publication failure"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "fixture publication failure");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn sessions_come_newest_first_titled_by_their_first_message() {
         let created = json!([
             created("b", "/projets/b", 20),
@@ -517,6 +640,86 @@ mod tests {
             (sessions[1].engine.as_str(), sessions[1].placement.as_str()),
             ("codex", "folder")
         );
+    }
+
+    #[test]
+    fn global_pages_reach_the_501st_session_and_its_first_prompt() {
+        let creations: Vec<_> = (1..=501)
+            .rev()
+            .map(|seq| {
+                let mut row = created(&format!("desk-{seq}"), "/fixture", seq);
+                row["seq"] = json!(seq);
+                row
+            })
+            .collect();
+        let mut current = None;
+        let mut known = HashSet::new();
+        loop {
+            let batch = page(current, &known, |params| {
+                if let Some(id) = params["taskId"].as_str() {
+                    let row = creations.iter().find(|row| row["taskId"] == id).unwrap();
+                    let mut activity = Vec::new();
+                    if id == "desk-1" {
+                        activity.push(turn(id, 1_000, "latest"));
+                        activity.push(turn(id, 502, "first"));
+                    }
+                    activity.push(row.clone());
+                    return Ok(json!(activity));
+                }
+                let before = params["beforeSeq"].as_i64().unwrap_or(i64::MAX);
+                let limit = params["limit"].as_u64().unwrap() as usize;
+                Ok(json!(creations
+                    .iter()
+                    .filter(|row| row["seq"].as_i64().unwrap() < before)
+                    .take(limit)
+                    .collect::<Vec<_>>()))
+            })
+            .unwrap();
+            if known.is_empty() {
+                assert_eq!(batch.sessions.len(), 500);
+            }
+            if let Some(oldest) = batch.sessions.iter().find(|past| past.id == "desk-1") {
+                assert_eq!(oldest.title, "first");
+                assert_eq!(oldest.turns, 2);
+            }
+            known.extend(batch.sessions.into_iter().map(|past| past.id));
+            current = batch.before;
+            if current.is_none() {
+                break;
+            }
+        }
+        assert_eq!(known.len(), 501);
+    }
+
+    #[test]
+    fn a_scoped_read_finds_the_first_prompt_beyond_its_page_of_turns() {
+        let mut journal: Vec<_> = (2..=2_002)
+            .rev()
+            .map(|seq| {
+                let first = if seq == 2 { "first" } else { "later" };
+                let mut row = turn("desk-old", seq, first);
+                row["seq"] = json!(seq);
+                row
+            })
+            .collect();
+        let mut creation = created("desk-old", "/fixture", 1);
+        creation["seq"] = json!(1);
+        journal.push(creation);
+        let past = task("desk-old", |params| {
+            let limit = params["limit"].as_u64().unwrap() as usize;
+            let before = params["beforeSeq"].as_i64().unwrap_or(i64::MAX);
+            let kind = params["kind"].as_str();
+            Ok(json!(journal
+                .iter()
+                .filter(|row| row["seq"].as_i64().unwrap() < before
+                    && kind.is_none_or(|kind| row["kind"] == kind))
+                .take(limit)
+                .collect::<Vec<_>>()))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(past.title, "first");
+        assert_eq!(past.turns, 2_001);
     }
 
     #[test]

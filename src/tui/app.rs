@@ -1,12 +1,17 @@
 //! The state of the interface and what changes it: a key, something the daemon pushed,
 //! the answer to a call. Calls to the daemon run on their own thread and answer with a
 //! message, so the screen never waits for the harness.
+pub(super) mod preferences;
+mod slash;
+
 use super::activity::{self, Activity};
+use super::attachment;
 use super::catalog::{self, Catalog};
 use super::chrome::{self, Alert};
 use super::dialog::{
-    self, Choice, Confirmation, DeviceCode, Dialog, EndpointForm, EndpointModels, EndpointStep,
-    OpenRouterConnect, OpenRouterSelection, Picker, PickerKind, Report, SignIn, SignInKind,
+    self, ArgumentRequest, Choice, Confirmation, DeviceCode, Dialog, EndpointForm, EndpointModels,
+    EndpointStep, OpenRouterConnect, OpenRouterSelection, Picker, PickerKind, Report, SignIn,
+    SignInKind,
 };
 use super::editor::Editor;
 use super::files;
@@ -17,7 +22,6 @@ use super::paste::{self, Image};
 use super::prompts;
 use super::reader::{self, Reader};
 use super::sessions::{self, Past, Resume};
-use super::shrink;
 use super::status::{self, StatusRead, StatusReport};
 use super::theme::{self, Family};
 use super::transcript::{self, Action, Anchor, Head, Item, Outcome, Rows, Target, Transcript};
@@ -84,6 +88,8 @@ pub struct Settings {
     /// the user chose.
     pub placement: Option<String>,
     pub workers: bool,
+    /// Experimental command output selection. Never copied into saved preferences.
+    pub code_mode: bool,
     /// A past session to open instead of a new one (`orcli resume`).
     pub resume: Option<Resume>,
     /// Where the messages sent are kept across sessions; `None`: this session only.
@@ -109,14 +115,6 @@ Write concise, repository-specific guidance for a coding agent: the project layo
 important boundaries, verified setup, lint and test commands (including running a single
 test where supported), and conventions that are hard to infer from the code. Fold in
 applicable rules from existing project guidance and avoid generic advice. Edit only AGENTS.md.";
-
-/// The images one message may join, and the size of each, as the harness takes them
-/// (`MAX_IMAGES_PER_TURN`, `MAX_USER_IMAGE_BYTES` of `orcharness-kernel-core`: 5 MB in base64).
-const MAX_IMAGES: usize = 10;
-const MAX_IMAGE_BYTES: usize = 3_750_000;
-/// The longest side of an image the harness takes (`MAX_USER_IMAGE_EDGE` of
-/// `orcharness-kernel-core`), in pixels: a larger one is scaled down before it is sent.
-const MAX_IMAGE_EDGE: u32 = 3000;
 
 /// What a turn that has shown nothing yet is waiting for, read from the task's journal:
 /// a first turn spends seconds before the model is even asked.
@@ -240,6 +238,7 @@ struct PreviousEngine {
     model: Option<String>,
     effort: Option<String>,
     fast: Option<bool>,
+    context: Option<preferences::Context>,
 }
 
 /// A call whose answer the interface reads.
@@ -266,13 +265,14 @@ pub enum Call {
     DeletePrepared,
     ReadRange(u64),
     /// The last events of the task's journal, while a turn has shown nothing yet.
-    Phase,
+    Phase(String, u64),
     /// The diagnosis of `/doctor`: every answer it reads, as one object.
     Doctor,
     StatusReport(u64, StatusRead),
     /// The account's quota windows, read once a rate limit notice arrives, for the sidebar.
     Quotas(u64),
     CommandReport(u64, super::reports::Read),
+    SideQuestion(u64, String),
     /// The provider instances (`harness_provider_instances`): the API keys kept, the
     /// CLI logins; the `listing_generation` it was asked as.
     Instances(u32),
@@ -291,6 +291,9 @@ pub enum Call {
     LoginCode(u32),
     /// The sign-in of an agent's providers, in a terminal (OpenCode).
     LoginTerminal,
+    LogoutInstances(u32),
+    LogoutAccount(u32, String, String),
+    Logout,
     /// An API key kept as a new provider instance, from the box of that attempt.
     KeyAdd(u32),
     /// The models of the engine, as the `models_asked`-th request asked them: an older
@@ -314,6 +317,7 @@ pub enum Call {
     UserShell(String),
     Stop,
     Answer,
+    PlanDecision(String, String, bool),
     CardPayload(String),
     CardAnswer(String),
     RulesProject(u64),
@@ -331,6 +335,9 @@ pub enum Call {
     EditedChanges(String, i64, bool, Value),
     Compact(String),
     Apply,
+    PlaceOptions(PathBuf),
+    Worktree(String),
+    Goal(String, u32),
     Close,
     /// The `task.created` events of the journal, then its `turn.started` ones, for the
     /// `sessions_asked`-th reading: an older one answers for nobody.
@@ -341,7 +348,8 @@ pub enum Call {
     SessionArchive(bool),
     /// The conversation of a past task, for that task only.
     Transcript(String),
-    Export(super::export::Export),
+    Subtools(String),
+    Export(u32, super::export::Export),
     ReviewChoices(u64, PickerKind),
     Compactions(String),
     SessionPreview(String, u32),
@@ -374,7 +382,7 @@ pub enum Call {
     /// That server added to the harness's own file (`harness_mcp_add`).
     McpAdd(String),
     /// That server removed from the harness's own file (`harness_mcp_remove`).
-    McpRemove(String),
+    McpRemove(String, String),
     /// The OAuth sign-in of the MCP server of the box of that attempt (`harness_mcp_login`).
     McpLogin(u32),
     /// Where the OAuth sign-in waiting stands, after a poll or a pasted address.
@@ -496,18 +504,8 @@ fn keep_in(path: &std::path::Path, change: impl FnOnce(&mut Value)) {
 /// The page of `url` in the user's browser. Only a web address goes to the system, as one
 /// argument and through no shell.
 pub(crate) fn open_page(url: &str) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    } else if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else {
-        Command::new("xdg-open")
-    };
-    let mut child = command
-        .arg(url)
+    use std::process::Stdio;
+    let mut child = browser_command(std::env::consts::OS, url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -517,6 +515,19 @@ pub(crate) fn open_page(url: &str) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+fn browser_command(os: &str, url: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(match os {
+        "windows" => "rundll32",
+        "macos" => "open",
+        _ => "xdg-open",
+    });
+    if os == "windows" {
+        command.arg("url.dll,FileProtocolHandler");
+    }
+    command.arg(url);
+    command
 }
 
 /// What a frame leaves for the next input and for after it: where the input's text and the
@@ -529,6 +540,7 @@ pub struct Drawn {
     pub viewport: Option<(Rows, usize)>,
     pub back_to_bottom: Option<Area>,
     pub changed_files: Vec<(Area, String)>,
+    pub worktree_path: Option<(Area, String)>,
     /// First row, last possible first row, and rows per page in the agent dialog.
     pub agent_scroll: (usize, usize, usize),
     /// The parts of the composer's toolbar, each with the command a click on it runs.
@@ -547,6 +559,8 @@ pub struct Drawn {
     pub copy: Option<String>,
     /// The `[✗]` of the modal on screen: a click there closes it, as its cancel key does.
     pub close: Option<Area>,
+    /// Bounds of the visible menu or modal, including its border.
+    pub dialog: Option<Area>,
     /// The rows of the MCP panel a click selects.
     pub mcp_rows: Vec<(Area, mcp_panel::Sel)>,
 }
@@ -591,6 +605,7 @@ pub enum Msg {
     Tick,
     /// What the update check or an update said (`crate::upgrade::watch`, `/update`).
     Update(crate::upgrade::Event),
+    ExternalFailed(chrome::ExternalCommand),
 }
 
 /// The update the sidebar names.
@@ -623,17 +638,11 @@ enum TurnEditProgress {
 const FLASH_TICKS: usize = 20;
 const UNDO_STEPS: usize = 64;
 
-#[derive(Clone, Default)]
-struct Draft {
-    editor: Editor,
-    images: Vec<Image>,
-}
-
 #[derive(Default)]
 struct HistorySearch {
     query: String,
     matched: Option<usize>,
-    original: Draft,
+    original: Editor,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -650,9 +659,14 @@ pub struct App {
     daemon: Option<Arc<Daemon>>,
     tx: Sender<Msg>,
     pub settings: Settings,
+    initial_model: preferences::InitialModel,
     pub keys: keymap::Keys,
     /// The user chose the placement: what the harness says of the folder does not replace it.
     placement_given: bool,
+    pub worktree: Option<sessions::Worktree>,
+    worktree_reading: bool,
+    task_creation_read: bool,
+    pub(crate) extra_directories: Vec<String>,
     /// Why the harness would refuse a task in the folder, as it said it, when no folder of
     /// its own could take its place either.
     pub folder_error: Option<String>,
@@ -695,8 +709,6 @@ pub struct App {
     /// Enter was pressed while where the message goes was read: the input as it was then,
     /// sent by itself once known if the input and the session are still those (`login_checked`).
     pending_send: Option<PendingSend>,
-    /// The engine `/login` was asked for: it goes on once its sign-in is read again.
-    login_after_check: Option<String>,
     /// Readings of the past sessions asked so far (`list_sessions`).
     pub sessions_asked: Cell<u32>,
     sessions_before: Option<i64>,
@@ -722,8 +734,8 @@ pub struct App {
     models_answered: bool,
     /// The provider instances of the machine, as the harness listed them.
     pub instances: Vec<Value>,
-    /// The credential chosen for new OpenRouter tasks in this process.
-    openrouter_instance: Option<String>,
+    /// The most recently chosen key per driver, for new tasks in this process.
+    preferred_keys: HashMap<String, String>,
     /// Chosen explicitly so another endpoint of the same driver never gets the prompt.
     custom_instance: Option<String>,
     pub models: Vec<Value>,
@@ -735,6 +747,7 @@ pub struct App {
     effort_kept: Option<String>,
     /// The speed chosen for this engine, with `None` before an explicit choice.
     speed_fast: Option<bool>,
+    model_preference: Option<preferences::Context>,
     /// Why the harness gave no model for the engine, as it said it.
     pub models_error: Option<String>,
     pub harness_version: Option<String>,
@@ -754,12 +767,13 @@ pub struct App {
     /// Requests of models sent so far: only the answer to the last one is kept.
     pub models_asked: u32,
     status_reports: u64,
+    pub(super) status_minute: Option<i64>,
     /// Reads of the account's quotas sent so far: only the answer to the last one is kept.
     quota_reads: u64,
     /// The account as its last quota read said it (`harness_account`), for the sidebar.
     pub quotas: Value,
     /// The rate limit notice the last quota read was asked for.
-    quotas_for: Option<String>,
+    quotas_for: Option<(Option<String>, Value, Option<i64>)>,
     review_reads: u64,
     /// The task prepared for the next first message, if any.
     pub prepared: Option<Prepared>,
@@ -767,16 +781,18 @@ pub struct App {
     range_send: Option<RangeSend>,
     pub transcript: Transcript,
     pub editor: Editor,
+    plugins: Vec<crate::plugin::Package>,
+    pub(super) vim_normal: bool,
+    vim_operator: Option<char>,
     /// The position just after the space inserted by a file selection.
     picked_file: Option<(u64, usize)>,
     /// Images pasted since the last message: `[Image #N]` is the N-th.
-    pub images: Vec<Image>,
     clipboard_read: Option<u64>,
     clipboard_serial: u64,
-    undo: VecDeque<Draft>,
-    redo: Vec<Draft>,
+    undo: VecDeque<Editor>,
+    redo: Vec<Editor>,
     typing_run: bool,
-    killed: Option<Draft>,
+    killed: Option<Editor>,
     pub external_editor: Option<std::ffi::OsString>,
     pub external_login: Option<String>,
     bash_engine_to_check: Option<String>,
@@ -796,6 +812,7 @@ pub struct App {
     device_code_unknown: bool,
     /// Sign-in boxes opened so far: each one's number (`SignIn::attempt`).
     sign_ins: u32,
+    signing_out: bool,
     /// A device code request is out, whichever box sent it: no other goes before it
     /// answers.
     device_asked: bool,
@@ -812,12 +829,16 @@ pub struct App {
     history_at: Option<usize>,
     /// What was being typed when the arrows went up the history, with its images: down
     /// past the newest message brings it back. A message recalled has no image of its own.
-    draft: Option<Draft>,
+    draft: Option<Editor>,
     history_search: Option<HistorySearch>,
     /// The task of this session, from the moment its first turn is sent.
     pub task: Option<String>,
     /// The first line of the first message.
     pub title: Option<String>,
+    goal: Value,
+    goal_asked: u32,
+    goal_show: bool,
+    goal_mutating: bool,
     undo_confirmed: HashSet<String>,
     turn_edit: Option<TurnEditProgress>,
     edit_revision: Option<i64>,
@@ -827,6 +848,8 @@ pub struct App {
     pub compacting_since: Option<Instant>,
     pub focus: Option<bool>,
     pub alerts: Vec<(String, Alert)>,
+    hook_session: Option<String>,
+    external_failed: HashSet<chrome::ExternalCommand>,
     pub sidebar_hidden: bool,
     pub sidebar_overlay: bool,
     pub detected_background: Option<theme::Palette>,
@@ -874,6 +897,13 @@ pub struct App {
     pub asking: dialog::Asking,
     /// A plan turn just ended: the row selected among what to do with the plan.
     pub plan_offer: Option<usize>,
+    /// Opaque identifier of the host proposal for the active task.
+    plan_proposal: Option<String>,
+    /// Newest proposal or invalidation seen for the active task.
+    plan_seq: Option<u64>,
+    /// The decision reply and its running status can arrive in either order.
+    plan_deciding: Option<String>,
+    plan_waiting_turn: bool,
     /// Rows of the help scrolled past, when it is taller than the screen.
     pub dialog: Option<Dialog>,
     fork_points: Vec<sessions::ForkPoint>,
@@ -902,6 +932,10 @@ pub struct App {
     pub focus_seek: bool,
     pub lost: bool,
     pub quit: bool,
+    /// Resolve once before the updater can replace this binary. On Linux a later
+    /// current_exe() could return a path ending in " (deleted)".
+    executable: Option<PathBuf>,
+    pub(super) restart: Option<PathBuf>,
     /// The past session this one continues; its task is in the journal.
     pub past: Option<Past>,
     /// The task is closed: the next message resumes it rather than sends to it.
@@ -920,15 +954,23 @@ pub struct App {
     all_sessions: Vec<Past>,
     /// The list shows every folder's sessions, not only this one's.
     pub sessions_all: bool,
+    /// The interactive /resume overlays the current screen. CLI startup has its own screen.
+    pub sessions_modal: bool,
     /// The list is in the order the sessions were created, not of their last message.
     pub sessions_by_created: bool,
     /// The state of each task this daemon has open, as it last said it: a past task that
     /// is still open takes messages, a closed one is resumed.
     states: HashMap<String, String>,
+    /// Choices reported by the host for live tasks, including other clients' sessions.
+    live_code_modes: HashMap<String, bool>,
     /// What the task spent, as its journal and the live `activity` updates said.
     pub activity: Activity,
     /// The task's journal events the activity is counted from, live ones included.
     activity_events: Vec<Value>,
+    /// A local model or engine choice can precede its first journal event.
+    context_after: u64,
+    /// A meter always belongs to the model that produced it.
+    pub previous_context: Option<(String, u64, Option<u64>)>,
     /// A turn stopped on screen whose end the harness has not said yet: what it still
     /// sends is left out.
     pub(super) halting: bool,
@@ -965,15 +1007,11 @@ pub struct App {
     /// then. Any edit drops it, even one an undo takes back (`update`).
     prompt_pending: Option<(u32, u64)>,
     prompts_run: u32,
+    exports: u32,
     /// The last build mode, used by `/plan` and the offer to carry out a plan.
     build_mode: String,
     /// The turn that runs was sent in plan mode: its end asks what to do with the plan.
     plan_turn: bool,
-    /// The `$` picker opened on a `$` typed in the input, which its choice replaces.
-    dollar_typed: bool,
-    /// The list of files was opened by an `@` typed in the message, which the path chosen
-    /// takes the place of.
-    at_typed: bool,
     /// The folder whose files are being listed: another `@` on it does not start one more.
     files_listing: Option<(PathBuf, String)>,
 }
@@ -1004,7 +1042,7 @@ fn turn_edit_wait() -> &'static str {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outgoing {
     pub text: String,
-    pub images: Vec<Image>,
+    images: Vec<paste::JoinedImage>,
     files: Vec<super::editor::JoinedFile>,
 }
 
@@ -1040,38 +1078,17 @@ impl PartialEq<&str> for Outgoing {
     }
 }
 
-/// `text` with each `[Image #N]` that names one of its `count` images numbered `N + offset`;
-/// one that names none becomes `[Image #0]`, which never names an image: put beside other
-/// messages, it must not take one of theirs.
-fn shift_images(text: &str, count: usize, offset: usize) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for (range, number) in paste::placeholders(text) {
-        out.push_str(&text[at..range.start]);
-        let number = match (1..=count).contains(&number) {
-            true => number + offset,
-            false => 0,
-        };
-        out.push_str(&format!("[Image #{number}]"));
-        at = range.end;
-    }
-    out.push_str(&text[at..]);
-    out
-}
-
-/// Whether `text` ends with an `[Image #N]`.
-fn placeholders_end(text: &str) -> bool {
-    paste::placeholders(text)
-        .last()
-        .is_some_and(|(range, _)| range.end == text.len())
-}
-
 /// `desk-…`, as the harness names the tasks of a client.
 pub(crate) fn new_task_id() -> String {
+    // A replacement preparation can be requested while the previous id is
+    // still being retired, even within the same clock tick.
+    static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
-    format!("desk-cli-{millis:x}-{:x}", std::process::id())
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = millis.max(*last + 1);
+    format!("desk-cli-{:x}-{:x}", *last, std::process::id())
 }
 
 impl App {
@@ -1085,6 +1102,11 @@ impl App {
         let kept = crate::choices::read(settings.last.as_deref());
         let model_order = serde_json::from_value(kept["modelOrder"].clone()).unwrap_or_default();
         let sidebar_hidden = kept["sidebar"] == false;
+        let plugins = settings
+            .user
+            .as_deref()
+            .and_then(|user| crate::plugin::installed(user).ok())
+            .unwrap_or_default();
         let reduced_motion = settings.chrome.motion_reduced();
         let keys = keymap::Keys::new(&settings.chrome.keys);
         let build_mode = match settings.mode.as_str() {
@@ -1095,12 +1117,17 @@ impl App {
             daemon,
             tx,
             placement_given: settings.placement.is_some(),
+            worktree: None,
+            worktree_reading: false,
+            task_creation_read: false,
+            extra_directories: Vec::new(),
             folder_error: None,
             project_system: None,
             deleting: HashSet::new(),
             own_folder: None,
             own_start: None,
             started: None,
+            initial_model: preferences::InitialModel::new(&settings),
             settings,
             bash_harness: false,
             keys,
@@ -1116,7 +1143,6 @@ impl App {
             engines_listed: false,
             engines_error: None,
             pending_send: None,
-            login_after_check: None,
             sessions_asked: Cell::new(0),
             sessions_before: None,
             sessions_loading: false,
@@ -1134,19 +1160,21 @@ impl App {
             models_answered: false,
             models_error: None,
             instances: Vec::new(),
-            openrouter_instance: None,
+            preferred_keys: HashMap::new(),
             custom_instance: None,
             models: Vec::new(),
             model_order,
             model_kept: None,
             effort_kept: None,
             speed_fast: None,
+            model_preference: None,
             harness_version: None,
             task_instance: None,
             #[cfg(test)]
             sent: RefCell::default(),
             models_asked: 0,
             status_reports: 0,
+            status_minute: None,
             quota_reads: 0,
             quotas: Value::Null,
             quotas_for: None,
@@ -1154,7 +1182,9 @@ impl App {
             status: Value::Null,
             transcript: Transcript::default(),
             editor: Editor::default(),
-            images: Vec::new(),
+            plugins,
+            vim_normal: false,
+            vim_operator: None,
             clipboard_read: None,
             clipboard_serial: 0,
             undo: VecDeque::new(),
@@ -1171,6 +1201,7 @@ impl App {
             opened: None,
             device_code_unknown: false,
             sign_ins: 0,
+            signing_out: false,
             device_asked: false,
             mcps: Mcps::default(),
             copy_screen: false,
@@ -1184,6 +1215,10 @@ impl App {
             history_search: None,
             task: None,
             title: None,
+            goal: Value::Null,
+            goal_asked: 0,
+            goal_show: false,
+            goal_mutating: false,
             undo_confirmed: HashSet::new(),
             turn_edit: None,
             edit_revision: None,
@@ -1193,6 +1228,8 @@ impl App {
             compacting_since: None,
             focus: None,
             alerts: Vec::new(),
+            hook_session: None,
+            external_failed: HashSet::new(),
             sidebar_hidden,
             sidebar_overlay: false,
             detected_background: None,
@@ -1201,6 +1238,8 @@ impl App {
             ran: false,
             stop_asked: false,
             activity_events: Vec::new(),
+            context_after: 0,
+            previous_context: None,
             halting: false,
             queued: VecDeque::new(),
             steering: None,
@@ -1241,6 +1280,10 @@ impl App {
             questions: VecDeque::new(),
             asking: dialog::Asking::default(),
             plan_offer: None,
+            plan_proposal: None,
+            plan_seq: None,
+            plan_deciding: None,
+            plan_waiting_turn: false,
             dialog: None,
             fork_points: Vec::new(),
             changes: Vec::new(),
@@ -1257,14 +1300,18 @@ impl App {
             focus_seek: false,
             lost: false,
             quit: false,
+            executable: std::env::current_exe().ok(),
+            restart: None,
             past: None,
             closed: false,
             created: None,
             sessions: Vec::new(),
             all_sessions: Vec::new(),
             sessions_all: false,
+            sessions_modal: false,
             sessions_by_created: false,
             states: HashMap::new(),
+            live_code_modes: HashMap::new(),
             activity: Activity::default(),
             catalog: Catalog::default(),
             catalog_from_journal: false,
@@ -1276,10 +1323,9 @@ impl App {
             prompts_read_at: None,
             prompt_pending: None,
             prompts_run: 0,
+            exports: 0,
             build_mode,
             plan_turn: false,
-            dollar_typed: false,
-            at_typed: false,
             files_listing: None,
         }
     }
@@ -1315,6 +1361,11 @@ impl App {
             "compact" => self.supports("compactionProtocol"),
             "rules" => self.supports("projectRuleProtocol"),
             "workers" => self.supports("workersProtocol"),
+            "codemode" => self.settings.code_mode || self.status["codeModeProtocol"] == 1,
+            "goal" => self.supports("goalProtocol"),
+            "btw" => self.supports("sideQuestionProtocol"),
+            "place" => !self.bash_harness && self.ssh_host().is_none() && self.task.is_none(),
+            "add-dir" => self.extra_directories_supported() && self.task.is_none(),
             _ => true,
         }
     }
@@ -1353,8 +1404,25 @@ impl App {
             self.call(
                 Call::Activity(task.clone()),
                 "harness_journal",
-                activity::params(task),
+                activity::params(task, self.settings.engine.as_deref()),
             );
+        }
+    }
+
+    /// Fetch nested calls once on resume or after a turn edit. Live activities
+    /// update the same tree, without polling or changing the tool count.
+    fn read_subtools(&self) {
+        if self.transcript.has_cells() {
+            if let Some(task) = &self.task {
+                self.call(
+                    Call::Subtools(task.clone()),
+                    "harness_journal",
+                    json!({
+                        "taskId": task, "limit": 2000,
+                        "kinds": ["kernel.exec", "host.call", "host.result"]
+                    }),
+                );
+            }
         }
     }
 
@@ -1490,11 +1558,12 @@ impl App {
     fn sessions_page(&mut self, result: Result<sessions::Page, String>) {
         self.sessions_loading = false;
         let opening = matches!(self.settings.resume, Some(Resume::Pick { .. }));
-        let (filter, selected, before_count) = match &self.dialog {
+        let (filter, selected, before_count, tree) = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => (
                 picker.filter.clone(),
                 picker.chosen().map(|choice| choice.id),
                 picker.visible().len(),
+                picker.session_tree,
             ),
             Some(Dialog::Rename {
                 picker: Some(picker),
@@ -1503,8 +1572,9 @@ impl App {
                 picker.filter.clone(),
                 picker.chosen().map(|choice| choice.id),
                 picker.visible().len(),
+                picker.session_tree,
             ),
-            _ if opening => (String::new(), None, 0),
+            _ if opening => (String::new(), None, 0, false),
             _ => return,
         };
         match result {
@@ -1522,7 +1592,7 @@ impl App {
         self.pending_send = None;
         self.apply_session_titles();
         self.sort_sessions();
-        let mut picker = self.session_picker(filter);
+        let mut picker = self.session_picker_layout(filter, tree);
         if let Some(selected) = selected {
             picker.selected = picker
                 .visible()
@@ -1626,16 +1696,22 @@ impl App {
     }
 
     /// The screen to pick a past session from, its filter kept.
-    fn session_picker(&self, filter: String) -> Picker {
-        let choices = self
-            .sessions
-            .iter()
-            .map(|past| {
+    fn session_picker_layout(&self, filter: String, tree: bool) -> Picker {
+        let rows: Vec<_> = if tree {
+            sessions::tree(&self.sessions)
+        } else {
+            self.sessions.iter().map(|past| (past, 0)).collect()
+        };
+        let choices = rows
+            .into_iter()
+            .map(|(past, depth)| {
                 let title = match past.title.is_empty() {
                     true => tr!("(no message)", "(sans message)"),
                     false => past.title.as_str(),
                 };
-                Choice::new(&past.id, title, &sessions::folder_name(&past.repo))
+                let mut choice = Choice::new(&past.id, title, &sessions::folder_name(&past.repo));
+                choice.tree_depth = depth;
+                choice
             })
             .collect();
         let mut picker = Picker::new(
@@ -1644,11 +1720,8 @@ impl App {
             choices,
         );
         picker.filter = filter;
+        picker.session_tree = tree;
         picker
-    }
-
-    fn show_sessions(&mut self, filter: String) {
-        self.dialog = Some(Dialog::Picker(self.session_picker(filter)));
     }
 
     /// The sessions sorted again, and the resume list redrawn when it is open.
@@ -1657,16 +1730,17 @@ impl App {
         if let Some(Dialog::Picker(picker)) = &self.dialog {
             if picker.kind == PickerKind::Session {
                 let filter = picker.filter.clone();
-                self.show_sessions(filter);
+                let tree = picker.session_tree;
+                self.dialog = Some(Dialog::Picker(self.session_picker_layout(filter, tree)));
             }
         }
     }
 
     /// The keys of the session screen that the other lists do not have.
     fn sessions_key(&mut self, action: Option<KeyAction>) -> bool {
-        let filter = match &self.dialog {
+        let (filter, tree) = match &self.dialog {
             Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
-                picker.filter.clone()
+                (picker.filter.clone(), picker.session_tree)
             }
             _ => return false,
         };
@@ -1677,6 +1751,13 @@ impl App {
                 }
             }
             Some(KeyAction::SessionSort) => self.sessions_by_created = !self.sessions_by_created,
+            Some(KeyAction::SessionTree) => {
+                if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                    picker.session_tree = !tree;
+                }
+                self.refresh_session_picker();
+                return true;
+            }
             Some(KeyAction::SessionArchiveFilter | KeyAction::SessionArchiveToggle)
                 if !self.daemon_session_metadata() =>
             {
@@ -1733,13 +1814,12 @@ impl App {
             _ => return false,
         }
         self.sort_sessions();
-        self.show_sessions(filter);
+        self.dialog = Some(Dialog::Picker(self.session_picker_layout(filter, tree)));
         self.read_older_if_needed();
         true
     }
 
-    /// Asks before deleting the selected session: the harness removes its conversation,
-    /// its worktree and what was not committed there. The open session is not deleted here.
+    /// Asks before deleting the selected session from the resume screen.
     fn confirm_delete_session(&mut self) {
         let Some(Dialog::Picker(picker)) = &self.dialog else {
             return;
@@ -1749,23 +1829,81 @@ impl App {
         };
         if self.task.as_deref() == Some(choice.id.as_str()) {
             self.flash(tr!(
-                "this session is open: leave it (/new) before deleting it",
-                "cette session est ouverte : quitte-la (/new) avant de la supprimer"
+                "this session is open: use /delete",
+                "cette session est ouverte : utilise /supprimer"
             ));
             return;
         }
-        let label = choice.label;
+        let worktree = self
+            .sessions
+            .iter()
+            .find(|past| past.id == choice.id)
+            .is_some_and(|past| past.placement == "worktree");
         if let Some(Dialog::Picker(picker)) = self.dialog.take() {
-            self.dialog = Some(Dialog::Confirm {
-                title: tr!("Delete this session?", "Supprimer cette session ?"),
-                message: trf!(
-                    "{label}: its conversation, its worktree and its uncommitted changes are deleted for good.",
-                    "{label} : sa conversation, son worktree et ses changements non commités sont supprimés pour de bon."
-                ),
-                picker,
-                action: Confirmation::DeleteSession { task: choice.id },
-            });
+            self.ask_delete(choice.id, &choice.label, worktree, Some(picker));
         }
+    }
+
+    fn deleting_active(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|task| self.deleting.contains(task))
+    }
+
+    fn delete_in_progress() -> &'static str {
+        tr!("Deleting the session…", "Suppression de la session…")
+    }
+
+    fn current_delete(&mut self) {
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!("No session to delete.", "Aucune session à supprimer."));
+        };
+        if !self.session_idle() {
+            return self.flash(tr!(
+                "Wait for the current turn to finish before deleting the session.",
+                "Attends la fin du tour pour supprimer la session."
+            ));
+        }
+        let label = self.title.clone().unwrap_or_else(|| task.clone());
+        self.ask_delete(
+            task,
+            &label,
+            self.settings.placement.as_deref() == Some("worktree"),
+            None,
+        );
+    }
+
+    fn session_idle(&self) -> bool {
+        !self.busy
+            && !self.halting
+            && !self.goal_mutating
+            && self.goal["status"] != "active"
+            && self.shell_pending.is_none()
+            && self.steering.is_none()
+            && self.range_send.is_none()
+            && self.turn_edit.is_none()
+            && !self.compact_requested
+            && self.compacting_since.is_none()
+    }
+
+    fn ask_delete(&mut self, task: String, label: &str, worktree: bool, picker: Option<Picker>) {
+        let message = if worktree {
+            trf!(
+                "{label}: its conversation, its worktree and its uncommitted changes are deleted for good.",
+                "{label} : sa conversation, son worktree et ses changements non commités sont supprimés pour de bon."
+            )
+        } else {
+            trf!(
+                "{label}: its conversation is deleted for good. Its project folder is kept.",
+                "{label} : sa conversation est supprimée pour de bon. Son dossier de projet est conservé."
+            )
+        };
+        self.dialog = Some(Dialog::Confirm {
+            title: tr!("Delete this session?", "Supprimer cette session ?"),
+            message,
+            picker,
+            action: Confirmation::DeleteSession { task },
+        });
     }
 
     /// Continues a past session: its conversation on screen, its folder, its engine; the
@@ -1799,9 +1937,17 @@ impl App {
         // The input keeps its text and its images together: a draft goes to this session.
         self.activity = Activity::default();
         self.activity_events.clear();
+        self.context_after = 0;
+        self.previous_context = None;
+        self.turn_seq = 0;
+        self.turn_sent_ms = 0;
         self.reading = ReadingPosition::default();
         self.find = None;
         self.task = Some(past.id.clone());
+        self.goal = Value::Null;
+        self.goal_mutating = false;
+        self.goal_show = false;
+        self.goal_read(false);
         self.task_instance = Some(past.instance.clone());
         self.title = if self.daemon_session_metadata() {
             self.session_metadata
@@ -1824,7 +1970,12 @@ impl App {
         self.settings.model = None;
         self.settings.effort = None;
         self.speed_fast = None;
+        self.model_preference = None;
         self.settings.placement = Some(past.placement.clone());
+        self.worktree = None;
+        self.worktree_reading = false;
+        self.task_creation_read = false;
+        self.extra_directories.clear();
         self.placement_given = true;
         self.folder_error = None;
         // Another session than the one without a project works where it worked.
@@ -1853,15 +2004,150 @@ impl App {
             json!({ "taskId": past.id }),
         );
         self.read_changes();
+        self.read_task_placement();
         self.past = Some(past);
         self.read_activity();
         self.load_catalog();
+        self.hook_session_start();
     }
 
     /// Asks the harness what a task would get in the folder, and whether it would start.
     fn check_folder(&self) {
         let params = json!({ "folder": self.settings.folder });
         self.call(Call::Folder, "harness_folder_kind", params);
+    }
+
+    fn read_task_placement(&mut self) {
+        let Some(task) = self.task.clone() else {
+            return;
+        };
+        if !self.task_creation_read
+            && !self.worktree_reading
+            && (self.settings.placement.as_deref() == Some("worktree")
+                || self.extra_directories_protocol())
+        {
+            self.worktree_reading = true;
+            self.call(
+                Call::Worktree(task.clone()),
+                "harness_journal",
+                json!({ "taskId": task, "kind": "task.created", "limit": 1 }),
+            );
+        }
+    }
+
+    fn extra_directories_protocol(&self) -> bool {
+        self.status["extraDirectoriesProtocol"]
+            .as_u64()
+            .is_some_and(|version| version >= 1)
+    }
+
+    fn extra_directories_supported(&self) -> bool {
+        !self.bash_harness && self.ssh_host().is_none() && self.extra_directories_protocol()
+    }
+
+    fn extra_directories_unavailable() -> &'static str {
+        tr!(
+            "Extra directories require a local Kernel with this capability.",
+            "Les dossiers supplémentaires nécessitent un Kernel local compatible."
+        )
+    }
+
+    /// The startup directories or the draft of a new local session.
+    pub fn set_extra_directories(&mut self, directories: Vec<String>) {
+        self.extra_directories = directories;
+        if !self.extra_directories.is_empty() {
+            self.cancel_range_send();
+            self.drop_prepared();
+        }
+    }
+
+    fn add_directory(&mut self, args: &str) -> bool {
+        if self.task.is_some() {
+            self.flash(tr!(
+                "Add directories before the first turn of a new session.",
+                "Ajoute les dossiers avant le premier tour d’une nouvelle session."
+            ));
+            return false;
+        }
+        if !self.extra_directories_supported() {
+            self.flash(Self::extra_directories_unavailable());
+            return false;
+        }
+        match super::custom::words(args) {
+            Ok(words) if words.len() == 1 && !words[0].is_empty() => {
+                let mut directories = std::mem::take(&mut self.extra_directories);
+                directories.extend(words);
+                self.set_extra_directories(directories);
+                self.toast(tr!(
+                    "Directory added for the first turn.",
+                    "Dossier ajouté pour le premier tour."
+                ));
+                true
+            }
+            Ok(_) => {
+                self.flash(tr!(
+                    "Usage: /add-dir <folder>",
+                    "Utilisation : /ajouter-dossier <dossier>"
+                ));
+                false
+            }
+            Err(error) => {
+                self.flash(error);
+                false
+            }
+        }
+    }
+
+    fn open_place(&mut self) {
+        if self.bash_harness || self.ssh_host().is_some() {
+            return self.flash(tr!(
+                "Choosing a worktree requires a local Kernel session.",
+                "Le choix d’un worktree exige une session Kernel locale."
+            ));
+        }
+        if self.task.is_some() || self.own_folder.is_some() {
+            return self.flash(tr!(
+                "Choose the location before starting a new project session.",
+                "Choisis le lieu avant de démarrer une nouvelle session de projet."
+            ));
+        }
+        let mut picker = Picker::new(
+            PickerKind::Place,
+            tr!("Session location", "Lieu de la session"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!(
+            "Reading folder options…",
+            "Lecture des options du dossier…"
+        ));
+        self.dialog = Some(Dialog::Picker(picker));
+        let folder = self.settings.folder.clone();
+        self.call(
+            Call::PlaceOptions(folder.clone()),
+            "harness_folder_kind",
+            json!({ "folder": folder }),
+        );
+    }
+
+    fn set_place(&mut self, placement: &str) {
+        if self.task.is_none() && self.own_folder.is_none() {
+            if self.settings.placement.as_deref() != Some(placement) {
+                self.drop_prepared();
+            }
+            self.placement_given = true;
+            self.settings.placement = Some(placement.to_owned());
+            self.toast(if placement == "worktree" {
+                tr!(
+                    "Session location: isolated worktree",
+                    "Lieu de la session : worktree isolé"
+                )
+            } else {
+                tr!(
+                    "Session location: project folder",
+                    "Lieu de la session : dossier du projet"
+                )
+            });
+        }
     }
 
     /// The harness refused the launch folder (`reason`, as it said it): the session works
@@ -1941,6 +2227,9 @@ impl App {
     /// Sends the first message's start: in the launch folder, or in the folder of its own,
     /// once it exists (the start waits for it until then).
     fn launch(&mut self, mut params: Value) {
+        if !self.extra_directories.is_empty() {
+            params["extraDirectories"] = json!(self.extra_directories);
+        }
         let Some(own) = self.own_folder.clone() else {
             params["repo"] = json!(self.settings.folder);
             params["placement"] = json!(self.settings.placement);
@@ -1977,7 +2266,15 @@ impl App {
         };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let mut result = daemon.call(method, params);
+            // Both official sign-in helpers allow ten minutes, with account checks
+            // before and after. Keep the same request alive until its final status.
+            let mut result = if matches!(call, Call::Login(_)) {
+                daemon.call_within(method, params, Duration::from_secs(12 * 60))
+            } else if matches!(call, Call::SideQuestion(..)) {
+                daemon.call_within(method, params, Duration::from_secs(90))
+            } else {
+                daemon.call(method, params)
+            };
             if let (Call::OpenRouterCatalog(_), Ok(Value::Object(preview))) = (&call, &mut result) {
                 if preview
                     .get("models")
@@ -2033,10 +2330,78 @@ impl App {
         };
         self.update = Some(UpdateNotice::Installing(what));
         let tx = self.tx.clone();
+        let channel = self.settings.chrome.update_channel.unwrap_or_default();
         std::thread::spawn(move || {
-            let result =
-                crate::install::home().and_then(|home| crate::upgrade::upgrade(&home, None));
+            let result = crate::install::home()
+                .and_then(|home| crate::upgrade::upgrade(&home, None, channel));
             let _ = tx.send(Msg::Update(crate::upgrade::Event::Installed(result)));
+        });
+    }
+
+    /// The slash line and command palette both come here. Check again on Enter:
+    /// a turn or an automatic install can start while the dialog is open.
+    fn restart_client(&mut self, confirmed: bool) {
+        let title = dialog::command_title("restart");
+        let blocked = if matches!(self.update, Some(UpdateNotice::Installing(_))) {
+            tr!(
+                "Wait for the update to finish.",
+                "Attends la fin de la mise à jour."
+            )
+        } else if !self.editor.is_empty() {
+            tr!(
+                "Send or clear your draft before restarting.",
+                "Envoie ou efface ton brouillon avant de redémarrer."
+            )
+        } else if !self.session_idle()
+            || self.deleting_active()
+            || self.settings.resume.is_some()
+            || self.engine_switch.is_some()
+            || self.pending_send.is_some()
+            || !self.queued.is_empty()
+            || !self.cards.is_empty()
+            || !self.questions.is_empty()
+            || self.plan_offer.is_some()
+        {
+            tr!(
+                "Wait for the current operation to finish before restarting.",
+                "Attends la fin de l’opération en cours avant de redémarrer."
+            )
+        } else if !self
+            .executable
+            .as_deref()
+            .is_some_and(crate::install::is_executable)
+        {
+            tr!(
+                "The orcli executable is unavailable. This window will stay open.",
+                "L’exécutable orcli est indisponible. Cette fenêtre reste ouverte."
+            )
+        } else if confirmed {
+            self.restart = self.executable.take();
+            self.quit = true;
+            return;
+        } else {
+            let message = if self.task.is_some() {
+                tr!(
+                    "Restart orcli in this terminal and reopen this conversation?",
+                    "Redémarrer orcli dans ce terminal et rouvrir cette conversation ?"
+                )
+            } else {
+                tr!(
+                    "Restart orcli in this terminal?",
+                    "Redémarrer orcli dans ce terminal ?"
+                )
+            };
+            self.dialog = Some(Dialog::Confirm {
+                title,
+                message: message.to_owned(),
+                picker: None,
+                action: Confirmation::Restart,
+            });
+            return;
+        };
+        self.dialog = Some(Dialog::Notice {
+            title,
+            message: blocked.to_owned(),
         });
     }
 
@@ -2107,15 +2472,19 @@ impl App {
     }
 
     pub fn palette(&self) -> theme::Palette {
-        match self
-            .settings
-            .chrome
-            .theme
-            .unwrap_or(theme::Preference::Auto)
-        {
-            theme::Preference::Auto => self.detected_background.unwrap_or_default(),
-            theme::Preference::Dark => theme::Palette::Dark,
-            theme::Preference::Light => theme::Palette::Light,
+        let detected = self.detected_background.unwrap_or_default();
+        match self.settings.chrome.theme.as_ref() {
+            Some(theme::Preference::Dark) => theme::Palette::Dark,
+            Some(theme::Preference::Light) => theme::Palette::Light,
+            Some(theme::Preference::Custom(theme)) => theme.base.unwrap_or(detected),
+            _ => detected,
+        }
+    }
+
+    pub fn custom_theme(&self) -> Option<std::sync::Arc<theme::Custom>> {
+        match self.settings.chrome.theme.as_ref() {
+            Some(theme::Preference::Custom(theme)) => Some(theme.clone()),
+            _ => None,
         }
     }
 
@@ -2217,10 +2586,12 @@ impl App {
     /// The instance holding an API key for `engine`, ready to run: what its sessions and
     /// its models go through. Only an engine billed to the API (`api`) has one.
     fn key_instance(&self, engine: &str) -> Option<&str> {
+        let preferred = self.preferred_keys.get(engine).map(String::as_str);
         self.instances
             .iter()
-            .find(|instance| Self::ready_key(instance, engine))
-            .and_then(|instance| instance["id"].as_str())
+            .filter(|instance| Self::ready_key(instance, engine))
+            .filter_map(|instance| instance["id"].as_str())
+            .min_by_key(|id| Some(*id) != preferred)
     }
 
     fn ready_key(instance: &Value, engine: &str) -> bool {
@@ -2251,9 +2622,6 @@ impl App {
         if described["api"] == true {
             if engine == OPENAI_COMPATIBLE {
                 return self.custom_instance.clone();
-            }
-            if engine == OPENROUTER && self.openrouter_instance.is_some() {
-                return self.openrouter_instance.clone();
             }
             return self.key_instance(engine).map(str::to_owned);
         }
@@ -2309,6 +2677,12 @@ impl App {
                 self.custom_instance = Some(id);
             }
             self.settings.engine = Some(driver);
+            // A restored task can deliver the journal before the instance list.
+            // Resolve its usage now and include the driver's own context events.
+            if self.task.is_some() {
+                self.activity_read();
+                self.read_activity();
+            }
         }
     }
 
@@ -2445,7 +2819,7 @@ impl App {
             Some(Ok(_)) => {}
         }
         if self.bash_harness {
-            return Destination::Failed(tr!("Engine signed out. Use /login or choose a connected engine with /engine.", "Moteur non connecté. Utilise /connexion ou choisis un moteur connecté avec /moteur.").to_owned());
+            return Destination::Failed(tr!("Engine signed out. Use /connect or choose a connected engine with /engine.", "Moteur non connecté. Utilise /connect ou choisis un moteur connecté avec /moteur.").to_owned());
         }
         match &self.listing {
             None => return Destination::Reading,
@@ -2576,9 +2950,12 @@ impl App {
         }
     }
 
-    /// `/login` on `id`: an engine that signs in reads its sign-in again first, since it
-    /// may have changed elsewhere (Claude Code signed out); the sign-in goes on once read.
-    fn choose_login(&mut self, id: &str) {
+    /// Check the selected provider again. Its CLI may have signed in or out
+    /// since the engine list was displayed.
+    fn choose_login(&mut self, id: &str, select_engine: bool) {
+        if self.signing_out {
+            return self.flash(tr!("Signing out…", "Déconnexion en cours…"));
+        }
         if self.bash_harness {
             self.external_login = Some(id.to_owned());
             return;
@@ -2602,11 +2979,14 @@ impl App {
             if self.engines_error.take().is_some() {
                 self.call(Call::Engines, "harness_engines", Value::Null);
             }
-            self.login_after_check = Some(id.to_owned());
-            self.flash(trf!("{name}: checking…", "{name} : vérification…"));
+            self.dialog = Some(Dialog::CheckingLogin {
+                engine: id.to_owned(),
+                name,
+                select_engine,
+            });
             return;
         }
-        self.sign_in(id, None);
+        self.sign_in(id, None, select_engine);
     }
 
     pub fn finished_external_login(&mut self, engine: &str, result: Result<(), String>) {
@@ -2624,6 +3004,12 @@ impl App {
     /// where the next message goes.
     fn login_checked(&mut self) {
         self.keep_sign_ins();
+        // The user can open the list before the account replies arrive.
+        if matches!(&self.dialog, Some(Dialog::Picker(picker))
+            if !picker.inline && matches!(picker.kind, PickerKind::Login | PickerKind::Engine))
+        {
+            self.refresh_picker_choices(self.engine_choices());
+        }
         if let Some(engine) = self.bash_engine_to_check.clone() {
             match self.read_destination(&engine) {
                 Destination::Reading => {}
@@ -2635,7 +3021,9 @@ impl App {
                 Destination::Own | Destination::Cli(_) => {
                     self.bash_engine_to_check = None;
                     if self.task.is_none() || self.can_switch_engine() {
-                        self.select_engine(engine);
+                        if self.settings.engine.as_deref() != Some(&engine) {
+                            self.select_engine(engine);
+                        }
                         if !self.busy {
                             let name = self.engine_name();
                             self.flash(trf!("{name} is selected", "{name} est sélectionné"));
@@ -2647,15 +3035,24 @@ impl App {
                 }
             }
         }
-        if let Some(id) = self.login_after_check.clone() {
-            // Another dialog opened since (another provider's form): the older choice
-            // never replaces it.
-            if self.dialog.is_some() {
-                self.login_after_check = None;
-            // A read that failed leaves the sign-in to the harness, which checks first.
-            } else if self.destination(&id) != Destination::Reading {
-                self.login_after_check = None;
-                self.sign_in(&id, None);
+        if let Some(Dialog::CheckingLogin {
+            engine,
+            select_engine,
+            ..
+        }) = &self.dialog
+        {
+            // Esc or another dialog discards this intent. Never act on a remembered login.
+            if self.read_destination(engine) != Destination::Reading {
+                let (id, select_engine) = (engine.clone(), *select_engine);
+                self.dialog = None;
+                if select_engine && !self.can_switch_engine() {
+                    self.flash(busy());
+                } else if select_engine && (self.signed_in(&id) == Some(true) || self.via_cli(&id))
+                {
+                    self.use_connected_engine(id);
+                } else {
+                    self.sign_in(&id, None, select_engine);
+                }
             }
         }
         // The model list first: a speed kept for the engine waits for it.
@@ -2759,6 +3156,9 @@ impl App {
         }
         if self.bash_harness {
             return self.read_destination(engine);
+        }
+        if self.awaiting_model_settings() {
+            return Destination::Reading;
         }
         if self.task.is_some() && !self.closed {
             return Destination::Own;
@@ -3054,6 +3454,14 @@ impl App {
                         "limit": 1,
                     }),
                 ));
+                // A cache measurement belongs to the engine that produced it.
+                reads.push((
+                    StatusRead::Cache,
+                    "harness_journal",
+                    json!({
+                        "taskId": task, "kinds": ["cache.miss", "task.engine_changed"], "limit": 1,
+                    }),
+                ));
             }
         }
         self.dialog = Some(Dialog::Report(Report {
@@ -3067,6 +3475,38 @@ impl App {
         for (read, method, params) in reads {
             self.call(Call::StatusReport(report, read), method, params);
         }
+    }
+
+    fn side_question(&mut self, question: &str) {
+        if !self.supports("sideQuestionProtocol") {
+            return self.flash(tr!(
+                "this harness does not support side questions",
+                "ce harness ne prend pas en charge les questions à part"
+            ));
+        }
+        let Some(task) = self.task.clone() else {
+            return self.flash(tr!(
+                "a side question needs an active session",
+                "une question à part nécessite une session active"
+            ));
+        };
+        if question.is_empty() {
+            return self.flash(tr!(
+                "Usage: /btw <question>",
+                "Utilisation : /btw <question>"
+            ));
+        }
+        self.status_reports += 1;
+        let id = self.status_reports;
+        self.dialog = Some(Dialog::Report(Report {
+            side_question: Some(dialog::SideQuestion { id, answer: None }),
+            ..Default::default()
+        }));
+        self.call(
+            Call::SideQuestion(id, task.clone()),
+            "harness_side_question",
+            json!({ "taskId": task, "question": question }),
+        );
     }
 
     fn open_command_report(&mut self, kind: super::reports::Kind) {
@@ -3120,7 +3560,7 @@ impl App {
                     .to_owned(),
             )
         } else {
-            Some(self.model_name()).filter(|name| name != "…")
+            Some(self.configured_model_name()).filter(|name| name != "…")
         };
         let effort = self
             .settings
@@ -3184,27 +3624,156 @@ impl App {
 
     /// The providers to sign in to: every engine, with its state.
     fn open_login(&mut self) {
-        let choices = self
-            .engines
-            .iter()
-            .map(|engine| {
-                Choice::new(
-                    engine["id"].as_str().unwrap_or_default(),
-                    engine["name"].as_str().unwrap_or_default(),
-                    &self.engine_hint(engine),
-                )
-            })
-            .collect();
+        if self.signing_out {
+            return self.flash(tr!("Signing out…", "Déconnexion en cours…"));
+        }
         let mut picker = Picker::new(
             PickerKind::Login,
-            tr!("Sign in to a provider", "Se connecter à un fournisseur"),
-            choices,
+            dialog::command_title("login"),
+            self.engine_choices(),
         );
         picker.empty = Some(tr!(
             "the harness announced no engine",
             "le harness n’a annoncé aucun moteur"
         ));
         self.dialog = Some(Dialog::Picker(picker));
+    }
+
+    fn open_logout(&mut self) {
+        if self.busy || self.halting || self.starting || self.signing_out {
+            return self.flash(busy());
+        }
+        if self.bash_harness {
+            return self.flash(tr!(
+                "Sign out in the original CLI.",
+                "Déconnecte-toi dans le CLI d’origine."
+            ));
+        }
+        self.sign_ins += 1;
+        let mut picker = Picker::new(
+            PickerKind::Logout,
+            tr!("Sign out", "Se déconnecter"),
+            Vec::new(),
+        );
+        picker.empty = Some(tr!("Checking accounts…", "Vérification des comptes…"));
+        picker.logout.pending = 1;
+        self.dialog = Some(Dialog::Picker(picker));
+        self.call(
+            Call::LogoutInstances(self.sign_ins),
+            "harness_provider_instances",
+            Value::Null,
+        );
+    }
+
+    fn logout_picker(&mut self, attempt: u32) -> Option<&mut Picker> {
+        match &mut self.dialog {
+            Some(
+                Dialog::Picker(picker)
+                | Dialog::Confirm {
+                    picker: Some(picker),
+                    ..
+                },
+            ) if picker.kind == PickerKind::Logout && attempt == self.sign_ins => Some(picker),
+            _ => None,
+        }
+    }
+
+    fn logout_instances(&mut self, attempt: u32, result: Result<Value, String>) {
+        if self.logout_picker(attempt).is_none() {
+            return;
+        }
+        let instances = match result {
+            Ok(instances) => instances,
+            Err(error) => {
+                self.dialog = None;
+                return self.logout_error(error);
+            }
+        };
+        let mut reads = Vec::new();
+        for descriptor in &self.engines {
+            let (Some(engine), Some(provider)) =
+                (descriptor["id"].as_str(), descriptor["provider"].as_str())
+            else {
+                continue;
+            };
+            if descriptor["api"] == true
+                || (descriptor["accounts"] != true && descriptor["terminalLogin"] != true)
+            {
+                continue;
+            }
+            let default = json!({"provider":provider});
+            reads.push((engine.to_owned(), provider.to_owned(), default));
+            for item in instances.as_array().into_iter().flatten().filter(|item| {
+                item["driver"] == engine
+                    && item["auth"] == "subscription"
+                    && item["default"] == false
+                    && item["borrowed"] == false
+                    && item["legacyAccount"]
+                        .as_str()
+                        .is_some_and(|id| id != "default" && id != "cli")
+            }) {
+                reads.push((
+                    engine.to_owned(),
+                    provider.to_owned(),
+                    json!({"provider":provider,"account":item["legacyAccount"]}),
+                ));
+            }
+        }
+        if let Some(picker) = self.logout_picker(attempt) {
+            picker.logout.borrowed = instances
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|item| item["borrowed"] == true);
+            picker.logout.pending += reads.len();
+            picker.logout_keys(&instances);
+            picker.logout_read();
+        }
+        for (engine, provider, params) in reads {
+            self.call(
+                Call::LogoutAccount(attempt, engine, provider),
+                "harness_account",
+                params,
+            );
+        }
+    }
+
+    fn confirm_logout(&mut self) {
+        let Some(picker) = self.logout_picker(self.sign_ins) else {
+            return;
+        };
+        let Some(choice) = picker.chosen() else {
+            return;
+        };
+        let Some(target) = picker.logout.target(&choice.id) else {
+            return;
+        };
+        if let Some(Dialog::Picker(picker)) = self.dialog.take() {
+            self.dialog = Some(Dialog::Confirm {
+                title: if target.method == "harness_provider_instance_remove" {
+                    tr!(
+                        "Remove this saved connection and its key?",
+                        "Supprimer cette connexion et sa clé ?"
+                    )
+                } else {
+                    tr!("Sign out of this account?", "Se déconnecter de ce compte ?")
+                },
+                message: format!("{} · {}", choice.label, choice.hint),
+                picker: Some(picker),
+                action: Confirmation::Logout(target),
+            });
+        }
+    }
+
+    fn logout_error(&mut self, error: String) {
+        if catalog::unknown_method(&error) {
+            self.flash(tr!(
+                "This harness does not support sign-out. Update it first.",
+                "Ce harness ne prend pas en charge la déconnexion. Mets-le à jour."
+            ));
+        } else {
+            self.flash(error);
+        }
     }
 
     fn open_openrouter(&mut self) {
@@ -3361,7 +3930,7 @@ impl App {
                 .filter(|id| self.openrouter_key_ready(id))
                 .or_else(|| self.key_instance(OPENROUTER).map(str::to_owned));
                 let Some(id) = ready else {
-                    return self.sign_in(OPENROUTER, Some(selection.model));
+                    return self.sign_in(OPENROUTER, Some(selection.model), false);
                 };
                 id
             }
@@ -3465,7 +4034,8 @@ impl App {
             );
         }
         self.dialog = None;
-        self.openrouter_instance = Some(instance.clone());
+        self.preferred_keys
+            .insert(OPENROUTER.into(), instance.clone());
         if changed {
             self.set_engine(OPENROUTER.to_owned());
         }
@@ -3702,7 +4272,7 @@ impl App {
 
     /// Signs in to the provider of engine `id` the way it signs in: its page in the
     /// browser, an API key typed here, or its own terminal.
-    fn sign_in(&mut self, id: &str, model: Option<Choice>) {
+    fn sign_in(&mut self, id: &str, model: Option<Choice>, select_engine: bool) {
         let Some(engine) = self
             .engines
             .iter()
@@ -3744,6 +4314,89 @@ impl App {
             self.sign_ins += 1;
             sign_in.attempt = self.sign_ins;
             self.dialog = Some(Dialog::SignIn(sign_in));
+        } else if id == "grok" && engine["accounts"] == true {
+            let device = engine["loginMethods"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "device"));
+            if !device || engine["provider"] != "grok" || self.device_code_unknown {
+                return self.flash(tr!(
+                    "This harness does not support Grok device sign-in.",
+                    "Ce harness ne prend pas en charge la connexion Grok par code."
+                ));
+            }
+            if self.via_cli(id) {
+                let choices = vec![
+                    Choice::new(
+                        "cli",
+                        tr!("Keep using the Grok CLI", "Garder la connexion du CLI Grok"),
+                        crate::doctor::via_cli(id),
+                    ),
+                    Choice::new(
+                        "device",
+                        tr!("Another device", "Un autre appareil"),
+                        tr!(
+                            "Show a one-time code and a link",
+                            "Afficher un code à usage unique et un lien"
+                        ),
+                    ),
+                ];
+                self.dialog = Some(Dialog::Picker(Picker::new(
+                    PickerKind::GrokLogin,
+                    tr!("Sign in to Grok", "Connexion à Grok"),
+                    choices,
+                )));
+                self.flash = None;
+            } else {
+                self.start_oauth(id, &name, "grok", Some("device"), select_engine);
+            }
+        } else if id == "codex"
+            && engine["accounts"] == true
+            && engine["loginMethods"].is_array()
+            && (self.signed_in(id) != Some(true) || self.via_cli(id))
+        {
+            let mut choices = Vec::new();
+            if self.via_cli(id) {
+                choices.push(Choice::new(
+                    "cli",
+                    tr!(
+                        "Keep using the Codex CLI",
+                        "Garder la connexion du CLI Codex"
+                    ),
+                    crate::doctor::via_cli(id),
+                ));
+            }
+            for method in engine["loginMethods"].as_array().into_iter().flatten() {
+                match method.as_str() {
+                    Some("browser") => choices.push(Choice::new(
+                        "browser",
+                        tr!("This computer", "Cet ordinateur"),
+                        tr!(
+                            "Open ChatGPT in the browser",
+                            "Ouvrir ChatGPT dans le navigateur"
+                        ),
+                    )),
+                    Some("device") => choices.push(Choice::new(
+                        "device",
+                        tr!("Another device", "Un autre appareil"),
+                        tr!(
+                            "Show a one-time code and a link",
+                            "Afficher un code à usage unique et un lien"
+                        ),
+                    )),
+                    _ => {}
+                }
+            }
+            let mut picker = Picker::new(
+                PickerKind::CodexLogin { select_engine },
+                tr!("Sign in to Codex", "Connexion à Codex"),
+                choices,
+            );
+            picker.empty = Some(tr!(
+                "No supported sign-in method",
+                "Aucune méthode de connexion compatible"
+            ));
+            self.dialog = Some(Dialog::Picker(picker));
+            self.flash = None;
         } else if engine["accounts"] == true && self.via_cli(id) {
             // Its CLI's login runs its sessions: nothing to sign in to here.
             let via = crate::doctor::via_cli(id);
@@ -3754,21 +4407,7 @@ impl App {
         } else if let (true, Some(provider)) =
             (engine["accounts"] == true, engine["provider"].as_str())
         {
-            let kind = SignInKind::Browser {
-                provider: provider.to_owned(),
-            };
-            // The sign-in box takes the place of « checking its sign-in ».
-            self.flash = None;
-            let mut sign_in = SignIn::new(id, &name, kind);
-            self.sign_ins += 1;
-            sign_in.attempt = self.sign_ins;
-            // On Linux the harness signs ChatGPT in by device code, unless it is one that
-            // does not know the method.
-            sign_in.device_expected =
-                provider == "chatgpt" && cfg!(target_os = "linux") && !self.device_code_unknown;
-            let call = Call::Login(self.sign_ins);
-            self.dialog = Some(Dialog::SignIn(sign_in));
-            self.call(call, "harness_login", json!({ "provider": provider }));
+            self.start_oauth(id, &name, provider, None, select_engine);
         } else if (engine["native"] == true || engine["terminalLogin"] == true)
             && engine["enabled"] != false
         {
@@ -3792,6 +4431,34 @@ impl App {
         }
     }
 
+    fn start_oauth(
+        &mut self,
+        engine: &str,
+        name: &str,
+        provider: &str,
+        method: Option<&str>,
+        select_engine: bool,
+    ) {
+        self.flash = None;
+        let kind = SignInKind::Browser {
+            provider: provider.to_owned(),
+        };
+        let mut sign_in = SignIn::new(engine, name, kind);
+        sign_in.select_engine = select_engine;
+        self.sign_ins += 1;
+        sign_in.attempt = self.sign_ins;
+        sign_in.device_expected = method.map_or_else(
+            || provider == "chatgpt" && cfg!(target_os = "linux") && !self.device_code_unknown,
+            |method| method == "device",
+        );
+        let mut params = json!({ "provider": provider });
+        if let Some(method) = method {
+            params["loginMethod"] = json!(method);
+        }
+        self.dialog = Some(Dialog::SignIn(sign_in));
+        self.call(Call::Login(self.sign_ins), "harness_login", params);
+    }
+
     /// The keys of a sign-in: a code or a key typed, Enter to send it, ctrl+y to copy its
     /// page, Esc to leave (a sign-in in the browser stops with it).
     fn sign_in_key(&mut self, key: KeyEvent) {
@@ -3802,7 +4469,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 let mcp = sign_in.kind == SignInKind::Mcp;
-                if let Some(provider) = sign_in.provider() {
+                if let Some(provider) = sign_in.provider().filter(|_| !sign_in.ended) {
                     let params = json!({ "provider": provider });
                     self.call(Call::LoginCancel, "harness_login_cancel", params);
                 }
@@ -3815,7 +4482,7 @@ impl App {
             }
             // The code of a sign-in by device code is what is typed elsewhere: it is what
             // ctrl+y copies then; otherwise the page.
-            KeyCode::Char('y') if ctrl => {
+            KeyCode::Char('y') if ctrl && !sign_in.ended => {
                 let copy = match &sign_in.device {
                     Some(device) => Some(device.code.clone()),
                     // The page is not shown while a device code is awaited: nothing to copy.
@@ -3925,10 +4592,21 @@ impl App {
             self.device_asked = false;
             // An older harness that does not know the method: a fact about the harness,
             // whichever box asked. The box open now shows its page instead of awaiting a code.
-            if matches!(&result, Err(error) if catalog::unknown_method(error)) {
+            if matches!(&result, Err(error) if error.contains("unknown method") || error.contains("méthode inconnue"))
+            {
                 self.device_code_unknown = true;
                 if let Some(Dialog::SignIn(open)) = &mut self.dialog {
-                    open.device_expected = false;
+                    if open.provider() == Some("grok") {
+                        open.error = Some(
+                            tr!(
+                                "This harness cannot show the Grok device code.",
+                                "Ce harness ne peut pas afficher le code de connexion Grok."
+                            )
+                            .to_owned(),
+                        );
+                    } else {
+                        open.device_expected = false;
+                    }
                 }
             }
         }
@@ -3985,7 +4663,7 @@ impl App {
                 }
             }
             // A sign-in by device code: its page and code while the harness has them, none
-            // once ChatGPT accepted it (`null` after a code). An answer for another box (one
+            // once the provider accepted it (`null` after a code). An answer for another box (one
             // closed, or reopened since) is dropped. A failed read, or an answer that is no
             // page and code (a control character anywhere included), keeps what is shown. An
             // older harness that does not know the method gives none, and is not asked
@@ -4017,27 +4695,54 @@ impl App {
                 }
             }
             // Left with Esc: nothing more to say.
-            (Call::Login(_), Ok(end)) if end == "cancelled" => {}
+            (Call::Login(_), Ok(end)) if end == "cancelled" => {
+                if sign_in.is_some() {
+                    self.dialog = None;
+                }
+            }
             // The end of a sign-in, or a key saved: its own box closes; for a box closed
             // since, or another one open now, the footer alone says it.
-            (Call::Login(_) | Call::KeyAdd(_), Ok(_)) => {
+            (Call::Login(_) | Call::KeyAdd(_), Ok(saved)) => {
+                if let (Call::KeyAdd(_), Some(open), Some(id)) = (
+                    &call,
+                    sign_in.as_ref(),
+                    saved["id"].as_str().filter(|id| !id.is_empty()),
+                ) {
+                    self.preferred_keys
+                        .insert(open.engine.clone(), id.to_owned());
+                }
+                let connected = sign_in
+                    .as_ref()
+                    .filter(|_| matches!(call, Call::Login(_)) && saved == "connected")
+                    .map(|open| (open.engine.clone(), open.select_engine));
                 let name = sign_in.map(|sign_in| sign_in.name.clone());
                 if name.is_some() {
                     self.dialog = None;
                 }
                 self.flash(match (&call, name) {
-                    (Call::KeyAdd(_), Some(name)) => trf!(
-                        "{name}: key saved, its sessions use it",
-                        "{name} : clé enregistrée, ses sessions l’utilisent"
-                    ),
+                    (Call::KeyAdd(_), Some(name)) => {
+                        trf!("{name}: key saved", "{name} : clé enregistrée")
+                    }
                     (Call::KeyAdd(_), None) => tr!("key saved", "clé enregistrée").to_owned(),
                     (_, Some(name)) => trf!("signed in to {name}", "connecté à {name}"),
                     _ => tr!("signed in", "connecté").to_owned(),
                 });
+                // Use the check for this attempt before refreshing the accounts.
+                if let Some((engine, _)) = &connected {
+                    // A prepared task is bound to the previous login, even if
+                    // the engine and the default instance have the same names.
+                    if self.prepared.as_ref().is_some_and(|p| p.engine == *engine) {
+                        self.drop_prepared();
+                    }
+                    self.reconnect_signed_out_cli(engine);
+                }
                 // A key changes the listing alone; a sign-in, the accounts.
                 match call {
                     Call::KeyAdd(_) => self.refresh_keys(),
                     _ => self.load_accounts(),
+                }
+                if let Some((engine, true)) = connected {
+                    self.use_connected_engine(engine);
                 }
             }
             (Call::Login(_) | Call::KeyAdd(_), Err(error)) => match sign_in {
@@ -4048,11 +4753,16 @@ impl App {
                     if matches!(call, Call::Login(_)) {
                         sign_in.ended = true;
                         sign_in.device = None;
+                        sign_in.url = None;
+                        sign_in.input.clear();
                     }
                     sign_in.error = Some(error);
                 }
                 None => self.flash(error),
             },
+            (Call::LoginCode(_), Ok(_)) if sign_in.is_none() => {
+                self.flash(tr!("code sent", "code transmis"));
+            }
             (Call::LoginCode(_), Err(error)) => match sign_in {
                 Some(sign_in) => sign_in.error = Some(error),
                 None => self.flash(error),
@@ -4088,7 +4798,7 @@ impl App {
         Head {
             family: self.family(),
             engine: self.engine_name(),
-            model: self.model_name(),
+            model: self.configured_model_name(),
             effort: self.effort_name(),
         }
     }
@@ -4096,10 +4806,30 @@ impl App {
     /// The live activity changed, or was read: the footer of the turn that just ended
     /// says what it cost.
     fn activity_read(&mut self) {
+        self.activity = Activity::from_events(
+            &self.activity_events,
+            self.context_after,
+            self.settings.engine.as_deref(),
+            &self.models,
+        );
+        if self.activity.tokens.is_some() {
+            self.previous_context = None;
+        }
+        if let Some(model) = self.running_claude_model() {
+            self.transcript.update_turn_model(claude_model_name(model));
+        }
         if self.footer_open {
             let (tokens, usd) = self.turn_spent();
             self.transcript.update_footer(tokens, usd);
         }
+    }
+
+    fn latest_activity_seq(&self) -> u64 {
+        self.activity_events
+            .iter()
+            .filter_map(|event| event["seq"].as_u64())
+            .max()
+            .unwrap_or(0)
     }
 
     /// The context of the last request, and what the turn cost so far.
@@ -4119,6 +4849,12 @@ impl App {
             Outcome::Failed => self.alert(Alert::Failed),
             Outcome::Stopped => {}
         }
+        let message = match outcome {
+            Outcome::Done => Alert::Done.message(),
+            Outcome::Failed => Alert::Failed.message(),
+            Outcome::Stopped => tr!("Turn stopped", "Tour arrêté"),
+        };
+        self.external_command(chrome::ExternalCommand::TurnEnd, "turn_end", message);
         let took = self
             .turn_started
             .map_or(std::time::Duration::ZERO, |at| at.elapsed());
@@ -4128,6 +4864,11 @@ impl App {
     }
 
     fn alert(&mut self, alert: Alert) {
+        self.external_command(
+            chrome::ExternalCommand::Notify,
+            alert.event(),
+            alert.message(),
+        );
         if self.settings.chrome.alerts == Some(chrome::Alerts::Off)
             || !chrome::unfocused(self.focus, self.turn_started.map(|at| at.elapsed()))
         {
@@ -4137,19 +4878,70 @@ impl App {
         self.alerts.push((title, alert));
     }
 
+    fn hook_session_start(&mut self) {
+        let Some(task) = self
+            .task
+            .as_ref()
+            .filter(|task| self.hook_session.as_ref() != Some(task))
+        else {
+            return;
+        };
+        self.hook_session = Some(task.clone());
+        self.external_command(
+            chrome::ExternalCommand::SessionStart,
+            "session_start",
+            tr!("Session opened", "Session ouverte"),
+        );
+    }
+
+    fn external_command(&self, kind: chrome::ExternalCommand, event: &str, message: &str) {
+        use chrome::ExternalCommand::*;
+        let settings = &self.settings.chrome;
+        let argv = match kind {
+            Notify => settings.notify.as_ref(),
+            SessionStart => settings
+                .hooks
+                .as_ref()
+                .and_then(|hooks| hooks.session_start.as_ref()),
+            TurnEnd => settings
+                .hooks
+                .as_ref()
+                .and_then(|hooks| hooks.turn_end.as_ref()),
+        };
+        let (Some(argv), Some(home)) = (argv.cloned(), self.settings.user.clone()) else {
+            return;
+        };
+        let title = chrome::safe_text(self.title.as_deref().unwrap_or_default());
+        let payload = json!({
+            "event": event,
+            "session": self.task,
+            "folder": self.settings.folder,
+            "title": if title.is_empty() { "orcli" } else { title.as_str() },
+            "message": message,
+        });
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if chrome::run_external(&argv, &home, &payload, Duration::from_secs(10)).is_err() {
+                let _ = tx.send(Msg::ExternalFailed(kind));
+            }
+        });
+    }
+
     /// What the harness says of the model in use. Without a model chosen, the engine's
     /// default is the first it lists.
     fn model_entry(&self) -> Option<&Value> {
-        match &self.settings.model {
-            Some(id) => self.models.iter().find(|model| model["id"] == id.as_str()),
-            None => self.models.first(),
-        }
+        self.entry_for(self.settings.model.as_deref())
     }
 
     /// The reasoning efforts the model takes, in the harness's order.
     pub fn efforts(&self) -> Vec<String> {
-        let entry = self.model_entry();
-        let listed = entry.and_then(|model| model["efforts"].as_array());
+        self.model_entry()
+            .map(Self::entry_efforts)
+            .unwrap_or_default()
+    }
+
+    fn entry_efforts(model: &Value) -> Vec<String> {
+        let listed = model["efforts"].as_array();
         listed
             .into_iter()
             .flatten()
@@ -4221,14 +5013,18 @@ impl App {
         if picker.kind != PickerKind::Model || picker.inline {
             return;
         }
-        let selected = picker.chosen();
         let choices =
             if self.models_error.is_none() && (self.models_answered || !self.models.is_empty()) {
-                self.model_choices(true)
+                self.model_choices(!picker.model_argument)
             } else {
                 Vec::new()
             };
+        self.refresh_picker_choices(choices);
+    }
+
+    fn refresh_picker_choices(&mut self, choices: Vec<Choice>) {
         if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+            let selected = picker.chosen();
             picker.choices = choices;
             picker.selected = selected
                 .and_then(|choice| picker.visible().iter().position(|row| row.id == choice.id))
@@ -4236,17 +5032,48 @@ impl App {
         }
     }
 
-    fn set_model(&mut self, model: String) {
-        self.settings.model = Some(model).filter(|id| !id.is_empty());
-        let efforts = self.efforts();
-        if self
-            .settings
-            .effort
-            .as_ref()
-            .is_some_and(|effort| !efforts.contains(effort))
-        {
-            self.settings.effort = None;
+    fn forget_context(&mut self) {
+        if let Some(tokens) = self.activity.tokens {
+            self.previous_context = Some((self.model_name(), tokens, self.activity.window));
         }
+        self.context_after = self.latest_activity_seq();
+        self.activity.tokens = None;
+        self.activity.window = None;
+        self.activity.catalog_window = false;
+    }
+
+    fn set_model(&mut self, model: String) {
+        let model = Some(model).filter(|id| !id.is_empty());
+        let effort = self.settings.effort.clone();
+        self.apply_model(model, effort, None);
+    }
+
+    fn apply_model(
+        &mut self,
+        model: Option<String>,
+        effort: Option<String>,
+        context: Option<preferences::Context>,
+    ) {
+        let current = self
+            .model_entry()
+            .and_then(|m| m["id"].as_str())
+            .or(self.settings.model.as_deref());
+        let next = self
+            .entry_for(model.as_deref())
+            .and_then(|m| m["id"].as_str())
+            .or(model.as_deref());
+        let next_window = self
+            .entry_for(model.as_deref())
+            .and_then(|entry| context.unwrap_or_default().window(entry));
+        if current != next || self.selected_window() != next_window {
+            self.forget_context();
+        }
+        self.model_kept = None;
+        self.effort_kept = None;
+        self.settings.model = model;
+        self.model_preference = context;
+        let efforts = self.efforts();
+        self.settings.effort = effort.filter(|value| efforts.contains(value));
         self.remember_choice();
     }
 
@@ -4304,36 +5131,31 @@ impl App {
         })
     }
 
-    /// The effort the model runs with when none is chosen: the one the harness gives, else
-    /// for Claude Code the one its documentation states, since Claude Code does not say it
-    /// (code.claude.com/docs/en/model-config, "Adjust effort level": Fable 5.2, Opus 5.5,
-    /// Sonnet 5.5 and Haiku 5.5 run `medium`, Opus 4.7 `xhigh`, the other models `high`).
-    /// Stopgap until the harness lists it: an organisation's own default is not seen.
+    /// The harness resolves aliases and reports the default for this catalog entry.
     fn default_effort(&self) -> Option<String> {
-        let entry = self.model_entry()?;
-        if let Some(effort) = entry["defaultEffort"].as_str() {
-            return Some(effort.to_owned());
-        }
-        if self.family() != Family::Claude || self.efforts().is_empty() {
-            return None;
-        }
-        let effort = match self.model_name().as_str() {
-            "Fable 5.2" | "Opus 5.5" | "Sonnet 5.5" | "Haiku 5.5" => "medium",
-            "Opus 4.7" => "xhigh",
-            _ => "high",
-        };
-        Some(effort)
-            .filter(|effort| self.efforts().iter().any(|known| known == effort))
+        self.model_entry()?["defaultEffort"]
+            .as_str()
             .map(str::to_owned)
     }
 
     /// The list of the model's efforts; `None` when the model has none to choose.
     fn open_efforts(&mut self) -> bool {
-        let efforts = self.efforts();
-        if efforts.is_empty() {
+        let Some(picker) = self
+            .model_entry()
+            .and_then(|model| Self::effort_picker(model, self.settings.effort.as_deref()))
+        else {
             return false;
+        };
+        self.dialog = Some(Dialog::Picker(picker));
+        true
+    }
+
+    fn effort_picker(model: &Value, current: Option<&str>) -> Option<Picker> {
+        let efforts = Self::entry_efforts(model);
+        if efforts.is_empty() {
+            return None;
         }
-        let default = self.default_effort();
+        let default = model["defaultEffort"].as_str().map(str::to_owned);
         let first = match &default {
             Some(effort) => trf!("Model’s default ({effort})", "Défaut du modèle ({effort})"),
             None => tr!("Model’s default", "Défaut du modèle").to_owned(),
@@ -4352,14 +5174,10 @@ impl App {
             choices,
         );
         // The current one is where the list opens.
-        picker.selected = self
-            .settings
-            .effort
-            .as_ref()
+        picker.selected = current
             .and_then(|effort| efforts.iter().position(|known| known == effort))
             .map_or(0, |at| at + 1);
-        self.dialog = Some(Dialog::Picker(picker));
-        true
+        Some(picker)
     }
 
     fn catalog_model_name(entry: &Value) -> Option<&str> {
@@ -4372,36 +5190,47 @@ impl App {
         (!name.is_empty()).then_some(name)
     }
 
-    /// The name of the model the next turn runs with; without one chosen, the engine's
-    /// default by its own name. Claude Code lists it as `default`, its model named first in
-    /// its description (`Opus 5.5 · Best for…`). While the list is read, the name kept from
-    /// the session before, else `…`.
-    /// Once a turn ran on the default, the model that answered it (`claude-sonnet-5-5` as
-    /// `Sonnet 5.5`): the list's description says what Claude Code would pick with its own
-    /// settings, and the harness's Claude Code may pick another.
-    pub fn model_name(&self) -> String {
-        // `ran` is Claude Code's own report: kept across an engine switch, it says nothing
-        // of another engine.
-        let default = matches!(self.settings.model.as_deref(), None | Some("default"))
-            && self.family() == Family::Claude;
-        if let Some(ran) = self.activity.ran.as_deref().filter(|_| default) {
-            return match ran
-                .strip_prefix("claude-")
-                .and_then(|rest| rest.split_once('-'))
-            {
-                Some((family, version)) => {
-                    let mut family = family.chars();
-                    let first = family.next().map(|c| c.to_uppercase().collect::<String>());
-                    format!(
-                        "{}{} {}",
-                        first.unwrap_or_default(),
-                        family.as_str(),
-                        version.replace('-', ".")
-                    )
-                }
-                None => ran.to_owned(),
-            };
+    pub(super) fn last_claude_response(&self) -> Option<&activity::ClaudeResponse> {
+        if self.settings.engine.as_deref() != Some("claude") {
+            return None;
         }
+        self.activity.claude_response.as_ref()
+    }
+
+    pub(super) fn running_claude_model(&self) -> Option<&str> {
+        if !self.busy || self.settings.engine.as_deref() != Some("claude") {
+            return None;
+        }
+        let fresh = |model: &&activity::ClaudeModel| {
+            model.seq > self.turn_seq.max(self.activity.turn_start_seq)
+                && model.at_ms.is_none_or(|at| at >= self.turn_sent_ms)
+        };
+        self.last_claude_response()
+            .map(|report| &report.model)
+            .filter(fresh)
+            .or_else(|| self.activity.claude_init.as_ref().filter(fresh))
+            .map(|model| model.id.as_str())
+    }
+
+    /// An explicit next choice stays visible. On Claude's default choice the running
+    /// model is shown during a turn, and the most recent response to a default request
+    /// is shown at idle.
+    pub fn model_name(&self) -> String {
+        let default = matches!(self.settings.model.as_deref(), None | Some("default"));
+        let reported = if self.busy {
+            self.running_claude_model()
+        } else {
+            self.last_claude_response()
+                .filter(|report| report.default_requested)
+                .map(|report| report.model.id.as_str())
+        };
+        if let Some(model) = reported.filter(|_| default) {
+            return claude_model_name(model);
+        }
+        self.configured_model_name()
+    }
+
+    fn configured_model_name(&self) -> String {
         let Some(entry) = self.model_entry() else {
             return self
                 .model_kept
@@ -4441,29 +5270,49 @@ impl App {
         }
         match msg {
             Msg::Update(event) => self.on_update(event),
+            Msg::ExternalFailed(kind) if self.external_failed.insert(kind) => {
+                use chrome::ExternalCommand::*;
+                self.flash(match kind {
+                    Notify => tr!(
+                        "Notification command failed",
+                        "La commande de notification a échoué"
+                    ),
+                    SessionStart => tr!(
+                        "session_start hook failed",
+                        "Le hook session_start a échoué"
+                    ),
+                    TurnEnd => tr!("turn_end hook failed", "Le hook turn_end a échoué"),
+                });
+            }
+            Msg::ExternalFailed(_) => {}
             Msg::Tick => {
                 self.tick += 1;
-                // The page of a sign-in in the browser, asked each second until known; for
-                // ChatGPT its device code too, each second while the sign-in lasts: it goes
-                // once ChatGPT accepts it.
+                // Ask for the browser page when the provider uses one. A device code is
+                // checked every second until the provider accepts it or sign-in ends.
                 if let Some(Dialog::SignIn(sign_in)) = &self.dialog {
                     let due = self.tick.is_multiple_of(4);
                     // Nothing more once the sign-in ended.
                     let live = due && !sign_in.ended;
-                    if let (Some(provider), None, true) = (sign_in.provider(), &sign_in.url, live) {
+                    let provider = sign_in.provider();
+                    if let (Some(provider), None, true) = (
+                        provider.filter(|provider| *provider != "grok"),
+                        &sign_in.url,
+                        live,
+                    ) {
                         let params = json!({ "provider": provider });
                         let call = Call::LoginUrl(sign_in.attempt);
                         self.call(call, "harness_login_url", params);
                     }
                     // One request at a time, whichever box asked the one still out.
-                    let ask = sign_in.provider() == Some("chatgpt")
-                        && live
-                        && !self.device_code_unknown
-                        && !self.device_asked;
-                    if ask {
+                    if let Some(provider) = provider.filter(|provider| {
+                        matches!(*provider, "chatgpt" | "grok")
+                            && live
+                            && !self.device_code_unknown
+                            && !self.device_asked
+                    }) {
                         let call = Call::LoginDeviceCode(sign_in.attempt);
                         self.device_asked = true;
-                        let params = json!({ "provider": "chatgpt" });
+                        let params = json!({ "provider": provider });
                         self.call(call, "harness_login_device_code", params);
                     }
                 }
@@ -4494,7 +5343,7 @@ impl App {
                 self.key(key);
                 if !finding && self.find.is_none() && self.history_search.is_none() {
                     self.absorb_images();
-                    self.number_images();
+                    self.editor.number_images();
                 }
             }
             Msg::Term(Event::Mouse(mouse)) => self.mouse(mouse),
@@ -4510,6 +5359,18 @@ impl App {
                         sign_in.input.push_str(text.trim());
                         sign_in.error = None;
                     }
+                }
+            }
+            Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::Arguments(_))) => {
+                if let Some(Dialog::Arguments(dialog::Arguments {
+                    input,
+                    error,
+                    waiting: None,
+                    ..
+                })) = &mut self.dialog
+                {
+                    input.insert_str(&text.lines().collect::<Vec<_>>().join(" "));
+                    *error = None;
                 }
             }
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::Rename { .. })) => {
@@ -4530,6 +5391,18 @@ impl App {
                         input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
                         *error = None;
                     }
+                }
+            }
+            Msg::Term(Event::Paste(text))
+                if matches!(self.dialog, Some(Dialog::PlanNote { .. })) =>
+            {
+                if let Some(Dialog::PlanNote { input, error }) = self
+                    .dialog
+                    .as_mut()
+                    .filter(|_| self.plan_deciding.is_none())
+                {
+                    input.insert_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+                    *error = None;
                 }
             }
             // Pasted over a question, the text is its free answer.
@@ -4557,10 +5430,7 @@ impl App {
                         .push_str(&text.lines().collect::<Vec<_>>().join(" "));
                 }
             }
-            Msg::Term(Event::Paste(text))
-                if matches!(&self.dialog, Some(Dialog::Picker(picker))
-                if matches!(picker.kind, PickerKind::OpenRouterModels | PickerKind::Endpoints | PickerKind::EndpointModels)) =>
-            {
+            Msg::Term(Event::Paste(text)) if matches!(&self.dialog, Some(Dialog::Picker(picker)) if !picker.inline) => {
                 if let Some(Dialog::Picker(picker)) = &mut self.dialog {
                     picker.filter.push_str(text.trim());
                     picker.selected = 0;
@@ -4580,7 +5450,9 @@ impl App {
                 }
             }
             Msg::Term(Event::Paste(text))
-                if self.find.is_some() && self.dialog.is_none() && self.cards.is_empty() =>
+                if self.find.is_some()
+                    && matches!(self.dialog, None | Some(Dialog::Find))
+                    && self.cards.is_empty() =>
             {
                 if let Some(find) = self.find.as_mut() {
                     find.editor
@@ -4697,34 +5569,49 @@ impl App {
         self.read_quotas();
     }
 
-    /// Reads the account's quotas for the sidebar once per rate limit notice shown, live or
-    /// from a session's history (the same notice comes back after a restart). A session
-    /// without a notice forgets the read: the next notice is read again.
+    pub(super) fn status_has(&self, item: chrome::StatusItem) -> bool {
+        self.settings
+            .chrome
+            .status_line
+            .as_ref()
+            .is_some_and(|items| items.contains(&item))
+    }
+
+    /// The sidebar asks once for each limit notice. An opted-in status line also refreshes
+    /// the account periodically even before a notice.
     fn read_quotas(&mut self) {
-        if self.transcript.limit.is_none() {
+        let periodic = self.status_has(chrome::StatusItem::Quota);
+        if self.transcript.limit.is_none() && !periodic {
             self.quotas_for = None;
+            self.quotas = Value::Null;
             return;
         }
-        if self.quotas_for == self.transcript.limit {
+        let Some(params) = self.account_params() else {
+            return;
+        };
+        let bucket = periodic.then(|| sessions::now_ms().div_euclid(300_000));
+        let key = (self.transcript.limit.clone(), params.clone(), bucket);
+        if self.quotas_for.as_ref() == Some(&key) {
             return;
         }
-        if let Some(params) = self.account_params() {
-            self.quotas_for.clone_from(&self.transcript.limit);
-            self.quota_reads += 1;
-            self.call(Call::Quotas(self.quota_reads), "harness_account", params);
+        if self
+            .quotas_for
+            .as_ref()
+            .is_some_and(|(_, account, _)| account != &params)
+        {
+            self.quotas = Value::Null;
         }
+        self.quotas_for = Some(key);
+        self.quota_reads += 1;
+        self.call(Call::Quotas(self.quota_reads), "harness_account", params);
     }
 
-    fn snapshot(&self) -> Draft {
-        Draft {
-            editor: self.editor.clone(),
-            images: self.images.clone(),
-        }
+    fn snapshot(&self) -> Editor {
+        self.editor.clone()
     }
 
-    fn restore_draft(&mut self, draft: Draft) {
-        self.editor = draft.editor;
-        self.images = draft.images;
+    fn restore_draft(&mut self, draft: Editor) {
+        self.editor = draft;
     }
 
     /// What can edit the composer, with consecutive typed characters grouped together.
@@ -4742,6 +5629,17 @@ impl App {
                 Some(false)
             }
             Msg::Term(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                if self.vim_normal
+                    && self.dialog.is_none()
+                    && !self.shell_mode
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    if let KeyCode::Char(ch) = key.code {
+                        return (ch != 'u').then_some(false);
+                    }
+                }
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(key);
                 match self.keys.action(*key) {
                     None if matches!(key.code, KeyCode::Char(_)) && !ctrl => Some(true),
@@ -4766,7 +5664,7 @@ impl App {
         }
     }
 
-    fn remember_edit(&mut self, before: Draft) {
+    fn remember_edit(&mut self, before: Editor) {
         if self.undo.len() == UNDO_STEPS {
             self.undo.pop_front();
         }
@@ -4821,10 +5719,9 @@ impl App {
             Some(paste::Clipboard::Png(bytes)) => {
                 self.plan_offer = None;
                 self.editor.delete_selection();
-                self.images.push(Image::Png(bytes.into()));
-                self.editor
-                    .insert_str(&format!("[Image #{}] ", self.images.len()));
-                self.number_images();
+                self.editor.insert_image(Image::Png(bytes.into()));
+                self.editor.insert(' ');
+                self.editor.number_images();
             }
             None => self.flash(tr!(
                 "could not read the clipboard: paste an image path on this machine",
@@ -4843,7 +5740,7 @@ impl App {
         }
         self.paste(text);
         self.absorb_images();
-        self.number_images();
+        self.editor.number_images();
     }
 
     /// A path of an image in the message becomes `[Image #N]`, however it came: typed, or
@@ -4853,66 +5750,22 @@ impl App {
         if self.shell_mode || !paste::may_name_image(self.editor.text()) {
             return;
         }
-        let count = self.images.len();
-        self.editor.rewrite(|text| {
-            let (rewritten, found) = paste::resolve_images(text, self.images.len());
-            if found.is_empty() {
-                return text.to_owned();
-            }
-            self.images.extend(found.into_iter().map(Image::Path));
-            rewritten
+        let count = self.editor.image_ranges().count();
+        let mut next = count;
+        self.editor.resolve_images(|text| {
+            let (rewritten, found) = paste::resolve_images(text, next);
+            next += found.len();
+            (rewritten, found)
         });
-        // A space after the new placeholder, as Codex leaves one: the next paste is its own word.
-        let (before, after) = self.editor.split();
-        if self.images.len() > count
-            && placeholders_end(before)
-            && !after.starts_with(char::is_whitespace)
+        if next > count
+            && self
+                .editor
+                .image_ranges()
+                .any(|range| range.end == self.editor.cursor())
+            && !self.editor.split().1.starts_with(char::is_whitespace)
         {
             self.editor.insert(' ');
         }
-    }
-
-    /// The images follow the placeholders the message still holds: a deleted one goes, and
-    /// the others are numbered again from 1, in their order in the message.
-    fn number_images(&mut self) {
-        let (before, after) = self.editor.split();
-        let found: Vec<usize> = paste::placeholders(before)
-            .into_iter()
-            .chain(paste::placeholders(after))
-            .map(|(_, number)| number)
-            .collect();
-        let in_order = found
-            .iter()
-            .enumerate()
-            .all(|(at, number)| *number == at + 1);
-        if in_order && found.len() == self.images.len() {
-            return;
-        }
-        // A number with no image (typed by hand, recalled from the history) becomes
-        // `[Image #0]`, which never names one: an image pasted later never takes it.
-        let mut images = Vec::new();
-        let renumbered: Vec<Option<usize>> = found
-            .iter()
-            .map(|number| {
-                let image = self.images.get(number.wrapping_sub(1))?;
-                images.push(image.clone());
-                Some(images.len())
-            })
-            .collect();
-        let mut next = renumbered.into_iter();
-        self.editor.rewrite(|side| {
-            let mut out = String::with_capacity(side.len());
-            let mut at = 0;
-            for (range, _) in paste::placeholders(side) {
-                out.push_str(&side[at..range.start]);
-                let number = next.next().flatten().unwrap_or(0);
-                out.push_str(&format!("[Image #{number}]"));
-                at = range.end;
-            }
-            out.push_str(&side[at..]);
-            out
-        });
-        self.images = images;
     }
 
     /// A paste goes into the message, its images as `[Image #N]`.
@@ -4927,72 +5780,28 @@ impl App {
                 "cette image n’est pas sur cette machine (collée via SSH ?) : copie-la ici, puis colle son chemin"
             ));
         }
-        let (mut text, images) = paste::resolve(text, self.images.len());
-        if !images.is_empty() && placeholders_end(&text) {
+        let (mut text, images) = paste::resolve(text, self.editor.image_ranges().count());
+        if images
+            .last()
+            .is_some_and(|image| image.range.end == text.len())
+        {
             text.push(' ');
         }
-        self.images.extend(images.into_iter().map(Image::Path));
-        self.editor.insert_str(&text);
+        self.editor.insert_resolved(&text, images);
     }
 
-    /// The images the message still names, as the harness takes them in `images`: `data:`
-    /// URLs, at most `MAX_IMAGES` of at most `MAX_IMAGE_BYTES` each, one larger than
-    /// `MAX_IMAGE_EDGE` or `MAX_IMAGE_BYTES` scaled down first. The harness checks the rest
-    /// (format, pixels) and says what it refuses.
+    /// The images the message still names, as data URLs for the harness.
     fn images(message: &Outgoing) -> Result<Vec<Value>, String> {
-        let text = &message.text;
         let mut images = Vec::new();
-        for (at, image) in message.images.iter().enumerate() {
+        for (at, attachment) in message.images.iter().enumerate() {
             let number = at + 1;
-            if !text.contains(&format!("[Image #{number}]")) {
-                continue;
-            }
-            let (bytes, path) = match image {
-                Image::Path(path) => {
-                    let bytes = std::fs::read(path).map_err(|e| {
-                        let path = path.display();
-                        trf!(
-                            "image #{number} unreadable ({path}): {e}",
-                            "image #{number} illisible ({path}) : {e}"
-                        )
-                    })?;
-                    (bytes, Some(path.as_path()))
-                }
+            let (bytes, path) = match &attachment.image {
+                Image::Path(path) => (attachment::read(path, number)?, Some(path.as_path())),
                 Image::Png(bytes) => (bytes.to_vec(), None),
             };
-            let (bytes, shrunk) = shrink::fit(bytes, MAX_IMAGE_EDGE, MAX_IMAGE_BYTES);
-            if bytes.len() > MAX_IMAGE_BYTES {
-                let megabytes = |bytes: usize| format!("{:.2}", bytes as f64 / 1_000_000.0);
-                let (size, limit) = (megabytes(bytes.len()), megabytes(MAX_IMAGE_BYTES));
-                let (taille, plafond) = (size.replace('.', ","), limit.replace('.', ","));
-                return Err(trf!(
-                    "image #{number} is {size} MB: the harness takes {limit} MB at most",
-                    "l’image #{number} fait {taille} Mo : le harness en prend {plafond} Mo au plus"
-                ));
-            }
-            let media = shrunk
-                .or_else(|| path.and_then(paste::image_type))
-                .unwrap_or("image/png");
-            let extension = match shrunk {
-                Some(media) => media.trim_start_matches("image/").replace("jpeg", "jpg"),
-                None => path
-                    .and_then(std::path::Path::extension)
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or("png")
-                    .to_ascii_lowercase(),
-            };
-            images.push(json!({
-                "name": format!("image-{number}.{extension}"),
-                "content": format!("data:{media};base64,{}", paste::base64(&bytes)),
-            }));
+            images.push(attachment::encode(bytes, path, number)?);
         }
-        if images.len() > MAX_IMAGES {
-            let count = images.len();
-            return Err(trf!(
-                "{count} images in one message: the harness takes {MAX_IMAGES} at most",
-                "{count} images dans un message : le harness en prend {MAX_IMAGES} au plus"
-            ));
-        }
+        attachment::count(images.len())?;
         Ok(images)
     }
 
@@ -5008,7 +5817,11 @@ impl App {
         if let Some(task) = &self.task {
             self.phase_asked = None;
             let params = json!({ "taskId": task, "limit": 12 });
-            self.call(Call::Phase, "harness_journal", params);
+            self.call(
+                Call::Phase(task.clone(), self.turn_sent_ms),
+                "harness_journal",
+                params,
+            );
         }
     }
 
@@ -5035,8 +5848,16 @@ impl App {
     /// again when one of them changes, the previous one removed. Nothing is prepared for
     /// a session that has its task, resumes a past one, or on a harness that cannot.
     pub fn prepare_ahead(&mut self) {
+        if self.settings.code_mode && self.status["codeModeProtocol"] != 1 {
+            self.drop_prepared();
+            return;
+        }
+        if self.awaiting_model_settings() {
+            return;
+        }
         // Worker opt-in is checked with the actual first turn and its placement.
-        if self.settings.workers || self.ssh_host().is_some() {
+        if self.settings.workers || self.ssh_host().is_some() || !self.extra_directories.is_empty()
+        {
             self.drop_prepared();
             return;
         }
@@ -5052,7 +5873,7 @@ impl App {
         let wanted = (|| {
             // The list of past sessions is open: one of them may be what runs next.
             let resuming = self.settings.resume.is_some()
-                || matches!(&self.dialog, Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. }) if picker.kind == PickerKind::Session);
+                || matches!(&self.dialog, Some(Dialog::Picker(picker) | Dialog::Confirm { picker: Some(picker), .. }) if picker.kind == PickerKind::Session);
             let fresh = self.task.is_none()
                 && self.past.is_none()
                 && !resuming
@@ -5065,7 +5886,11 @@ impl App {
                 .engines
                 .iter()
                 .find(|one| one["id"] == engine.as_str())?;
-            if described["enabled"] == false {
+            if described["enabled"] == false
+                || (described["accounts"] == true
+                    && self.signed_in(&engine) == Some(false)
+                    && !self.via_cli(&engine))
+            {
                 return None;
             }
             Some((engine, self.instance()))
@@ -5113,7 +5938,9 @@ impl App {
                 path: Some(path),
                 ..
             }) => (task.clone(), json!(path)),
-            _ => (new_task_id(), json!(self.settings.folder)),
+            // Dropping another preparation also retires its session folder.
+            Some(_) => return self.ask_own_folder(),
+            None => (new_task_id(), json!(self.settings.folder)),
         };
         let mut params = json!({
             "taskId": task,
@@ -5131,8 +5958,12 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
+        self.put_context(&mut params);
         if let Some(system) = system {
             system.put(&mut params);
+        }
+        if crate::code_mode_option(&self.status, self.settings.code_mode, &mut params).is_err() {
+            return;
         }
         self.call(Call::Prepare(task.clone()), "harness_prepare", params);
         self.prepared = Some(Prepared {
@@ -5173,40 +6004,69 @@ impl App {
         let Some(engine) = self.settings.engine.clone() else {
             return;
         };
-        if engine == OPENAI_COMPATIBLE {
+        if engine == OPENAI_COMPATIBLE || !self.settings.chrome.remember_models() {
             return;
         }
         let choice = json!({
             "model": self.settings.model,
             "effort": self.settings.effort,
             "speedFast": self.speed_fast,
-            "name": Some(self.model_name()).filter(|name| name != "…"),
+            "name": Some(self.configured_model_name()).filter(|name| name != "…"),
             "effortName": self.effort_name(),
         });
         self.keep(|kept| {
             if !kept["engines"].is_object() {
                 kept["engines"] = json!({});
             }
-            kept["engines"][engine] = choice;
+            kept["engines"][&engine] = choice;
+            if self.model_preference.is_some()
+                || self.settings.effort.is_some()
+                || kept["modelSettings"][&engine][self.settings.model.as_deref().unwrap_or("")]
+                    .is_object()
+            {
+                if !kept["modelSettings"].is_object() {
+                    kept["modelSettings"] = json!({})
+                }
+                if !kept["modelSettings"][&engine].is_object() {
+                    kept["modelSettings"][&engine] = json!({})
+                }
+                let id = self.settings.model.as_deref().unwrap_or("");
+                kept["modelSettings"][engine][id] =
+                    json!({"context":self.model_preference,"effort":self.settings.effort});
+            }
         });
     }
 
     /// Fill the missing model and effort from the engine's last choices. Use their
     /// names until the harness lists the models, if these are still the same choices.
     fn recall_choice(&mut self) {
+        self.model_preference = None;
+        self.speed_fast = None;
+        self.model_kept = None;
+        self.effort_kept = None;
+        if !self.settings.chrome.remember_models() {
+            return;
+        }
         let Some(engine) = self.settings.engine.clone() else {
             return;
         };
-        let kept = &self.kept()["engines"][engine];
+        let saved = self.kept();
+        let kept = &saved["engines"][engine];
         let text = |key: &str| kept[key].as_str().map(str::to_owned);
         if self.settings.model.is_none() {
             self.settings.model = text("model");
         }
+        let same_model = self.settings.model.as_deref() == kept["model"].as_str();
+        let preference = self.saved_preference(&saved, self.settings.model.as_deref());
+        self.model_preference = serde_json::from_value(preference["context"].clone()).ok();
         if self.settings.effort.is_none() {
-            self.settings.effort = text("effort");
+            self.settings.effort = if same_model {
+                text("effort")
+            } else {
+                preference["effort"].as_str().map(str::to_owned)
+            };
         }
         self.speed_fast = kept["speedFast"].as_bool();
-        let same_model = self.settings.model.as_deref() == kept["model"].as_str();
         let same_effort = self.settings.effort.as_deref() == kept["effort"].as_str();
         self.model_kept = same_model.then(|| text("name")).flatten();
         self.effort_kept = (same_model && same_effort)
@@ -5301,6 +6161,87 @@ impl App {
         self.task.is_some() && self.task.as_deref() == event["taskId"].as_str()
     }
 
+    fn goal_request(&mut self, method: &'static str, params: Value, show: bool) {
+        let Some(task) = self.task.clone() else {
+            return;
+        };
+        self.goal_asked += 1;
+        self.goal_show |= show;
+        self.call(Call::Goal(task, self.goal_asked), method, params);
+    }
+
+    fn goal_read(&mut self, show: bool) {
+        if self.supports("goalProtocol") && !self.goal_mutating {
+            self.goal_request("harness_goal_get", json!({ "taskId": self.task }), show);
+        }
+    }
+
+    fn goal_command(&mut self, args: &str) {
+        if self.deleting_active() {
+            return self.flash(Self::delete_in_progress());
+        }
+        if !self.supports("goalProtocol") {
+            return self.flash(tr!(
+                "Goals are unavailable. Enable runtime.goal on a compatible harness.",
+                "Objectifs indisponibles. Active runtime.goal sur un harness compatible."
+            ));
+        }
+        if self.goal_mutating {
+            return self.flash(tr!("Updating the goal…", "Mise à jour de l’objectif…"));
+        }
+        let args = args.trim();
+        if args.is_empty() {
+            if self.task.is_none() {
+                self.flash(tr!(
+                    "No session goal. Use /goal <objective>.",
+                    "Aucun objectif. Utilise /objectif <texte>."
+                ));
+            } else {
+                self.goal_read(true);
+            }
+            return;
+        }
+        let action = match args {
+            "pause" => Some("pause"),
+            "resume" | "reprendre" => Some("resume"),
+            "clear" | "effacer" => Some("clear"),
+            _ => None,
+        };
+        if self.task.is_none() && action.is_some() {
+            return self.flash(tr!("No session goal.", "Aucun objectif de session."));
+        }
+        if self.task.is_none() || self.closed && matches!(action, None | Some("resume")) {
+            self.editor.set(format!("/goal {}", action.unwrap_or(args)));
+            return self.submit_message();
+        }
+        self.goal_mutating = true;
+        let (method, params) = match action {
+            Some(action) => (
+                "harness_goal_control",
+                json!({ "taskId": self.task, "action": action }),
+            ),
+            None => (
+                "harness_goal_set",
+                json!({ "taskId": self.task, "objective": args }),
+            ),
+        };
+        self.goal_request(method, params, true);
+    }
+
+    pub fn goal_summary(&self) -> Option<(&str, &str)> {
+        let status = match self.goal["status"].as_str()? {
+            "active" => tr!("active", "actif"),
+            "paused" => tr!("paused", "en pause"),
+            "blocked" => tr!("blocked", "bloqué"),
+            "budget_limited" => tr!("limit reached", "limite atteinte"),
+            "completed" => tr!("reached", "atteint"),
+            "error" => tr!("failed", "en échec"),
+            "cleared" => return None,
+            other => other,
+        };
+        Some((self.goal["objective"].as_str()?, status))
+    }
+
     fn event(&mut self, event: &Value) {
         if matches!(&self.dialog, Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Workers)
             && self.worker_coordinator() == event["taskId"].as_str()
@@ -5378,6 +6319,16 @@ impl App {
             }
             // What the task uses and the tools it calls, live (harness 0.2.4+).
             "activity" if self.mine(event) => {
+                if matches!(
+                    event["kind"].as_str(),
+                    Some("kernel.exec" | "host.call" | "host.result")
+                ) {
+                    if !self.halting {
+                        self.transcript.cell_activity(event);
+                    }
+                    return;
+                }
+                self.plan_activity(event);
                 let seq = event["seq"].as_i64();
                 if !self
                     .activity_events
@@ -5385,7 +6336,6 @@ impl App {
                     .any(|known| known["seq"].as_i64() == seq)
                 {
                     self.activity_events.push(event.clone());
-                    self.activity = Activity::read(&Value::Array(self.activity_events.clone()));
                     self.activity_read();
                 }
             }
@@ -5400,11 +6350,32 @@ impl App {
                 }
             }
             "entries" if self.mine(event) => {
+                if event["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|block| {
+                                block["kind"] == "goal.status"
+                                    || entry["role"] == "user"
+                                        && block["text"]
+                                            .as_str()
+                                            .is_some_and(|text| text.starts_with("/goal "))
+                            })
+                    })
+                {
+                    self.goal_read(false);
+                }
                 let old = self.transcript.items.len();
                 self.transcript.live_entries(
                     &event["entries"],
                     self.supports("steerProtocol"),
                     self.supports("codexChecklistProtocol"),
+                    event["seq"].as_u64(),
                 );
                 // A committed message that goes on from the text received adds its end.
                 if self.reduced_motion {
@@ -5441,6 +6412,26 @@ impl App {
                 self.start_alone(event["error"].as_str().unwrap_or_default().to_owned());
             }
             "status" if self.mine(event) => {
+                if self.deleting_active() {
+                    return;
+                }
+                if event["state"] == "running"
+                    && !self.busy
+                    && (self.plan_waiting_turn
+                        || self.plan_proposal.is_some()
+                        || self.goal_mutating
+                        || self.goal["status"] == "active")
+                {
+                    self.clear_plan_proposal();
+                    self.plan_waiting_turn = false;
+                    self.turn_seq = self.latest_activity_seq();
+                    self.turn_sent_ms = 0;
+                    self.transcript.begin_turn(self.head());
+                    self.busy = true;
+                    self.stop_asked = false;
+                    self.turn_started = Some(Instant::now());
+                    self.turn_usd = self.activity.usd;
+                }
                 if let Some(error) = event["error"].as_str() {
                     if self.settings.engine.as_deref() == Some(OPENAI_COMPATIBLE)
                         && (error.contains(" answered HTTP 401 (")
@@ -5467,22 +6458,40 @@ impl App {
                     Some("idle") if self.compacting_since.take().is_some() => {
                         self.read_activity();
                     }
-                    Some("running") => self.ran = true,
+                    Some("running") => {
+                        self.ran = true;
+                        self.read_task_placement();
+                        self.hook_session_start();
+                    }
                     // `idle` also precedes the first turn of a task that just opened.
                     Some("idle") if self.ran && self.busy => {
-                        let offer = std::mem::take(&mut self.plan_turn)
-                            && event["error"].is_null()
+                        let plan_turn = std::mem::take(&mut self.plan_turn);
+                        let offer = if self.identified_plan() {
+                            self.plan_proposal.is_some()
+                        } else {
+                            plan_turn
+                                && (!matches!(
+                                    self.settings.engine.as_deref(),
+                                    Some("claude" | "codex")
+                                ) || self.transcript.turn_has_plan())
+                        } && event["error"].is_null()
                             && self.queued.is_empty()
-                            && self.steering.is_none()
-                            && (!matches!(
-                                self.settings.engine.as_deref(),
-                                Some("claude" | "codex")
-                            ) || self.transcript.turn_has_plan());
+                            && self.steering.is_none();
+                        if !event["error"].is_null() {
+                            self.clear_plan_proposal();
+                        }
                         let before = self.alerts.len();
                         self.turn_ended(Outcome::Done);
                         self.drain();
                         if offer {
                             self.offer_plan();
+                            if self.plan_offer.is_some() {
+                                self.external_command(
+                                    chrome::ExternalCommand::Notify,
+                                    Alert::Plan.event(),
+                                    Alert::Plan.message(),
+                                );
+                            }
                         }
                         if let Some((_, alert)) = self.alerts.get_mut(before) {
                             if self.plan_offer.is_some() {
@@ -5505,6 +6514,8 @@ impl App {
                     }
                     // A task of the journal stays: the next message resumes it.
                     Some(state @ ("failed" | "closed")) => {
+                        self.clear_plan_proposal();
+                        self.plan_waiting_turn = false;
                         self.turn_ended(match state {
                             "failed" => Outcome::Failed,
                             _ => Outcome::Stopped,
@@ -5596,6 +6607,12 @@ impl App {
     /// task, the next message starts one. What the harness says of the folder may be why.
     fn start_failed(&mut self) {
         self.task = None;
+        self.worktree = None;
+        self.worktree_reading = false;
+        self.task_creation_read = false;
+        self.goal = Value::Null;
+        self.goal_mutating = false;
+        self.goal_show = false;
         self.task_instance = None;
         // No task: no stopped turn of it to wait for, the queue moves on.
         self.halting = false;
@@ -5617,6 +6634,93 @@ impl App {
 
     fn reply(&mut self, call: Call, result: Result<Value, String>) {
         match (call, result) {
+            (Call::Worktree(task), result) if self.task.as_ref() == Some(&task) => {
+                self.worktree_reading = false;
+                if let Ok(events) = result {
+                    let created = events.as_array().and_then(|events| events.first());
+                    self.task_creation_read = created.is_some();
+                    self.worktree = sessions::Worktree::from_journal(&events);
+                    if let Some(paths) =
+                        created.and_then(|event| event["payload"]["extraDirectories"].as_array())
+                    {
+                        self.extra_directories = paths
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                }
+            }
+            (Call::PlaceOptions(folder), result)
+                if self.settings.folder == folder && self.task.is_none() =>
+            {
+                if let Some(Dialog::Picker(picker)) = &mut self.dialog {
+                    if picker.kind == PickerKind::Place {
+                        match result {
+                            Ok(info) => {
+                                let git = info["kind"] == "worktree";
+                                picker.choices = vec![Choice::new(
+                                    if git { "project-folder" } else { "folder" },
+                                    tr!("Project folder", "Dossier du projet"),
+                                    tr!(
+                                        "Changes go directly into this folder",
+                                        "Les changements vont directement dans ce dossier"
+                                    ),
+                                )];
+                                if git {
+                                    picker.choices.push(Choice::new(
+                                        "worktree",
+                                        tr!("Isolated worktree", "Worktree isolé"),
+                                        tr!(
+                                            "Changes stay separate until /apply",
+                                            "Les changements restent isolés jusqu’à /appliquer"
+                                        ),
+                                    ));
+                                }
+                                picker.selected = usize::from(
+                                    git && self.settings.placement.as_deref() == Some("worktree"),
+                                );
+                                picker.empty = None;
+                            }
+                            Err(error) => {
+                                picker.empty = Some(tr!(
+                                    "Cannot read folder options",
+                                    "Impossible de lire les options du dossier"
+                                ));
+                                self.flash(error);
+                            }
+                        }
+                    }
+                }
+            }
+            (Call::Worktree(_) | Call::PlaceOptions(_), _) => {}
+            (Call::Goal(task, asked), result)
+                if self.task.as_ref() == Some(&task) && self.goal_asked == asked =>
+            {
+                let mutated = std::mem::take(&mut self.goal_mutating);
+                let show = std::mem::take(&mut self.goal_show);
+                match result {
+                    Ok(goal) => {
+                        self.goal = goal;
+                        if show {
+                            let message = self.goal_summary().map_or_else(
+                                || tr!("No session goal.", "Aucun objectif de session.").to_owned(),
+                                |(objective, status)| format!("{status} · {objective}"),
+                            );
+                            self.toast(message);
+                        }
+                    }
+                    Err(error) if show => self.flash(error),
+                    Err(_) => {}
+                }
+                if show {
+                    self.finish_arguments(ArgumentRequest::Goal);
+                }
+                if mutated {
+                    self.goal_read(false);
+                }
+            }
+            (Call::Goal(..), _) => {}
             (Call::Prepare(task), result)
                 if self
                     .prepared
@@ -5644,6 +6748,15 @@ impl App {
                     _ => {}
                 }
             }
+            (Call::Prepare(task), Ok(_))
+                if !self.extra_directories.is_empty() && self.task.as_ref() != Some(&task) =>
+            {
+                self.call(
+                    Call::DeletePrepared,
+                    "harness_delete",
+                    json!({ "taskId": task }),
+                );
+            }
             (Call::ReadRange(read), result) if read == self.range_reads => {
                 self.read_range_result(result);
             }
@@ -5658,6 +6771,8 @@ impl App {
                         self.states
                             .entry(id.to_owned())
                             .or_insert_with(|| state.to_owned());
+                        self.live_code_modes
+                            .insert(id.to_owned(), task["codeMode"] == true);
                         if self.daemon_session_metadata() {
                             let metadata = self
                                 .session_metadata
@@ -5686,6 +6801,12 @@ impl App {
             (Call::Status, Ok(status)) => {
                 self.can_prepare = status["prepareProtocol"].as_u64().is_some();
                 self.status = status;
+                if self.plan_proposal.is_some() {
+                    self.offer_plan();
+                } else if self.identified_plan() {
+                    self.plan_offer = None;
+                }
+                self.read_task_placement();
                 if self.starting {
                     self.subscribe();
                 }
@@ -5694,6 +6815,36 @@ impl App {
                 self.flash(error);
                 if self.starting {
                     self.subscribe();
+                }
+            }
+            (Call::PlanDecision(task, plan, approve), result)
+                if self.task.as_ref() == Some(&task)
+                    && self.plan_deciding.as_ref() == Some(&plan) =>
+            {
+                self.plan_deciding = None;
+                match result {
+                    Ok(_) => {
+                        if self.plan_proposal.as_ref() == Some(&plan) {
+                            self.clear_plan_proposal();
+                        }
+                        if approve {
+                            self.set_mode("auto".to_owned());
+                        } else if self.plan_proposal.is_some() {
+                            self.offer_plan();
+                        }
+                        self.drain();
+                    }
+                    Err(reason) => {
+                        self.plan_waiting_turn = false;
+                        if let Some(Dialog::PlanNote { error, .. }) = &mut self.dialog {
+                            *error = Some(reason);
+                        } else {
+                            if self.plan_proposal.as_ref() == Some(&plan) {
+                                self.offer_plan();
+                            }
+                            self.flash(reason);
+                        }
+                    }
                 }
             }
             (Call::Workers(task), result) if self.worker_coordinator() == Some(task.as_str()) => {
@@ -5879,12 +7030,44 @@ impl App {
                 match answer {
                     Ok(_) => {
                         self.all_sessions.retain(|past| past.id != task);
+                        if self.task.as_ref() == Some(&task) {
+                            self.new_session(false);
+                        }
+                        self.states.remove(&task);
                         self.toast(tr!("session deleted", "session supprimée"));
                     }
-                    // Kept: its row comes back.
-                    Err(error) => self.flash(error),
+                    // Kept: its row comes back. Deletion may already have closed the engine.
+                    Err(error) => {
+                        if self.task.as_ref() == Some(&task)
+                            && self
+                                .states
+                                .get(&task)
+                                .is_some_and(|state| matches!(state.as_str(), "closed" | "failed"))
+                        {
+                            self.closed = true;
+                        }
+                        self.flash(error);
+                    }
                 }
                 self.refresh_session_list();
+            }
+            (Call::LogoutInstances(attempt), result) => self.logout_instances(attempt, result),
+            (Call::LogoutAccount(attempt, engine, provider), result) => {
+                if let Some(picker) = self.logout_picker(attempt) {
+                    match result {
+                        Ok(account) => picker.logout_account(&engine, &provider, &account),
+                        Err(_) => picker.logout.failed = true,
+                    }
+                    picker.logout_read();
+                }
+            }
+            (Call::Logout, result) => {
+                self.signing_out = false;
+                self.load_accounts();
+                match result {
+                    Ok(_) => self.flash(tr!("Signed out", "Déconnexion effectuée")),
+                    Err(error) => self.logout_error(error),
+                }
             }
             (Call::Engines, Ok(engines)) => {
                 self.engines = engines.as_array().cloned().unwrap_or_default();
@@ -5900,6 +7083,8 @@ impl App {
                     );
                 }
                 self.settle_engine();
+                self.initial_model
+                    .bind_engine(self.settings.engine.as_ref());
                 if self.models.is_empty() {
                     self.recall_choice();
                 }
@@ -5951,10 +7136,30 @@ impl App {
                 login.cli.insert(id, (asked, Some(read)));
                 self.login_checked();
             }
-            (Call::Phase, result) => {
+            (Call::Phase(task, at), result)
+                if self.task.as_ref() == Some(&task) && self.turn_sent_ms == at =>
+            {
                 self.phase_asked = Some(self.tick);
                 if let (Ok(events), true) = (result, self.busy && self.waiting) {
                     self.phase = Some(phase_of(&events, self.turn_sent_ms));
+                    if self.settings.engine.as_deref() == Some("claude") {
+                        for event in events.as_array().into_iter().flatten().filter(|event| {
+                            matches!(
+                                event["kind"].as_str(),
+                                Some("engine.claude.init" | "turn.started")
+                            ) && event["tsMs"].as_u64().is_some_and(|ts| ts >= at)
+                        }) {
+                            let seq = event["seq"].as_u64();
+                            if !self
+                                .activity_events
+                                .iter()
+                                .any(|known| known["seq"].as_u64() == seq)
+                            {
+                                self.activity_events.push(event.clone());
+                            }
+                        }
+                        self.activity_read();
+                    }
                 }
             }
             // Closed meanwhile: the answers are for nobody.
@@ -5981,6 +7186,12 @@ impl App {
                             StatusRead::Usage => status.usage = value,
                             StatusRead::Journal => status.journal = value,
                             StatusRead::Context => status.context = value,
+                            StatusRead::Cache => {
+                                let event = &value[0];
+                                if event["kind"] == "cache.miss" {
+                                    status.cache_drop = event["payload"]["missedTokens"].as_u64();
+                                }
+                            }
                         }
                     }
                 }
@@ -6014,6 +7225,12 @@ impl App {
                 }
                 let ids: Vec<String> = self.logins.keys().cloned().collect();
                 for id in ids {
+                    if self.listing == Some(Ok(())) {
+                        let ready = self.ready_cli(&id);
+                        if let Some(login) = self.logins.get_mut(&id) {
+                            login.cli.retain(|instance, _| ready.contains(instance));
+                        }
+                    }
                     self.read_cli_accounts(&id);
                 }
                 self.settle_engine();
@@ -6040,9 +7257,21 @@ impl App {
                 self.models = models.as_array().cloned().unwrap_or_default();
                 self.models_error = None;
                 self.models_answered = true;
+                self.reconcile_model_settings();
+                if self.activity.tokens.is_some()
+                    && (self.activity.window.is_none() || self.activity.catalog_window)
+                    && matches!(
+                        self.settings.engine.as_deref(),
+                        Some("grok" | "openrouter" | "openai-compatible")
+                    )
+                {
+                    self.activity_read();
+                }
                 self.refresh_model_picker();
                 // The name shown next time, before the list comes.
-                self.remember_choice();
+                if self.past.is_none() {
+                    self.remember_choice();
+                }
                 self.release_pending();
             }
             // The models of an engine that is not signed in, or is off: the model list
@@ -6060,6 +7289,7 @@ impl App {
                 Call::Changes(task, _)
                 | Call::Diff(task)
                 | Call::Transcript(task)
+                | Call::Subtools(task)
                 | Call::Compactions(task)
                 | Call::Activity(task),
                 _,
@@ -6103,7 +7333,6 @@ impl App {
                         if let Some(prompt) = prompt {
                             let before = self.snapshot();
                             self.editor.set(prompt);
-                            self.images.clear();
                             self.clipboard_read = None;
                             self.remember_edit(before);
                         }
@@ -6151,6 +7380,8 @@ impl App {
                 self.compacting_since = None;
                 if let Err(error) = answer {
                     self.flash(error);
+                } else {
+                    self.read_activity();
                 }
                 self.drain();
             }
@@ -6182,7 +7413,14 @@ impl App {
                     Err(error) => {
                         self.settings.resume = None;
                         self.pending_send = None;
-                        self.flash(error);
+                        if matches!(self.dialog, Some(Dialog::LoadingSessions)) {
+                            self.dialog = Some(Dialog::Notice {
+                                title: dialog::command_title("resume"),
+                                message: error,
+                            });
+                        } else {
+                            self.flash(error);
+                        }
                     }
                 }
             }
@@ -6250,6 +7488,7 @@ impl App {
                 };
                 self.transcript.history(&entries, Some(head));
                 self.transcript.append(typed);
+                self.read_subtools();
                 self.refresh_agents_picker();
                 if self
                     .transcript
@@ -6260,12 +7499,53 @@ impl App {
                     self.read_compactions();
                 }
             }
+            (Call::Subtools(_), Ok(events)) => self.transcript.restore_subtools(&events),
+            (Call::Subtools(_), Err(_)) => {} // The transcript is still usable on an older host.
             (Call::Compactions(_), Ok(events)) => self.transcript.update_compactions(&events),
             (Call::Transcript(_), Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
             ))),
-            (Call::Export(export), result) => {
+            (Call::SideQuestion(id, task), result) => {
+                if self.task.as_deref() != Some(task.as_str()) {
+                    return;
+                }
+                let Some(Dialog::Report(Report {
+                    side_question: Some(dialog),
+                    ..
+                })) = &mut self.dialog
+                else {
+                    return;
+                };
+                if dialog.id != id {
+                    return;
+                }
+                let failed = || {
+                    tr!(
+                        "Could not answer the side question.",
+                        "Impossible de répondre à la question à part."
+                    )
+                };
+                dialog.answer = Some(match result {
+                    Ok(value) => value["answer"]
+                        .as_str()
+                        .filter(|answer| !answer.trim().is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(failed),
+                    Err(error)
+                        if ["timeout", "timed out", "did not answer", "n’a pas répondu"]
+                            .iter()
+                            .any(|text| error.contains(text)) =>
+                    {
+                        Err(tr!(
+                            "The side question timed out.",
+                            "Le délai de réponse à la question à part est dépassé."
+                        ))
+                    }
+                    Err(_) => Err(failed()),
+                });
+            }
+            (Call::Export(request, export), result) => {
                 let path = export.path.display();
                 match result {
                     Ok(entries) => match export.write(&entries) {
@@ -6283,6 +7563,7 @@ impl App {
                     },
                     Err(error) => self.flash(error),
                 }
+                self.finish_arguments(ArgumentRequest::Export(request));
             }
             (Call::ReviewChoices(read, kind), result) if read == self.review_reads => {
                 let Some(Dialog::Picker(picker)) = &mut self.dialog else {
@@ -6339,8 +7620,19 @@ impl App {
                 }
             }
             (Call::Activity(_), Ok(events)) => {
-                self.activity_events = events.as_array().cloned().unwrap_or_default();
-                self.activity = Activity::read(&events);
+                let mut journal = events.as_array().cloned().unwrap_or_default();
+                let last = journal
+                    .iter()
+                    .filter_map(|event| event["seq"].as_u64())
+                    .max()
+                    .unwrap_or(0);
+                journal.extend(
+                    self.activity_events
+                        .drain(..)
+                        .filter(|live| live["seq"].as_u64().is_some_and(|seq| seq > last)),
+                );
+                self.activity_events = journal;
+                self.restore_session_model();
                 self.activity_read();
             }
             // The answer to an older request: the latest one stands.
@@ -6353,7 +7645,7 @@ impl App {
                 | Call::McpProbe(..)
                 | Call::McpEnable { .. }
                 | Call::McpAdd(_)
-                | Call::McpRemove(_)
+                | Call::McpRemove(..)
                 | Call::McpLogin(_)
                 | Call::McpLoginState(_)
                 | Call::McpLoginCancel),
@@ -6422,14 +7714,16 @@ impl App {
                                 "le prompt n’a donné aucun texte"
                             ));
                         } else {
-                            // The command typed gives way to the prompt's text, which goes
-                            // as a message typed would.
+                            self.dialog = None;
                             self.editor.set(text.to_owned());
                             self.submit_message();
+                            return;
                         }
                     }
-                    // The harness's usage or refusal; nothing is sent, the command stays.
                     Err(error) => self.flash(error),
+                }
+                if latest {
+                    self.finish_arguments(ArgumentRequest::Prompt(run));
                 }
             }
             (Call::CatalogJournal(_), Ok(events)) => {
@@ -6553,6 +7847,10 @@ impl App {
                         }
                     }
                     Err(error) if error == "this session has workers: close it, then resume it on the other engine" => {
+                        let mut params = params;
+                        if self.code_mode() {
+                            params["codeMode"] = json!(true);
+                        }
                         self.engine_switch = Some(Some(*params));
                         self.call(Call::Close, "harness_close", json!({ "taskId": task }));
                     }
@@ -6564,7 +7862,11 @@ impl App {
                         self.task_instance = previous.instance;
                         self.settings.model = previous.model;
                         self.settings.effort = previous.effort;
+                        self.model_preference = previous.context;
                         self.speed_fast = previous.fast;
+                        self.context_after = 0;
+                        self.previous_context = None;
+                        self.activity_read();
                         self.remember_engine(&previous.id);
                         self.sync_models();
                         self.load_catalog();
@@ -6735,6 +8037,20 @@ impl App {
                     self.key(cancel);
                 }
             }
+            MouseEventKind::Down(MouseButton::Left)
+                if self.dialog.is_some()
+                    && self
+                        .drawn
+                        .borrow()
+                        .dialog
+                        .is_some_and(|area| !area.contains(column, row)) =>
+            {
+                self.drag = None;
+                self.hover = None;
+                if let Some(cancel) = self.keys.event(KeyAction::Cancel) {
+                    self.key(cancel);
+                }
+            }
             // A click on a row of the MCP panel selects it, as the arrows do.
             MouseEventKind::Down(MouseButton::Left) if self.mcp_open() => {
                 self.drag = None;
@@ -6772,6 +8088,16 @@ impl App {
                 if path.is_some() {
                     return self.open_diff(path);
                 }
+                let worktree = self
+                    .drawn
+                    .borrow()
+                    .worktree_path
+                    .as_ref()
+                    .filter(|(area, _)| area.contains(column, row))
+                    .map(|(_, path)| path.clone());
+                if let Some(path) = worktree {
+                    return self.copied(path);
+                }
                 let (input, conversation, tool) = {
                     let drawn = self.drawn.borrow();
                     let tool = drawn
@@ -6795,12 +8121,9 @@ impl App {
                     if self.editor.expand_paste_at(at) {
                         return;
                     }
-                    let text = self.editor.text();
-                    let found = paste::placeholders(text)
-                        .into_iter()
-                        .find(|(range, _)| range.start <= at && at < range.end);
+                    let found = self.editor.image_ranges().find(|range| range.contains(&at));
                     match found {
-                        Some((range, _)) => self.editor.select(range),
+                        Some(range) => self.editor.select(range),
                         None => self.editor.place(at),
                     }
                     let anchor = self
@@ -6935,12 +8258,12 @@ impl App {
         self.toast(tr!("copied", "copié"));
     }
 
-    fn copy_answer(&mut self) {
+    fn copy_answer(&mut self, choose: bool) {
         let Some(answer) = self.transcript.last_answer(self.busy || self.halting) else {
             return self.flash(tr!("no answer to copy", "aucune réponse à copier"));
         };
         let blocks = markdown::fenced_blocks(answer);
-        if blocks.is_empty() {
+        if blocks.is_empty() && !choose {
             return self.copied(answer.to_owned());
         }
         let mut choices = vec![Choice::new(
@@ -7220,6 +8543,9 @@ impl App {
     }
 
     fn close_find(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Find)) {
+            self.dialog = None;
+        }
         if let Some(find) = self.find.take() {
             self.reading = find.before;
         }
@@ -7455,9 +8781,9 @@ impl App {
             return self.preview_match(None);
         }
         if let Some(selected) = self.plan_offer {
-            let rows = dialog::plan_choices(self.bash_harness);
+            let rows = self.plan_choices();
             match action {
-                Some(Up) => {
+                Some(Up | CycleMode) => {
                     return self.plan_offer = Some((selected + rows.len() - 1) % rows.len())
                 }
                 Some(Down | Complete | FocusConversation) => {
@@ -7473,6 +8799,30 @@ impl App {
                 None if matches!(key.code, KeyCode::Char(_)) && !ctrl => self.plan_offer = None,
                 _ => {}
             }
+        }
+        if self.settings.chrome.vim == Some(true) && !self.shell_mode {
+            if action == Some(Cancel) {
+                if !self.vim_normal {
+                    self.vim_normal = true;
+                    self.editor.forget_selection();
+                    self.editor.vim_normal_cursor();
+                    return;
+                }
+                if self.vim_operator.take().is_some() {
+                    return;
+                }
+            }
+            if self.vim_normal
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                if let KeyCode::Char(ch) = key.code {
+                    self.vim_key(ch);
+                    return;
+                }
+            }
+            self.vim_operator = None;
         }
         // Text or a placeholder selected with the mouse: Backspace and Delete remove it,
         // typed text takes its place, any other key forgets the selection.
@@ -7511,6 +8861,7 @@ impl App {
                 self.editor.backspace();
                 self.editor.insert('#');
             }
+            Some(ReopenMention) if !self.shell_mode => self.reopen_mention(),
             Some(CycleMode) => self.cycle_mode(),
             Some(Commands) => self.open_commands(String::new()),
             Some(Details) => self.expanded = !self.expanded,
@@ -7519,17 +8870,12 @@ impl App {
             Some(Newline) => self.editor.insert('\n'),
             Some(Kill) => {
                 if let Some(editor) = self.editor.kill_to_end() {
-                    self.killed = Some(Draft {
-                        editor,
-                        images: self.images.clone(),
-                    });
+                    self.killed = Some(editor);
                 }
             }
             Some(Yank) if !self.shell_mode => {
-                if let Some(Draft { mut editor, images }) = self.killed.clone() {
-                    editor.rewrite(|text| shift_images(text, images.len(), self.images.len()));
+                if let Some(editor) = self.killed.clone() {
                     self.editor.insert_fragment(editor);
-                    self.images.extend(images);
                 }
             }
             Some(ClearDraft) => {
@@ -7551,8 +8897,7 @@ impl App {
             // The last message in line comes back to be edited.
             Some(Up) if !self.shell_mode && self.editor.is_empty() && !self.queued.is_empty() => {
                 if let Some(message) = self.queued.pop_back() {
-                    self.editor.set(message.text);
-                    self.images = message.images;
+                    self.insert_outgoing(message);
                 }
             }
             Some(Up) => self.move_in_draft(false),
@@ -7563,6 +8908,63 @@ impl App {
                 if let KeyCode::Char(ch) = key.code {
                     self.type_character(ch);
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn vim_key(&mut self, ch: char) {
+        self.editor.forget_selection();
+        match (self.vim_operator.take(), ch) {
+            (Some('d'), 'd') => self.editor.vim_delete_line(),
+            (Some(operator @ ('d' | 'c')), 'w') => {
+                self.editor.vim_delete_word(operator == 'c');
+                self.vim_normal = operator != 'c';
+            }
+            (None, 'd' | 'c') => self.vim_operator = Some(ch),
+            (None, 'h' | 'l') => self.editor.vim_horizontal(ch == 'l'),
+            (None, 'j' | 'k') => {
+                let width = self
+                    .drawn
+                    .borrow()
+                    .input
+                    .as_ref()
+                    .map_or(80, |input| input.width);
+                self.editor.vertical(usize::from(width), ch == 'j');
+                self.editor.vim_normal_cursor();
+            }
+            (None, 'w') => {
+                self.editor.vim_next_word();
+                self.editor.vim_normal_cursor();
+            }
+            (None, 'b') => self.editor.vim_previous_word(),
+            (None, 'e') => {
+                self.editor.vim_word_end();
+                self.editor.vim_normal_cursor();
+            }
+            (None, '0') => self.editor.home(),
+            (None, '$') => {
+                self.editor.end();
+                self.editor.vim_normal_cursor();
+            }
+            (None, 'i' | 'a' | 'o') => {
+                if ch == 'a' && self.editor.split().1.starts_with(|ch| ch != '\n') {
+                    self.editor.right();
+                } else if ch == 'o' {
+                    self.editor.end();
+                    self.editor.insert('\n');
+                }
+                self.vim_normal = false;
+            }
+            (None, 'x') => {
+                if !self.editor.split().1.starts_with('\n') {
+                    self.editor.delete();
+                    self.editor.vim_normal_cursor();
+                }
+            }
+            (None, 'u') => {
+                self.undo_edit(false);
+                self.editor.vim_normal_cursor();
             }
             _ => {}
         }
@@ -7581,13 +8983,34 @@ impl App {
             }
             '$' if self.word_starts() => {
                 self.editor.insert('$');
-                self.open_skills(true);
+                self.open_skills(Some(String::new()));
             }
             '@' if self.ssh_host().is_none() && self.word_starts() => {
                 self.editor.insert('@');
-                self.open_files();
+                self.open_files(String::new());
             }
-            _ => self.editor.insert(ch),
+            _ => {
+                self.editor.insert(ch);
+                if !ch.is_whitespace() {
+                    self.reopen_mention();
+                }
+            }
+        }
+    }
+
+    fn reopen_mention(&mut self) {
+        let (before, after) = self.editor.split();
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            return;
+        }
+        let word = before
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        if let Some(filter) = word.strip_prefix('@').filter(|_| self.ssh_host().is_none()) {
+            self.open_files(filter.to_owned());
+        } else if let Some(filter) = word.strip_prefix('$') {
+            self.open_skills(Some(filter.to_owned()));
         }
     }
 
@@ -7652,7 +9075,6 @@ impl App {
             .matched
             .map_or_else(String::new, |at| entries[at].clone());
         self.editor.set(preview);
-        self.images.clear();
     }
 
     fn finish_history_search(&mut self, accept: bool) {
@@ -7680,6 +9102,44 @@ impl App {
             .map_or(0, |at| (at + 1) % crate::MODES.len());
         self.set_mode(crate::MODES[next].to_owned());
         self.announce_mode();
+    }
+
+    fn attached_code_mode(&self) -> Option<bool> {
+        if self.closed {
+            return None;
+        }
+        self.live_code_modes.get(self.task.as_ref()?).copied()
+    }
+
+    pub(super) fn code_mode(&self) -> bool {
+        self.attached_code_mode().unwrap_or(self.settings.code_mode)
+    }
+
+    fn set_code_mode(&mut self, enabled: bool) {
+        if self.busy || self.halting {
+            return self.flash(busy());
+        }
+        if self.task.is_some() && !self.closed && enabled != self.code_mode() {
+            return self.flash(tr!(
+                "This session is already open. Use /new to change Code Mode before the first message.",
+                "Cette session est déjà ouverte. Utilise /nouveau pour changer Code Mode avant le premier message."
+            ));
+        }
+        if enabled {
+            if let Err(error) = crate::require_code_mode(&self.status) {
+                return self.flash(error);
+            }
+        }
+        if self.settings.code_mode != enabled {
+            self.drop_prepared();
+            self.settings.code_mode = enabled;
+            self.prepare_ahead();
+        }
+        self.toast(if enabled {
+            tr!("Code Mode enabled", "Code Mode activé")
+        } else {
+            tr!("Code Mode disabled", "Code Mode désactivé")
+        });
     }
 
     fn set_mode(&mut self, mode: String) {
@@ -7717,15 +9177,84 @@ impl App {
         }
     }
 
-    /// A plan turn just ended and nothing else waits: build it in a mode, or keep
-    /// planning. Once per turn, and only while the mode is still `plan`. The choice takes
-    /// the place of the input, so the plan above it stays readable.
+    pub fn identified_plan(&self) -> bool {
+        self.plan_proposal.is_some() || self.supports("planDecisionProtocol")
+    }
+
+    pub fn plan_choices(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        dialog::plan_choices(self.bash_harness, self.identified_plan())
+    }
+
+    fn clear_plan_proposal(&mut self) {
+        self.plan_proposal = None;
+        self.plan_offer = None;
+        if matches!(self.dialog, Some(Dialog::PlanNote { .. })) {
+            self.dialog = None;
+        }
+    }
+
+    fn plan_activity(&mut self, event: &Value) {
+        let Some(seq) = event["seq"].as_u64() else {
+            return;
+        };
+        if self.plan_seq.is_some_and(|known| seq <= known) {
+            return;
+        }
+        match event["kind"].as_str() {
+            Some("plan.proposed") if !self.halting => {
+                let payload = &event["payload"];
+                let (Some(id), Some(text)) = (
+                    payload["planId"].as_str().filter(|id| !id.is_empty()),
+                    payload["text"]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty()),
+                ) else {
+                    return;
+                };
+                self.plan_seq = Some(seq);
+                self.clear_plan_proposal();
+                self.plan_proposal = Some(id.to_owned());
+                self.transcript.show_proposed_plan(text);
+                self.offer_plan();
+            }
+            Some(
+                "turn.started"
+                | "task.mode_changed"
+                | "checkpoint.restored"
+                | "task.rebased"
+                | "task.engine_changed",
+            ) => {
+                self.plan_seq = Some(seq);
+                self.clear_plan_proposal();
+            }
+            _ => {}
+        }
+    }
+
+    /// Once the plan turn is idle, show its choice in the composer's place.
     fn offer_plan(&mut self) {
-        if self.busy || self.dialog.is_some() || self.settings.mode != PLAN {
+        if self.busy || self.halting || self.dialog.is_some() || self.settings.mode != PLAN {
+            return;
+        }
+        if self.identified_plan() {
+            if self.plan_proposal.is_some()
+                && self.plan_deciding.is_none()
+                && self.queued.is_empty()
+                && self.steering.is_none()
+                && self.supports("planDecisionProtocol")
+                && self
+                    .task
+                    .as_ref()
+                    .and_then(|task| self.states.get(task))
+                    .is_some_and(|state| state == "idle")
+            {
+                self.plan_offer = Some(0);
+            }
             return;
         }
         // The mode used before the plan comes first to hand.
-        let at = dialog::plan_choices(self.bash_harness)
+        let at = self
+            .plan_choices()
             .iter()
             .position(|(id, _, _)| *id == self.build_mode);
         self.plan_offer = Some(at.unwrap_or(0));
@@ -7734,6 +9263,17 @@ impl App {
     /// What was chosen after a plan: a build mode carries it out from the next turn on,
     /// `plan` keeps planning.
     fn take_plan(&mut self, id: &str) {
+        if self.identified_plan() {
+            if id == PLAN {
+                self.dialog = Some(Dialog::PlanNote {
+                    input: Editor::default(),
+                    error: None,
+                });
+            } else if id == "auto" {
+                self.decide_plan(true, None);
+            }
+            return;
+        }
         if id == PLAN {
             return self.flash(tr!(
                 "still in plan mode: say what to change",
@@ -7750,11 +9290,68 @@ impl App {
         }
     }
 
+    fn decide_plan(&mut self, approve: bool, note: Option<&str>) {
+        let (Some(task), Some(plan)) = (self.task.clone(), self.plan_proposal.clone()) else {
+            return;
+        };
+        if self.plan_deciding.is_some()
+            || self.busy
+            || !self.supports("planDecisionProtocol")
+            || !self.states.get(&task).is_some_and(|state| state == "idle")
+        {
+            return;
+        }
+        let mut params = json!({
+            "taskId": task,
+            "planId": plan,
+            "decision": if approve { "approve" } else { "keep_planning" },
+        });
+        if approve {
+            params["mode"] = json!("auto");
+        } else if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
+            params["note"] = json!(note);
+        }
+        self.plan_deciding = Some(plan.clone());
+        self.plan_waiting_turn = true;
+        self.call(
+            Call::PlanDecision(task, plan, approve),
+            "harness_plan_decide",
+            params,
+        );
+    }
+
+    fn plan_note_key(&mut self, action: Option<KeyAction>, key: KeyEvent) {
+        use KeyAction::*;
+        let Some(Dialog::PlanNote { input, error }) = &mut self.dialog else {
+            return;
+        };
+        if self.plan_deciding.is_some() {
+            return;
+        }
+        match action {
+            Some(Cancel) => {
+                self.dialog = None;
+                self.offer_plan();
+                if self.plan_offer.is_some() {
+                    self.plan_offer = Some(1);
+                }
+            }
+            Some(Submit) => {
+                let note = input.text().to_owned();
+                self.decide_plan(false, Some(&note));
+            }
+            _ => edit_line(input, error, action, key),
+        }
+    }
+
     /// No question of the model waits any more, nor the choice that follows a plan.
     fn forget_asked(&mut self) {
         self.questions.clear();
         self.asking = dialog::Asking::default();
-        self.plan_offer = None;
+        self.clear_plan_proposal();
+        self.plan_seq = None;
+        self.plan_deciding = None;
+        self.plan_waiting_turn = false;
     }
 
     /// The question card keeps every draft until the whole request is sent or skipped.
@@ -7888,9 +9485,8 @@ impl App {
     }
 
     /// The list of the skills and agents to name; `typed`: opened on a `$` of the input.
-    fn open_skills(&mut self, typed: bool) {
-        self.dollar_typed = typed;
-        let choices = match &self.catalog {
+    fn open_skills(&mut self, filter: Option<String>) {
+        let mut choices: Vec<Choice> = match &self.catalog {
             Catalog::Loaded(entries) => entries
                 .iter()
                 .map(|entry| {
@@ -7907,6 +9503,17 @@ impl App {
                 .collect(),
             _ => Vec::new(),
         };
+        for plugin in &self.plugins {
+            let origin = plugin.name.as_str();
+            for skill in plugin.skills.keys() {
+                let name = format!("{origin}:{skill}");
+                choices.push(Choice::new(
+                    &format!("plugin:{name}"),
+                    &name,
+                    &trf!("skill · plugin {origin}", "compétence · plugin {origin}"),
+                ));
+            }
+        }
         let empty = match &self.catalog {
             Catalog::Loading => tr!("the list is loading…", "la liste se charge…"),
             Catalog::Unsupported => tr!(
@@ -7924,7 +9531,8 @@ impl App {
             choices,
         );
         picker.empty = Some(empty);
-        picker.inline = typed;
+        picker.inline = filter.is_some();
+        picker.filter = filter.unwrap_or_default();
         self.dialog = Some(Dialog::Picker(picker));
     }
 
@@ -7933,16 +9541,17 @@ impl App {
     ///
     /// The list opens at once and fills when the listing, run on its own thread (a large
     /// repository or a slow disk never freezes the screen), comes back.
-    fn open_files(&mut self) {
-        self.at_typed = true;
+    fn open_files(&mut self, filter: String) {
         let mut picker = Picker::new(
             PickerKind::File,
             tr!("Files & folders", "Fichiers et dossiers"),
             Vec::new(),
         );
+        let prefix = files::external_prefix(&filter).to_owned();
+        picker.filter = filter;
         picker.inline = true;
         self.dialog = Some(Dialog::Picker(picker));
-        self.browse_files(String::new());
+        self.browse_files(prefix);
     }
 
     fn browse_files(&mut self, prefix: String) {
@@ -7961,7 +9570,7 @@ impl App {
                 let listed = if prefix.is_empty() {
                     Ok(files::paths(&folder))
                 } else {
-                    files::parent_paths(&folder, &prefix).map_err(|error| error.to_string())
+                    files::external_paths(&folder, &prefix).map_err(|error| error.to_string())
                 };
                 let _ = tx.send(Msg::Reply(
                     Call::Files(folder, prefix),
@@ -7987,7 +9596,7 @@ impl App {
         let Some(Dialog::Picker(picker)) = &mut self.dialog else {
             return;
         };
-        if picker.kind != PickerKind::File || files::parent_prefix(&picker.filter) != prefix {
+        if picker.kind != PickerKind::File || files::external_prefix(&picker.filter) != prefix {
             return;
         }
         let Ok(paths) = paths else {
@@ -8029,9 +9638,17 @@ impl App {
 
     /// Ctrl-C: stops the turn, else clears what is typed, else leaves.
     fn interrupt_or_quit(&mut self) {
+        if matches!(self.dialog, Some(Dialog::LoadingSessions)) {
+            return self.cancel_session_listing();
+        }
+        if matches!(self.dialog, Some(Dialog::Arguments(_))) {
+            self.prompt_pending = None;
+            self.dialog = None;
+            return;
+        }
         // The session screen is a screen of its own: leaving it leaves orcli.
         if let Some(Dialog::Picker(picker)) = &self.dialog {
-            if picker.kind == PickerKind::Session && self.task.is_none() {
+            if picker.kind == PickerKind::Session && self.task.is_none() && !self.sessions_modal {
                 self.quit = true;
                 return;
             }
@@ -8074,6 +9691,9 @@ impl App {
     /// Leaves a list: one opened from the palette goes back to it, on the row it came
     /// from; any other closes.
     fn leave_picker(&mut self) {
+        if self.leave_setting() {
+            return;
+        }
         if let Some(Dialog::Picker(picker)) = &self.dialog {
             if matches!(
                 picker.kind,
@@ -8115,11 +9735,7 @@ impl App {
             (None, false) if !entries.is_empty() => {
                 // What is being typed waits for the way back down, its images with it: they
                 // never go with a recalled message's `[Image #N]`.
-                let images = std::mem::take(&mut self.images);
-                self.draft = Some(Draft {
-                    editor: std::mem::take(&mut self.editor),
-                    images,
-                });
+                self.draft = Some(std::mem::take(&mut self.editor));
                 Some(entries.len() - 1)
             }
             (Some(at), false) => Some(at.saturating_sub(1)),
@@ -8159,6 +9775,7 @@ impl App {
         }
         self.busy = false;
         self.halting = true;
+        self.clear_plan_proposal();
         self.turns += u32::from(self.ran);
         self.close_turn(Outcome::Stopped);
         if let Some(task) = &self.task {
@@ -8199,59 +9816,17 @@ impl App {
         if typed.trim_end().is_empty() {
             return;
         }
-        if !typed.contains('\n') && typed.starts_with('/') {
-            let (name, args) = dialog::slash_parts(typed);
-            if let Some(command) = dialog::command_of(name) {
-                if let Some(title) = args
-                    .map(str::trim)
-                    .filter(|title| command == "rename" && !title.is_empty())
-                {
-                    let title = title.to_owned();
-                    self.editor.take();
-                    if let Some(task) = self.task.clone() {
-                        match self.save_title(&task, &title) {
-                            Ok(false) => self.finish_rename(&task),
-                            Ok(true) => {}
-                            Err(error) => self.flash(error),
-                        }
-                    } else {
-                        self.flash(tr!(
-                            "no task in this session",
-                            "aucune tâche dans cette session"
-                        ));
-                    }
-                    return;
-                }
-                if command == "export" {
-                    let args = args.unwrap_or_default().to_owned();
-                    if self.export(&args) {
-                        self.editor.take();
-                    }
-                    return;
-                }
-                if let Some(args) = args.filter(|args| {
-                    !args.trim_end().is_empty() && dialog::value_kind(command).is_some()
-                }) {
-                    let args = args.trim_end().to_owned();
-                    return self.run_value(command, &args);
-                }
-                if args.is_none_or(|args| args.trim_end().is_empty()) {
-                    self.editor.take();
-                    return self.command(command);
-                }
-            } else {
-                let name = name.trim_start_matches('/').to_lowercase();
-                let args = args.unwrap_or_default().to_owned();
-                if self.run_custom(&name, &args) || self.run_prompt(&name) {
-                    return;
-                }
-            }
+        if typed.starts_with('/') && self.submit_slash() {
+            return;
         }
         self.submit_message();
     }
 
     /// The input goes as a message: now, steering the turn, or in line after it.
     fn submit_message(&mut self) {
+        if self.deleting_active() {
+            return self.flash(Self::delete_in_progress());
+        }
         if self.lost {
             return self.flash(tr!(
                 "the daemon stopped: restart orcli",
@@ -8265,10 +9840,9 @@ impl App {
             return self.flash(tr!("loading the session…", "session en chargement…"));
         }
         let message = self.outgoing();
-        if let Some((task, turn)) = self
-            .steering_target()
-            .filter(|_| message.files.is_empty() && Self::steerable(&message.text, &message.images))
-        {
+        if let Some((task, turn)) = self.steering_target().filter(|_| {
+            message.files.is_empty() && message.images.is_empty() && Self::steerable(&message.text)
+        }) {
             let task = task.to_owned();
             let params = json!({ "taskId": task, "expectedTurn": turn, "text": message.text });
             self.steering = Some(Steering {
@@ -8327,7 +9901,47 @@ impl App {
             && self.engine_switch.is_none()
     }
 
-    /// The session's task goes on the chosen engine with the next message.
+    /// Omitting the instance on a resumed task reuses its journaled CLI
+    /// account. Replace only a login that this check found signed out.
+    fn reconnect_signed_out_cli(&mut self, engine: &str) {
+        if self.settings.engine.as_deref() != Some(engine)
+            || self.task.is_none()
+            || !self.can_switch_engine()
+            || (!self.closed && !self.can_switch_in_place(engine))
+        {
+            return;
+        }
+        let Some(Some(current)) = &self.task_instance else {
+            return;
+        };
+        let checked = self
+            .logins
+            .get(engine)
+            .and_then(|login| login.cli.get(current));
+        if !matches!(checked, Some((_, Some(Ok(false))))) {
+            return;
+        }
+        let managed = self.instances.iter().find(|row| {
+            row["driver"] == engine
+                && row["auth"] == "subscription"
+                && row["default"] == true
+                && row["borrowed"] == false
+                && row["availability"]["state"] == "ready"
+        });
+        if let Some(id) = managed.and_then(|row| row["id"].as_str()) {
+            self.set_task_engine(engine.to_owned(), Some(id.to_owned()));
+        }
+    }
+
+    fn use_connected_engine(&mut self, engine: String) {
+        if !self.can_switch_engine() {
+            return self.flash(busy());
+        }
+        if self.settings.engine.as_deref() != Some(&engine) {
+            self.select_engine(engine);
+        }
+    }
+
     fn select_engine(&mut self, engine: String) {
         self.set_engine(engine);
         self.sync_models();
@@ -8336,15 +9950,28 @@ impl App {
     }
 
     fn set_engine(&mut self, engine: String) {
-        let from = self.task.is_some().then(|| self.engine_name());
-        if self.task.is_some()
+        if self.settings.engine.as_deref() != Some(&engine) {
+            self.forget_context();
+        }
+        let instance = self.instance_for(&engine);
+        self.set_task_engine(engine.clone(), instance);
+        self.remember_engine(&engine);
+        self.settings.model = None;
+        self.settings.effort = None;
+        self.recall_choice();
+    }
+
+    fn can_switch_in_place(&self, engine: &str) -> bool {
+        self.task.is_some()
             && !self.closed
             && self.supports("engineSwitchProtocol")
             && !self.settings.workers
             && self.settings.engine.as_deref() != Some("agy")
             && engine != "agy"
-        {
-            let instance = self.instance_for(&engine);
+    }
+
+    fn set_task_engine(&mut self, engine: String, instance: Option<String>) {
+        if self.can_switch_in_place(&engine) {
             if let Some(current) = &self.settings.engine {
                 let previous = self.previous_engine.get_or_insert_with(|| PreviousEngine {
                     id: current.clone(),
@@ -8352,6 +9979,7 @@ impl App {
                     model: self.settings.model.clone(),
                     effort: self.settings.effort.clone(),
                     fast: self.speed_fast,
+                    context: self.model_preference,
                 });
                 if previous.id == engine
                     && previous.instance.as_ref().and_then(Option::as_ref) == instance.as_ref()
@@ -8359,7 +9987,7 @@ impl App {
                     self.previous_engine = None;
                 }
             }
-            self.settings.engine = Some(engine.clone());
+            self.settings.engine = Some(engine);
             self.task_instance = Some(instance);
             let name = self.engine_name();
             self.flash(trf!(
@@ -8367,22 +9995,20 @@ impl App {
                 "{name} recevra le prochain message"
             ));
         } else {
-            self.settings.engine = Some(engine.clone());
+            let from = self.task.is_some().then(|| self.engine_name());
+            self.settings.engine = Some(engine);
             if let Some(from) = from {
-                self.switch_engine(&from);
+                self.switch_engine(&from, instance);
             }
         }
-        self.remember_engine(&engine);
-        self.settings.model = None;
-        self.settings.effort = None;
-        self.recall_choice();
     }
 
-    fn switch_engine(&mut self, from: &str) {
+    fn switch_engine(&mut self, from: &str, instance: Option<String>) {
         let Some(task) = self.task.clone() else {
             return;
         };
         if !self.closed {
+            self.settings.code_mode = self.code_mode();
             self.call(Call::Close, "harness_close", json!({ "taskId": task }));
             self.engine_switch = Some(None);
             self.closed = true;
@@ -8391,8 +10017,7 @@ impl App {
         if let Some(past) = &mut self.past {
             (past.account, past.instance) = (None, None);
         }
-        self.task_instance =
-            Some(self.instance_for(self.settings.engine.as_deref().unwrap_or_default()));
+        self.task_instance = Some(instance);
         // The conversation says it with the next message, from the journal (`task.engine_changed`).
         let to = self.engine_name();
         self.flash(trf!(
@@ -8402,6 +10027,9 @@ impl App {
     }
 
     fn submit_shell(&mut self) {
+        if self.deleting_active() {
+            return self.flash(Self::delete_in_progress());
+        }
         if self.shell_pending.is_some() || self.editor.text().trim().is_empty() {
             return;
         }
@@ -8432,26 +10060,25 @@ impl App {
         self.shell_pending.is_some()
     }
 
-    fn steerable(text: &str, images: &[Image]) -> bool {
-        images.is_empty()
-            && text.len() <= 16_384
+    fn steerable(text: &str) -> bool {
+        text.len() <= 16_384
             && !text.contains('\0')
-            && paste::placeholders(text).is_empty()
             && matches!(super::ranges::mentions(text), Ok(ranges) if ranges.is_empty())
     }
 
     pub fn composer_steers(&self) -> bool {
         self.steering_target().is_some()
             && !self.editor.has_files()
-            && Self::steerable(&self.editor.expanded(), &self.images)
+            && self.editor.image_ranges().next().is_none()
+            && Self::steerable(&self.editor.expanded())
     }
 
     fn outgoing(&self) -> Outgoing {
-        let (text, files) = self.editor.expanded_with_files();
+        let (text, files, images) = self.editor.expanded_with_attachments();
         Outgoing {
             text,
             files,
-            images: self.images.clone(),
+            images,
         }
     }
 
@@ -8467,7 +10094,6 @@ impl App {
     /// The input is empty again: what it held went, or waits in line, with its images.
     fn take_input(&mut self) {
         self.editor.take();
-        self.images.clear();
         self.undo.clear();
         self.redo.clear();
     }
@@ -8503,6 +10129,7 @@ impl App {
             || self.compact_requested
             || self.range_send.is_some()
             || self.steering.is_some()
+            || self.plan_waiting_turn
             || self.shell_pending.is_some()
         {
             return;
@@ -8709,7 +10336,6 @@ impl App {
         self.finish_history_search(false);
         let typed = self.outgoing();
         self.editor.take();
-        self.images.clear();
         for message in messages.into_iter().chain([typed]) {
             if message.text.is_empty() {
                 continue;
@@ -8717,23 +10343,37 @@ impl App {
             if !self.editor.is_empty() {
                 self.editor.insert('\n');
             }
-            let offset = self.images.len();
-            let mut start = 0;
-            for file in message.files {
-                let before = &message.text[start..file.range.start];
-                self.editor
-                    .insert_verbatim(&shift_images(before, message.images.len(), offset));
-                start = file.range.end;
-                self.editor.join_file(&message.text[file.range], file.block);
-            }
-            self.editor.insert_verbatim(&shift_images(
-                &message.text[start..],
-                message.images.len(),
-                offset,
-            ));
-            self.images.extend(message.images);
+            self.insert_outgoing(message);
         }
-        self.number_images();
+        self.editor.number_images();
+    }
+
+    fn insert_outgoing(&mut self, message: Outgoing) {
+        let mut images = message.images.into_iter().peekable();
+        let mut start = 0;
+        for file in message.files {
+            while images
+                .peek()
+                .is_some_and(|image| image.range.end <= file.range.start)
+            {
+                let image = images.next().expect("peeked image");
+                self.editor
+                    .insert_verbatim(&message.text[start..image.range.start]);
+                self.editor.insert_image(image.image);
+                start = image.range.end;
+            }
+            self.editor
+                .insert_verbatim(&message.text[start..file.range.start]);
+            start = file.range.end;
+            self.editor.join_file(&message.text[file.range], file.block);
+        }
+        for image in images {
+            self.editor
+                .insert_verbatim(&message.text[start..image.range.start]);
+            self.editor.insert_image(image.image);
+            start = image.range.end;
+        }
+        self.editor.insert_verbatim(&message.text[start..]);
     }
 
     /// Sends a message, or says why it cannot go yet, having sent nothing.
@@ -8747,12 +10387,28 @@ impl App {
         mode: Option<&str>,
         blocks: &[String],
     ) -> Result<(), String> {
+        if self.plan_waiting_turn {
+            return Err(tr!(
+                "Waiting for the plan decision to start its turn…",
+                "En attente du démarrage du tour de décision du plan…"
+            )
+            .to_owned());
+        }
+        if self.signing_out {
+            return Err(tr!("Signing out…", "Déconnexion en cours…").to_owned());
+        }
         if self.starting {
             return Err(tr!(
                 "the harness is still starting, try again in a moment",
                 "le harness démarre encore, réessaie dans un instant"
             )
             .to_owned());
+        }
+        if self.task.is_none()
+            && !self.extra_directories.is_empty()
+            && !self.extra_directories_supported()
+        {
+            return Err(Self::extra_directories_unavailable().to_owned());
         }
         let system = if self.task.is_none() {
             self.project_system()?.cloned()
@@ -8768,6 +10424,10 @@ impl App {
             .to_owned());
         }
         let Some(engine) = self.settings.engine.clone() else {
+            if self.engines_error.take().is_some() {
+                self.engines_listed = false;
+                self.call(Call::Engines, "harness_engines", Value::Null);
+            }
             if self.bash_harness && self.engines_listed {
                 return Err(tr!(
                     "No Bash engine is available. Check /doctor.",
@@ -8822,6 +10482,14 @@ impl App {
             }
         }
         let mut params = self.message(&message)?;
+        if self.task.is_none() || self.closed {
+            crate::code_mode_option(&self.status, self.settings.code_mode, &mut params)?;
+        } else if self.settings.code_mode && self.attached_code_mode() == Some(false) {
+            return Err(tr!(
+                "This open session has Code Mode off. Use /codemode off to join it or /new to enable it.",
+                "Code Mode est désactivé dans cette session ouverte. Utilise /modecode off pour la rejoindre ou /nouveau pour l’activer."
+            ).to_owned());
+        }
         if let Some(system) = system {
             system.put(&mut params);
         }
@@ -8882,7 +10550,7 @@ impl App {
             }
         }
         self.plan_turn = mode.is_none() && self.settings.mode == PLAN;
-        self.plan_offer = None;
+        self.clear_plan_proposal();
         let text = message.text.clone();
         // A scoped review can be retried from its picker with the same permissions.
         self.in_flight = mode.is_none().then_some(message);
@@ -8908,12 +10576,7 @@ impl App {
         (self.waiting, self.phase, self.phase_asked) = (true, None, Some(self.tick));
         // A new task has spent nothing yet; a past one, what its journal says once read.
         self.turn_usd = self.activity.usd.or(self.past.is_none().then_some(0.0));
-        self.turn_seq = self
-            .activity_events
-            .iter()
-            .filter_map(|event| event["seq"].as_u64())
-            .max()
-            .unwrap_or(0);
+        self.turn_seq = self.latest_activity_seq();
         self.footer_open = false;
         match &self.task {
             Some(_) => self.send_turn(params),
@@ -8934,7 +10597,16 @@ impl App {
         // One prepared for something else is removed, and none is asked for now:
         // a preparation sent beside its own first message would race it.
         let task = match self.prepared.take() {
-            Some(prepared) if prepared.is_for(&engine, &instance, &placement) => prepared.task,
+            Some(prepared) if prepared.is_for(&engine, &instance, &placement) => {
+                // A failed or expired preparation can disappear silently along
+                // with its folder. Ask the harness to ensure it exists again
+                // under the same task id before sending the first message.
+                if let Some(own) = &mut self.own_folder {
+                    own.path = None;
+                    own.asked = false;
+                }
+                prepared.task
+            }
             other => {
                 self.prepared = other;
                 self.drop_prepared();
@@ -8964,16 +10636,6 @@ impl App {
             "permissionMode": self.settings.mode,
         });
         let images = Self::images(message)?;
-        // A marker with no image (a message recalled from the history) would go as bare text.
-        if let Some((_, number)) = paste::placeholders(&message.text)
-            .into_iter()
-            .find(|(_, number)| message.images.get(number.wrapping_sub(1)).is_none())
-        {
-            return Err(trf!(
-                "[Image #{number}] has no image attached any more: paste it again, or remove it",
-                "[Image #{number}] n’a plus d’image jointe : colle-la à nouveau, ou retire-la"
-            ));
-        }
         if !images.is_empty() {
             params["images"] = json!(images);
         }
@@ -8983,6 +10645,7 @@ impl App {
         if let Some(effort) = &self.settings.effort {
             params["effort"] = json!(effort);
         }
+        self.put_context(&mut params);
         if let Some(speed_fast) = self.speed_fast {
             if let Some(tier) = self.fast_tier().filter(|_| speed_fast) {
                 params["fast"] = tier["id"].clone();
@@ -9005,6 +10668,7 @@ impl App {
         match &self.task {
             // A past task: the harness opens it again with this message.
             Some(_) if self.closed => {
+                self.live_code_modes.remove(&task);
                 if let (Some(_), Some(past)) = (self.previous_engine.take(), &mut self.past) {
                     (past.account, past.instance) = (None, None);
                 }
@@ -9053,7 +10717,15 @@ impl App {
             .ssh_host()
             .is_none()
             .then_some(self.settings.folder.as_path());
-        super::custom::commands(self.settings.user.as_deref(), project)
+        let mut commands = super::custom::commands(self.settings.user.as_deref(), project);
+        for plugin in &self.plugins {
+            for (name, body) in &plugin.commands {
+                commands
+                    .entry(format!("{}:{name}", plugin.name))
+                    .or_insert_with(|| super::custom::Custom::from_plugin(&plugin.name, body));
+            }
+        }
+        commands
     }
 
     fn run_custom(&mut self, name: &str, args: &str) -> bool {
@@ -9085,9 +10757,8 @@ impl App {
             .find(|prompt| prompt.command.to_lowercase() == name)
     }
 
-    /// `/server:prompt words`: the harness gives the prompt's text, sent then as typed
-    /// (`Call::McpPrompt`). The command stays in the input until then.
-    fn run_prompt(&mut self, name: &str) -> bool {
+    /// Fetch the prompt after its arguments have been confirmed.
+    fn run_prompt(&mut self, name: &str, args: &str) -> bool {
         let (Some(prompt), Some(task)) = (self.prompt_named(name), self.task.clone()) else {
             return false;
         };
@@ -9095,12 +10766,6 @@ impl App {
             self.flash(busy());
             return true;
         }
-        // The words as a message would send them: a long paste folded in the input counts
-        // whole, not by its placeholder.
-        let expanded = self.editor.expanded();
-        let args = dialog::slash_parts(expanded.trim_start())
-            .1
-            .unwrap_or_default();
         match prompt.params(&task, args) {
             Ok(params) => {
                 self.prompts_run += 1;
@@ -9211,8 +10876,9 @@ impl App {
 
     fn value_choices(&self, kind: PickerKind) -> Vec<Choice> {
         match kind {
-            PickerKind::Engine => self.engine_choices(),
+            PickerKind::Engine | PickerKind::Login => self.engine_choices(),
             PickerKind::Model => self.model_choices(false),
+            PickerKind::Context | PickerKind::AutoCompact => self.context_choices(kind, None),
             PickerKind::Effort => self
                 .efforts()
                 .iter()
@@ -9248,57 +10914,11 @@ impl App {
         self.dialog = Some(Dialog::Picker(picker));
     }
 
-    fn run_value(&mut self, command: &str, value: &str) {
-        let Some(kind) = dialog::value_kind(command) else {
-            return;
-        };
-        let choices = self.value_choices(kind);
-        // Prefer an identifier over a display name shared by more than one choice.
-        let choice = choices
-            .iter()
-            .find(|choice| !choice.id.is_empty() && choice.id.eq_ignore_ascii_case(value))
-            .or_else(|| {
-                choices.iter().find(|choice| {
-                    !choice.id.is_empty() && choice.label.to_lowercase() == value.to_lowercase()
-                })
-            });
-        if let Some(choice) = choice {
-            self.editor.take();
-            self.pick_value(kind, choice.clone());
-        } else {
-            let valid = choices
-                .iter()
-                .filter(|choice| !choice.id.is_empty())
-                .map(|choice| choice.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.flash(if valid.is_empty() {
-                tr!(
-                    "no value available yet",
-                    "aucune valeur disponible pour le moment"
-                )
-                .into()
-            } else {
-                trf!(
-                    "Unknown value: {value}. Choose: {valid}",
-                    "Valeur inconnue : {value}. Choix : {valid}"
-                )
-            });
-        }
-    }
-
-    fn pick_value(&mut self, kind: PickerKind, choice: Choice) {
-        self.pick(kind, choice);
-        // A model named with an argument is already chosen. Its effort can be set separately.
-        if kind == PickerKind::Model {
-            self.dialog = None;
-        }
-    }
-
     fn open_diff(&mut self, path: Option<String>) {
         let mut viewer = super::diff::Viewer {
             requested_path: path,
             palette: self.palette(),
+            custom_theme: self.custom_theme(),
             ..Default::default()
         };
         if let Some(task) = &self.task {
@@ -9432,7 +11052,9 @@ impl App {
             self.undo_confirmed.insert(task);
         }
         if let Some(prompt) = result["prompt"].as_str() {
-            if !redo || (self.images.is_empty() && self.editor.expanded() == prompt) {
+            if !redo
+                || (self.editor.image_ranges().next().is_none() && self.editor.expanded() == prompt)
+            {
                 self.finish_history_search(false);
                 let before = self.snapshot();
                 self.editor.set(if redo {
@@ -9440,7 +11062,6 @@ impl App {
                 } else {
                     prompt.to_owned()
                 });
-                self.images.clear();
                 self.clipboard_read = None;
                 self.history_at = None;
                 self.draft = None;
@@ -9460,6 +11081,12 @@ impl App {
         };
         if self.edit_revision.is_some_and(|known| known >= seq) {
             return;
+        }
+        if let Ok(seq) = u64::try_from(seq) {
+            if self.plan_seq.is_none_or(|known| seq > known) {
+                self.plan_seq = Some(seq);
+                self.clear_plan_proposal();
+            }
         }
         self.turn_edit = match self.turn_edit {
             Some(TurnEditProgress::Requested) => Some(TurnEditProgress::Notified),
@@ -9529,6 +11156,7 @@ impl App {
             self.transcript = Transcript::default();
             self.transcript.set_mentions(self.mention_names());
             self.transcript.history(entries, Some(head));
+            self.read_subtools();
             self.turns = self
                 .transcript
                 .items
@@ -9663,6 +11291,10 @@ impl App {
         let past = Past {
             id: id.clone(),
             coordinator: None,
+            origin: Some(sessions::ForkOrigin {
+                task: source.clone(),
+                turn: point.turn,
+            }),
             repo: self.settings.folder.clone(),
             engine: self.settings.engine.clone().unwrap_or_default(),
             engine_named: true,
@@ -9718,11 +11350,13 @@ impl App {
 
     fn rules_picker(&mut self) -> Option<&mut Picker> {
         match &mut self.dialog {
-            Some(Dialog::Picker(picker) | Dialog::Confirm { picker, .. })
-                if picker.kind == PickerKind::Rules =>
-            {
-                Some(picker)
-            }
+            Some(
+                Dialog::Picker(picker)
+                | Dialog::Confirm {
+                    picker: Some(picker),
+                    ..
+                },
+            ) if picker.kind == PickerKind::Rules => Some(picker),
             _ => None,
         }
     }
@@ -9749,7 +11383,7 @@ impl App {
             self.dialog = Some(Dialog::Confirm {
                 title: tr!("Revoke project rule?", "Révoquer la règle du projet ?"),
                 message: trf!("{tool} on {server}", "{tool} sur {server}"),
-                picker,
+                picker: Some(picker),
                 action: Confirmation::RevokeRule {
                     project,
                     rule: choice.id,
@@ -9770,9 +11404,21 @@ impl App {
         else {
             return;
         };
-        self.dialog = Some(Dialog::Picker(picker));
+        self.dialog = picker.map(Dialog::Picker);
         if action == Some(KeyAction::Submit) {
             match pending {
+                Confirmation::Command(id) => self.execute_slash(id),
+                Confirmation::Restart => self.restart_client(true),
+                Confirmation::Logout(target) => {
+                    self.dialog = None;
+                    if self.busy || self.halting || self.starting || self.signing_out {
+                        return self.flash(busy());
+                    }
+                    self.signing_out = true;
+                    self.drop_prepared();
+                    self.call(Call::Logout, target.method, target.params);
+                    self.flash(tr!("Signing out…", "Déconnexion en cours…"));
+                }
                 Confirmation::RevokeRule { project, rule } => self.call(
                     Call::RuleRevoked(self.rules_read, rule.clone()),
                     "harness_project_rule_revoke",
@@ -9784,6 +11430,12 @@ impl App {
                     json!({ "taskId": task, "expectedTurn": turn, "agentId": agent }),
                 ),
                 Confirmation::DeleteSession { task } => {
+                    if self.task.as_ref() == Some(&task) && !self.session_idle() {
+                        return self.flash(tr!(
+                            "Wait for the current turn to finish before deleting the session.",
+                            "Attends la fin du tour pour supprimer la session."
+                        ));
+                    }
                     self.call(
                         Call::SessionDeleted(task.clone()),
                         "harness_delete",
@@ -9793,6 +11445,10 @@ impl App {
                     self.deleting.insert(task);
                     self.refresh_session_list();
                 }
+                Confirmation::UseProjectFolder(folder) if self.settings.folder == folder => {
+                    self.set_place("folder");
+                }
+                Confirmation::UseProjectFolder(_) => {}
             }
         }
     }
@@ -9899,13 +11555,17 @@ impl App {
         // A screen too small for a row of the panel sends nothing: its confirmation and
         // its line of `a` wait for a screen that shows them.
         let hidden = self.mcps.panel.hidden.get();
-        if let Some(name) = self.mcps.panel.removing.clone() {
+        if let Some((reference, label)) = self.mcps.panel.removing.clone() {
             match action {
                 Some(KeyAction::Submit) if hidden => {}
                 Some(KeyAction::Submit) => {
                     self.mcps.panel.removing = None;
-                    let params = json!({ "name": name });
-                    self.call(Call::McpRemove(name), "harness_mcp_remove", params);
+                    let params = json!({ "name": reference });
+                    self.call(
+                        Call::McpRemove(reference, label),
+                        "harness_mcp_remove",
+                        params,
+                    );
                 }
                 Some(KeyAction::Cancel) => self.mcps.panel.removing = None,
                 _ => {}
@@ -9978,13 +11638,13 @@ impl App {
                 _ => self.flash(tr!("select a server first", "choisis d’abord un serveur")),
             };
         };
-        let name = server.name.clone();
+        let reference = server.reference().to_owned();
         use mcp_panel::Act;
         let act = match key {
             // In a session, the statuses again; before it, this server probed again.
             'r' if session => return self.reload_mcps(),
             'r' if status == "connecting" => Act::Nothing,
-            'r' => return self.mcp_switch(&name, false),
+            'r' => return self.mcp_switch(&reference, false),
             'i' => mcp_panel::auth(&server, &status),
             ' ' => mcp_panel::space(&server, &status, session),
             _ => mcp_panel::remove(&server, &status),
@@ -9992,21 +11652,21 @@ impl App {
         match act {
             Act::Nothing => {}
             Act::Refuse(said) => self.flash(said),
-            Act::SignIn => self.mcp_sign_in(&name, server.user_source()),
+            Act::SignIn => self.mcp_sign_in(&reference, &server.name, server.user_source()),
             Act::Connect => {
                 let deferred = (self.settings.folder.clone(), server.key());
                 self.mcps.deferred.remove(&deferred);
-                self.mcp_switch(&name, false);
+                self.mcp_switch(&reference, false);
             }
-            Act::Disconnect => self.mcp_switch(&name, true),
+            Act::Disconnect => self.mcp_switch(&reference, true),
             Act::Enable(enabled) => {
-                self.mcps.busy.insert(name.clone());
-                let params = json!({ "name": name, "enabled": enabled });
+                self.mcps.busy.insert(reference.clone());
+                let params = json!({ "name": reference, "enabled": enabled });
                 let (opening, scope) = (self.mcps.opening, self.mcp_scope());
                 let call = Call::McpEnable {
                     opening,
                     scope,
-                    name,
+                    name: reference,
                     enabled,
                 };
                 self.call(call, "harness_mcp_enable", params);
@@ -10019,7 +11679,7 @@ impl App {
                 let deferred = (self.settings.folder.clone(), server.key());
                 self.mcps.deferred.remove(&deferred);
             }
-            Act::Remove => self.mcps.panel.removing = Some(name),
+            Act::Remove => self.mcps.panel.removing = Some((reference, server.name)),
         }
     }
 
@@ -10046,7 +11706,7 @@ impl App {
                 .servers
                 .iter()
                 .flatten()
-                .find(|server| server.name == name)
+                .find(|server| server.reference() == name)
                 .and_then(|server| server.user_source().map(str::to_owned));
             // A project's declaration: the harness probes only the user's sources.
             return match source {
@@ -10096,9 +11756,9 @@ impl App {
     /// The OAuth sign-in of server `name`: its box opens at once, its page once the harness
     /// gives it. A sign-in still waiting stops first. Before the task, the declaration of
     /// `source`; with one, none: the harness refuses a source with `taskId`.
-    fn mcp_sign_in(&mut self, name: &str, source: Option<&str>) {
+    fn mcp_sign_in(&mut self, name: &str, label: &str, source: Option<&str>) {
         self.cancel_mcp_login();
-        let mut sign_in = SignIn::new(name, name, SignInKind::Mcp);
+        let mut sign_in = SignIn::new(name, label, SignInKind::Mcp);
         self.sign_ins += 1;
         sign_in.attempt = self.sign_ins;
         self.dialog = Some(Dialog::SignIn(sign_in));
@@ -10217,7 +11877,7 @@ impl App {
                 self.mcps.origins = rows
                     .into_iter()
                     .filter_map(Server::read)
-                    .map(|server| (server.name.clone(), server))
+                    .map(|server| (server.reference().to_owned(), server))
                     .collect();
                 let read_for = (self.settings.engine.clone(), self.settings.folder.clone());
                 self.mcps.origins_for = Some(read_for);
@@ -10281,7 +11941,7 @@ impl App {
                         if listing {
                             self.mcps.origins = servers
                                 .iter()
-                                .map(|server| (server.name.clone(), server.clone()))
+                                .map(|server| (server.reference().to_owned(), server.clone()))
                                 .collect();
                             let read_for =
                                 (self.settings.engine.clone(), self.settings.folder.clone());
@@ -10296,8 +11956,16 @@ impl App {
                                 _ => *server = self.mcps.with_origin(server.clone()),
                             }
                         }
-                        servers.sort_by(|a, b| (&a.name, &a.source).cmp(&(&b.name, &b.source)));
-                        servers.dedup_by(|a, b| (&a.name, &a.source) == (&b.name, &b.source));
+                        servers.sort_by(|a, b| {
+                            (&a.name, &a.source, a.reference()).cmp(&(
+                                &b.name,
+                                &b.source,
+                                b.reference(),
+                            ))
+                        });
+                        servers.dedup_by(|a, b| {
+                            a.reference() == b.reference() && a.source == b.source
+                        });
                         // Once per opening, before the task: every server the harness may
                         // start, a few at a time; never one turned off or not trusted.
                         // One asked by `r` meanwhile stays first, and none goes twice.
@@ -10311,7 +11979,7 @@ impl App {
                                 })
                                 .filter_map(|server| {
                                     let source = server.user_source()?;
-                                    Some((server.name.clone(), Some(source.to_owned())))
+                                    Some((server.reference().to_owned(), Some(source.to_owned())))
                                 })
                                 .filter(|key| {
                                     !mcps.queue.contains(key) && !mcps.probing.contains(key)
@@ -10343,7 +12011,7 @@ impl App {
                             .servers
                             .iter_mut()
                             .flatten()
-                            .find(|server| server.name == name)
+                            .find(|server| server.reference() == name)
                         {
                             server.status = status.to_owned();
                             server.error = error.map(str::to_owned);
@@ -10430,19 +12098,19 @@ impl App {
                 ));
                 self.reload_mcps();
             }
-            (Call::McpRemove(name), Ok(_)) => {
+            (Call::McpRemove(reference, name), Ok(_)) => {
                 self.toast(trf!(
                     "MCP server \"{name}\" removed",
                     "Serveur MCP « {name} » retiré"
                 ));
-                let key = (name, Some("user".to_owned()));
+                let key = (reference, Some("user".to_owned()));
                 if let Some(servers) = &mut self.mcps.servers {
                     servers.retain(|server| server.key() != key);
                 }
                 self.mcps.probed.remove(&key);
                 self.mcps.queue.retain(|queued| *queued != key);
             }
-            (Call::McpAdd(_) | Call::McpRemove(_), Err(error)) => self.flash(error),
+            (Call::McpAdd(_) | Call::McpRemove(..), Err(error)) => self.flash(error),
             (Call::McpLogin(attempt), result) => {
                 if self
                     .mcps
@@ -10764,7 +12432,7 @@ impl App {
             self.dialog = Some(Dialog::Confirm {
                 title: tr!("Interrupt sub-agent?", "Interrompre le sous-agent ?"),
                 message: trf!("Stop {label}?", "Arrêter {label} ?"),
-                picker,
+                picker: Some(picker),
                 action: Confirmation::InterruptAgent {
                     task,
                     turn,
@@ -10892,8 +12560,9 @@ impl App {
         };
         match super::export::Export::parse(args, task, folder) {
             Ok(export) => {
+                self.exports += 1;
                 self.call(
-                    Call::Export(export),
+                    Call::Export(self.exports, export),
                     "harness_transcript",
                     json!({ "taskId": task }),
                 );
@@ -11089,10 +12758,11 @@ impl App {
             _ => return,
         };
         let filter = picker.filter.clone();
+        let tree = picker.session_tree;
         let selected = picker.chosen();
         let index = picker.selected;
         self.sort_sessions();
-        let mut picker = self.session_picker(filter);
+        let mut picker = self.session_picker_layout(filter, tree);
         let visible = picker.visible();
         picker.selected = selected
             .and_then(|choice| visible.iter().position(|row| row.id == choice.id))
@@ -11155,8 +12825,68 @@ impl App {
         }
     }
 
+    fn new_session(&mut self, close: bool) {
+        self.cancel_range_send();
+        if let Some(previous) = self.project_system.take() {
+            let current = config::project_system(&self.settings.folder);
+            if previous != current {
+                self.drop_prepared();
+            }
+            self.project_system = Some(current);
+        }
+        self.engine_switch = None;
+        self.previous_engine = None;
+        if let Some(task) = self.task.take() {
+            if close {
+                self.call(Call::Close, "harness_close", json!({ "taskId": task }));
+            }
+            // Without a project, the new session gets a folder of its own too.
+            if let Some(own) = self.own_folder.clone().filter(|own| own.task == task) {
+                self.work_alone(own.reason);
+            }
+        }
+        // A turn stopped on the task left behind ends there: its idle no longer
+        // concerns this session, whose messages go at once.
+        self.halting = false;
+        self.compact_requested = false;
+        self.compacting_since = None;
+        self.task_instance = None;
+        self.worktree = None;
+        self.worktree_reading = false;
+        self.task_creation_read = false;
+        self.extra_directories.clear();
+        self.goal = Value::Null;
+        self.goal_mutating = false;
+        self.goal_show = false;
+        self.transcript = Transcript::default();
+        self.title = None;
+        self.activity = Activity::default();
+        self.activity_events.clear();
+        self.context_after = 0;
+        self.previous_context = None;
+        self.turn_seq = 0;
+        self.turn_sent_ms = 0;
+        self.reset_turn_edits();
+        self.cards.clear();
+        self.forget_asked();
+        // The input keeps its text and its images together for the new session.
+        (self.past, self.closed) = (None, false);
+        self.turns = 0;
+        self.clear_session_model();
+        self.reading = ReadingPosition::default();
+        self.find = None;
+        // A new session: where it goes is read again, its model list follows.
+        if let Some(engine) = self.settings.engine.clone() {
+            self.refresh_login(&engine);
+        }
+        self.sync_models();
+    }
+
     fn command(&mut self, id: &str) {
         self.dialog = None;
+        if self.deleting_active() && id != "quit" {
+            return self.flash(Self::delete_in_progress());
+        }
         match id {
             "new" | "review" if self.ssh_host().is_some() => self.flash(tr!(
                 "Use /resume to choose an existing SSH session",
@@ -11171,48 +12901,13 @@ impl App {
                 "En attente de la réponse du tour au message…"
             )),
             "new" if self.busy => self.flash(busy()),
-            "new" => {
-                self.cancel_range_send();
-                if let Some(previous) = self.project_system.take() {
-                    let current = config::project_system(&self.settings.folder);
-                    if previous != current {
-                        self.drop_prepared();
-                    }
-                    self.project_system = Some(current);
-                }
-                self.engine_switch = None;
-                self.previous_engine = None;
-                if let Some(task) = self.task.take() {
-                    self.call(Call::Close, "harness_close", json!({ "taskId": task }));
-                    // Without a project, the new session gets a folder of its own too.
-                    if let Some(own) = self.own_folder.clone().filter(|own| own.task == task) {
-                        self.work_alone(own.reason);
-                    }
-                }
-                // A turn stopped on the task left behind ends there: its idle no longer
-                // concerns this session, whose messages go at once.
-                self.halting = false;
-                self.compact_requested = false;
-                self.compacting_since = None;
-                self.task_instance = None;
-                self.transcript = Transcript::default();
-                self.title = None;
-                self.activity = Activity::default();
-                self.activity_events.clear();
-                self.reset_turn_edits();
-                self.cards.clear();
-                self.forget_asked();
-                // The input keeps its text and its images together for the new session.
-                (self.past, self.closed) = (None, false);
-                self.turns = 0;
-                self.reading = ReadingPosition::default();
-                self.find = None;
-                // A new session: where it goes is read again, its model list follows.
-                if let Some(engine) = self.settings.engine.clone() {
-                    self.refresh_login(&engine);
-                }
-                self.sync_models();
+            "new" => self.new_session(true),
+            "delete" => self.current_delete(),
+            "place" => self.open_place(),
+            "add-dir" => {
+                self.add_directory("");
             }
+
             "engine" if self.task.is_some() && !self.can_switch_engine() => self.flash(busy()),
             "engine" => {
                 // Every engine the harness announced: one that is off or not signed in
@@ -11234,6 +12929,8 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
                 self.refresh_model_picker();
             }
+            "context" => self.open_context_control(PickerKind::Context, None),
+            "autocompact" => self.open_context_control(PickerKind::AutoCompact, None),
             "effort" => {
                 if !self.open_efforts() {
                     self.flash(tr!(
@@ -11292,6 +12989,7 @@ impl App {
             },
             "resume" if self.busy => self.flash(busy()),
             "resume" => {
+                self.sessions_modal = false;
                 self.settings.resume = Some(Resume::Pick {
                     all: self.ssh_host().is_some(),
                 });
@@ -11304,30 +13002,69 @@ impl App {
             // `[↓]` on the status line: back to the end of the conversation, as ctrl+end.
             "follow" => self.follow_conversation(),
             "plan" => self.toggle_plan(),
-            "skills" => self.open_skills(false),
+            "goal" => self.goal_command(""),
+            "btw" => self.side_question(""),
+            "vim" => {
+                let enabled = self.settings.chrome.vim != Some(true);
+                self.settings.chrome.vim = Some(enabled);
+                self.vim_normal = false;
+                self.vim_operator = None;
+                self.toast(if enabled {
+                    tr!("Vim composer enabled", "Saisie Vim activée")
+                } else {
+                    tr!("Vim composer disabled", "Saisie Vim désactivée")
+                });
+            }
+            "skills" => self.open_skills(None),
+            "codemode" => self.set_code_mode(!self.code_mode()),
             "agents" => self.open_agents(),
             "workers" => self.open_workers(),
             "rules" => self.open_rules(),
             "init" => self.send_command_prompt(INIT_PROMPT.into(), None),
             "review" => self.open_review(),
             "lang" => self.open_languages(),
+            "config" => {
+                let hint = if self.settings.chrome.show_composer_context() {
+                    tr!("On · Select to hide", "Activé · Choisir pour masquer")
+                } else {
+                    tr!("Off · Select to show", "Désactivé · Choisir pour afficher")
+                };
+                self.dialog = Some(Dialog::Picker(Picker::new(
+                    PickerKind::Config,
+                    tr!("Settings", "Réglages"),
+                    vec![Choice::new(
+                        "composer_context",
+                        tr!("Composer context", "Contexte dans la saisie"),
+                        hint,
+                    )]
+                    .into_iter()
+                    .chain(self.preference_rows())
+                    .collect(),
+                )));
+            }
             "theme" => {
-                let choices = vec![
+                let mut choices = vec![
                     Choice::new("auto", tr!("Automatic", "Automatique"), ""),
                     Choice::new("dark", tr!("Dark", "Sombre"), ""),
                     Choice::new("light", tr!("Light", "Clair"), ""),
                 ];
-                let mut picker = Picker::new(PickerKind::Theme, tr!("Theme", "Thème"), choices);
-                picker.selected = match self
+                if let Some(user) = &self.settings.user {
+                    choices.extend(theme::names(user).into_iter().map(|name| {
+                        Choice::new(&name, &name, tr!("user theme", "thème utilisateur"))
+                    }));
+                }
+                let active = self
                     .settings
                     .chrome
                     .theme
-                    .unwrap_or(theme::Preference::Auto)
-                {
-                    theme::Preference::Auto => 0,
-                    theme::Preference::Dark => 1,
-                    theme::Preference::Light => 2,
-                };
+                    .as_ref()
+                    .map_or("auto", theme::Preference::name);
+                let mut picker = Picker::new(PickerKind::Theme, tr!("Theme", "Thème"), choices);
+                picker.selected = picker
+                    .choices
+                    .iter()
+                    .position(|choice| choice.id == active)
+                    .unwrap_or_default();
                 self.dialog = Some(Dialog::Picker(picker));
             }
             "density" => {
@@ -11348,6 +13085,7 @@ impl App {
                 self.dialog = Some(Dialog::Picker(picker));
             }
             "login" => self.open_login(),
+            "logout" => self.open_logout(),
             "doctor" => self.open_doctor(),
             "update" => self.start_update(),
             "status" => self.open_status(),
@@ -11367,11 +13105,12 @@ impl App {
                     "aucune tâche dans cette session"
                 )),
             },
-            "copy" => self.copy_answer(),
+            "copy" => self.copy_answer(false),
             "export" => {
                 self.export("");
             }
             "help" => self.dialog = Some(Dialog::Help(Default::default())),
+            "restart" => self.restart_client(false),
             "quit" => self.quit = true,
             _ => {}
         }
@@ -11398,6 +13137,32 @@ impl App {
     }
 
     fn dialog_key(&mut self, key: KeyEvent, raw: KeyEvent, action: Option<KeyAction>) {
+        match self.dialog {
+            Some(Dialog::Arguments(_)) => return self.arguments_key(action, raw),
+            Some(Dialog::Find) => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !paste::altgr(&key);
+                return self.find_key(key, ctrl);
+            }
+            Some(Dialog::LoadingSessions) => {
+                if action == Some(KeyAction::Cancel) {
+                    self.cancel_session_listing();
+                }
+                return;
+            }
+            Some(Dialog::CheckingLogin { .. }) => {
+                if action == Some(KeyAction::Cancel) {
+                    self.dialog = None;
+                }
+                return;
+            }
+            Some(Dialog::Notice { .. }) => {
+                if matches!(action, Some(KeyAction::Cancel | KeyAction::Submit)) {
+                    self.dialog = None;
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(Dialog::Reader(reader)) = &mut self.dialog {
             match reader.key(action, raw) {
                 reader::Outcome::Stay => {}
@@ -11452,6 +13217,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::DenialNote { .. })) {
             return self.denial_note_key(action, key);
         }
+        if matches!(self.dialog, Some(Dialog::PlanNote { .. })) {
+            return self.plan_note_key(action, key);
+        }
         if matches!(self.dialog, Some(Dialog::Confirm { .. })) {
             return self.confirm_key(action);
         }
@@ -11481,7 +13249,7 @@ impl App {
                             row.favorite = favorite;
                         }
                     } else {
-                        picker.choices = self.model_choices(true);
+                        picker.choices = self.model_choices(!picker.model_argument);
                     }
                     picker.selected = picker
                         .visible()
@@ -11544,6 +13312,9 @@ impl App {
                 }
             }
             KeyCode::Enter => {
+                if picker.kind == PickerKind::Logout {
+                    return self.confirm_logout();
+                }
                 if picker.kind == PickerKind::Rules {
                     return self.confirm_revoke_rule();
                 }
@@ -11574,16 +13345,19 @@ impl App {
                     return;
                 }
                 if chosen.is_none()
-                    && matches!(
-                        kind,
-                        PickerKind::Model
-                            | PickerKind::Endpoints
-                            | PickerKind::ReviewBase
-                            | PickerKind::ReviewCommit
-                    )
+                    && (!picker.filter.is_empty()
+                        || matches!(
+                            kind,
+                            PickerKind::Model
+                                | PickerKind::Endpoints
+                                | PickerKind::ReviewBase
+                                | PickerKind::ReviewCommit
+                        ))
                 {
                     return;
                 }
+                let title = picker.title;
+                let draft = picker.model_draft.take();
                 let back = picker.back.take();
                 self.dialog = None;
                 if let Some(choice) = chosen {
@@ -11592,7 +13366,25 @@ impl App {
                     } else {
                         back
                     };
-                    self.pick(kind, choice);
+                    if let Some(draft) = draft {
+                        self.flash = None;
+                        self.pick_setting(kind, choice, draft);
+                        self.show_command_error(title);
+                    } else if matches!(
+                        kind,
+                        PickerKind::Config
+                            | PickerKind::Theme
+                            | PickerKind::Density
+                            | PickerKind::DefaultCompact
+                            | PickerKind::AutoCompact
+                            | PickerKind::Context
+                    ) {
+                        self.flash = None;
+                        self.pick(kind, choice);
+                        self.show_command_error(title);
+                    } else {
+                        self.pick(kind, choice);
+                    }
                     // A list the palette opened, or the one that follows it (a model's
                     // effort), leads back to the palette.
                     if let Some(Dialog::Picker(next)) = &mut self.dialog {
@@ -11617,25 +13409,15 @@ impl App {
             PickerKind::Command => {
                 if let Some(name) = choice.id.strip_prefix("custom:") {
                     self.run_custom(name, "");
-                } else if let Some(name) = choice.id.strip_prefix("mcp:") {
-                    // Its arguments are typed after it; one without a required one runs.
-                    let required = self
-                        .prompt_named(&name.to_lowercase())
-                        .is_some_and(|prompt| {
-                            prompt.arguments.iter().any(|(_, required)| *required)
-                        });
-                    self.editor.insert_str(&choice.label);
-                    match required {
-                        true => self.editor.insert(' '),
-                        false => self.submit(),
-                    }
+                } else if choice.id.starts_with("mcp:") {
+                    self.open_slash_choice(&choice);
                 } else {
                     self.command(&choice.id);
                 }
             }
             PickerKind::Copy => self.copied(choice.id),
             PickerKind::Fork => self.fork(&choice),
-            PickerKind::Agents | PickerKind::Rules => {}
+            PickerKind::Agents | PickerKind::Rules | PickerKind::Logout => {}
             PickerKind::Workers => self.pick_worker(choice.id),
             PickerKind::Review => match choice.id.as_str() {
                 "working" => {
@@ -11659,11 +13441,18 @@ impl App {
             )),
             PickerKind::ReviewCommit => self.run_review(&format!("Git commit {}.", choice.id)),
             PickerKind::ReviewCustom => {}
-            // A newer choice replaces one still waiting for its read.
-            PickerKind::Login => {
-                self.login_after_check = None;
-                self.choose_login(&choice.id);
-            }
+            PickerKind::Login => self.choose_login(&choice.id, false),
+            PickerKind::CodexLogin { select_engine } => match choice.id.as_str() {
+                "browser" | "device" => {
+                    self.start_oauth("codex", "Codex", "chatgpt", Some(&choice.id), select_engine)
+                }
+                _ => self.flash(crate::doctor::via_cli("codex")),
+            },
+            PickerKind::GrokLogin => match choice.id.as_str() {
+                "device" => self.start_oauth("grok", "Grok", "grok", Some("device"), false),
+                "cli" => self.flash(crate::doctor::via_cli("grok")),
+                _ => {}
+            },
             PickerKind::OpenRouterModels => self.pick_openrouter_model(choice),
             PickerKind::EndpointModels => {}
             PickerKind::Endpoints => {
@@ -11704,11 +13493,6 @@ impl App {
             PickerKind::Engine if choice.id == OPENAI_COMPATIBLE && !self.bash_harness => {
                 self.open_endpoints();
             }
-            PickerKind::Engine if self.settings.engine.as_deref() == Some(choice.id.as_str()) => {
-                if self.bash_engine_to_check.take().is_some() {
-                    self.pending_send = None;
-                }
-            }
             PickerKind::Engine => {
                 if self.bash_engine_to_check.take().is_some() {
                     self.pending_send = None;
@@ -11717,8 +13501,8 @@ impl App {
                 if engine.is_some_and(|engine| engine["enabled"] == false) {
                     let message = if self.bash_harness {
                         trf!(
-                            "{}: install its CLI, then use /login",
-                            "{} : installe son CLI, puis utilise /connexion",
+                            "{}: install its CLI, then use /connect",
+                            "{} : installe son CLI, puis utilise /connect",
                             choice.label
                         )
                     } else {
@@ -11740,24 +13524,37 @@ impl App {
                     ));
                     return;
                 }
+                if engine.is_some_and(|one| {
+                    one["accounts"] == true && one["api"] != true && one["provider"].is_string()
+                }) && self.signed_in(&choice.id) != Some(true)
+                    && !self.via_cli(&choice.id)
+                {
+                    return self.choose_login(&choice.id, true);
+                }
+                if self.settings.engine.as_deref() == Some(choice.id.as_str()) {
+                    return self.toast(trf!(
+                        "{} is already selected",
+                        "{} est déjà sélectionné",
+                        choice.label
+                    ));
+                }
                 let no_key = engine.is_some_and(|engine| engine["api"] == true)
                     && self.key_instance(&choice.id).is_none();
                 let signed_out =
                     self.signed_in(&choice.id) == Some(false) && !self.via_cli(&choice.id);
                 if signed_out || no_key {
                     self.flash(trf!(
-                        "{}: not signed in, its turns will be refused: /login",
-                        "{} : non connecté, ses tours seront refusés : /connexion",
+                        "{}: not signed in, its turns will be refused: /connect",
+                        "{} : non connecté, ses tours seront refusés : /connect",
                         choice.label
                     ));
                 }
                 self.select_engine(choice.id);
             }
-            // The effort of the model follows, as Codex asks it.
-            PickerKind::Model => {
-                self.set_model(choice.id);
-                self.open_efforts();
-            }
+            PickerKind::Model => self.draft_model(choice.id),
+            PickerKind::ModelSettings => unreachable!("a model settings picker always has a draft"),
+            PickerKind::Context | PickerKind::AutoCompact => self.pick_context(kind, &choice),
+            PickerKind::DefaultCompact => self.pick_default(&choice.id),
             PickerKind::Effort => {
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
                 self.remember_choice();
@@ -11767,6 +13564,22 @@ impl App {
                 self.remember_choice();
             }
             PickerKind::Mode => self.set_mode(choice.id),
+            PickerKind::Place if choice.id == "project-folder" => {
+                self.dialog = Some(Dialog::Confirm {
+                    title: tr!(
+                        "Work in the project folder?",
+                        "Travailler dans le dossier du projet ?"
+                    ),
+                    message: tr!(
+                        "The session will change the project files directly.",
+                        "La session modifiera directement les fichiers du projet."
+                    )
+                    .to_owned(),
+                    picker: None,
+                    action: Confirmation::UseProjectFolder(self.settings.folder.clone()),
+                });
+            }
+            PickerKind::Place => self.set_place(&choice.id),
             PickerKind::Lang => {
                 i18n::set(if choice.id == "fr" {
                     Lang::Fr
@@ -11775,12 +13588,42 @@ impl App {
                 });
                 self.toast(tr!("Language: English", "Langue : français"));
             }
-            PickerKind::Theme => {
-                self.settings.chrome.theme = Some(match choice.id.as_str() {
-                    "dark" => theme::Preference::Dark,
-                    "light" => theme::Preference::Light,
-                    _ => theme::Preference::Auto,
+            PickerKind::Config if choice.id != "composer_context" => self.pick_default(&choice.id),
+            PickerKind::Config => {
+                let show = !self.settings.chrome.show_composer_context();
+                if let Some(user) = &self.settings.user {
+                    if let Err(error) = crate::config::set(
+                        &user.join("config.json"),
+                        "composer_context",
+                        Value::Bool(show),
+                    ) {
+                        return self.flash(error);
+                    }
+                }
+                self.settings.chrome.composer_context = Some(show);
+                self.toast(if show {
+                    tr!("Composer context shown", "Contexte affiché dans la saisie")
+                } else {
+                    tr!("Composer context hidden", "Contexte masqué dans la saisie")
                 });
+            }
+            PickerKind::Theme => {
+                let name = choice.id.as_str();
+                match theme::Preference::read(name, self.settings.user.as_deref()) {
+                    Ok(preference) => {
+                        self.settings.chrome.theme = Some(preference);
+                        if let Some(user) = &self.settings.user {
+                            if let Err(error) = crate::config::set(
+                                &user.join("config.json"),
+                                "theme",
+                                Value::from(name),
+                            ) {
+                                self.flash(error);
+                            }
+                        }
+                    }
+                    Err(error) => self.flash(error),
+                }
             }
             PickerKind::Density => {
                 let Some(density) = chrome::Density::of(&choice.id) else {
@@ -11810,16 +13653,32 @@ impl App {
             }
             // The `$` typed is replaced by the name, a space after it.
             PickerKind::Skill => {
-                if self.dollar_typed && self.editor.split().0.ends_with('$') {
-                    self.editor.backspace();
+                if let Some((plugin, skill)) = choice
+                    .id
+                    .strip_prefix("plugin:")
+                    .and_then(|id| id.split_once(':'))
+                {
+                    let body = self
+                        .plugins
+                        .iter()
+                        .find(|package| package.name == plugin)
+                        .and_then(|package| package.skills.get(skill));
+                    if let Some(body) = body {
+                        let label = trf!(
+                            "Plugin skill {plugin}:{skill}",
+                            "Compétence du plugin {plugin}:{skill}"
+                        );
+                        let context = super::ranges::text_block(&label, body);
+                        self.editor
+                            .join_file(&format!("${plugin}:{skill}"), context.into());
+                        self.editor.insert(' ');
+                    }
+                } else {
+                    self.editor.insert_str(&format!("${} ", choice.id));
                 }
-                self.editor.insert_str(&format!("${} ", choice.id));
             }
             // The `@` typed becomes `@path`, a space after it.
             PickerKind::File => {
-                if self.at_typed && self.editor.split().0.ends_with('@') {
-                    self.editor.backspace();
-                }
                 let path = choice.id;
                 if path.ends_with('/') {
                     self.editor.insert_str(&format!("@{path} "));
@@ -11871,12 +13730,46 @@ impl App {
         }
     }
 
-    pub fn edited_externally(&mut self, result: Result<String, String>) {
+    /// External editing uses unique placeholders so ordinary text can never acquire an image.
+    pub fn external_draft(&self) -> (String, Vec<(String, Image)>) {
+        let (mut text, _, images) = self.editor.expanded_with_attachments();
+        let draft = new_task_id();
+        let mut tags = Vec::new();
+        for (index, image) in images.into_iter().enumerate().rev() {
+            let tag = format!("[Image #{} {draft}]", index + 1);
+            text.replace_range(image.range, &tag);
+            tags.push((tag, image.image));
+        }
+        (text, tags)
+    }
+
+    pub fn edited_externally(
+        &mut self,
+        result: Result<String, String>,
+        tags: Vec<(String, Image)>,
+    ) {
         match result {
             Ok(text) => {
                 let before = self.snapshot();
-                self.editor.set(text);
-                self.number_images();
+                let mut images: Vec<_> = tags
+                    .into_iter()
+                    .filter_map(|(tag, image)| {
+                        let start = text.find(&tag)?;
+                        Some(paste::JoinedImage {
+                            range: start..start + tag.len(),
+                            image,
+                        })
+                    })
+                    .collect();
+                images.sort_by_key(|image| image.range.start);
+                self.editor.take();
+                let mut start = 0;
+                for image in images {
+                    self.editor.insert_verbatim(&text[start..image.range.start]);
+                    self.editor.insert_image(image.image);
+                    start = image.range.end;
+                }
+                self.editor.insert_verbatim(&text[start..]);
                 self.remember_edit(before);
                 self.clipboard_read = None;
                 self.plan_offer = None;
@@ -11896,7 +13789,7 @@ impl App {
         // The character that opened the menu, then its filter.
         let typed = picker.filter.chars().count() + 1;
         let kind = picker.kind;
-        let parent = files::parent_prefix(&picker.filter).to_owned();
+        let parent = files::external_prefix(&picker.filter).to_owned();
         let values = !matches!(
             kind,
             PickerKind::Command | PickerKind::Skill | PickerKind::File
@@ -11953,16 +13846,37 @@ impl App {
                 }
             }
             KeyCode::Enter if values => {
+                // Fuzzy completion is for discovery. A typed number must not
+                // silently pick a substring match (0% used to select 70%).
+                if matches!(kind, PickerKind::Context | PickerKind::AutoCompact)
+                    && picker.selected == 0
+                    && !picker.filter.is_empty()
+                {
+                    self.dialog = None;
+                    return self.submit();
+                }
+                let bare = matches!(
+                    kind,
+                    PickerKind::Engine
+                        | PickerKind::Login
+                        | PickerKind::Model
+                        | PickerKind::Context
+                        | PickerKind::AutoCompact
+                ) && picker.filter.is_empty()
+                    && picker.selected == 0;
                 self.dialog = None;
-                if let Some(choice) = chosen {
-                    self.editor.take();
-                    self.pick_value(kind, choice);
+                if let Some(choice) = chosen.filter(|_| !bare) {
+                    let line = self.editor.take();
+                    if let Some(command) = dialog::command_of(dialog::slash_parts(&line).0) {
+                        self.open_slash_command(command, &choice.id);
+                    }
                 } else {
                     self.submit();
                 }
             }
-            KeyCode::Tab
+            KeyCode::Enter | KeyCode::Tab
                 if kind == PickerKind::File
+                    && (key.code == KeyCode::Tab || !parent.is_empty())
                     && chosen
                         .as_ref()
                         .is_some_and(|choice| choice.id.ends_with('/')) =>
@@ -11985,7 +13899,7 @@ impl App {
                     .flatten();
                 if let Some(choice) = chosen.as_ref().filter(|choice| {
                     kind == PickerKind::File
-                        && choice.id.starts_with("../")
+                        && !files::external_prefix(&choice.id).is_empty()
                         && !choice.id.ends_with('/')
                 }) {
                     let name = &choice.id;
@@ -12011,6 +13925,10 @@ impl App {
                     return self.submit();
                 }
                 match chosen {
+                    Some(choice) if kind == PickerKind::Command => {
+                        erase(self);
+                        self.open_slash_choice(&choice);
+                    }
                     Some(choice) => {
                         erase(self);
                         self.pick(kind, choice);
@@ -12042,7 +13960,7 @@ impl App {
         }
         if kind == PickerKind::File {
             if let Some(Dialog::Picker(picker)) = &self.dialog {
-                let prefix = files::parent_prefix(&picker.filter);
+                let prefix = files::external_prefix(&picker.filter);
                 if picker.kind == PickerKind::File && parent != prefix {
                     self.browse_files(prefix.to_owned());
                 }
@@ -12214,6 +14132,21 @@ impl App {
     }
 }
 
+pub(super) fn claude_model_name(id: &str) -> String {
+    let Some((family, version)) = id.strip_prefix("claude-").and_then(|id| id.split_once('-'))
+    else {
+        return id.to_owned();
+    };
+    let mut family = family.chars();
+    let first = family.next().map(|c| c.to_uppercase().collect::<String>());
+    format!(
+        "{}{} {}",
+        first.unwrap_or_default(),
+        family.as_str(),
+        version.replace('-', ".")
+    )
+}
+
 fn edit_line(
     input: &mut Editor,
     error: &mut Option<String>,
@@ -12243,15 +14176,6 @@ fn edit_line(
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
-
-    /// What the input holds as `text`, with the images pasted in it.
-    fn outgoing(app: &App, text: &str) -> Outgoing {
-        Outgoing {
-            text: text.to_owned(),
-            images: app.images.clone(),
-            files: Vec::new(),
-        }
-    }
 
     /// The own account of the engine at `at` answers the read in progress.
     fn account(app: &mut App, at: usize, answer: Result<Value, String>) {
@@ -12291,6 +14215,7 @@ mod tests {
                 mode: "auto".into(),
                 placement: Some("worktree".into()),
                 workers: false,
+                code_mode: false,
                 resume: None,
                 effort: None,
                 history: None,
@@ -12425,10 +14350,13 @@ mod tests {
         let task = app.task.clone().unwrap();
         let now = app.turn_sent_ms;
         let started = json!([{ "seq": 2, "tsMs": now + 5, "kind": "turn.started" }]);
-        app.update(Msg::Reply(Call::Phase, Ok(started)));
+        app.update(Msg::Reply(Call::Phase(task.clone(), now), Ok(started)));
         assert_eq!(app.phase, Some(Phase::Starting));
         // A reading that fails keeps what was known.
-        app.update(Msg::Reply(Call::Phase, Err("occupé".into())));
+        app.update(Msg::Reply(
+            Call::Phase(task.clone(), now),
+            Err("occupé".into()),
+        ));
         assert_eq!(app.phase, Some(Phase::Starting));
         // The first text of the turn ends the wait; a late reading changes nothing.
         pushed(
@@ -12436,8 +14364,244 @@ mod tests {
             json!({ "type": "delta", "taskId": task, "kind": "text", "text": "salut" }),
         );
         assert_eq!(app.phase, None);
-        app.update(Msg::Reply(Call::Phase, Ok(json!([]))));
+        app.update(Msg::Reply(Call::Phase(task, now), Ok(json!([]))));
         assert_eq!(app.phase, None);
+    }
+
+    #[test]
+    fn a_waiting_claude_turn_reads_the_init_from_its_own_journal() {
+        let mut app = claude_app();
+        let task = "desk-model";
+        app.task = Some(task.into());
+        app.busy = true;
+        app.waiting = true;
+        app.turn_sent_ms = 100;
+        let events = json!([
+            {"seq":11,"tsMs":108,"turn":2,"kind":"engine.claude.init",
+                "payload":{"model":"claude-sonnet-5-5"}},
+            {"seq":10,"tsMs":105,"turn":2,"kind":"turn.started"},
+            {"seq":8,"tsMs":95,"turn":1,"kind":"engine.claude.init",
+                "payload":{"model":"claude-opus-5-5"}}
+        ]);
+        for reply in [
+            Call::Phase("other-task".into(), 100),
+            Call::Phase(task.into(), 99),
+        ] {
+            app.update(Msg::Reply(reply, Ok(events.clone())));
+            assert!(app.running_claude_model().is_none());
+        }
+        app.update(Msg::Reply(Call::Phase(task.into(), 100), Ok(events)));
+        assert_eq!(app.running_claude_model(), Some("claude-sonnet-5-5"));
+        assert!(app.last_claude_response().is_none());
+    }
+
+    #[test]
+    fn extra_directories_replace_preparation_and_only_travel_with_the_first_turn() {
+        let mut app = app();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({"prepareProtocol": 1, "extraDirectoriesProtocol": 1})),
+        ));
+        let prepared = app.prepared.as_ref().unwrap().task.clone();
+        let command = r#"/ajouter-dossier "../shared files""#;
+        type_text(&mut app, command);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.extra_directories.is_empty());
+        confirm_arguments(&mut app, r#""../shared files""#);
+        assert!(app.editor.is_empty());
+        assert_eq!(app.extra_directories, ["../shared files"]);
+        assert!(app.prepared.is_none());
+        assert_eq!(
+            calls_of(&app, "harness_delete"),
+            [json!({"taskId": prepared})]
+        );
+        app.update(Msg::Reply(
+            Call::Prepare(prepared.clone()),
+            Ok(json!({"state": "idle"})),
+        ));
+        assert_eq!(
+            calls_of(&app, "harness_delete"),
+            [json!({"taskId": prepared}), json!({"taskId": prepared})]
+        );
+
+        send_text(&mut app, "/add-dir /another");
+        confirm_arguments(&mut app, "/another");
+        let task = running(&mut app);
+        let prepared_calls = calls_of(&app, "harness_prepare");
+        assert_eq!(prepared_calls.len(), 1);
+        assert!(prepared_calls[0].get("extraDirectories").is_none());
+        let start = &calls_of(&app, "harness_start")[0];
+        assert_eq!(
+            start["extraDirectories"],
+            json!(["../shared files", "/another"])
+        );
+        assert_ne!(start["taskId"], prepared);
+        app.update(Msg::Reply(
+            Call::Worktree(task.clone()),
+            Ok(json!([{
+                "kind": "task.created", "payload": {
+                    "extraDirectories": ["/canonical/shared files", "/another"]
+                }
+            }])),
+        ));
+        assert_eq!(
+            app.extra_directories,
+            ["/canonical/shared files", "/another"]
+        );
+        let journal_reads = calls_of(&app, "harness_journal")
+            .iter()
+            .filter(|params| params["kind"] == "task.created")
+            .count();
+        app.read_task_placement();
+        assert_eq!(
+            calls_of(&app, "harness_journal")
+                .iter()
+                .filter(|params| params["kind"] == "task.created")
+                .count(),
+            journal_reads
+        );
+        idle(&mut app, &task);
+        send_text(&mut app, "/add-dir /denied");
+        assert_eq!(
+            app.extra_directories,
+            ["/canonical/shared files", "/another"]
+        );
+        dismiss_notice(&mut app, "avant le premier tour");
+        assert!(app.editor.is_empty());
+        assert!(calls_of(&app, "harness_send").is_empty());
+        app.editor.take();
+        send_text(&mut app, "next");
+        assert!(calls_of(&app, "harness_send")[0]
+            .get("extraDirectories")
+            .is_none());
+    }
+
+    #[test]
+    fn an_in_place_resume_reads_recorded_directories_and_an_old_harness_refuses_startup_dirs() {
+        let mut app = app();
+        app.set_extra_directories(vec!["/wanted".to_owned()]);
+        send_text(&mut app, "attempt");
+        assert!(app
+            .flash_text()
+            .unwrap()
+            .contains("Kernel local compatible"));
+        assert!(calls_of(&app, "harness_start").is_empty());
+
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({"extraDirectoriesProtocol": 1})),
+        ));
+        app.open_past(cli_past());
+        assert!(app.extra_directories.is_empty());
+        assert!(calls_of(&app, "harness_journal")
+            .iter()
+            .any(|params| { params["taskId"] == "desk-cli" && params["kind"] == "task.created" }));
+        app.update(Msg::Reply(
+            Call::Worktree("desk-cli".to_owned()),
+            Ok(json!([{
+                "kind":"task.created", "payload":{"extraDirectories":["/recorded"]}
+            }])),
+        ));
+        app.update(Msg::Reply(
+            Call::Worktree("other".to_owned()),
+            Ok(json!([{
+                "kind":"task.created", "payload":{"extraDirectories":["/wrong"]}
+            }])),
+        ));
+        assert_eq!(app.extra_directories, ["/recorded"]);
+        app.new_session(false);
+        assert!(app.extra_directories.is_empty());
+    }
+
+    #[test]
+    fn code_mode_slash_choices_are_explicit_and_never_sent_as_a_prompt() {
+        let mut app = app();
+        app.update(Msg::Reply(Call::Status, Ok(json!({"codeModeProtocol":1}))));
+        send_text(&mut app, "/modecode on");
+        assert!(app.code_mode());
+        send_text(&mut app, "/codemode on");
+        assert!(app.code_mode());
+        send_text(&mut app, "/codemode off");
+        assert!(!app.code_mode());
+        send_text(&mut app, "/codemode");
+        confirm_command(&mut app, "codemode");
+        assert!(app.code_mode());
+        send_text(&mut app, "/modecode unknown");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert!(app.code_mode());
+        assert!(calls_of(&app, "harness_start").is_empty());
+    }
+
+    #[test]
+    fn code_mode_replaces_a_preparation_and_preserves_permission_mode() {
+        let mut app = app();
+        app.settings.mode = PLAN.into();
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({"prepareProtocol":1, "codeModeProtocol":1})),
+        ));
+        assert!(calls_of(&app, "harness_prepare")[0]
+            .get("codeMode")
+            .is_none());
+        app.open_slash_command("codemode", "on");
+        assert!(app.code_mode());
+        assert_eq!(calls_of(&app, "harness_delete").len(), 1);
+        let prepares = calls_of(&app, "harness_prepare");
+        assert_eq!(prepares.len(), 2);
+        assert_ne!(prepares[0]["taskId"], prepares[1]["taskId"]);
+        assert_eq!(prepares[1]["codeMode"], true);
+        send_text(&mut app, "diagnostics");
+        let start = &calls_of(&app, "harness_start")[0];
+        assert_eq!(start["taskId"], prepares[1]["taskId"]);
+        assert_eq!(start["codeMode"], true);
+        assert_eq!(start["permissionMode"], "plan");
+        app.update(Msg::Reply(Call::Start, Ok(json!({}))));
+        app.busy = false;
+        app.set_code_mode(false);
+        assert!(
+            app.code_mode(),
+            "an already open session must not change its tools"
+        );
+        send_text(&mut app, "next");
+        assert!(calls_of(&app, "harness_send")[0].get("codeMode").is_none());
+    }
+
+    #[test]
+    fn code_mode_prevents_preparation_and_first_send_on_an_old_host() {
+        let mut app = app();
+        app.settings.code_mode = true;
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        send_text(&mut app, "hold this");
+        assert!(calls_of(&app, "harness_prepare").is_empty());
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert!(app
+            .flash
+            .as_ref()
+            .is_some_and(|(message, _)| message.contains("Code Mode")));
+        app.open_slash_command("codemode", "off");
+        assert!(!app.settings.code_mode);
+        assert!(calls_of(&app, "harness_prepare")[0]
+            .get("codeMode")
+            .is_none());
+    }
+
+    #[test]
+    fn code_mode_uses_the_live_selection_and_reselects_on_resume() {
+        let mut app = app();
+        app.task = Some("desk-existing".into());
+        app.update(Msg::Reply(Call::Status, Ok(json!({"codeModeProtocol":1}))));
+        app.update(Msg::Reply(
+            Call::Subscribe,
+            Ok(json!({
+                "tasks":[{"taskId":"desk-existing","state":"idle","codeMode":true}]
+            })),
+        ));
+        assert!(app.code_mode());
+        app.closed = true;
+        assert!(!app.code_mode());
+        app.open_slash_command("codemode", "on");
+        send_text(&mut app, "resume");
+        assert_eq!(calls_of(&app, "harness_resume")[0]["codeMode"], true);
     }
 
     #[test]
@@ -12578,7 +14742,10 @@ mod tests {
             Ok(models.clone()),
         ));
         app.pick(PickerKind::Model, Choice::new("sonnet", "Sonnet 5.5", ""));
-        app.pick(PickerKind::Effort, Choice::new("high", "high", ""));
+        assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+        pick_in_list(&mut app, "effort");
+        pick_in_list(&mut app, "high");
+        pick_in_list(&mut app, "apply");
         // Another engine has its own choice: none yet.
         app.pick(PickerKind::Engine, Choice::new("codex", "Codex", ""));
         assert_eq!(
@@ -12598,7 +14765,7 @@ mod tests {
         assert!(app.models.is_empty());
         assert_eq!(app.model_name(), "Sonnet 5.5");
         assert_eq!(app.effort_name().as_deref(), Some("high"));
-        // An explicit model wins over the kept one, with the effort still read.
+        // A different model must never inherit the previous model's effort.
         let mut app = open();
         app.settings.model = Some("opus".into());
         app.update(announced());
@@ -12607,7 +14774,7 @@ mod tests {
                 app.settings.model.as_deref(),
                 app.settings.effort.as_deref()
             ),
-            (Some("opus"), Some("high"))
+            (Some("opus"), None)
         );
         assert_eq!(app.model_name(), "opus");
     }
@@ -12703,7 +14870,7 @@ mod tests {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert!(matches!(&app.dialog, Some(Dialog::Report(report)) if report.status.is_some()));
             let sent = app.sent.borrow();
-            let calls = &sent[sent.len() - 4..];
+            let calls = &sent[sent.len() - 5..];
             assert_eq!(calls[0].0, "harness_usage_summary");
             let start = calls[0].1["sinceMs"].as_i64().unwrap();
             let end = calls[0].1["untilMs"].as_i64().unwrap();
@@ -12726,6 +14893,15 @@ mod tests {
             assert!(calls[3].1["kind"]
                 .as_str()
                 .is_some_and(|kind| kind.starts_with("engine.") && kind.ends_with(".context")));
+            assert_eq!(
+                calls[4],
+                (
+                    "harness_journal",
+                    json!({
+                        "taskId": "desk-existing", "kinds": ["cache.miss", "task.engine_changed"], "limit": 1,
+                    })
+                )
+            );
             drop(sent);
             press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         }
@@ -12738,7 +14914,7 @@ mod tests {
             panic!("status did not open");
         };
         let status = report.status.unwrap();
-        assert_eq!(status.pending, 4);
+        assert_eq!(status.pending, 5);
         assert!(status.account.is_null());
     }
 
@@ -12805,6 +14981,35 @@ mod tests {
             Ok(json!({ "connected": true, "borrowed": true })),
         );
         app
+    }
+
+    fn confirm_command(app: &mut App, id: &str) {
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Confirm {
+            action: Confirmation::Command(name), ..
+        }) if *name == id),
+            "expected confirmation for /{id}"
+        );
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    fn confirm_arguments(app: &mut App, expected: &str) {
+        let Some(Dialog::Arguments(form)) = &app.dialog else {
+            panic!("expected an editable command");
+        };
+        assert_eq!(form.input.text(), expected);
+        assert!(form.waiting.is_none());
+        assert!(app.editor.is_empty());
+        press(app, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    fn dismiss_notice(app: &mut App, expected: &str) {
+        let Some(Dialog::Notice { message, .. }) = &app.dialog else {
+            panic!("expected a notice containing {expected}");
+        };
+        assert!(message.contains(expected), "{message}");
+        press(app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
     }
 
     fn send_text(app: &mut App, text: &str) {
@@ -13137,8 +15342,9 @@ mod tests {
         );
         // /login reads the sign-in again first, then says where it comes from.
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
-        assert!(app.dialog.is_none());
-        assert_eq!(app.flash_text(), Some("Claude Code : vérification…"));
+        assert!(
+            matches!(&app.dialog, Some(Dialog::CheckingLogin {engine, select_engine:false,..}) if engine=="claude")
+        );
         account(&mut app, 2, Ok(json!({ "connected": false })));
         listing(&mut app, Ok(cli_listing()));
         cli_account(
@@ -13165,7 +15371,7 @@ mod tests {
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
         account(&mut app, 2, Ok(json!({ "connected": false })));
         listing(&mut app, Ok(cli_listing()));
-        assert!(app.dialog.is_none());
+        assert!(matches!(app.dialog, Some(Dialog::CheckingLogin { .. })));
         cli_account(&mut app, 1, Ok(json!({ "connected": false })));
         assert_eq!(sign_in(&app).provider(), Some("claude"));
     }
@@ -13231,7 +15437,7 @@ mod tests {
     fn enter_during_the_sign_in_read_holds_the_message_then_sends_it_by_itself() {
         let (mut app, _dir) = held_message();
         assert_eq!(app.editor.text(), "[Image #1] salut");
-        assert_eq!(app.images.len(), 1);
+        assert_eq!(app.editor.images().len(), 1);
         assert!(!app.busy && app.transcript.items.is_empty());
         app.prepare_ahead();
         for method in ["harness_start", "harness_resume", "harness_prepare"] {
@@ -13251,7 +15457,7 @@ mod tests {
         assert_eq!(started.len(), 1);
         assert_eq!(started[0]["instance"], Value::Null);
         assert_eq!(started[0]["images"].as_array().map(Vec::len), Some(1));
-        assert!(app.editor.is_empty() && app.images.is_empty());
+        assert!(app.editor.is_empty() && app.editor.images().is_empty());
         assert!(app.busy && app.flash_text().is_none());
     }
 
@@ -13296,7 +15502,7 @@ mod tests {
         std::fs::write(&other, b"png").unwrap();
         app.update(Msg::Term(Event::Paste(other.display().to_string())));
         // Same text with the image's marker removed again: only the images differ.
-        assert_eq!(app.images.len(), 2);
+        assert_eq!(app.editor.images().len(), 2);
         app.editor.set("[Image #1] salut".into());
         account(&mut app, 2, Ok(json!({ "connected": false })));
         assert!(calls_of(&app, "harness_start").is_empty());
@@ -13540,8 +15746,12 @@ mod tests {
             Ok(json!([{ "id": "gpt-sol" }])),
         ));
         assert_eq!(app.models.len(), 1);
-        // Claude is still read: Codex's list is gone, and its late answer with it.
+        // Keep Codex until Claude is ready, then drop its list and any late answer.
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        assert_eq!(app.models.len(), 1);
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
         assert!(app.models.is_empty());
         app.update(Msg::Reply(
             Call::Models(codex),
@@ -13659,7 +15869,7 @@ mod tests {
         ));
         // The session opened, the draft held by Enter resumes it by itself, with its image.
         assert_eq!(app.task.as_deref(), Some("desk-own"));
-        assert_eq!((app.editor.text(), app.images.len()), ("", 0));
+        assert_eq!((app.editor.text(), app.editor.images().len()), ("", 0));
         let resumed = calls_of(&app, "harness_resume");
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0]["images"].as_array().map(Vec::len), Some(1));
@@ -13675,7 +15885,10 @@ mod tests {
         app.command("new");
         assert!(app.task.is_none());
         assert_eq!(calls_of(&app, "harness_close")[0]["taskId"], "desk-own");
-        assert_eq!((app.editor.text(), app.images.len()), ("[Image #1] ", 1));
+        assert_eq!(
+            (app.editor.text(), app.editor.images().len()),
+            ("[Image #1] ", 1)
+        );
         // A journal that cannot be read ends the wait.
         let mut unread = claude_app();
         unread.settings.resume = Some(Resume::Last { all: false });
@@ -13770,6 +15983,7 @@ mod tests {
         app.past = Some(Past {
             id: "desk-past".into(),
             coordinator: None,
+            origin: None,
             engine: "claude".into(),
             engine_named: true,
             instance: None,
@@ -13931,6 +16145,9 @@ mod tests {
         // Signed in somewhere: everything is read again, then Claude is picked meanwhile.
         app.load_accounts();
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
+        assert!(matches!(app.dialog, Some(Dialog::CheckingLogin { .. })));
+        account(&mut app, 2, Ok(json!({ "connected": true })));
+        assert_eq!(app.settings.engine.as_deref(), Some("claude"));
         assert!(app.models.is_empty());
         app.update(Msg::Reply(
             Call::Models(codex),
@@ -13993,6 +16210,676 @@ mod tests {
 
     fn device() -> Value {
         json!({ "url": "https://auth.openai.com/codex/device", "code": "ABCD-1234" })
+    }
+
+    #[test]
+    fn logout_confirms_the_exact_managed_account_then_refreshes() {
+        let mut app = claude_app();
+        app.command("logout");
+        let attempt = app.sign_ins;
+        app.update(Msg::Reply(
+            Call::LogoutInstances(attempt),
+            Ok(cli_listing()),
+        ));
+        app.update(Msg::Reply(
+            Call::LogoutAccount(attempt, "codex".into(), "chatgpt".into()),
+            Ok(json!({"connected":true,"borrowed":true})),
+        ));
+        app.update(Msg::Reply(
+            Call::LogoutAccount(attempt, "claude".into(), "claude".into()),
+            Ok(json!({"connected":true,"borrowed":false,"account":"default"})),
+        ));
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("no accounts")
+        };
+        assert_eq!(picker.choices.len(), 1);
+        assert_eq!(picker.choices[0].label, "claude");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { .. })));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_logout").is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_logout"),
+            [json!({"provider":"claude","account":"default"})]
+        );
+        let checks = calls_of(&app, "harness_account").len();
+        app.update(Msg::Reply(Call::Logout, Ok(Value::Null)));
+        assert!(calls_of(&app, "harness_account").len() > checks);
+        account(&mut app, 2, Ok(json!({"connected":false})));
+        listing(&mut app, Ok(json!([])));
+        assert!(app.engine_hint(&app.engines[2]).contains("non connecté"));
+    }
+
+    #[test]
+    fn logout_cannot_race_a_turn_and_rejects_late_listings() {
+        let mut app = claude_app();
+        app.busy = true;
+        app.command("logout");
+        assert!(app.dialog.is_none());
+        app.busy = false;
+        app.command("logout");
+        let attempt = app.sign_ins;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.command("logout");
+        app.update(Msg::Reply(
+            Call::LogoutInstances(attempt),
+            Ok(json!([openrouter_key("stale")])),
+        ));
+        let current = app.sign_ins;
+        app.update(Msg::Reply(
+            Call::LogoutInstances(current),
+            Ok(json!([openrouter_key("current")])),
+        ));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.busy = true;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_provider_instance_remove").is_empty());
+        app.busy = false;
+        app.command("logout");
+        app.update(Msg::Reply(
+            Call::LogoutInstances(app.sign_ins),
+            Ok(json!([openrouter_key("current")])),
+        ));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_provider_instance_remove"),
+            [json!({"instance":"current"})]
+        );
+        app.update(Msg::Reply(
+            Call::Logout,
+            Err("unknown method: harness_provider_instance_remove".into()),
+        ));
+        assert!(app.flash_text().unwrap().contains("Mets-le à jour"));
+    }
+
+    #[test]
+    fn logout_selects_one_agent_connection_without_a_secret() {
+        let mut app = app();
+        app.engines[0]["terminalLogin"] = json!(true);
+        app.engines[0]["provider"] = json!("opencode");
+        app.command("logout");
+        let attempt = app.sign_ins;
+        app.update(Msg::Reply(Call::LogoutInstances(attempt), Ok(json!([]))));
+        app.update(Msg::Reply(
+            Call::LogoutAccount(attempt, "opencode".into(), "opencode".into()),
+            Ok(
+                json!({"connected":true,"connections":[{"id":"openai","connections":[
+                {"id":"first"},{"id":"second","label":"work"}]}]}),
+            ),
+        ));
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_engine_sign_out"),
+            [json!({
+            "engine":"opencode","provider":"openai","credential":"second"})]
+        );
+    }
+
+    fn with_grok(methods: Value) -> App {
+        let mut app = app();
+        app.engines.push(json!({
+            "id": "grok", "name": "Grok", "provider": "grok",
+            "accounts": true, "loginMethods": methods,
+        }));
+        app
+    }
+
+    fn grok_login_fixture(borrowed: bool, methods: Value) -> App {
+        let mut app = with_grok(methods);
+        let index = app.engines.len() - 1;
+        app.pick(PickerKind::Login, Choice::new("grok", "Grok", ""));
+        account(
+            &mut app,
+            index,
+            Ok(json!({"connected":borrowed,"borrowed":borrowed})),
+        );
+        listing(&mut app, Ok(json!([])));
+        app
+    }
+
+    fn grok_account(app: &mut App, connected: bool) {
+        let index = app
+            .engines
+            .iter()
+            .position(|row| row["id"] == "grok")
+            .unwrap();
+        account(app, index, Ok(json!({"connected":connected})));
+        listing(app, Ok(json!([])));
+    }
+
+    #[test]
+    fn grok_first_session_without_a_project_waits_for_a_usable_login() {
+        let mut app = with_grok(json!(["device"]));
+        app.settings.engine = Some("grok".into());
+        app.settings.model = Some("grok-4.7-build-fast".into());
+        app.work_alone("no project".into());
+        grok_account(&mut app, false);
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        assert!(calls_of(&app, "harness_session_folder").is_empty());
+        assert!(calls_of(&app, "harness_prepare").is_empty());
+
+        send_text(&mut app, "/connect grok");
+        grok_account(&mut app, false);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+        grok_account(&mut app, true);
+        let folders = calls_of(&app, "harness_session_folder");
+        assert_eq!(folders.len(), 1);
+        let task = folders[0]["taskId"].as_str().unwrap().to_owned();
+        let path = format!("/data/sessions/{task}");
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!(path)),
+        ));
+        let prepared = calls_of(&app, "harness_prepare");
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0]["repo"], path);
+        assert!(calls_of(&app, "harness_start").is_empty());
+        send_text(&mut app, "hello");
+        assert_eq!(calls_of(&app, "harness_session_folder").len(), 2);
+        assert!(calls_of(&app, "harness_start").is_empty());
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!(path)),
+        ));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["taskId"], task);
+        assert_eq!(started[0]["repo"], path);
+        assert_eq!(started[0]["consigne"], "hello");
+        assert_eq!(started[0]["model"], "grok-4.7-build-fast");
+        assert!(calls_of(&app, "harness_send").is_empty());
+    }
+
+    #[test]
+    fn grok_first_message_renews_a_folder_the_harness_can_remove_after_preparation() {
+        let mut app = with_grok(json!(["device"]));
+        app.settings.engine = Some("grok".into());
+        app.work_alone("no project".into());
+        grok_account(&mut app, true);
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        let task = app.own_folder.as_ref().unwrap().task.clone();
+        app.update(Msg::Reply(
+            Call::SessionFolder(task.clone()),
+            Ok(json!("/old")),
+        ));
+        assert_eq!(calls_of(&app, "harness_prepare")[0]["repo"], "/old");
+        // The daemon can reap an unused task without announcing its closure.
+        send_text(&mut app, "hello");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        assert_eq!(
+            calls_of(&app, "harness_session_folder"),
+            [json!({"taskId":task}), json!({"taskId":task})]
+        );
+        app.update(Msg::Reply(Call::SessionFolder(task), Ok(json!("/renewed"))));
+        let started = calls_of(&app, "harness_start");
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0]["repo"], "/renewed");
+        assert_eq!(started[0]["consigne"], "hello");
+    }
+
+    #[test]
+    fn grok_first_message_never_reuses_a_preparation_from_before_reauthentication() {
+        let mut app = with_grok(json!(["device"]));
+        app.settings.engine = Some("grok".into());
+        grok_account(&mut app, true);
+        app.update(Msg::Reply(Call::Status, Ok(json!({"prepareProtocol":1}))));
+        let old = app.prepared.as_ref().unwrap().task.clone();
+        send_text(&mut app, "/connect grok");
+        grok_account(&mut app, true);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+        assert_eq!(calls_of(&app, "harness_delete"), [json!({"taskId":old})]);
+        assert!(app.prepared.is_none());
+        assert!(calls_of(&app, "harness_start").is_empty());
+        grok_account(&mut app, true);
+        assert_eq!(calls_of(&app, "harness_prepare").len(), 2);
+    }
+
+    #[test]
+    fn connect_engine_rechecks_the_current_signed_out_engine_in_one_enter() {
+        for pasted in [false, true] {
+            let mut app = with_grok(json!(["device"]));
+            app.settings.engine = Some("grok".into());
+            app.settings.model = Some("grok-4.7-build-fast".into());
+            grok_account(&mut app, false);
+            app.sent.borrow_mut().clear();
+            if pasted {
+                app.update(Msg::Term(Event::Paste("/moteur Grok".into())));
+            } else {
+                type_text(&mut app, "/engine grok");
+                assert!(picker_of(&app).inline);
+            }
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.editor.is_empty());
+            assert!(
+                !matches!(&app.dialog, Some(Dialog::Picker(p)) if p.kind == PickerKind::Engine)
+            );
+            assert_eq!(
+                calls_of(&app, "harness_account"),
+                [json!({"provider":"grok"})]
+            );
+            grok_account(&mut app, false);
+            assert!(sign_in(&app).device_expected);
+            assert_eq!(
+                calls_of(&app, "harness_login"),
+                [json!({"provider":"grok","loginMethod":"device"})]
+            );
+            assert_eq!(app.settings.model.as_deref(), Some("grok-4.7-build-fast"));
+            assert!(calls_of(&app, "harness_start").is_empty());
+        }
+    }
+
+    #[test]
+    fn connect_engine_aliases_choose_a_provider_without_switching_the_conversation() {
+        for cmd in ["/connect", "/connexion", "/signin", "/login"] {
+            let mut app = with_grok(json!(["device"]));
+            grok_account(&mut app, false);
+            type_text(&mut app, cmd);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(picker_of(&app).kind, PickerKind::Login, "{cmd}");
+            type_text(&mut app, "grok");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            grok_account(&mut app, false);
+            let attempt = sign_in(&app).attempt;
+            app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            assert!(calls_of(&app, "harness_start").is_empty());
+        }
+    }
+
+    #[test]
+    fn connect_engine_switch_waits_for_matching_login_and_ignores_a_cancelled_result() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, false);
+        for line in ["/connect grok", "/engine grok"] {
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            grok_account(&mut app, false);
+            let attempt = sign_in(&app).attempt;
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            grok_account(&mut app, false);
+        }
+        type_text(&mut app, "/engine");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "grok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        grok_account(&mut app, false);
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+        assert_eq!(app.settings.engine.as_deref(), Some("grok"));
+        assert!(calls_of(&app, "harness_start").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_replaces_an_expired_cli_only_after_sign_in_on_the_same_task() {
+        for (command, live, instance, cli_connected, expected) in [
+            ("/connect grok", false, "grok-cli", false, "grok"),
+            ("/engine grok", true, "grok-cli", false, "grok"),
+            ("/connect grok", false, "grok-cli", true, "grok-cli"),
+            ("/connect grok", false, "grok-named", false, "grok-named"),
+        ] {
+            let mut app = with_grok(json!(["device"]));
+            let task = "desk-grok";
+            let account_id = if instance == "grok-cli" {
+                "cli"
+            } else {
+                "named"
+            };
+            let history = json!([{"kind":"task.created", "taskId":task, "tsMs":10,
+                "payload":{"repo":"/projets/demo","engine":"grok","instance":instance,
+                    "account":account_id,"inPlace":true}}]);
+            if live {
+                app.status["engineSwitchProtocol"] = json!(1);
+                app.states.insert(task.into(), "idle".into());
+            }
+            app.open_past(sessions::read(&history, &json!([])).remove(0));
+            app.settings.model = Some("grok-4.7-build-fast".into());
+            app.settings.effort = Some("high".into());
+            let instances = json!([
+                {"id":"grok-cli","driver":"grok","auth":"subscription","borrowed":true,
+                    "default":false,"availability":{"state":"ready"}},
+                {"id":"grok-named","driver":"grok","auth":"subscription","borrowed":false,
+                    "default":false,"availability":{"state":"ready"}},
+                {"id":"grok","driver":"grok","auth":"subscription","borrowed":false,
+                    "default":true,"availability":{"state":"ready"}}
+            ]);
+            let at = app.engines.len() - 1;
+            type_text(&mut app, command);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            account(&mut app, at, Ok(json!({"connected":false})));
+            listing(&mut app, Ok(instances));
+            cli_account(&mut app, 0, Ok(json!({"connected":cli_connected})));
+            if cli_connected {
+                assert_eq!(picker_of(&app).kind, PickerKind::GrokLogin);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert_eq!(app.instance().as_deref(), Some(instance));
+            let attempt = sign_in(&app).attempt;
+            app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
+            assert_eq!(app.settings.model.as_deref(), Some("grok-4.7-build-fast"));
+            assert_eq!(app.settings.effort.as_deref(), Some("high"));
+            for method in [
+                "harness_send",
+                "harness_resume",
+                "harness_start",
+                "harness_close",
+            ] {
+                assert!(calls_of(&app, method).is_empty());
+            }
+            send_text(&mut app, "continue");
+            let sent = calls_of(
+                &app,
+                if live {
+                    "harness_send"
+                } else {
+                    "harness_resume"
+                },
+            );
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["taskId"], task);
+            assert_eq!(sent[0]["engine"], "grok");
+            assert_eq!(sent[0]["instance"], expected);
+            if instance == expected {
+                assert_eq!(sent[0]["account"], account_id);
+            } else {
+                assert!(sent[0].get("account").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn connect_engine_picker_keeps_the_highlight_and_updates_sign_in_in_place() {
+        let mut app = claude_app();
+        type_text(&mut app, "/connect");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "clau");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "claude");
+        reads_find_the_cli(&mut app);
+        let picker = picker_of(&app);
+        assert_eq!(picker.filter, "clau");
+        let choice = picker.chosen().unwrap();
+        assert_eq!(choice.id, "claude");
+        assert!(choice.hint.contains(crate::doctor::via_cli("claude")));
+        assert!(calls_of(&app, "harness_login").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_uses_a_login_restored_during_the_check_without_another_prompt() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, false);
+        type_text(&mut app, "/engine grok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        grok_account(&mut app, true);
+        assert_eq!(app.settings.engine.as_deref(), Some("grok"));
+        assert!(app.dialog.is_none());
+        assert!(calls_of(&app, "harness_login").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_codex_method_switches_only_when_the_login_succeeds() {
+        for success in [false, true] {
+            let mut app = claude_app();
+            app.engines[1]["loginMethods"] = json!(["browser", "device"]);
+            type_text(&mut app, "/engine codex");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            account(&mut app, 1, Ok(json!({"connected":false})));
+            listing(&mut app, Ok(json!([])));
+            assert_eq!(
+                picker_of(&app).kind,
+                PickerKind::CodexLogin {
+                    select_engine: true
+                }
+            );
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let attempt = sign_in(&app).attempt;
+            assert!(sign_in(&app).device_expected);
+            assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+            let result = if success {
+                Ok(json!("connected"))
+            } else {
+                Err("refused".into())
+            };
+            app.update(Msg::Reply(Call::Login(attempt), result));
+            if success {
+                assert!(app.dialog.is_none());
+                assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+            } else {
+                assert_eq!(sign_in(&app).error.as_deref(), Some("refused"));
+                assert_eq!(app.settings.engine.as_deref(), Some("claude"));
+            }
+            assert!(calls_of(&app, "harness_start").is_empty());
+        }
+    }
+
+    #[test]
+    fn connect_engine_cancel_during_account_check_never_opens_a_late_login() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, false);
+        type_text(&mut app, "/connect grok");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_some() && app.editor.is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        grok_account(&mut app, false);
+        assert!(app.dialog.is_none());
+        assert!(calls_of(&app, "harness_login").is_empty());
+        assert!(calls_of(&app, "harness_start").is_empty());
+    }
+
+    #[test]
+    fn connect_engine_completions_preserve_bare_commands_and_unmatched_arguments() {
+        let mut app = with_grok(json!(["device"]));
+        grok_account(&mut app, true);
+        for line in [
+            "/engine ",
+            "/connect ",
+            "/engine nowhere",
+            "/connect nowhere",
+        ] {
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let picker = picker_of(&app);
+            assert!(!picker.inline);
+            assert_eq!(picker.filter, line.split_once(' ').unwrap().1);
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        }
+        type_text(&mut app, "/engine gr");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/engine grok");
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.engine.as_deref(), Some("grok"));
+        assert!(app.dialog.is_none() && app.editor.is_empty());
+        assert!(calls_of(&app, "harness_login").is_empty());
+    }
+
+    #[test]
+    fn grok_sign_in_uses_the_device_flow_without_requesting_a_browser_url() {
+        let mut app = grok_login_fixture(false, json!(["device"]));
+        assert_eq!(
+            calls_of(&app, "harness_login"),
+            [json!({"provider":"grok","loginMethod":"device"})]
+        );
+        assert!(sign_in(&app).device_expected);
+        tick(&mut app, 4);
+        assert!(calls_of(&app, "harness_login_url").is_empty());
+        assert_eq!(
+            calls_of(&app, "harness_login_device_code"),
+            [json!({"provider":"grok"})]
+        );
+        device_reply(
+            &mut app,
+            Ok(json!({"url":"https://device.example.test", "code":"GROK-FIXTURE"})),
+        );
+        assert_eq!(sign_in(&app).device.as_ref().unwrap().code, "GROK-FIXTURE");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_login_cancel"),
+            [json!({"provider":"grok"})]
+        );
+        assert!(app.external_login.is_none());
+    }
+
+    #[test]
+    fn grok_preserves_a_borrowed_cli_and_never_falls_back_to_browser_oauth() {
+        let mut borrowed = grok_login_fixture(true, json!(["device"]));
+        let Some(Dialog::Picker(picker)) = &borrowed.dialog else {
+            panic!("missing login options");
+        };
+        assert_eq!(picker.kind, PickerKind::GrokLogin);
+        assert_eq!(
+            picker
+                .choices
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cli", "device"]
+        );
+        press(&mut borrowed, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&borrowed, "harness_login").is_empty());
+        assert_eq!(borrowed.flash_text(), Some("connecté via le CLI Grok"));
+
+        let mut unsupported = grok_login_fixture(false, json!(["browser"]));
+        assert!(calls_of(&unsupported, "harness_login").is_empty());
+        assert!(unsupported
+            .flash_text()
+            .unwrap()
+            .contains("connexion Grok par code"));
+        unsupported = grok_login_fixture(false, json!(["device"]));
+        tick(&mut unsupported, 4);
+        device_reply(
+            &mut unsupported,
+            Err("unknown method: harness_login_device_code".into()),
+        );
+        let sign_in = sign_in(&unsupported);
+        assert!(
+            sign_in.device_expected
+                && sign_in
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("code de connexion Grok")
+        );
+        tick(&mut unsupported, 12);
+        assert_eq!(calls_of(&unsupported, "harness_login_device_code").len(), 1);
+        assert!(calls_of(&unsupported, "harness_login_url").is_empty());
+    }
+
+    #[test]
+    fn grok_sign_out_only_targets_the_confirmed_managed_account() {
+        let mut app = app();
+        app.engines
+            .push(json!({"id":"grok", "name":"Grok", "provider":"grok", "accounts":true}));
+        app.command("logout");
+        let attempt = app.sign_ins;
+        app.update(Msg::Reply(Call::LogoutInstances(attempt), Ok(json!([
+            {"id":"grok-cli", "driver":"grok", "auth":"subscription", "borrowed":true},
+            {"id":"grok-named-first", "driver":"grok", "auth":"subscription", "default":false, "borrowed":false, "legacyAccount":"first"},
+            {"id":"grok-named-second", "driver":"grok", "auth":"subscription", "default":false, "borrowed":false, "legacyAccount":"second"}
+        ]))));
+        let accounts = calls_of(&app, "harness_account");
+        assert!(accounts.contains(&json!({"provider":"grok", "account":"first"})));
+        assert!(accounts.contains(&json!({"provider":"grok", "account":"second"})));
+        for account in [
+            json!({"connected":true,"borrowed":true,"account":"cli"}),
+            json!({"connected":true,"account":"first"}),
+            json!({"connected":true,"account":"second"}),
+        ] {
+            app.update(Msg::Reply(
+                Call::LogoutAccount(attempt, "grok".into(), "grok".into()),
+                Ok(account),
+            ));
+        }
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing sign-out picker");
+        };
+        assert_eq!(
+            picker
+                .choices
+                .iter()
+                .map(|choice| choice.hint.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_logout").is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_logout"),
+            [json!({"provider":"grok","account":"second"})]
+        );
+    }
+
+    #[test]
+    fn codex_login_uses_only_advertised_methods_and_keeps_a_cli_login() {
+        for (method, borrowed) in [
+            ("browser", false),
+            ("device", false),
+            ("cli", true),
+            ("device", true),
+        ] {
+            let mut app = claude_app();
+            app.engines[1]["loginMethods"] = json!(["browser", "device"]);
+            app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+            account(
+                &mut app,
+                1,
+                Ok(json!({"connected":borrowed,"borrowed":borrowed})),
+            );
+            listing(&mut app, Ok(json!([])));
+            let Some(Dialog::Picker(picker)) = &mut app.dialog else {
+                panic!("no method picker")
+            };
+            assert_eq!(
+                picker.kind,
+                PickerKind::CodexLogin {
+                    select_engine: false
+                }
+            );
+            assert_eq!(
+                picker.choices[0].id,
+                if borrowed { "cli" } else { "browser" }
+            );
+            assert_eq!(picker.choices.len(), if borrowed { 3 } else { 2 });
+            picker.selected = picker
+                .choices
+                .iter()
+                .position(|row| row.id == method)
+                .unwrap();
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let calls = calls_of(&app, "harness_login");
+            if method == "cli" {
+                assert!(calls.is_empty());
+                continue;
+            }
+            assert_eq!(calls, [json!({"provider":"chatgpt","loginMethod":method})]);
+            assert_eq!(sign_in(&app).device_expected, method == "device");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(calls_of(&app, "harness_login_cancel").len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_codex_login_never_forwards_text_to_a_hidden_input() {
+        let mut app = chatgpt_sign_in();
+        device_reply(&mut app, Ok(device()));
+        app.update(Msg::Term(Event::Paste("synthetic-value".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_login_code").is_empty());
+        assert!(sign_in(&app).input.is_empty());
     }
 
     #[test]
@@ -14254,6 +17141,97 @@ mod tests {
         listing(&mut app, Ok(json!([])));
         assert_eq!(calls_of(&app, "harness_models").len(), asked);
         assert_eq!(json!(app.models), model);
+    }
+
+    #[test]
+    fn login_regression_retries_a_failed_engine_read_once_per_failure() {
+        let mut app = app();
+        let engines = std::mem::take(&mut app.engines);
+        app.engines_listed = false;
+        app.settings.engine = None;
+        app.update(Msg::Reply(Call::Engines, Err("offline".into())));
+        let before = calls_of(&app, "harness_engines").len();
+        send_text(&mut app, "hello");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_engines").len(), before + 1);
+        app.update(Msg::Reply(Call::Engines, Ok(json!(engines))));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_start")[0]["consigne"], "hello");
+    }
+
+    #[test]
+    fn login_regression_rechecks_a_cli_that_disappeared() {
+        let mut app = claude_app();
+        account(&mut app, 2, Ok(json!({ "connected": false })));
+        listing(&mut app, Ok(cli_listing()));
+        let stale = Call::CliAccount(
+            "claude".into(),
+            "claude-cli".into(),
+            app.listing_generation,
+            app.logins["claude"].generation,
+        );
+        app.read_keys();
+        listing(&mut app, Ok(json!([])));
+        app.update(Msg::Reply(stale, Err("absent".into())));
+        app.read_keys();
+        listing(&mut app, Ok(cli_listing()));
+        assert_eq!(cli_reads(&app), 2);
+        cli_account(&mut app, 1, Ok(json!({ "connected": true })));
+        send_text(&mut app, "hello");
+        assert_eq!(calls_of(&app, "harness_start")[0]["instance"], "claude-cli");
+    }
+
+    #[test]
+    fn login_regression_a_late_code_acknowledgement_is_visible() {
+        let mut app = app();
+        claude_sign_in(&mut app);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Term(Event::Paste("abc#def".into())));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::LoginCode(attempt), Ok(Value::Null)));
+        assert_eq!(app.flash_text(), Some("code transmis"));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn login_regression_failed_browser_login_has_no_copyable_link() {
+        let mut app = app();
+        claude_sign_in(&mut app);
+        let attempt = sign_in(&app).attempt;
+        app.update(Msg::Reply(
+            Call::LoginUrl(attempt),
+            Ok(json!("https://claude.ai/login")),
+        ));
+        app.update(Msg::Reply(Call::Login(attempt), Err("expired".into())));
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(app.copy.borrow().is_none());
+        assert!(sign_in(&app).url.is_none());
+    }
+
+    #[test]
+    fn login_regression_new_key_is_used_for_models_and_new_sessions() {
+        let mut app = app();
+        with_openrouter(&mut app);
+        app.settings.engine = Some(OPENROUTER.into());
+        listing(&mut app, Ok(json!([openrouter_key("old")])));
+        app.pick(PickerKind::Login, Choice::new(OPENROUTER, "OpenRouter", ""));
+        let attempt = sign_in(&app).attempt;
+        type_text(&mut app, "synthetic");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        app.update(Msg::Reply(Call::KeyAdd(attempt), Ok(json!({"id":"new"}))));
+        listing(
+            &mut app,
+            Ok(json!([openrouter_key("old"), openrouter_key("new")])),
+        );
+        assert_eq!(
+            calls_of(&app, "harness_models").last().unwrap()["instance"],
+            "new"
+        );
+        send_text(&mut app, "hello");
+        assert_eq!(calls_of(&app, "harness_start")[0]["instance"], "new");
+        listing(&mut app, Ok(json!([openrouter_key("old")])));
+        assert_eq!(app.key_instance(OPENROUTER), Some("old"));
     }
 
     #[test]
@@ -14715,7 +17693,7 @@ mod tests {
         }
         assert_eq!(calls_of(&app, "harness_provider_endpoint_add").len(), 2);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        app.run_value("engine", OPENAI_COMPATIBLE);
+        app.open_slash_command("engine", OPENAI_COMPATIBLE);
         assert_eq!(picker_of(&app).kind, PickerKind::Endpoints);
         listing(
             &mut app,
@@ -14887,6 +17865,7 @@ mod tests {
         app.editor.set("/engine openrouter".into());
         app.sent.borrow_mut().clear();
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        // An explicit engine opens the catalog directly.
         assert!(app.editor.text().is_empty());
         assert_eq!(picker_of(&app).kind, PickerKind::OpenRouterModels);
         assert_eq!(
@@ -15652,6 +18631,111 @@ mod tests {
     }
 
     #[test]
+    fn place_reads_the_locations_and_requires_confirmation_for_the_project_folder() {
+        let mut app = app();
+        let folder = app.settings.folder.clone();
+        send_text(&mut app, "/lieu");
+        assert_eq!(
+            calls_of(&app, "harness_folder_kind").last(),
+            Some(&json!({"folder": folder}))
+        );
+        app.update(Msg::Reply(
+            Call::PlaceOptions(folder.clone()),
+            Ok(json!({"kind": "worktree"})),
+        ));
+        assert_eq!(
+            picker_of(&app)
+                .choices
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["project-folder", "worktree"]
+        );
+        pick_in_list(&mut app, "Dossier du projet");
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { .. })));
+        assert_eq!(app.settings.placement.as_deref(), Some("worktree"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.settings.placement.as_deref(), Some("folder"));
+        send_text(&mut app, "bonjour");
+        assert_eq!(calls_of(&app, "harness_start")[0]["placement"], "folder");
+    }
+
+    #[test]
+    fn resume_switches_between_the_list_and_the_fork_tree() {
+        let mut app = resume_screen();
+        let created = json!([
+            { "kind": "task.created", "taskId": "desk-fork", "tsMs": 20,
+              "payload": { "repo": "/projets/demo", "engine": "codex",
+                           "forkedFrom": { "task": "desk-source", "turn": 4 } } },
+            { "kind": "task.created", "taskId": "desk-orphan", "tsMs": 15,
+              "payload": { "repo": "/projets/demo", "engine": "codex",
+                           "forkedFrom": { "task": "desk-deleted", "turn": 2 } } },
+            { "kind": "task.created", "taskId": "desk-source", "tsMs": 10,
+              "payload": { "repo": "/projets/demo", "engine": "codex" } },
+        ]);
+        app.all_sessions = sessions::read(&created, &json!([]));
+        app.refresh_session_picker();
+        assert_eq!(picker_of(&app).choices[0].id, "desk-fork");
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let picker = picker_of(&app);
+        assert_eq!(picker.chosen().unwrap().id, "desk-fork");
+        let rows: Vec<_> = picker
+            .choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.tree_depth))
+            .collect();
+        assert_eq!(
+            rows,
+            [("desk-orphan", 0), ("desk-source", 0), ("desk-fork", 1)]
+        );
+        assert_eq!(
+            app.sessions
+                .iter()
+                .find(|past| past.id == "desk-fork")
+                .unwrap()
+                .origin
+                .as_ref()
+                .unwrap()
+                .turn,
+            Some(4)
+        );
+        press(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+        assert_eq!(picker_of(&app).choices[0].id, "desk-fork");
+    }
+
+    #[test]
+    fn deletion_of_the_open_session_checks_the_turn_and_waits_for_the_daemon() {
+        let mut app = app();
+        let task = running(&mut app);
+        send_text(&mut app, "/supprimer");
+        dismiss_notice(&mut app, "fin du tour");
+        assert!(calls_of(&app, "harness_delete").is_empty());
+
+        idle(&mut app, &task);
+        crate::i18n::with(Lang::En, || {
+            send_text(&mut app, "/delete");
+            let Some(Dialog::Confirm { title, .. }) = &app.dialog else {
+                panic!("no deletion confirmation");
+            };
+            assert_eq!(*title, "Delete this session?");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(calls_of(&app, "harness_delete").is_empty());
+        });
+
+        send_text(&mut app, "/supprimer");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_delete"), [json!({"taskId": task})]);
+        assert_eq!(app.task.as_ref(), Some(&task));
+        send_text(&mut app, "brouillon pendant la suppression");
+        assert_eq!(app.editor.text(), "brouillon pendant la suppression");
+        assert!(calls_of(&app, "harness_send").is_empty());
+        app.update(Msg::Reply(Call::SessionDeleted(task), Ok(Value::Null)));
+        assert!(app.task.is_none() && app.transcript.items.is_empty());
+        assert_eq!(app.editor.text(), "brouillon pendant la suppression");
+        assert_eq!(app.toast_text(), Some("session supprimée"));
+    }
+
+    #[test]
     fn deleting_a_session_from_resume_asks_first_then_calls_harness_delete() {
         let mut app = resume_screen();
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
@@ -15766,7 +18850,7 @@ mod tests {
         let pasted = app.editor.text().to_owned();
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!((app.editor.text(), app.editor.cursor()), ("avant", 5));
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert!(app.editor.is_empty());
         press(
@@ -15778,21 +18862,22 @@ mod tests {
         press(&mut app, KeyCode::Char('z'), KeyModifiers::ALT);
         assert_eq!(app.editor.text(), pasted);
         assert_eq!(app.editor.cursor(), pasted.len());
-        assert_eq!(app.images, [Image::Path(image)]);
+        assert_eq!(app.editor.images(), [Image::Path(image)]);
     }
 
     #[test]
     fn cut_and_yank_keep_an_attachment_and_leave_the_next_line_alone() {
         let mut app = app();
-        app.editor.set("voir [Image #1] ici\nsuite".into());
+        app.editor.set("voir  ici\nsuite".into());
         app.editor.place(5);
-        app.images = vec![Image::Png(vec![1].into())];
+        app.editor.insert_image(Image::Png(vec![1].into()));
+        app.editor.place(5);
         press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "voir \nsuite");
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "voir [Image #1] ici\nsuite");
-        assert_eq!(app.images, [Image::Png(vec![1].into())]);
+        assert_eq!(app.editor.images(), [Image::Png(vec![1].into())]);
     }
 
     #[test]
@@ -15827,17 +18912,25 @@ mod tests {
     #[test]
     fn the_external_editor_keeps_remaining_images_and_preserves_a_failed_draft() {
         let mut app = app();
-        app.editor.set("voir [Image #1] [Image #2]".into());
-        app.images = vec![Image::Png(vec![1].into()), Image::Png(vec![2].into())];
-        app.edited_externally(Err("échec".into()));
+        app.editor.set("voir ".into());
+        app.editor.insert_image(Image::Png(vec![1].into()));
+        app.editor.insert(' ');
+        app.editor.insert_image(Image::Png(vec![2].into()));
+        app.edited_externally(Err("échec".into()), Vec::new());
         assert_eq!(app.editor.text(), "voir [Image #1] [Image #2]");
         assert_eq!(app.flash.as_ref().unwrap().0, "échec");
-        app.edited_externally(Ok("reste [Image #2]".into()));
-        assert_eq!(app.editor.text(), "reste [Image #1]");
-        assert_eq!(app.images, [Image::Png(vec![2].into())]);
+        let (_, tags) = app.external_draft();
+        let tag = &tags
+            .iter()
+            .find(|(_, image)| *image == Image::Png(vec![2].into()))
+            .unwrap()
+            .0;
+        app.edited_externally(Ok(format!("reste [Image #2] {tag}")), tags);
+        assert_eq!(app.editor.text(), "reste [Image #2] [Image #1]");
+        assert_eq!(app.editor.images(), [Image::Png(vec![2].into())]);
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "voir [Image #1] [Image #2]");
-        assert_eq!(app.images.len(), 2);
+        assert_eq!(app.editor.images().len(), 2);
     }
 
     #[test]
@@ -15864,7 +18957,7 @@ mod tests {
         app.clipboard_read = Some(1);
         app.update(Msg::Clipboard(1, Some(paste::Clipboard::Png(png.clone()))));
         assert_eq!(app.editor.text(), "voir [Image #1] fin");
-        let message = outgoing(&app, app.editor.text());
+        let message = app.outgoing();
         let expected = format!("data:image/png;base64,{}", paste::base64(&png));
         assert_eq!(
             app.message(&message).unwrap()["images"][0]["content"],
@@ -15875,7 +18968,7 @@ mod tests {
         press(&mut app, KeyCode::Left, KeyModifiers::NONE);
         press(&mut app, KeyCode::Right, KeyModifiers::NONE);
         app.update(Msg::Clipboard(2, Some(paste::Clipboard::Png(png))));
-        assert_eq!(app.images.len(), 1);
+        assert_eq!(app.editor.images().len(), 1);
         app.clipboard_read = Some(3);
         app.update(Msg::Clipboard(3, None));
         assert!(app.flash.as_ref().unwrap().0.contains("colle le chemin"));
@@ -15894,20 +18987,17 @@ mod tests {
         assert_eq!(app.editor.text(), "[Image #1] et [Image #2] ");
         // The image goes in `images`, as the harness gives it to the model; nothing is
         // joined as a file.
-        let message = app
-            .message(&outgoing(&app, "seulement [Image #2]"))
-            .unwrap();
+        app.editor.home();
+        app.editor.delete();
+        app.editor.number_images();
+        let message = app.message(&app.outgoing()).unwrap();
         assert_eq!(
             message["images"],
-            json!([{ "name": "image-2.jpg", "content": "data:image/jpeg;base64,anBn" }])
+            json!([{ "name": "image-1.jpg", "content": "data:image/jpeg;base64,anBn" }])
         );
         assert_eq!(message["attachments"], json!([]));
-        assert_eq!(
-            app.message(&outgoing(&app, "rien")).unwrap().get("images"),
-            None
-        );
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.images.is_empty() && app.busy);
+        assert!(app.editor.images().is_empty() && app.busy);
         // A file gone since the paste: the message stays, with what went wrong.
         app.busy = false;
         app.update(Msg::Term(Event::Paste(first.display().to_string())));
@@ -15917,8 +19007,7 @@ mod tests {
         assert!(app.flash_text().unwrap().starts_with("image #1 illisible"));
     }
 
-    /// With no effort chosen, Claude Code's model runs the effort its documentation states:
-    /// the composer, the sidebar and the list name it rather than "the model's default".
+    /// Only the harness knows which default applies to the selected catalog entry.
     #[test]
     fn claude_s_default_effort_is_named() {
         let mut app = app();
@@ -15926,9 +19015,11 @@ mod tests {
         let levels = json!(["low", "medium", "high", "xhigh", "max"]);
         app.models = vec![
             json!({ "id": "default", "name": "Default (recommended)",
-                    "description": "Opus 5.5 · Best", "efforts": levels }),
-            json!({ "id": "claude-opus-4-7", "name": "Opus 4.7", "efforts": levels }),
-            json!({ "id": "claude-opus-4-6", "name": "Opus 4.6", "efforts": levels }),
+                    "description": "Opus 5.5 · Best", "efforts": levels, "defaultEffort": "medium" }),
+            json!({ "id": "claude-opus-4-7", "name": "Opus 4.7", "efforts": levels, "defaultEffort": "xhigh" }),
+            json!({ "id": "claude-opus-4-6", "name": "Opus 4.6", "efforts": levels, "defaultEffort": "high" }),
+            json!({ "id": "sonnet", "name": "Sonnet 5.5", "efforts": levels, "defaultEffort": null }),
+            json!({ "id": "custom", "name": "Opus 5.5", "efforts": levels, "defaultEffort": "low" }),
             json!({ "id": "haiku-4-5", "name": "Haiku 4.5" }),
         ];
         assert_eq!(app.effort_name().as_deref(), Some("medium"));
@@ -15939,6 +19030,8 @@ mod tests {
         for (model, effort) in [
             ("claude-opus-4-7", Some("xhigh")),
             ("claude-opus-4-6", Some("high")),
+            ("sonnet", None),
+            ("custom", Some("low")),
             ("haiku-4-5", None),
         ] {
             app.settings.model = Some(model.into());
@@ -15955,6 +19048,7 @@ mod tests {
         assert_eq!(picker.choices[0].label, "Défaut du modèle (medium)");
         // Another engine without a default says none.
         app.settings.engine = Some("codex".into());
+        app.models = vec![json!({ "id": "gpt", "efforts": levels })];
         app.settings.effort = None;
         assert_eq!(app.effort_name(), None);
     }
@@ -15976,15 +19070,19 @@ mod tests {
         // 09/12/2026: shown "Opus 5.5" while every turn ran on Sonnet. Once a turn ran on
         // the default, the model Claude Code reported is shown; a model chosen still wins.
         app.settings.engine = Some("claude".into());
-        app.activity.ran = Some("claude-sonnet-5-5".into());
+        app.activity = Activity::read(&json!([
+            {"kind":"engine.claude.model_ran","seq":5,"payload":{"model":"claude-sonnet-5-5"}}
+        ]));
         assert_eq!(app.model_name(), "Sonnet 5.5");
         app.settings.model = None;
         assert_eq!(app.model_name(), "Sonnet 5.5");
         app.settings.model = Some("default".into());
         assert_eq!(app.model_name(), "Sonnet 5.5");
-        app.activity.ran = Some("claude-opus-4-7".into());
+        app.activity = Activity::read(&json!([
+            {"kind":"engine.claude.model_ran","seq":6,"payload":{"model":"claude-opus-4-7"}}
+        ]));
         assert_eq!(app.model_name(), "Opus 4.7");
-        app.activity.ran = None;
+        app.activity = Activity::default();
         // An engine whose first model is a real one (Codex) shows its name.
         app.settings.model = None;
         app.models = vec![json!({ "id": "gpt-sol", "name": "GPT-Sol", "description": "a · b" })];
@@ -16012,7 +19110,9 @@ mod tests {
 
             pick_in_list(&mut app, "Default");
             assert!(app.settings.model.is_none());
-            app.run_value("model", "default");
+            app.open_slash_command("model", "default");
+            assert_eq!(picker_of(&app).chosen().unwrap().id, "default");
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(app.settings.model.as_deref(), Some("default"));
 
             app.models[0]["description"] = json!("Recommended");
@@ -16028,8 +19128,8 @@ mod tests {
         let wide = dir.path().join("wide.png");
         image::RgbImage::new(3180, 8).save(&wide).unwrap();
         let mut app = app();
-        app.images = vec![Image::Path(wide)];
-        let message = app.message(&outgoing(&app, "voir [Image #1]")).unwrap();
+        app.editor.insert_image(Image::Path(wide));
+        let message = app.message(&app.outgoing()).unwrap();
         let image = &message["images"][0];
         assert_eq!(image["name"], "image-1.jpg");
         let content = image["content"].as_str().unwrap();
@@ -16048,24 +19148,26 @@ mod tests {
         let big = dir.path().join("big.png");
         std::fs::write(&big, vec![0u8; 3_760_000]).unwrap();
         let mut app = app();
-        app.images = vec![Image::Path(screenshot), Image::Path(big)];
-        assert!(app.message(&outgoing(&app, "voir [Image #1]")).is_ok());
-        let error = app.message(&outgoing(&app, "voir [Image #2]")).unwrap_err();
+        app.editor.insert_image(Image::Path(screenshot));
+        assert!(app.message(&app.outgoing()).is_ok());
+        app.editor.insert_image(Image::Path(big));
+        let error = app.message(&app.outgoing()).unwrap_err();
         assert_eq!(
             error,
             "l’image #2 fait 3,76 Mo : le harness en prend 3,75 Mo au plus"
         );
         assert_eq!(
-            i18n::with(Lang::En, || app.message(&outgoing(&app, "voir [Image #2]"))).unwrap_err(),
+            i18n::with(Lang::En, || app.message(&app.outgoing())).unwrap_err(),
             "image #2 is 3.76 MB: the harness takes 3.75 MB at most"
         );
         let small = dir.path().join("small.png");
         std::fs::write(&small, b"png").unwrap();
-        app.images = vec![Image::Path(small); MAX_IMAGES + 1];
-        let text: String = (1..=MAX_IMAGES + 1)
-            .map(|n| format!("[Image #{n}] "))
-            .collect();
-        let error = i18n::with(Lang::En, || app.message(&outgoing(&app, &text))).unwrap_err();
+        app.editor.take();
+        for _ in 0..=attachment::MAX_IMAGES {
+            app.editor.insert_image(Image::Path(small.clone()));
+            app.editor.insert(' ');
+        }
+        let error = i18n::with(Lang::En, || app.message(&app.outgoing())).unwrap_err();
         assert_eq!(
             error,
             "11 images in one message: the harness takes 10 at most"
@@ -16303,6 +19405,221 @@ mod tests {
         press(app, KeyCode::Enter, KeyModifiers::NONE);
     }
 
+    fn grok_preferences(app: &mut App) {
+        app.settings.engine = Some("grok".into());
+        app.update(Msg::Reply(Call::Models(app.models_asked),Ok(json!([
+            {"id":"fast","efforts":["low","high","xhigh"],"defaultEffort":"high",
+                "contextWindow":256000,"contextWindows":[256000,500000],"autoCompact":"history"},
+            {"id":"regular","efforts":["low","medium"],"defaultEffort":"medium",
+                "contextWindow":256000,"contextWindows":[256000,500000],"autoCompact":"history"}
+        ]))));
+    }
+
+    fn preference_message(app: &App) -> Value {
+        app.message(&Outgoing {
+            text: "next".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn model_settings_are_atomic_even_when_cancelled_after_multiple_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.user = Some(dir.path().to_owned());
+        app.settings.last = Some(dir.path().join("last.json"));
+        app.settings.model = Some("fast".into());
+        app.settings.effort = Some("xhigh".into());
+        grok_preferences(&mut app);
+        let before = app.kept();
+        let initial = preference_message(&app);
+        for cancel in [true, false] {
+            app.open_slash_command("model", "regular");
+            let rows = &picker_of(&app).choices;
+            assert_eq!(
+                rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                [
+                    "model",
+                    "effort",
+                    "context",
+                    "autocompact",
+                    "remember",
+                    "apply"
+                ]
+            );
+            assert_eq!(rows[1].hint, "medium");
+            pick_in_list(&mut app, "effort");
+            assert!(picker_of(&app).choices.iter().all(|r| r.id != "xhigh"));
+            pick_in_list(&mut app, "low");
+            pick_in_list(&mut app, "context");
+            pick_in_list(&mut app, "500k");
+            pick_in_list(&mut app, "autocompact");
+            pick_in_list(&mut app, "80%");
+            pick_in_list(&mut app, "remember");
+            pick_in_list(&mut app, "context");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+            assert_eq!(picker_of(&app).choices[2].hint, "500k");
+            assert_eq!(app.kept(), before);
+            assert_eq!(preference_message(&app), initial);
+            assert!(!dir.path().join("config.json").exists());
+            if cancel {
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert!(app.dialog.is_none());
+                assert_eq!(preference_message(&app), initial);
+            } else {
+                pick_in_list(&mut app, "apply");
+            }
+        }
+        let next = preference_message(&app);
+        assert_eq!(next["model"], "regular");
+        assert_eq!(next["effort"], "low");
+        assert_eq!(
+            next["modelContext"],
+            json!({"window":500000,"autoCompact":{"percent":80}})
+        );
+        assert_eq!(app.kept(), before);
+        let (defaults, _) =
+            config::resolve(Some(&dir.path().join("config.json")), None, None).unwrap();
+        assert!(!defaults.chrome.remember_models());
+        app.new_session(false);
+        assert!(app.settings.effort.is_none() && app.settings.model.is_none());
+        assert!(preference_message(&app).get("modelContext").is_none());
+    }
+
+    #[test]
+    fn remembered_context_and_effort_are_per_model_and_filtered_by_the_next_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let last = dir.path().join("last.json");
+        let open = || {
+            let mut app = app();
+            app.settings.last = Some(last.clone());
+            app.settings.engine = Some("grok".into());
+            app.recall_choice();
+            grok_preferences(&mut app);
+            app
+        };
+        let mut first = open();
+        first.open_slash_command("model", "fast");
+        pick_in_list(&mut first, "effort");
+        pick_in_list(&mut first, "xhigh");
+        pick_in_list(&mut first, "apply");
+        for (command, value) in [("context", "500000"), ("autocompact", "83%")] {
+            first.open_slash_command(command, value);
+            press(&mut first, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        first.open_slash_command("model", "regular");
+        pick_in_list(&mut first, "effort");
+        pick_in_list(&mut first, "low");
+        pick_in_list(&mut first, "apply");
+        let mut second = open();
+        assert_eq!(second.settings.model.as_deref(), Some("regular"));
+        assert_eq!(second.settings.effort.as_deref(), Some("low"));
+        assert_eq!(second.selected_window(), Some(256000));
+        second.open_slash_command("model", "fast");
+        pick_in_list(&mut second, "apply");
+        let before = preference_message(&second);
+        assert_eq!(before["effort"], "xhigh");
+        assert_eq!(
+            before["modelContext"],
+            json!({"window":500000,"autoCompact":{"percent":83}})
+        );
+        let mut changed = open();
+        changed.update(Msg::Reply(
+            Call::Models(changed.models_asked),
+            Ok(json!([{"id":"fast","efforts":["medium"],"contextWindow":128000}])),
+        ));
+        let after = preference_message(&changed);
+        assert!(after.get("modelContext").is_none() && after.get("effort").is_none());
+        assert_eq!(changed.selected_window(), Some(128000));
+    }
+
+    #[test]
+    fn invalid_typed_context_values_do_not_accept_fuzzy_substring_matches() {
+        let mut app = app();
+        grok_preferences(&mut app);
+        let before = preference_message(&app);
+        for line in [
+            "/autocompact 0%",
+            "/context 0k",
+            "/contexte 444k",
+            "/compactage 101%",
+        ] {
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(app.dialog, Some(Dialog::Notice { .. })), "{line}");
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert_eq!(before, preference_message(&app));
+            assert!(app.editor.is_empty());
+        }
+    }
+
+    #[test]
+    fn context_commands_offer_only_supported_engine_controls_and_reject_bad_thresholds() {
+        let mut app = app();
+        app.models = vec![json!({"id":"opus","autoCompact":"sdk"})];
+        app.settings.model = Some("opus".into());
+        app.open_slash_command("autocompact", "500k");
+        let picker = picker_of(&app);
+        assert_eq!(picker.chosen().unwrap().id, "500k");
+        assert!(!picker.choices.iter().any(|c| c.id.ends_with('%')));
+        assert!(picker.choices.iter().any(|c| c.id == "off"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            preference_message(&app)["modelContext"]["autoCompact"],
+            json!({"tokens":500000})
+        );
+        app.open_slash_command("autocompact", "99999");
+        assert!(matches!(&app.dialog,Some(Dialog::Notice{message,..}) if message.contains("100k")));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.models = vec![
+            json!({"id":"codex","autoCompact":"thread","contextWindow":272000,
+            "effectiveContextWindowPercent":95,"contextWindows":[272000,872000]}),
+        ];
+        app.settings.model = Some("codex".into());
+        app.open_slash_command("autocompact", "260k");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.open_slash_command("autocompact", "");
+        let picker = picker_of(&app);
+        assert_eq!(picker.chosen().unwrap().id, "auto");
+        assert!(!picker.choices.iter().any(|c| c.id == "off"));
+        assert!(picker.choices.iter().any(|c| c.id == "80%"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.open_slash_command("context", "872k");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.selected_window(), Some(872000));
+    }
+
+    #[test]
+    fn global_model_defaults_apply_only_where_supported_and_keep_other_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, r#"{"timestamps":false}"#).unwrap();
+        let mut app = app();
+        app.settings.user = Some(dir.path().to_owned());
+        grok_preferences(&mut app);
+        app.command("config");
+        pick_in_list(&mut app, "window");
+        app.command("config");
+        pick_in_list(&mut app, "compact");
+        pick_in_list(&mut app, "90%");
+        let (defaults, _) = config::resolve(Some(&file), None, None).unwrap();
+        assert_eq!(defaults.chrome.timestamps, Some(false));
+        assert_eq!(defaults.chrome.prefer_largest_context, Some(true));
+        assert_eq!(
+            defaults.chrome.auto_compact,
+            Some(chrome::AutoCompact::Percent(90))
+        );
+        assert_eq!(
+            preference_message(&app)["modelContext"],
+            json!({"window":500000,"autoCompact":{"percent":90}})
+        );
+        app.models = vec![json!({"id":"fixed","contextWindow":12345})];
+        assert!(preference_message(&app).get("modelContext").is_none());
+    }
+
     #[test]
     fn speed_is_remembered_per_engine_and_sent_only_for_an_advertised_tier() {
         let dir = tempfile::tempdir().unwrap();
@@ -16322,7 +19639,13 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.speed_name(), Some("Rapide"));
-        let params = |app: &App| app.message(&outgoing(app, "bonjour")).unwrap();
+        let params = |app: &App| {
+            app.message(&Outgoing {
+                text: "bonjour".into(),
+                ..Outgoing::default()
+            })
+            .unwrap()
+        };
         assert_eq!(params(&app)["fast"], "priority");
         assert_eq!(params(&app)["effort"], "high");
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude Code", ""));
@@ -16334,8 +19657,9 @@ mod tests {
         assert!(app.speed_name().is_none());
         assert!(params(&app).get("fast").is_none());
         app.pick(PickerKind::Model, Choice::new("", "Default", ""));
+        assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+        pick_in_list(&mut app, "apply");
         app.editor.set("/speed".into());
-        app.dialog = None;
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(picker_of(&app).selected, 1);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -16407,6 +19731,9 @@ mod tests {
         app.editor.set("/model".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pick_in_list(&mut app, "gpt-sol");
+        assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let Some(Dialog::Picker(picker)) = &app.dialog else {
             panic!("no effort list after the model");
         };
@@ -16420,13 +19747,20 @@ mod tests {
         assert_eq!(picker.choices[0].label, "Défaut du modèle (low)");
         assert_eq!(picker.choices[1].hint, "défaut");
         pick_in_list(&mut app, "xhigh");
+        assert!(app.settings.model.is_none() && app.settings.effort.is_none());
+        pick_in_list(&mut app, "apply");
         assert_eq!(app.settings.model.as_deref(), Some("gpt-sol"));
         assert_eq!(app.settings.effort.as_deref(), Some("xhigh"));
-        // A model without that effort comes back to its own default; `échap` keeps it.
+        // Esc discards the new model and effort together. Apply accepts its default.
         app.editor.set("/modele".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pick_in_list(&mut app, "gpt-luna");
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-sol"));
+        assert_eq!(app.settings.effort.as_deref(), Some("xhigh"));
+        app.open_slash_command("model", "gpt-luna");
+        pick_in_list(&mut app, "apply");
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
         assert_eq!(app.settings.effort, None);
         assert_eq!(app.effort_name().as_deref(), Some("medium"));
     }
@@ -16450,8 +19784,7 @@ mod tests {
         app.settings.model = Some("plain".into());
         app.editor.set("/effort".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.dialog.is_none());
-        assert!(app.flash_text().unwrap().contains("effort"));
+        dismiss_notice(&mut app, "effort");
         // Another engine: its own models, its own default effort.
         app.settings.effort = Some("high".into());
         app.pick(PickerKind::Engine, Choice::new("claude", "Claude", ""));
@@ -16482,14 +19815,14 @@ mod tests {
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "[Image #1] [Image #2] ");
         assert_eq!(
-            app.images,
+            app.editor.images(),
             [Image::Path(paths[0].clone()), Image::Path(paths[1].clone())]
         );
         // The first one goes: the second is #1 now, with its own image.
         press(&mut app, KeyCode::Home, KeyModifiers::NONE);
         press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, [Image::Path(paths[1].clone())]);
+        assert_eq!(app.editor.images(), [Image::Path(paths[1].clone())]);
     }
 
     #[test]
@@ -16585,13 +19918,236 @@ mod tests {
     /// A turn stopped with Esc, then `/new` before the harness says the old task is idle:
     /// the new session's message goes at once instead of waiting in line forever.
     #[test]
+    #[cfg(unix)]
+    fn external_notifications_and_hooks_receive_events_from_the_app() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.settings.user = Some(directory.path().to_owned());
+        let command = |file: &str| {
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("cat > {file}.new && mv {file}.new {file}.json"),
+            ]
+        };
+        app.settings.chrome.notify = Some(command("notify"));
+        app.settings.chrome.hooks = Some(chrome::Hooks {
+            session_start: Some(command("start")),
+            turn_end: Some(command("end")),
+        });
+        app.task = Some("desk-test".to_owned());
+        app.title = Some("Fixture title".to_owned());
+        app.focus = Some(true);
+        app.hook_session_start();
+        app.close_turn(Outcome::Done);
+        let read = |file: &str| {
+            let path = directory.path().join(format!("{file}.json"));
+            let cutoff = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < cutoff && !path.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(read("start")["event"], "session_start");
+        assert_eq!(read("end")["event"], "turn_end");
+        let done = read("notify");
+        assert_eq!(done["event"], "turn_finished");
+        assert_eq!(done["session"], "desk-test");
+        assert_eq!(done["title"], "Fixture title");
+        assert!(app.alerts.is_empty());
+        std::fs::remove_file(directory.path().join("notify.json")).unwrap();
+        app.alert(Alert::Permission);
+        assert_eq!(read("notify")["event"], "permission_waiting");
+    }
+
+    #[test]
+    fn vim_normal_motions_and_edits_keep_the_draft_and_cursor_in_sync() {
+        let mut app = app();
+        assert_ne!(app.settings.chrome.vim, Some(true));
+        type_text(&mut app, "/vim");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "vim");
+        assert_eq!(app.settings.chrome.vim, Some(true));
+        assert!(!app.vim_normal);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.vim_normal);
+        let text = "one two\ncat";
+        for (command, at, expected) in [
+            ("h", 1, 0),
+            ("l", 0, 1),
+            ("j", 1, 9),
+            ("k", 9, 1),
+            ("w", 0, 4),
+            ("b", 4, 0),
+            ("e", 0, 2),
+            ("0", 2, 0),
+            ("$", 0, 6),
+        ] {
+            app.editor.set(text.to_owned());
+            app.editor.place(at);
+            type_text(&mut app, command);
+            assert_eq!(app.editor.cursor(), expected, "{command}");
+            assert_eq!(app.editor.text(), text, "{command}");
+        }
+        for (command, at, expected, cursor, normal) in [
+            ("i", 2, text, 2, false),
+            ("a", 2, text, 3, false),
+            ("o", 4, "one two\n\ncat", 8, false),
+            ("x", 4, "one wo\ncat", 4, true),
+            ("dd", 4, "cat", 0, true),
+            ("dw", 0, "two\ncat", 0, true),
+            ("cw", 0, " two\ncat", 0, false),
+            ("xu", 4, text, 4, true),
+        ] {
+            app.vim_normal = true;
+            app.editor.set(text.to_owned());
+            app.editor.place(at);
+            type_text(&mut app, command);
+            assert_eq!(app.editor.text(), expected, "{command}");
+            assert_eq!(app.editor.cursor(), cursor, "{command}");
+            assert_eq!(app.vim_normal, normal, "{command}");
+        }
+    }
+
+    #[test]
+    fn vim_escape_only_stops_a_turn_from_normal_mode() {
+        let mut app = app();
+        app.settings.chrome.vim = Some(true);
+        let task = running(&mut app);
+        type_text(&mut app, "été");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.busy && app.vim_normal);
+        assert_eq!(app.editor.cursor(), "ét".len());
+        assert!(calls_of(&app, "harness_stop").is_empty());
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_stop"), [json!({"taskId": task})]);
+    }
+
+    #[test]
+    fn side_question_during_a_turn_is_transient_and_ignores_a_stale_reply() {
+        let mut app = app();
+        let task = running(&mut app);
+        let before = app.transcript.items.len();
+        let support = "sideQuestionProtocol";
+        app.editor.set("/btw Which file?".to_owned());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_side_question").is_empty());
+        dismiss_notice(&mut app, "questions à part");
+
+        app.status[support] = json!(1);
+        type_text(&mut app, "/btw Which file?");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_side_question").is_empty());
+        confirm_arguments(&mut app, "Which file?");
+        assert_eq!(
+            calls_of(&app, "harness_side_question"),
+            [json!({"taskId": task, "question": "Which file?"})]
+        );
+        let first = app.status_reports;
+        assert!(app.editor.text().is_empty());
+        app.update(Msg::Reply(
+            Call::SideQuestion(first, task.clone()),
+            Ok(json!({"answer": "src/lib.rs"})),
+        ));
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::Report(Report {
+                side_question: Some(dialog::SideQuestion { answer: Some(Ok(answer)), .. }),
+                ..
+            })) if answer == "src/lib.rs"
+        ));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.busy);
+
+        app.editor.set("/btw What changed?".to_owned());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, "What changed?");
+        let current = app.status_reports;
+        app.update(Msg::Reply(
+            Call::SideQuestion(first, task.clone()),
+            Ok(json!({"answer": "stale"})),
+        ));
+        assert!(matches!(
+            &app.dialog,
+            Some(Dialog::Report(Report {
+                side_question: Some(dialog::SideQuestion { answer: None, .. }),
+                ..
+            }))
+        ));
+        app.update(Msg::Reply(
+            Call::SideQuestion(current, task),
+            Err("the orcharness-kerneld daemon did not answer".to_owned()),
+        ));
+        assert!(matches!(&app.dialog, Some(Dialog::Report(Report {
+            side_question: Some(dialog::SideQuestion { answer: Some(Err(message)), .. }), ..
+        })) if message.contains("délai")));
+        assert!(app.queued.is_empty() && calls_of(&app, "harness_steer").is_empty());
+        assert_eq!(app.transcript.items.len(), before);
+        assert!(app.busy);
+    }
+
+    #[test]
+    fn goal_commands_use_the_harness_and_ignore_an_earlier_state() {
+        let mut app = app();
+        send_text(&mut app, "/goal");
+        dismiss_notice(&mut app, "runtime.goal");
+        assert!(calls_of(&app, "harness_start").is_empty());
+        app.status = json!({ "goalProtocol": 1 });
+        app.task = Some("desk-test".into());
+        crate::i18n::with(Lang::En, || {
+            send_text(&mut app, "/objectif compléter le test");
+            confirm_arguments(&mut app, "compléter le test");
+            assert_eq!(
+                calls_of(&app, "harness_goal_set"),
+                [json!({
+                    "taskId": "desk-test", "objective": "compléter le test"
+                })]
+            );
+            app.update(Msg::Reply(
+                Call::Goal("desk-test".into(), app.goal_asked),
+                Ok(json!({ "objective": "compléter le test", "status": "active" })),
+            ));
+            assert_eq!(app.goal_summary(), Some(("compléter le test", "active")));
+        });
+        for (command, action, state) in [
+            ("pause", "pause", "paused"),
+            ("reprendre", "resume", "active"),
+            ("effacer", "clear", "cleared"),
+        ] {
+            let stale = app.goal_asked;
+            send_text(&mut app, &format!("/objectif {command}"));
+            confirm_arguments(&mut app, command);
+            let calls = calls_of(&app, "harness_goal_control");
+            assert_eq!(
+                calls.last(),
+                Some(&json!({ "taskId": "desk-test", "action": action }))
+            );
+            let active = app.goal_asked;
+            app.update(Msg::Reply(
+                Call::Goal("desk-test".into(), active),
+                Ok(json!({ "objective": "compléter le test", "status": state })),
+            ));
+            app.update(Msg::Reply(
+                Call::Goal("desk-test".into(), stale),
+                Ok(json!({})),
+            ));
+            assert_eq!(app.goal["status"], state);
+        }
+        send_text(&mut app, "/objectif");
+        confirm_arguments(&mut app, "");
+        assert!(calls_of(&app, "harness_goal_get").len() >= 4);
+        assert!(app.goal_summary().is_none());
+    }
+
+    #[test]
     fn a_new_session_after_a_stop_sends_at_once() {
         let mut app = app();
-        running(&mut app);
+        let old = running(&mut app);
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.halting);
-        app.editor.set("/new".into());
+        app.editor.set("/nouveau".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "new");
         type_text(&mut app, "bonjour");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
@@ -16599,6 +20155,10 @@ mod tests {
             "the message waits in line"
         );
         assert_eq!(users(&app), ["bonjour"]);
+        let new = app.task.clone();
+        idle(&mut app, &old);
+        assert_eq!(app.task, new);
+        assert!(app.busy && !app.halting && app.queued.is_empty());
     }
 
     #[test]
@@ -16748,12 +20308,30 @@ mod tests {
 
     /// Pasted through SSH, the path of a screenshot names a file of the other computer.
     #[test]
+    fn a_literal_image_marker_cannot_attach_the_file_in_the_same_paste() {
+        let directory = tempfile::tempdir().unwrap();
+        let screenshot = directory.path().join("screenshot.png");
+        std::fs::write(&screenshot, b"fixture").unwrap();
+        let mut app = app();
+        let pasted = format!("compare [Image #1] et {}", screenshot.display());
+        app.update(Msg::Term(Event::Paste(pasted)));
+        assert_eq!(app.editor.text(), "compare [Image #1] et [Image #1] ");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let starts = calls_of(&app, "harness_start");
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0]["images"],
+            json!([{ "name": "image-1.png", "content": "data:image/png;base64,Zml4dHVyZQ==" }])
+        );
+    }
+
+    #[test]
     fn a_pasted_image_path_absent_from_this_machine_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let absent = dir.path().join("ScreenClip").join("{72C9}.png");
         let mut app = app();
         app.update(Msg::Term(Event::Paste(absent.display().to_string())));
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         assert_eq!(app.editor.text(), absent.display().to_string());
         assert!(app
             .flash_text()
@@ -16774,15 +20352,15 @@ mod tests {
         app.update(Msg::Term(Event::Paste(shot.display().to_string())));
         type_text(&mut app, "regarde");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(app.editor.is_empty() && app.images.is_empty() && app.busy);
+        assert!(app.editor.is_empty() && app.editor.images().is_empty() && app.busy);
         app.update(Msg::Reply(
             Call::Start,
             Err("images[0] refusée : 4000x10 px, au-delà de 3000 px".into()),
         ));
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [Image::Path(shot.clone())]);
+        assert_eq!(app.editor.images(), [Image::Path(shot.clone())]);
         // Sent again, it carries its image, not a bare marker.
-        let message = app.message(&outgoing(&app, app.editor.text())).unwrap();
+        let message = app.message(&app.outgoing()).unwrap();
         assert!(message["images"][0]["content"]
             .as_str()
             .unwrap()
@@ -16801,7 +20379,7 @@ mod tests {
                 "error": "OpenCode ne prend pas d’image jointe à un message" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [Image::Path(shot)]);
+        assert_eq!(app.editor.images(), [Image::Path(shot)]);
     }
 
     #[test]
@@ -16819,21 +20397,22 @@ mod tests {
         type_text(&mut app, "b");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.queued.len(), 1);
-        assert_eq!(app.queued[0].images, [Image::Path(two.clone())]);
+        assert_eq!(app.queued[0].images[0].image, Image::Path(two.clone()));
         // A is refused: both come back, each with its own image.
         app.update(Msg::Reply(Call::Start, Err("refusée".into())));
         assert!(app.queued.is_empty());
         assert_eq!(app.editor.text(), "[Image #1] a\n[Image #2] b");
         assert_eq!(
-            app.images,
+            app.editor.images(),
             [Image::Path(one.clone()), Image::Path(two.clone())]
         );
         // B alone, as the user keeps it: its image is the second, never A's.
-        app.editor.set("[Image #2] b".into());
-        app.number_images();
+        app.editor.select_between(0, "[Image #1] a\n".len());
+        assert!(app.editor.delete_selection());
+        app.editor.number_images();
         assert_eq!(app.editor.text(), "[Image #1] b");
-        assert_eq!(app.images, [Image::Path(two.clone())]);
-        let message = app.message(&outgoing(&app, "[Image #1] b")).unwrap();
+        assert_eq!(app.editor.images(), [Image::Path(two.clone())]);
+        let message = app.message(&app.outgoing()).unwrap();
         assert_eq!(
             message["images"],
             json!([{ "name": "image-1.png", "content": "data:image/png;base64,dHdv" }])
@@ -16875,7 +20454,7 @@ mod tests {
                 "error": "budget de la tâche épuisé" }),
         );
         assert_eq!(app.editor.text(), "[Image #1] regarde");
-        assert_eq!(app.images, [Image::Path(shot)]);
+        assert_eq!(app.editor.images(), [Image::Path(shot)]);
         // Once the model answered, an error later in the turn leaves the input alone.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         pushed(
@@ -16886,22 +20465,19 @@ mod tests {
             &mut app,
             json!({ "type": "status", "taskId": task, "state": "idle", "error": "coupé" }),
         );
-        assert!(app.editor.is_empty() && app.images.is_empty());
+        assert!(app.editor.is_empty() && app.editor.images().is_empty());
     }
 
     #[test]
-    fn a_recalled_message_naming_an_image_it_lost_is_not_sent_bare() {
+    fn a_typed_image_marker_remains_ordinary_text() {
         let mut app = app();
-        app.editor.set("voir [Image #1]".into());
-        let error = app.message(&outgoing(&app, app.editor.text())).unwrap_err();
-        assert_eq!(
-            error,
-            "[Image #1] n’a plus d’image jointe : colle-la à nouveau, ou retire-la"
-        );
+        type_text(&mut app, "voir [Image #1]");
+        assert_eq!(app.editor.text(), "voir [Image #1]");
+        assert_eq!(app.editor.image_ranges().count(), 0);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!app.busy);
-        // Its marker, with no image, is #0 from the first key on.
-        assert_eq!(app.editor.text(), "voir [Image #0]");
+        let starts = calls_of(&app, "harness_start");
+        assert_eq!(starts[0]["consigne"], "voir [Image #1]");
+        assert!(starts[0]["images"].is_null());
     }
 
     #[test]
@@ -16918,20 +20494,20 @@ mod tests {
         assert!(app.busy);
         // Recalled from the history (without its image), queued, taken back with up.
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "[Image #0] voir");
+        assert_eq!(app.editor.text(), "[Image #1] voir");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.queued.len(), 1);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "[Image #0] voir");
+        assert_eq!(app.editor.text(), "[Image #1] voir");
         // A new paste is #1, alone with its image.
         app.editor.end();
         app.update(Msg::Term(Event::Paste(later.display().to_string())));
-        assert_eq!(app.editor.text(), "[Image #0] voir[Image #1] ");
-        assert_eq!(app.images, [Image::Path(later.clone())]);
-        assert!(app
-            .message(&outgoing(&app, app.editor.text()))
-            .unwrap_err()
-            .starts_with("[Image #0] n’a plus d’image jointe"));
+        assert_eq!(app.editor.text(), "[Image #1] voir[Image #1] ");
+        assert_eq!(app.editor.images(), [Image::Path(later.clone())]);
+        assert_eq!(
+            app.message(&app.outgoing()).unwrap()["images"],
+            json!([{ "name": "image-1.png", "content": "data:image/png;base64,bGF0ZXI=" }])
+        );
     }
 
     #[test]
@@ -17044,18 +20620,22 @@ mod tests {
         // Another session, later: the messages are there.
         let mut app = app();
         app.history = super::super::history::History::open(Some(path));
-        app.editor.set("voir [Image #1]".into());
-        app.images = vec![Image::Path(PathBuf::from("privee.png"))];
+        app.editor.set("voir ".into());
+        app.editor
+            .insert_image(Image::Path(PathBuf::from("privee.png")));
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "deux");
         // The draft's image never goes with a recalled message.
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "un");
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "voir [Image #1]");
-        assert_eq!(app.images, [Image::Path(PathBuf::from("privee.png"))]);
+        assert_eq!(
+            app.editor.images(),
+            [Image::Path(PathBuf::from("privee.png"))]
+        );
     }
 
     /// `@` at the start of a word lists the files and folders of the session's folder; the
@@ -17160,6 +20740,33 @@ mod tests {
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "@docs/src/app.rs ");
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn dismissed_mentions_reopen_with_the_current_word() {
+        for (marker, kind, expected) in [
+            ("@", PickerKind::File, "Files & folders"),
+            ("$", PickerKind::Skill, "Skills & agents"),
+        ] {
+            i18n::with(Lang::En, || {
+                let mut app = app();
+                type_text(&mut app, marker);
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert!(app.dialog.is_none());
+                type_text(&mut app, "re");
+                let picker = picker_of(&app);
+                assert_eq!((picker.kind, picker.filter.as_str()), (kind, "re"));
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+                let picker = picker_of(&app);
+                assert_eq!((picker.title, picker.filter.as_str()), (expected, "re"));
+                app.dialog = None;
+                app.editor.set("user@example.test".into());
+                press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
+                assert!(app.dialog.is_none());
+                assert_eq!(app.editor.text(), "user@example.test");
+            });
+        }
     }
 
     #[test]
@@ -17435,13 +21042,13 @@ mod tests {
         // then the names that start so, then a word of a description.
         type_text(&mut app, "/mo");
         assert_eq!(app.editor.text(), "/mo");
-        assert_eq!(shown(&app), ["/model", "/engine", "/doctor"]);
+        assert_eq!(shown(&app), ["/model", "/engine", "/connect", "/doctor"]);
         type_text(&mut app, "de");
         assert_eq!(shown(&app).first().map(String::as_str), Some("/model"));
         // Backspace narrows less, and over the slash closes the menu.
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
         press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
-        assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 3));
+        assert_eq!((app.editor.text(), shown(&app).len()), ("/mo", 4));
         // Tab completes the name selected, to be run by Enter.
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Up, KeyModifiers::NONE);
@@ -17530,6 +21137,8 @@ mod tests {
             };
             assert_eq!(kind, opened, "{typed}");
             if typed == "nouveau" {
+                assert!(app.task.is_some());
+                confirm_command(&mut app, "new");
                 assert!(app.task.is_none(), "/nouveau closed nothing");
             }
         }
@@ -17646,11 +21255,15 @@ mod tests {
         let export = |app: &mut App, line: &str, args: &str| {
             app.editor.set(line.into());
             press(app, KeyCode::Enter, KeyModifiers::NONE);
+            confirm_arguments(app, args);
             assert!(app.editor.is_empty());
             assert_eq!(app.sent.borrow().last().unwrap().0, "harness_transcript");
             let request =
                 super::super::export::Export::parse(args, "desk-export", dir.path()).unwrap();
-            app.update(Msg::Reply(Call::Export(request), Ok(entries.clone())));
+            app.update(Msg::Reply(
+                Call::Export(app.exports, request),
+                Ok(entries.clone()),
+            ));
         };
         export(&mut app, "/exporter", "");
         let path = dir.path().join("desk-export.md");
@@ -17659,7 +21272,10 @@ mod tests {
             assert!(markdown.contains(text), "{text}");
         }
         export(&mut app, "/export", "");
-        assert!(app.flash_text().unwrap().contains("--force"));
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Arguments(form)) if form.error.as_deref().is_some_and(|text| text.contains("--force")))
+        );
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), markdown);
         export(
             &mut app,
@@ -17682,6 +21298,66 @@ mod tests {
             .find(|(method, _)| *method == "harness_start")
             .unwrap();
         assert_eq!(start["consigne"], INIT_PROMPT);
+    }
+
+    #[test]
+    fn plugin_prompts_show_their_origin_and_only_selection_adds_skill_context() {
+        let scratch = tempfile::tempdir().unwrap();
+        let package = scratch.path().join("package");
+        let user = scratch.path().join("user");
+        std::fs::create_dir_all(package.join("commands")).unwrap();
+        std::fs::create_dir_all(package.join("skills/review")).unwrap();
+        std::fs::write(package.join("plugin.json"), r#"{"name":"team"}"#).unwrap();
+        std::fs::write(package.join("commands/check.md"), "Check $1").unwrap();
+        std::fs::write(
+            package.join("skills/review/SKILL.md"),
+            "Read the fixture tests.",
+        )
+        .unwrap();
+        crate::plugin::add(&user, &package).unwrap();
+
+        let mut app = app();
+        app.plugins = crate::plugin::installed(&user).unwrap();
+        app.status["sideQuestionProtocol"] = json!(1);
+        app.status["goalProtocol"] = json!(1);
+        app.open_commands(String::new());
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing command palette");
+        };
+        let row = |id| {
+            picker
+                .choices
+                .iter()
+                .position(|choice| choice.id == id)
+                .unwrap()
+        };
+        assert!(row("goal") < row("btw") && row("btw") < row("delete"));
+        assert!(row("theme") < row("vim") && row("vim") < row("density"));
+        assert!(row("density") < row("custom:team:check"));
+        assert!(picker.choices[row("custom:team:check")]
+            .hint
+            .contains("plugin team"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+        type_text(&mut app, "/team:check one");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, "one");
+        assert_eq!(app.editor.text(), "Check one");
+        assert!(!app.busy);
+        app.editor.take();
+
+        type_text(&mut app, "$team:review");
+        let Some(Dialog::Picker(picker)) = &app.dialog else {
+            panic!("missing skill menu");
+        };
+        assert_eq!(picker.chosen().unwrap().hint, "compétence · plugin team");
+        assert!(app.outgoing().files.is_empty());
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "$team:review ");
+        let outgoing = app.outgoing();
+        assert_eq!(outgoing.files.len(), 1);
+        assert!(outgoing.files[0].block.contains("Read the fixture tests."));
+        assert!(!app.busy);
     }
 
     #[test]
@@ -17715,6 +21391,7 @@ mod tests {
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.set("/check \"two words\" src".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, r#""two words" src"#);
         assert_eq!(
             app.editor.text(),
             "Check two words and src (\"two words\" src)."
@@ -17722,6 +21399,19 @@ mod tests {
         assert!(!app.busy);
         assert!(app.run_custom("plan", ""));
         assert_eq!(app.flash_text(), Some("nom intégré réservé"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            app.editor.set(String::new());
+            type_text(&mut app, "/");
+            let Some(Dialog::Picker(picker)) = &app.dialog else {
+                panic!("missing slash menu");
+            };
+            let choices = &picker.choices;
+            assert_eq!(choices[choices.len() - 2].hint, "Check files · project");
+            assert_eq!(
+                choices.last().unwrap().hint,
+                "Reserved · built-in name reserved"
+            );
+        });
     }
 
     /// The answer to the latest listing of the prompts of `desk-t`.
@@ -18175,6 +21865,51 @@ mod tests {
         app.update(Msg::Reply(Call::McpStatuses(opening), Ok(listing)));
     }
 
+    #[test]
+    fn mcps_sends_the_id_for_a_masked_label_and_shows_probe_errors() {
+        let mut app = app();
+        app.settings.engine = Some("claude".into());
+        let id = "mcp:0000000000000000000000000000000000000001";
+        let label = "[secret expurgé]";
+        mcp_listed(
+            &mut app,
+            json!([{
+                "id": id, "name": label, "source": "user", "status": { "status": "pending" },
+            }]),
+        );
+        assert_eq!(
+            calls_of(&app, "harness_mcp_probe"),
+            [json!({"name": id, "source": "user"})]
+        );
+        app.update(Msg::Reply(
+            Call::McpProbe(app.mcps.opening, (id.into(), Some("user".into()))),
+            Err("synthetic MCP probe failed".into()),
+        ));
+        assert_eq!(
+            app.mcps.servers.as_ref().unwrap()[0].error.as_deref(),
+            Some("synthetic MCP probe failed")
+        );
+        select_mcp(&mut app, label);
+        mcp_press(&mut app, ' ');
+        assert_eq!(
+            calls_of(&app, "harness_mcp_enable"),
+            [json!({"name": id, "enabled": false})]
+        );
+        app.update(Msg::Reply(
+            Call::McpEnable {
+                opening: app.mcps.opening,
+                scope: app.mcp_scope(),
+                name: id.into(),
+                enabled: false,
+            },
+            Ok(Value::Null),
+        ));
+        mcp_press(&mut app, 'x');
+        assert_eq!(app.mcps.panel.removing.as_ref().unwrap().1, label);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(calls_of(&app, "harness_mcp_remove"), [json!({"name": id})]);
+    }
+
     /// Space before the session: a server of the harness's own file is switched in that
     /// file; another file's is turned off for this run, said on its row, and named in the
     /// task's start (`mcpDisabled`) for the harness to leave off. In the session Space
@@ -18297,7 +22032,14 @@ mod tests {
             .contains("ne modifie pas ce fichier"));
         select_mcp(&mut app, "own");
         mcp_press(&mut app, 'x');
-        assert_eq!(app.mcps.panel.removing.as_deref(), Some("own"));
+        assert_eq!(
+            app.mcps
+                .panel
+                .removing
+                .as_ref()
+                .map(|(_, label)| label.as_str()),
+            Some("own")
+        );
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(calls_of(&app, "harness_mcp_remove").is_empty());
         mcp_press(&mut app, 'x');
@@ -18306,7 +22048,10 @@ mod tests {
             calls_of(&app, "harness_mcp_remove"),
             [json!({ "name": "own" })]
         );
-        app.update(Msg::Reply(Call::McpRemove("own".into()), Ok(Value::Null)));
+        app.update(Msg::Reply(
+            Call::McpRemove("own".into(), "own".into()),
+            Ok(Value::Null),
+        ));
         assert_eq!(mcp_rows(&mut app), ["notion | désactivé · claude"]);
         mcp_press(&mut app, 'a');
         type_text(&mut app, "web --url nowhere");
@@ -18676,7 +22421,14 @@ mod tests {
         app.update(Msg::Reply(Call::McpProbe(app.mcps.opening, key), Ok(probe)));
         // Nor its confirmation of `x`, nor its line of `a`, while no row shows.
         mcp_press(&mut app, 'x');
-        assert_eq!(app.mcps.panel.removing.as_deref(), Some("own"));
+        assert_eq!(
+            app.mcps
+                .panel
+                .removing
+                .as_ref()
+                .map(|(_, label)| label.as_str()),
+            Some("own")
+        );
         draw(&mut app, 40, 4);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(calls_of(&app, "harness_mcp_remove").is_empty());
@@ -18780,6 +22532,8 @@ mod tests {
             if !redo {
                 assert!(matches!(app.dialog, Some(Dialog::ConfirmUndo)));
                 press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            } else {
+                confirm_command(&mut app, "redo");
             }
             assert!(
                 calls_of(&app, method).is_empty(),
@@ -18824,6 +22578,7 @@ mod tests {
 
         type_text(&mut app, "/new");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "new");
         assert_eq!(
             calls_of(&app, "harness_close"),
             [json!({ "taskId": old_task })]
@@ -18831,6 +22586,7 @@ mod tests {
         app.task = Some("desk-next".into());
         type_text(&mut app, "/redo");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "redo");
         assert_eq!(
             calls_of(&app, "harness_redo_turn"),
             [json!({ "taskId": "desk-next" })]
@@ -18885,6 +22641,7 @@ mod tests {
         if !cfg!(windows) {
             app.editor.set("/docs:mine".into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            confirm_arguments(&mut app, "");
             assert_eq!(app.editor.text(), "File command");
             app.editor.take();
         }
@@ -18895,6 +22652,8 @@ mod tests {
         let typed = "/docs:review_code \"error handling\"";
         app.editor.set(typed.into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, r#""error handling""#);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE); // Still waiting, never send twice.
         assert_eq!(
             calls_of(&app, "harness_mcp_prompt"),
             [
@@ -18905,8 +22664,12 @@ mod tests {
         let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
         let usage = "Usage : /docs:review_code <topic> [style]";
         app.update(Msg::Reply(call, Err(usage.into())));
-        assert_eq!(app.flash_text(), Some(usage));
-        assert_eq!(app.editor.text(), typed);
+        let Some(Dialog::Arguments(form)) = &app.dialog else {
+            panic!("no prompt input")
+        };
+        assert_eq!(form.error.as_deref(), Some(usage));
+        assert_eq!(form.input.text(), r#""error handling""#);
+        assert!(form.waiting.is_none() && app.editor.is_empty());
         // Asked again: the text the harness gives is the message that goes, even a
         // command's name.
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -18936,10 +22699,12 @@ mod tests {
         assert_ne!(app.editor.text(), app.editor.expanded());
         let folded = app.editor.text().to_owned();
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, &format!("\"{pasted}\""));
         let asked = calls_of(&app, "harness_mcp_prompt");
         assert_eq!(asked[0]["arguments"]["topic"], pasted);
         let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
         // The draft cleared and typed again, the same text: the late answer is not for it.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.take();
         app.editor.set(folded.clone());
         let before = app.sent.borrow().len();
@@ -18961,8 +22726,11 @@ mod tests {
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         app.editor.set("/docs:review_code parser".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_arguments(&mut app, "parser");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.editor.set("/docs:review_code parser".into());
         let call = Call::McpPrompt("desk-t".into(), app.prompts_run);
-        // Its arguments edited, then the edit undone: the draft and its revision are back.
+        // The restored draft must still be safe from a late answer after undo.
         type_text(&mut app, "s");
         press(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
         assert_eq!(app.editor.text(), "/docs:review_code parser");
@@ -19121,12 +22889,18 @@ mod tests {
             "rétablir",
             "compact",
             "compacter",
+            "clear",
+            "exit",
+            "models",
             "rename",
             "renommer",
             "resume",
             "reprendre",
+            "sessions",
             "sidebar",
             "panneau",
+            "config",
+            "réglages",
             "theme",
             "thème",
         ];
@@ -19150,7 +22924,7 @@ mod tests {
         assert!(matches!(&app.dialog, Some(Dialog::Picker(picker))
             if picker.chosen().is_some_and(|choice| choice.id == "custom:agents")));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.flash_text(), Some("nom intégré réservé"));
+        dismiss_notice(&mut app, "nom intégré réservé");
         assert!(app.editor.is_empty());
 
         type_text(&mut app, "/agents");
@@ -19178,10 +22952,7 @@ mod tests {
                 if picker.chosen().is_some_and(|choice| choice.id == format!("custom:{name}"))
                     && picker.choices.iter().all(|choice| choice.id != command)));
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-            assert!(app
-                .flash_text()
-                .unwrap()
-                .contains("harness est trop ancien"));
+            dismiss_notice(&mut app, "harness est trop ancien");
             assert!(app.editor.is_empty());
             assert!(calls_of(&app, method).is_empty());
         }
@@ -19206,20 +22977,40 @@ mod tests {
     }
 
     #[test]
-    fn slash_values_apply_directly_and_complete_in_the_menu() {
+    fn slash_values_preselect_the_modal_choice_and_tab_completes_in_the_menu() {
         let mut app = app();
         with_models(&mut app);
-        for line in ["/modele gpt-sol", "/effort high", "/engine codex"] {
+        for line in ["/modele gpt-sol", "/effort high"] {
             app.editor.set(line.into());
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            let expected = line.split_once(' ').unwrap().1;
+            if expected == "gpt-sol" {
+                assert_eq!(picker_of(&app).kind, PickerKind::ModelSettings);
+                assert_eq!(picker_of(&app).choices[0].hint, "GPT-Sol");
+                assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+                pick_in_list(&mut app, "apply");
+                assert_eq!(app.settings.model.as_deref(), Some(expected));
+            } else {
+                assert_eq!(picker_of(&app).chosen().unwrap().id, expected);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
             assert!(app.editor.is_empty() && app.dialog.is_none(), "{line}");
         }
+        app.editor.set("/engine codex".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.editor.is_empty());
+        assert_eq!(app.settings.engine.as_deref(), Some("codex"));
         // Switching engine recalls its settings, so choose the model and effort again.
         app.editor.set("/model GPT-Luna".into());
         with_models(&mut app);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).choices[0].hint, "GPT-Luna");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+        pick_in_list(&mut app, "apply");
         assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
         app.editor.set("/effort medium".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "medium");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.settings.effort.as_deref(), Some("medium"));
 
@@ -19227,15 +23018,31 @@ mod tests {
         press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "/model gpt-luna");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).choices[0].hint, "GPT-Luna");
+        assert_eq!(picker_of(&app).chosen().unwrap().id, "effort");
+        pick_in_list(&mut app, "apply");
         assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
 
         type_text(&mut app, "/model missing");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.editor.text(), "/model missing");
-        assert!(app.flash_text().unwrap().contains("gpt-sol"));
+        assert_eq!(picker_of(&app).filter, "missing");
+        assert!(picker_of(&app).chosen().is_none());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(picker_of(&app).filter, "missing");
+        assert_eq!(app.settings.model.as_deref(), Some("gpt-luna"));
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        assert!(picker_of(&app)
+            .visible()
+            .iter()
+            .any(|choice| choice.id == "gpt-sol"));
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
         i18n::with(Lang::En, || {
             app.editor.set("/lang fr".into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(i18n::lang(), Lang::En);
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
             assert_eq!(i18n::lang(), Lang::Fr);
         });
@@ -19246,6 +23053,7 @@ mod tests {
         let mut app = app();
         app.editor.set("/quitter".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "quit");
         assert!(app.quit);
 
         let mut app = self::app();
@@ -19254,6 +23062,60 @@ mod tests {
         type_text(&mut app, "b");
         assert_eq!(app.editor.text(), "a\nb");
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn restart_requires_confirmation_without_sending_or_closing_a_turn() {
+        for line in ["/restart", "/redémarrer", "/redemarrer"] {
+            let mut app = app();
+            app.task = Some("desk-current".into());
+            app.sent.borrow_mut().clear();
+            app.editor.set(line.into());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(
+                app.dialog,
+                Some(Dialog::Confirm {
+                    action: Confirmation::Restart,
+                    ..
+                })
+            ));
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(!app.quit && app.restart.is_none() && app.dialog.is_none());
+            type_text(&mut app, line);
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(!app.quit && app.restart.is_none());
+            press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(app.quit && app.restart.is_some(), "{line}");
+            assert_eq!(app.task.as_deref(), Some("desk-current"));
+            assert!(app
+                .sent
+                .borrow()
+                .iter()
+                .all(|(m, _)| *m == "harness_mcp_prompts"));
+        }
+    }
+
+    #[test]
+    fn restart_leaves_drafts_active_work_and_a_missing_executable_alone() {
+        let mut app = app();
+        app.editor.set("unfinished".into());
+        app.command("restart");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert_eq!(app.editor.take(), "unfinished");
+        app.busy = true;
+        app.command("restart");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        app.busy = false;
+        app.command("restart");
+        app.update = Some(UpdateNotice::Installing(None));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        app.update = None;
+        app.command("restart");
+        app.executable = None;
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert!(!app.quit && app.restart.is_none());
     }
 
     #[test]
@@ -19372,6 +23234,8 @@ mod tests {
                 let mut app = app();
                 app.editor.set(line.into());
                 press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(!app.quit);
+                confirm_command(&mut app, "quit");
                 assert!(app.quit, "{line}");
             }
             // In the palette too: the English hint, and the French name typed after `/`.
@@ -19386,6 +23250,8 @@ mod tests {
                 assert!(picker.choices.iter().any(|c| c.label == "/new"));
                 type_text(&mut app, typed);
                 press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(app.task.is_some());
+                confirm_command(&mut app, "new");
                 assert!(app.task.is_none(), "/{typed} closed nothing");
             }
             let mut app = app();
@@ -19429,6 +23295,204 @@ mod tests {
             assert_eq!(i18n::lang(), Lang::Fr);
             assert_eq!(app.flash_text(), Some("Langue : français"));
         });
+    }
+
+    #[test]
+    fn legacy_title_file_corruption_is_reported_in_the_dialog_without_replacing_it() {
+        for (language, message) in [
+            (crate::i18n::Lang::En, "could not save the title"),
+            (crate::i18n::Lang::Fr, "impossible d’enregistrer le titre"),
+        ] {
+            crate::i18n::with(language, || {
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path().join("session-titles.json");
+                let corrupt = b"{";
+                std::fs::write(&path, corrupt).unwrap();
+                let mut app = app();
+                app.titles_path = Some(path.clone());
+                app.task = Some("desk-test".to_owned());
+                app.title = Some("Original title".to_owned());
+                app.open_rename("desk-test".to_owned(), "New title".to_owned(), None);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(matches!(
+                    app.dialog,
+                    Some(Dialog::Rename { error: Some(error), saving: false, .. })
+                        if error.contains(message)
+                ));
+                assert_eq!(app.title.as_deref(), Some("Original title"));
+                assert_eq!(std::fs::read(path).unwrap(), corrupt);
+            });
+        }
+    }
+
+    #[test]
+    fn simulated_plan_choices_only_send_an_explicit_build_decision() {
+        use crate::i18n::{with, Lang};
+        for (language, text) in [
+            (Lang::En, "Carry out the plan."),
+            (Lang::Fr, "Exécute le plan."),
+        ] {
+            with(language, || {
+                for (choice, mode) in [(0, Some("auto")), (1, Some("full")), (2, None)] {
+                    let mut app = app();
+                    app.settings.mode = PLAN.to_owned();
+                    let task = running(&mut app);
+                    app.event(&json!({"type":"entries", "taskId":task, "entries":[{
+                        "role":"assistant", "content":[{"type":"plan", "text":"1. Review changes"}]
+                    }]}));
+                    idle(&mut app, &task);
+                    assert_eq!(app.plan_offer, Some(0));
+                    press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+                    assert_eq!(app.plan_offer, Some(2));
+                    assert_eq!(app.settings.mode, PLAN);
+                    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                    for _ in 0..choice {
+                        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                    }
+                    assert!(calls_of(&app, "harness_send").is_empty());
+                    assert_eq!(app.settings.mode, PLAN);
+                    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                    let sent = calls_of(&app, "harness_send");
+                    if let Some(mode) = mode {
+                        assert_eq!(sent.len(), 1);
+                        assert_eq!(sent[0]["permissionMode"], mode);
+                        assert_eq!(sent[0]["consigne"], text);
+                        assert_eq!(sent[0]["taskId"], task);
+                    } else {
+                        assert!(sent.is_empty());
+                        assert_eq!(app.settings.mode, PLAN);
+                        assert!(app.plan_offer.is_none());
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn an_identified_plan_approves_the_proposed_id_only_after_idle() {
+        let mut app = app();
+        app.status["planDecisionProtocol"] = json!(1);
+        app.settings.mode = PLAN.to_owned();
+        let task = running(&mut app);
+        app.event(&json!({"type":"activity", "taskId":task, "seq":41,
+            "kind":"plan.proposed", "payload":{
+                "planId":"opaque.revision.1", "text":"1. Review changes",
+                "engine":"claude", "revision":"checkpoint"
+            }
+        }));
+        assert!(app.plan_offer.is_none());
+        idle(&mut app, &task);
+        assert_eq!(app.plan_offer, Some(0));
+        assert!(app.transcript.items.iter().any(|item| matches!(item,
+            Item::Plan(text) if text == "1. Review changes"
+        )));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            calls_of(&app, "harness_plan_decide"),
+            vec![json!({
+                "taskId":task, "planId":"opaque.revision.1", "decision":"approve", "mode":"auto"
+            })]
+        );
+        assert!(calls_of(&app, "harness_send").is_empty());
+        assert_eq!(app.settings.mode, PLAN);
+        app.update(Msg::Reply(
+            Call::PlanDecision(task.clone(), "opaque.revision.1".into(), true),
+            Ok(Value::Null),
+        ));
+        assert_eq!(app.settings.mode, "auto");
+        pushed(
+            &mut app,
+            json!({"type":"status", "taskId":task, "state":"running"}),
+        );
+        assert!(app.busy);
+        idle(&mut app, &task);
+        assert!(!app.busy);
+        assert!(app.plan_offer.is_none());
+    }
+
+    #[test]
+    fn an_identified_plan_preserves_optional_feedback_after_a_refusal() {
+        use crate::i18n::with;
+        for (language, auto, keep) in [
+            (Lang::En, "run the plan in auto mode", "keep planning"),
+            (
+                Lang::Fr,
+                "exécuter le plan en mode auto",
+                "continuer à planifier",
+            ),
+        ] {
+            with(language, || {
+                let mut app = app();
+                app.status = json!({"planDecisionProtocol":1});
+                app.settings.mode = PLAN.to_owned();
+                let task = running(&mut app);
+                app.event(&json!({"type":"activity", "taskId":task, "seq":42,
+                    "kind":"plan.proposed", "payload":{"planId":"revision.2","text":"Plan"}
+                }));
+                idle(&mut app, &task);
+                let labels = app
+                    .plan_choices()
+                    .iter()
+                    .map(|&(_, label, _)| label)
+                    .collect::<Vec<_>>();
+                assert_eq!(labels, [auto, keep]);
+                press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+                assert_eq!(app.plan_offer, Some(1));
+                assert!(calls_of(&app, "harness_plan_decide").is_empty());
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert!(matches!(app.dialog, Some(Dialog::PlanNote { .. })));
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert_eq!(app.plan_offer, Some(1));
+                assert!(calls_of(&app, "harness_plan_decide").is_empty());
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                app.update(Msg::Term(Event::Paste("Ajouter une étape".into())));
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+                assert_eq!(
+                    calls_of(&app, "harness_plan_decide"),
+                    vec![json!({
+                        "taskId":task, "planId":"revision.2", "decision":"keep_planning",
+                        "note":"Ajouter une étape"
+                    })]
+                );
+                app.update(Msg::Reply(
+                    Call::PlanDecision(task.clone(), "revision.2".into(), false),
+                    Err("expired proposal".into()),
+                ));
+                assert!(
+                    matches!(&app.dialog, Some(Dialog::PlanNote { input, error: Some(error) })
+                    if input.text() == "Ajouter une étape" && error == "expired proposal")
+                );
+                assert_eq!(app.settings.mode, PLAN);
+                assert!(calls_of(&app, "harness_send").is_empty());
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+                assert!(app.plan_offer.is_none());
+                assert_eq!(calls_of(&app, "harness_plan_decide").len(), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn a_stale_or_unsupported_identified_plan_cannot_start_a_build() {
+        let mut app = app();
+        app.settings.mode = PLAN.to_owned();
+        let task = running(&mut app);
+        let proposal = json!({"type":"activity", "taskId":task, "seq":31,
+            "kind":"plan.proposed","payload":{"planId":"stale.proposal","text":"Plan"}
+        });
+        app.event(&proposal);
+        idle(&mut app, &task);
+        assert!(app.plan_offer.is_none());
+        app.event(
+            &json!({"type":"activity", "taskId":task, "seq":32, "kind":"checkpoint.restored"}),
+        );
+        app.status = json!({"planDecisionProtocol":1});
+        app.event(&proposal);
+        assert!(app.plan_offer.is_none());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(calls_of(&app, "harness_plan_decide").is_empty());
+        assert!(calls_of(&app, "harness_send").is_empty());
     }
 
     #[test]
@@ -19509,7 +23573,9 @@ mod tests {
             Destination::Failed(_)
         ));
 
-        app.choose_login("codex");
+        type_text(&mut app, "/connect codex");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none() && app.editor.is_empty());
         assert_eq!(app.external_login.take().as_deref(), Some("codex"));
         app.finished_external_login("codex", Ok(()));
         assert_eq!(app.settings.engine.as_deref(), Some("claude"));
@@ -19538,6 +23604,13 @@ mod tests {
         assert_eq!(app.read_destination("codex"), Destination::Own);
         assert_eq!(app.settings.engine.as_deref(), Some("codex"));
         assert_eq!(app.settings.mode, PLAN);
+
+        app.settings.model = Some("current-model".into());
+        app.editor.take();
+        type_text(&mut app, "/engine codex");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        account(&mut app, 1, Ok(json!({"connected":true})));
+        assert_eq!(app.settings.model.as_deref(), Some("current-model"));
     }
 
     #[test]
@@ -19716,9 +23789,11 @@ mod tests {
         // /plan can still return directly to the last build mode.
         app.editor.set("/plan".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "plan");
         assert_eq!(app.settings.mode, PLAN);
         app.editor.set("/plan".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "plan");
         assert_eq!(app.settings.mode, BYPASS);
         let (tx, _) = channel();
         let mut planned = App::new(
@@ -19731,6 +23806,7 @@ mod tests {
                 mode: PLAN.into(),
                 placement: None,
                 workers: false,
+                code_mode: false,
                 resume: None,
                 effort: None,
                 history: None,
@@ -19794,9 +23870,9 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(app.editor.text(), "lis $codex-review $");
         // Inside a word, a `$` is only a `$`.
-        type_text(&mut app, "x$");
+        type_text(&mut app, " x$");
         assert!(app.dialog.is_none());
-        assert_eq!(app.editor.text(), "lis $codex-review $x$");
+        assert_eq!(app.editor.text(), "lis $codex-review $ x$");
         // From the palette, the name goes at the cursor.
         app.editor.set("/skills".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -19903,6 +23979,104 @@ mod tests {
     }
 
     #[test]
+    fn a_grok_cli_instance_may_resolve_after_its_usage_arrives() {
+        let mut app = app();
+        app.settings.engine = Some("grok-cli".into());
+        app.task = Some("desk-context".into());
+        app.activity_events = vec![
+            json!({"seq":315, "turn":2,"kind":"budget.usage","payload":{
+                "engine":"orcharness-grok","added":{"tokens":7038},"models":[{"model":"grok-4.7-build-fast"}]}}),
+            json!({"seq":316, "turn":2,"kind":"engine.grok.usage","payload":{"usage":{"totalTokens":7038}}}),
+        ];
+        app.activity_read();
+        assert_eq!(app.activity.window, None);
+        app.listing = Some(Ok(()));
+        app.instances = vec![json!({"id":"grok-cli","driver":"grok"})];
+        app.settle_engine();
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([
+                {"id":"grok-4.7-build-fast","contextWindow":256000}
+            ])),
+        ));
+        assert_eq!(
+            (app.activity.tokens, app.activity.window),
+            (Some(7038), Some(256000))
+        );
+    }
+
+    #[test]
+    fn resumed_grok_context_waits_for_the_exact_catalog_entry_and_forgets_it_on_switch() {
+        let mut app = app();
+        app.settings.engine = Some("grok".into());
+        app.task = Some("desk-context".into());
+        let model = "grok-4.7-build-fast";
+        app.settings.model = Some(model.into());
+        let journal = json!([
+            {"seq":4,"turn":2,"kind":"engine.grok.usage","payload":{"usage":{"totalTokens":7038,"inputTokens":7003}}},
+            {"seq":3,"turn":2,"kind":"budget.usage","payload":{"engine":"orcharness-grok","tokens":99999,
+                "added":{"tokens":7038},"models":[{"model":model}]}},
+            {"seq":2,"kind":"task.engine_changed","payload":{"to":"grok"}},
+            {"seq":1,"kind":"engine.codex.usage","payload":{"tokenUsage":{
+                "last":{"totalTokens":12547},"modelContextWindow":258400}}}
+        ]);
+        app.update(Msg::Reply(
+            Call::Activity("desk-context".into()),
+            Ok(journal),
+        ));
+        assert_eq!(
+            (app.activity.tokens, app.activity.window),
+            (Some(7038), None)
+        );
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([
+                {"id":"grok-4.7", "contextWindow":500000}
+            ])),
+        ));
+        assert_eq!(app.activity.window, None);
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([
+                {"id":"grok-4.7", "contextWindow":500000},
+                {"id":model, "contextWindow":256000}
+            ])),
+        ));
+        assert_eq!(
+            (app.activity.window, app.activity.percent()),
+            (Some(256000), Some(3))
+        );
+        app.set_model("grok-4.7".to_owned());
+        app.activity_read();
+        assert_eq!((app.activity.tokens, app.activity.window), (None, None));
+    }
+
+    #[test]
+    fn status_context_waits_for_usage_from_the_selected_model() {
+        let mut app = app();
+        app.task = Some("desk-model".into());
+        let usage = |seq: u64| {
+            json!({
+                "type":"activity", "taskId":"desk-model", "seq":seq, "kind":"engine.codex.usage",
+                "payload":{"tokenUsage":{"last":{"totalTokens":50000}, "modelContextWindow":200000}}
+            })
+        };
+        pushed(&mut app, usage(1));
+        assert_eq!(app.activity.percent(), Some(25));
+        app.set_model("another-model".into());
+        assert_eq!(app.activity.percent(), None);
+        app.update(Msg::Reply(
+            Call::Activity("desk-model".into()),
+            Ok(json!([usage(1)])),
+        ));
+        assert_eq!(app.activity.percent(), None);
+        pushed(&mut app, usage(2));
+        assert_eq!(app.activity.percent(), Some(25));
+        app.set_engine("claude".into());
+        assert_eq!(app.activity.percent(), None);
+    }
+
+    #[test]
     fn the_activity_is_read_from_the_journal_and_cleared_with_the_session() {
         let mut app = app();
         assert_eq!(app.activity, Activity::default());
@@ -19920,6 +24094,7 @@ mod tests {
         );
         app.editor.set("/nouveau".into());
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        confirm_command(&mut app, "new");
         assert_eq!(app.activity, Activity::default());
     }
 
@@ -19984,5 +24159,22 @@ mod tests {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert!(app.editor.is_empty());
+    }
+}
+#[test]
+fn browser_openers_pass_one_url_argument_without_shell_expansion() {
+    let url = "https://example.test/a?x=one&y=%22two%22";
+    for (os, app, args) in [
+        ("linux", "xdg-open", vec![url]),
+        ("macos", "open", vec![url]),
+        (
+            "windows",
+            "rundll32",
+            vec!["url.dll,FileProtocolHandler", url],
+        ),
+    ] {
+        let command = browser_command(os, url);
+        assert_eq!(command.get_program(), app);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), args);
     }
 }

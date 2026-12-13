@@ -15,6 +15,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod job;
+
 /// How long the daemon gets to exit by itself once its stdin is closed.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -40,7 +43,7 @@ enum Link {
     /// that `shutdown` ends it while calls in flight still hold the daemon. Windows only,
     /// and the tests' fake daemons elsewhere.
     #[cfg_attr(all(unix, not(test)), allow(dead_code))]
-    Stdio(Mutex<Child>),
+    Stdio(StdioProcess),
     Ssh {
         child: Mutex<Child>,
         host: String,
@@ -48,6 +51,20 @@ enum Link {
     /// The daemon shared on the data folder's socket: only this connection ends with orcli.
     #[cfg(unix)]
     Shared(std::os::unix::net::UnixStream),
+}
+
+struct StdioProcess {
+    child: Mutex<Child>,
+    #[cfg(windows)]
+    job: job::Job,
+}
+
+impl StdioProcess {
+    fn terminate(&self, child: &mut Child) {
+        #[cfg(windows)]
+        self.job.terminate();
+        kill_group(child);
+    }
 }
 
 pub struct Daemon {
@@ -296,6 +313,7 @@ fn start_shared(program: &Path, data: &Path) -> Result<std::os::unix::net::UnixS
             });
         }
         if Instant::now() >= deadline {
+            kill_group(&mut child);
             let seconds = START_WAIT.as_secs();
             let log = log.display();
             break Err(trf!(
@@ -374,6 +392,87 @@ impl Daemon {
         limit: Duration,
         on_wait: impl FnOnce(),
     ) -> Result<Self, String> {
+        let Some(trial) = crate::update::StartupTrial::of(harness) else {
+            return Self::start_once(harness, data, on_incoming, limit, on_wait);
+        };
+        check_data_kind(data, harness.kind)?;
+        let incoming = Arc::new(Mutex::new(on_incoming));
+        let forward = Arc::clone(&incoming);
+        let queued = Arc::new(Mutex::new(Some(Vec::new())));
+        let buffer = Arc::clone(&queued);
+        let mut on_wait = Some(on_wait);
+        let mut notify = || {
+            if let Some(wait) = on_wait.take() {
+                wait();
+            }
+        };
+        let first = Self::start_once(
+            harness,
+            data,
+            move |message| {
+                let mut queue = buffer.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(queue) = queue.as_mut() {
+                    queue.push(message);
+                } else {
+                    forward.lock().unwrap_or_else(|p| p.into_inner())(message);
+                }
+            },
+            limit,
+            &mut notify,
+        );
+        match first {
+            Ok(daemon) => {
+                if let Ok(Ok(version)) = daemon
+                    .call_detached("server_version", Value::Null, limit)
+                    .recv()
+                {
+                    if let Some(version) = version.as_str() {
+                        trial.confirm(version);
+                    }
+                }
+                let mut queue = queued.lock().unwrap_or_else(|p| p.into_inner());
+                let mut forward = incoming.lock().unwrap_or_else(|p| p.into_inner());
+                for message in queue.take().unwrap_or_default() {
+                    forward(message);
+                }
+                Ok(daemon)
+            }
+            Err(error) => {
+                let prior = trial
+                    .roll_back()
+                    .map_err(|why| {
+                        trf!(
+                            "{error}\nCould not restore the previous harness: {why}",
+                            "{error}\nImpossible de rétablir le harness précédent : {why}"
+                        )
+                    })?
+                    .ok_or(error.clone())?;
+                let previous = prior.version.as_deref().unwrap_or_default();
+                eprintln!(
+                    "{}",
+                    trf!(
+                        "The new harness did not start ({error}). Restored harness {previous}.",
+                        "Le nouveau harness n’a pas démarré ({error}). Harness {previous} rétabli."
+                    )
+                );
+                Self::start_once(
+                    &prior,
+                    data,
+                    move |message| incoming.lock().unwrap_or_else(|p| p.into_inner())(message),
+                    limit,
+                    notify,
+                )
+            }
+        }
+    }
+
+    fn start_once(
+        harness: &Harness,
+        data: &Path,
+        on_incoming: impl FnMut(Incoming) + Send + 'static,
+        limit: Duration,
+        on_wait: impl FnOnce(),
+    ) -> Result<Self, String> {
         // Said once, whichever is slow: reaching the daemon (one started meanwhile waits
         // for the data folder) or its answer.
         let mut on_wait = Some(on_wait);
@@ -383,7 +482,14 @@ impl Daemon {
             }
         };
         let mut daemon = Self::open_waiting(harness, data, on_incoming, &mut said)?;
-        daemon.check(&harness.program, limit, said)?;
+        if let Err(error) = daemon.check(&harness.program, limit, said) {
+            if daemon.started() {
+                let _ = daemon
+                    .call_detached("server_shutdown_for_update", Value::Null, limit)
+                    .recv();
+            }
+            return Err(error);
+        }
         Ok(daemon)
     }
 
@@ -517,18 +623,25 @@ impl Daemon {
             .append(true)
             .open(&log)
             .map_err(|e| failed(&log, e))?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg("--stdio")
             .arg("--data")
             .arg(data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| failed(program, e))?;
+            .stderr(stderr);
+        own_process_group(&mut command);
+        let mut child = command.spawn().map_err(|e| failed(program, e))?;
+        #[cfg(windows)]
+        let job = job::Job::attach(&mut child).map_err(|e| failed(program, e))?;
         let client = Self::stdio_client(&mut child, on_incoming);
         Ok(Self {
-            link: Link::Stdio(Mutex::new(child)),
+            link: Link::Stdio(StdioProcess {
+                child: Mutex::new(child),
+                #[cfg(windows)]
+                job,
+            }),
             client,
             data: Some(data.to_owned()),
             started: false,
@@ -627,10 +740,9 @@ impl Daemon {
                 match &mut self.link {
                     // Refused, or silent: killed now, never waited for as a daemon that may
                     // still answer (`Drop` gives that one ten seconds).
-                    Link::Stdio(child) => {
-                        let child = child.get_mut().unwrap_or_else(|p| p.into_inner());
-                        let _ = child.kill();
-                        let _ = child.wait();
+                    Link::Stdio(process) => {
+                        let mut child = process.child.lock().unwrap_or_else(|p| p.into_inner());
+                        process.terminate(&mut child);
                         if let Some(data) = self.data.as_deref().filter(|data| data_in_use(data)) {
                             return Err(in_use(data));
                         }
@@ -853,8 +965,8 @@ fn check_program_flag<T>(
         .stderr(Stdio::null());
     // A group of its own on Unix: what it started (a helper still holding its output) is
     // killed with it.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    own_process_group(&mut command);
+    let deadline = Instant::now() + limit;
     let mut child = command
         .spawn()
         .map_err(|e| trf!("{shown}: {e}", "{shown} : {e}"))?;
@@ -874,40 +986,90 @@ fn check_program_flag<T>(
             Instant::now(),
         ));
     });
-    let deadline = Instant::now() + limit;
-    // Its end, seen before the deadline: the deadline is looked at first, never overshot.
-    let status = loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break None;
+    let mut status = None;
+    let mut output = None;
+    let outcome = loop {
+        if crate::interrupt::caught() {
+            break Err(tr!(
+                "package check interrupted",
+                "vérification du paquet interrompue"
+            )
+            .to_owned());
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => std::thread::sleep(left.min(Duration::from_millis(20))),
-            Err(_) => break None,
+        if status.is_none() && Instant::now() < deadline {
+            match observe_exit(&mut child) {
+                Ok(exit) if Instant::now() < deadline => status = exit,
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => break Err(trf!("{shown}: {error}", "{shown} : {error}")),
+            }
         }
-    };
-    // And the end of its output, which came before the deadline too.
-    let out = status
-        .and_then(|_| {
-            read.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .ok()
-        })
-        .filter(|(_, at)| *at <= deadline)
-        .map(|(out, _)| out);
-    let outcome = match (status, &out) {
-        (Some(status), Some(Some(out))) if status.success() => {
-            let text = String::from_utf8_lossy(out);
-            check(FlagAnswer::Output(text.trim()))
+        if output.is_none() {
+            match read.try_recv() {
+                Ok((out, at)) if at <= deadline => output = Some(out),
+                Ok(_) => break check(FlagAnswer::Timeout),
+                Err(mpsc::TryRecvError::Disconnected) => break check(FlagAnswer::Failed),
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
         }
-        (Some(_), Some(_)) => check(FlagAnswer::Failed),
-        _ => check(FlagAnswer::Timeout),
+        if let (Some(success), Some(out)) = (status, &output) {
+            break match (success, out) {
+                (true, Some(out)) => {
+                    let text = String::from_utf8_lossy(out);
+                    check(FlagAnswer::Output(text.trim()))
+                }
+                _ => check(FlagAnswer::Failed),
+            };
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break check(FlagAnswer::Timeout);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
     };
     // Nothing remains from a refused candidate, including its helper processes on Unix.
     if outcome.is_err() {
         kill_group(&mut child);
+    } else {
+        let _ = child.wait();
     }
     outcome
+}
+
+/// Observe the leader without reaping it: the process-group ID is reserved until the
+/// caller has decided whether it needs to kill the group.
+#[cfg(unix)]
+fn observe_exit(child: &mut Child) -> std::io::Result<Option<bool>> {
+    // SAFETY: waitid initializes info when a child changes state. For WNOHANG keep
+    // si_pid at zero if no state is available, including on systems that leave it alone.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let result = libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        if result == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info.si_pid() != 0).then(|| info.si_code == libc::CLD_EXITED && info.si_status() == 0))
+    }
+}
+
+fn own_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+    );
+}
+
+#[cfg(not(unix))]
+fn observe_exit(child: &mut Child) -> std::io::Result<Option<bool>> {
+    child.try_wait().map(|exit| exit.map(|exit| exit.success()))
 }
 
 /// The most a candidate check may print: a number or an identity and its line end.
@@ -918,17 +1080,18 @@ const FLAG_OUTPUT: usize = 64;
 fn kill_group(child: &mut Child) {
     #[cfg(unix)]
     {
-        // `kill(2)` with a negative pid signals the whole group, from the C library std
-        // already links (no crate, no `kill` command whose syntax differs between systems).
-        extern "C" {
-            fn kill(pid: i32, signal: i32) -> i32;
+        // Verify we still own the unreaped leader before signaling the group.
+        loop {
+            match observe_exit(child) {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
         }
-        const SIGKILL: i32 = 9;
         if let Ok(group) = i32::try_from(child.id()) {
-            // SAFETY: a plain system call on a group this process created; its result
-            // (ESRCH once the group is gone) needs no handling.
+            // SAFETY: this is the group we created, whose leader we have yet to reap.
             unsafe {
-                kill(-group, SIGKILL);
+                libc::kill(-group, libc::SIGKILL);
             }
         }
     }
@@ -964,8 +1127,8 @@ impl Daemon {
     }
 
     pub fn shutdown(&self) {
-        let child = match &self.link {
-            Link::Stdio(child) => child,
+        let process = match &self.link {
+            Link::Stdio(process) => process,
             Link::Ssh { child, .. } => {
                 // This child only forwards the RPC streams. End it without telling the
                 // remote daemon to stop or waiting for the remote turn.
@@ -983,21 +1146,19 @@ impl Daemon {
                 return;
             }
         };
-        let mut child = child.lock().unwrap_or_else(|p| p.into_inner());
+        let mut child = process.child.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = Instant::now() + EXIT_WAIT;
         let mut closed = false;
         while Instant::now() < deadline {
             closed = closed || self.client.close();
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+            match observe_exit(&mut child) {
+                Ok(Some(_)) => break,
+                Err(error) if error.kind() != std::io::ErrorKind::Interrupted => break,
+                _ => (),
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        process.terminate(&mut child);
     }
 
     /// How the process ended, once `shutdown` reaped it.
@@ -1016,7 +1177,8 @@ impl Daemon {
     #[cfg(all(test, unix))]
     fn child(&self) -> &Mutex<Child> {
         match &self.link {
-            Link::Stdio(child) | Link::Ssh { child, .. } => child,
+            Link::Stdio(process) => &process.child,
+            Link::Ssh { child, .. } => child,
             #[cfg(unix)]
             Link::Shared(_) => panic!("a shared daemon is no child of orcli"),
         }
@@ -1348,6 +1510,48 @@ pub(crate) mod tests {
         assert!(status.success(), "killed instead of exiting: {status:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_the_stuck_stdio_daemon_and_its_child_after_the_grace_period() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = stdio_daemon(
+            dir.path(),
+            "sleep 60 &\nprintf '%s\\n' \"$!\" > \"$1/child.pid\"\nwait\n",
+            |_| {},
+        );
+        let file = dir.path().join("child.pid");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(raw) = std::fs::read_to_string(&file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake daemon did not start its child"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let started = Instant::now();
+        daemon.shutdown();
+        assert!(started.elapsed() >= EXIT_WAIT);
+        assert_eq!(daemon.status().unwrap().signal(), Some(libc::SIGKILL));
+        let file_pid = pid.to_string();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dead_or_zombie(&file_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped = dead_or_zombie(&file_pid);
+        if !stopped {
+            // SAFETY: this is the sleep process just started by the test fixture.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(stopped, "daemon child {pid} survived shutdown");
+    }
+
     /// Reads one byte to signal that the caller has started writing, then runs `body`.
     #[cfg(unix)]
     pub(crate) fn shell_daemon(data: &Path, body: &str) -> (Daemon, mpsc::Receiver<()>) {
@@ -1372,16 +1576,17 @@ pub(crate) mod tests {
         let log = data.join("orcharness-kerneld.log");
         // Execute the installed shell so a concurrent fork cannot hold its program open
         // for writing and cause ETXTBSY.
-        let mut child = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        command
             .arg("-c")
             .arg(body)
             .arg("fake-daemon")
             .arg(data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(std::fs::File::create(&log).unwrap());
+        own_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
         let client = Arc::new(Client::new(child.stdin.take().unwrap()));
         let output = child.stdout.take().unwrap();
         let reader = Arc::clone(&client);
@@ -1389,7 +1594,9 @@ pub(crate) mod tests {
             reader.read(output, on_event);
         });
         Daemon {
-            link: Link::Stdio(Mutex::new(child)),
+            link: Link::Stdio(StdioProcess {
+                child: Mutex::new(child),
+            }),
             client,
             data: Some(data.to_owned()),
             started: false,
@@ -1514,25 +1721,68 @@ pub(crate) mod tests {
         );
     }
 
-    /// Whether `pid` is gone, or a zombie (state `Z` in `/proc/<pid>/stat`; `ps` where
-    /// there is no `/proc`, as on macOS).
     #[cfg(unix)]
-    fn dead_or_zombie(pid: &str) -> bool {
-        if Path::new("/proc/self/stat").exists() {
-            return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                // The state follows the command name, which ends at the last `)`.
-                Ok(stat) => stat
-                    .rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
-                Err(_) => true,
-            };
+    #[derive(Debug, PartialEq, Eq)]
+    enum ProcessState {
+        Running,
+        Zombie,
+        Gone,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_state(pid: &str) -> std::io::Result<ProcessState> {
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ProcessState::Gone)
+            }
+            result => result?,
+        };
+        // The state follows the command name, which ends at the last `)`.
+        let state = stat
+            .rsplit_once(')')
+            .map(|(_, rest)| rest.trim_start())
+            .unwrap_or_default();
+        match state.as_bytes().first() {
+            Some(b'Z') => Ok(ProcessState::Zombie),
+            Some(code) if code.is_ascii_alphabetic() => Ok(ProcessState::Running),
+            _ => Err(std::io::Error::other(format!(
+                "no state in /proc/{pid}/stat"
+            ))),
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_state(pid: &str) -> std::io::Result<ProcessState> {
+        let number = pid.parse::<i32>().map_err(std::io::Error::other)?;
         let state = Command::new("ps")
             .args(["-o", "stat=", "-p", pid])
-            .output()
-            .unwrap();
-        let state = String::from_utf8_lossy(&state.stdout);
-        state.trim().is_empty() || state.trim_start().starts_with('Z')
+            .output()?;
+        if state.status.success() {
+            match String::from_utf8_lossy(&state.stdout)
+                .trim_start()
+                .as_bytes()
+                .first()
+            {
+                Some(b'Z') => return Ok(ProcessState::Zombie),
+                Some(code) if code.is_ascii_alphabetic() => return Ok(ProcessState::Running),
+                _ => (),
+            }
+        }
+        // SAFETY: signal 0 does not deliver a signal. It independently checks whether
+        // an empty or failing ps means the process is gone or could not be inspected.
+        if unsafe { libc::kill(number, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return Ok(ProcessState::Gone);
+        }
+        Err(std::io::Error::other(format!(
+            "ps could not read state of {pid}: {state:?}"
+        )))
+    }
+
+    #[cfg(unix)]
+    fn dead_or_zombie(pid: &str) -> bool {
+        process_state(pid).unwrap() != ProcessState::Running
     }
 
     #[cfg(unix)]
@@ -1606,6 +1856,24 @@ pub(crate) mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(
             error.contains("il n’a pas répondu à --rpc-protocol en 0.5 s"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_that_closes_its_output_early_must_still_exit_before_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let protocol = orcharness_rpc::PROTOCOL_VERSION;
+        let late = script(
+            dir.path(),
+            &format!("echo {protocol}\nexec >&-\nexec sleep 2\n"),
+        );
+        let started = Instant::now();
+        let error = check_fake(&late, Duration::from_millis(100)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            error.contains("il n’a pas répondu à --rpc-protocol en 0.1 s"),
             "{error}"
         );
     }

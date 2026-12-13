@@ -1,7 +1,6 @@
 //! `scripts/install.sh` run without a terminal, with a fake `cargo` that puts this build of
 //! orcli and a stand-in daemon where the script looks for them: a harness of another
-//! RPC protocol is refused before anything installed changes. Unix only: `install.ps1`
-//! follows the same steps on Windows.
+//! RPC protocol is refused before anything installed changes. Also exercises uninstall.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -68,6 +67,68 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+#[test]
+fn check_package_reaps_its_candidate_on_interrupt_without_touching_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("package");
+    let daemon = package.join("daemon");
+    executable(
+        &daemon,
+        "#!/bin/sh\necho $$ > candidate.pid\nexec sleep 60\n",
+    );
+    let manifest = serde_json::json!({
+        "version": "fixture",
+        "rpcProtocol": orcharness_rpc::PROTOCOL_VERSION,
+        "launch": { "program": "daemon" }
+    });
+    std::fs::write(package.join("harness.json"), manifest.to_string()).unwrap();
+
+    let unrelated = dir.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(unrelated.join("keep"), "keep").unwrap();
+    let checks = dir.path().join("checks");
+    std::os::unix::fs::symlink(&unrelated, &checks).unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_orcli"))
+        .arg("check-package")
+        .arg(&package)
+        .current_dir(dir.path())
+        .env("ORCLI_HOME", dir.path())
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_PROFILE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid_file = dir.path().join("candidate.pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let candidate = loop {
+        let pid = read(&pid_file).trim().parse::<i32>();
+        if let Ok(pid) = pid {
+            break pid;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = cli.kill();
+            let output = cli.wait_with_output().unwrap();
+            panic!("candidate did not start: {output:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    // SAFETY: the PID is the installer fixture we spawned and have not yet waited for.
+    assert_eq!(unsafe { libc::kill(cli.id() as i32, libc::SIGINT) }, 0);
+    let output = cli.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("package check interrupted"));
+    // SAFETY: signal zero checks existence and sends no signal to the candidate.
+    assert_eq!(unsafe { libc::kill(candidate, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(std::fs::read_link(checks).unwrap(), unrelated);
+    assert_eq!(read(&unrelated.join("keep")), "keep");
+    assert_eq!(entries(&unrelated), ["keep"]);
+}
+
 /// What the harness folder holds, the staging folder included if one was left.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -76,6 +137,72 @@ fn entries(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn uninstall_keeps_data_by_default_and_only_removes_its_own_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = dir.path().join("orcli");
+    let bin = install.join("bin/orcli");
+    executable(&bin, "#!/bin/sh\nexit 0\n");
+    std::fs::create_dir(install.join("harness")).unwrap();
+    std::fs::create_dir(install.join("data")).unwrap();
+    std::fs::write(install.join("data/journal"), "fixture journal").unwrap();
+    std::fs::write(install.join("history.jsonl"), "fixture history").unwrap();
+    std::fs::write(install.join("last.json"), "fixture choices").unwrap();
+    let link = dir.path().join(".local/bin/orcli");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&bin, &link).unwrap();
+    let uninstall = |args: &[&str]| {
+        Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall.sh"))
+            .args(args)
+            .env("HOME", dir.path())
+            .env("ORCLI_HOME", &install)
+            .env("ORCLI_LANG", "en")
+            .output()
+            .unwrap()
+    };
+    let missing = uninstall(&["--home"]);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--home expects a folder"));
+    let retained = uninstall(&[]);
+    assert!(retained.status.success(), "{retained:?}");
+    assert!(!link.is_symlink());
+    assert!(!install.join("bin").exists() && !install.join("harness").exists());
+    assert_eq!(read(&install.join("data/journal")), "fixture journal");
+    assert_eq!(read(&install.join("history.jsonl")), "fixture history");
+    assert_eq!(read(&install.join("last.json")), "fixture choices");
+
+    let other = dir.path().join("other-orcli");
+    executable(&other, "#!/bin/sh\nexit 0\n");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let purged = uninstall(&["--purge"]);
+    assert!(purged.status.success(), "{purged:?}");
+    assert!(!install.exists());
+    assert_eq!(std::fs::read_link(link).unwrap(), other);
+    assert!(other.is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_relative_xdg_data_home_never_targets_the_current_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("relative/orcli/bin/orcli");
+    let installed = dir.path().join(".local/share/orcli/bin/orcli");
+    executable(&local, "#!/bin/sh\nexit 0\n");
+    executable(&installed, "#!/bin/sh\nexit 0\n");
+    let output = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/uninstall.sh"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_DATA_HOME", "relative")
+        .env_remove("ORCLI_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(local.exists());
+    assert!(!installed.exists());
 }
 
 /// A orcli checkout with its script, an empty home and a orcharness checkout, as
@@ -315,7 +442,7 @@ fn the_scripts_speak_english_by_default_and_french_when_asked() {
         let said = [output.stdout, output.stderr].concat();
         (output.status.success(), String::from_utf8(said).unwrap())
     };
-    for script in ["install.sh", "uninstall.sh"] {
+    for script in ["install.sh", "install-release.sh", "uninstall.sh"] {
         let (ok, english) = run(script, "--nope", None);
         assert!(
             !ok && english.starts_with("error: unknown option: --nope (see --help)"),

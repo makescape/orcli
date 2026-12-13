@@ -22,6 +22,13 @@ its own icon, its sidebar and its two languages. This file is the reference for 
 - **Bash sessions identify Bubblewrap.** The composer and sidebar show the current mode with the
   sandbox. The picker offers Plan, Auto and YOLO. Plan reads the project, Auto can ask to open an
   HTTPS connection, and YOLO runs with the default sandbox limits and no cards.
+- **Code Mode** is experimental and off by default. Use `--code-mode` in the terminal or with
+  `-p`. Before the first message of a new or closed session, `/codemode` (`/modecode`) asks
+  whether to toggle it. An explicit `on` or `off` selects that state. It has its own row in
+  Status beside the permission mode. It uses Python job diagnostics in Kernel and JavaScript
+  with sandboxed commands in Bash. Changing the option retires a stale preparation. A running
+  session keeps its selection. A client reattaching reads it from the subscription. An older
+  harness cannot receive a prompt with the option enabled. No preference file is changed.
 - **Nothing moves without a reason.** The screen is redrawn when something changes. Time alone redraws
   it only while a turn runs (spinner, seconds) or while a footer message waits, at 250 ms, and while
   text received is still being revealed, at about 60 frames a second; an idle screen is never redrawn.
@@ -80,6 +87,15 @@ the light ones are measured where GrokDay showed them (canvas, `STRONG`, `TEXT`,
 The dark hues are Tokyo Night's (enkia, MIT), as Grok's; the light ones are taken after Tokyo Night
 Light's.
 
+User themes are JSON files in `~/.orcli/themes`. The filename, without `.json`, is
+the theme name. A file can override any token in the table or the mode colours
+`PLAN`, `AUTO_REVIEW`, `PLAN_BORDER` and `BYPASS_BORDER`. Each override is an
+RGB value such as `"#34548A"` or a terminal palette index from 0 to 255. An
+optional `base` chooses `dark`, `light` or `auto`. Missing tokens use that base
+palette, or the terminal's detected palette when the base is absent.
+`HEADING` shares `BLUE` until overridden separately. Code syntax retains its
+own highlight palette. `/theme` lists and saves the selected theme.
+
 **Mode colours**: each mode has a colour for its word on the composer's border, as Grok
 writes its mode there: plan `PLAN` `#C4A96F`, auto `AUTO_REVIEW` `#617FBE` (Grok's auto-review),
 yolo `RED`. Plan and yolo also tint the whole border in a darker one, as Grok tints it for plan:
@@ -117,8 +133,8 @@ drawn by the three systems' default fonts).
 between two hints `HINT` dimmed, as Grok's. A key is written as Grok writes it, each word of a chord with a capital and a
 single character as it is (`Ctrl+c`, `Shift+Tab`, `Esc`, French `Maj+Entrée`, `Échap`), from the
 effective key map; a hint whose action has no key is left out, and the hints that do not fit go
-from the last, never cut. So do the keys of what takes the composer's place (a card, a question, a
-quick list). A modal says its own keys centred on its last row as Grok's do, `↑/↓ nav  |  Enter
+from the last, never cut. So do the keys of what takes the composer's place (a card or a
+question). A modal says its own keys centred on its last row as Grok's do, `↑/↓ nav  |  Enter
 select  |  Esc close`: the key bold `TEXT` and written as in a hint (a choice of keys key by key,
 `e/Space/→`), what it does `HINT`, the `|` `FAINT`; the footer under it stays empty. What does not
 fit is left out from the end.
@@ -156,7 +172,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   its own is asked for only when a task is prepared or started there, and one made but never
   started in is deleted when orcli leaves it (another session resumed, orcli quit).
   Quitting gives the harness two seconds for that, after the terminal is given back: a folder
-  a daemon that does not answer keeps stays in its data, swept by nothing. The
+  a daemon that does not answer keeps stays in its data, swept by nothing. A known
+  signed-out account without a connected CLI does not prepare a session. A new login
+  retires any unused preparation for that engine. Before the first message in a
+  prepared session without a project, ask the harness for that task's folder again.
+  The harness can remove it when preparation fails or expires. The
   input at the bottom, on the footer; the row above it is kept for a toast. Between them, centred
   in height, a card as Grok's (as wide as the screen less three columns on each side, a rounded
   `BORDER_DIM` border, a row and two columns of margin): Bloub (24 × 12 cells) on its left, then
@@ -164,26 +184,26 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   start something, one a row, the action bold `STRONG` and its key bold `TEXT` against the right
   edge (send, new line, `/` commands, `/resume`, quit). Bloub is left out when the card is too low
   or too narrow for it, the card when there is no room for its text. A menu of the message (`/`,
-  `$`, `@`) or a quick list open against the input takes the card away, as Grok's goes once `/`
+  `$`, `@`) open against the input takes the card away, as Grok's goes once `/`
   is typed; closed, the card is back.
 - **First row**, as Grok's, in a session: the Git branch in `FAINT` (the short commit when detached, nothing
   outside a repository; read from `HEAD`, a worktree's `.git` file followed, at most every two
   seconds), then the folder shortened in `TEXT`: the home folder as `~`, every folder but the
   last two by its first letter (`~/D/l/sandbox/orcharness`), then ` · no project` (` · sans
-  projet`) in `FAINT` for a session working in a folder of its own. In a session, on the right: the context
-  `29k / 256k` (French `29 k / 256 k`) in `STRONG` once the activity knows it (`YELLOW` from 70 %,
-  `RED` from 90 %; the tokens alone without the window), then `│` in `FAINT` and `[Sidebar]`
-  (`[Panneau]`) in `HINT`, a click away from toggling the sidebar as `ctrl+b` does. The right side
+  projet`) in `FAINT` for a session working in a folder of its own. In a session, the right side
+  holds `[Sidebar]` (`[Panneau]`) in `HINT`, a click away from toggling the sidebar as `ctrl+b` does. It
   goes first when the row cannot keep 24 columns of the folder, then the folder is cut.
 - **Session**: the first row, the conversation on the left, read as a chat, a status line, a row
   for what is new below or a toast, then the composer or a permission card in its place. From 110
   columns, a 40-column sidebar on the canvas, the screen's whole height, behind a `BORDER_DIM`
   edge, its title on the first row's: the session's title in
-  bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context, the
-  files it changed, and the harness build at the bottom in `FAINT`. Above that build, as OpenCode's
+  bold `STRONG`, the session (folder, engine, model, effort, mode, place, state), its context,
+  the files it changed, and the harness build at the bottom in `FAINT`. The placement shows
+  a worktree's detached state, starting commit and source branch when the journal has them.
+  Clicking the abbreviated worktree path copies the full path. Above the build, as OpenCode's
   update notice, the update the background check found (`update: orcli 0.2.0 · harness 0.3.1 ·
-  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… · restart orcli to use
-  it` in `GREEN`; the footer says a new finding once (`update available: … (/update)`), and a failed
+  /update`) in `YELLOW`, `updating …` in `CYAN` while it installs, then `… installed · /restart`
+  in `GREEN`. The footer says a new finding once (`update available: … (/update)`), and a failed
   install there (`update failed: …`), which drops the notice. Without the sidebar the notice stays:
   under the actions of the home card, and on the status line of a session under 110 columns. Its headings are bold `TEXT`,
   its labels `HINT`; its values are `STRONG` or carry their meaning in colour: the engine in its
@@ -199,10 +219,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   columns), the status line says the notice in words in the same colour while no turn runs. A change of mode the harness reports (`permission mode: full, kernel restarted`)
   is said in orcli's words as an information row in `MUTED`: `mode yolo`, `full` being `yolo`
   on screen; with `--debug` it also says why the kernel restarted (`mode yolo : le noyau Python a
-  redémarré hors sandbox, ses variables sont perdues`). The harness's notice of a missed prompt
-  cache (`cache.miss`, which it writes in French) is said in the language of the interface:
-  `Prompt cache missed: 12,616 tokens sent again without the cache (the start of the context
-  changed)`. Three more are information rows in `MUTED`, in orcli's words, the raw text kept
+  redémarré hors sandbox, ses variables sont perdues`). A drop in cache reuse (`cache.miss`)
+  belongs in the Usage tab of `/status`. It never splits a streaming answer or appears as a
+  warning in a restored thread. The cache warning when changing model (`cache.model_change`) and the notice of an
+  unconfirmed follow-up (`turn.steer_unconfirmed`) appear once each in the conversation with the
+  harness's words. Three more are information rows in `MUTED`, in orcli's words, the raw text kept
   when it does not parse: a change of engine (`task.engine_changed`, `claude:cli>codex:default`)
   is `engine changed: Claude → ChatGPT`, by the engines' provider names; a reopened task
   (`task.reopened`) is `session resumed: new Python kernel, the engine starts from a summary of
@@ -221,15 +242,23 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   same actions open or close a right-hand panel over the conversation, on `SURFACE` since it lies
   over it, with `Esc:close` in the footer. Esc dismisses it without changing the saved choice or
   the draft.
-- **Sidebar's Context**, as OpenCode shows it, one value a row: `12,345 tokens`, `6% used`,
-  `$0.12 spent` (French: `12 345 jetons`, `6 % utilisés`, `0,12 $ dépensés`), then `Tools Used  4`
-  (French: `Outils utilisés  4`). The
-  value in `STRONG` (the share used `YELLOW` from 70 %, `RED` from 90 %), its unit or label in
-  `HINT`, `…` while it is not known. They are read from the
-  task's journal when a turn ends and when a past session opens: the tokens of the last request to the
-  model (`engine.codex.usage` `tokenUsage.last.totalTokens`, else the last call `budget.usage` counted),
-  the share of the model's context window they fill (`modelContextWindow`, or Claude Code's
-  `contextWindow`), the task's cost (`budget.usage` `usd`) and its `tool.requested` events.
+- **Sidebar context**. The heading `Context` has `95% left` aligned right. The gauge below
+  fills with the percentage **remaining**. Both are green below 70% used, yellow from
+  70% used and red from 90% used. Follow with `12,547 / 258k tokens used`, `$0.12 spent`
+  and `Tools Used  4`. In French, show `Contexte`, `95 % restants`,
+  `12 547 / 258 k jetons utilisés`, `0,12 $ dépensés` and `Outils utilisés  4`.
+  When only the token count is known, show `7,038 tokens · limit unknown` or
+  `7 038 jetons · limite inconnue`. Before the next measurement show the selected
+  window if known and a short waiting label. After a model or window change keep the
+  last count separately with its model name. Drop it on a new reading or session.
+  Hide the effort row when the model offers no effort and none is selected. Leave the gauge and
+  percentage out until both counts are available. Use the latest request for this engine and
+  model. Never divide cumulative spend by a model limit. Prefer a measured session window.
+  Prefix the percentage with `≈` in the sidebar and composer when the limit comes from the
+  exact model's catalog. Grok, OpenRouter and compatible endpoints can supply this limit.
+  On resume, match an older request by the reported model and engine. Never borrow the largest
+  window in the list or a previous engine's window. Keep the task's cost (`budget.usage`
+  `usd`) and its `tool.requested` count independent of the last request.
 - **Footer**, as Grok's: one row of key hints (`Key:action  │  …`, *Colours*) for the state the
   screen is in, the messages in line counted first (`2 queued`):
   - nothing typed: `Shift+Tab:mode  │  Ctrl+p:commands  │  Ctrl+o:tools  │  Ctrl+c:quit`, then
@@ -244,9 +273,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - a draft: `Enter:send  │  Shift+Enter:new line  │  Ctrl+g:editor  │  Ctrl+p:commands`;
   - a turn running: `Esc:interrupt`, with a draft `Enter:steer turn` (or `queue`) and
     `Ctrl+Enter:interrupt and send`, then `Ctrl+o:tools`;
-  - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; a quick
-    list: the same without `Tab` and `Esc:back` for a list the
-    palette opened (its only place: its rules no longer say them, as Grok's); the sign-in:
+  - a menu of the message: `↑↓:move  │  Tab:complete  │  Enter:choose  │  Esc:close`; the sign-in:
     `Esc:close`; a modal that says its own keys on its last row (the palette and its lists, help,
     `/status`, the reports, confirmations…): nothing, as Grok's footer under a modal;
   - a permission card, a question or a plan to decide: the keys of what takes the composer's
@@ -255,8 +282,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     keys; find: `Enter:next match  │  Esc:close`; the shell: `Enter:run  │  Esc:leave shell`.
   A message wins over the hints, in `STRONG`, for 5 s: what went wrong, what is under way
   (`reading file lines…`); a confirmation is a toast instead. The address of a link under the
-  mouse wins over all. The folder moved to the first row, the mode to the composer's border and
-  the context to the first row: the footer no longer says them.
+  mouse wins over all. The folder is on the first row. The mode and context are on the
+  composer's border.
 - **Toasts**, as Grok's: a confirmation (`copied`, the effort `ctrl+t` chose, plan or build mode,
   the language, a session renamed, exported, archived or restored) is `✓ text` in bold `TEXT`,
   right-aligned on the row above the composer, for as long as a footer message stays.
@@ -271,11 +298,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Quitting**, as in Codex: `ctrl+c` stops the turn, else closes what is open, else clears the
   input; with nothing left the footer says only `Ctrl+c:press again to quit` (`Ctrl+c:appuie
   encore pour quitter`), as Grok's, and a second one while it stays quits. Any other key forgets
-  the first, and the footer its hint. `ctrl+d` on an empty input and `/quit` quit
-  at once. Once closed on a session, as OpenCode and Codex do, the terminal keeps `▌orcli`
+  the first, and the footer its hint. `ctrl+d` on an empty input quits
+  at once. `/quit` asks for confirmation. Once closed on a session, the terminal keeps `▌orcli`
   (the bar `STRONG`), then labels dim and values bold: `Session <title>`, `Continue orcli -s
   <id>`, the context's tokens and what was spent. Nothing when no message was sent.
-- **Resume** (`orcli resume`): a screen of its own, nothing behind it. Title, the filters (this folder
+- **Restart** (`/restart`, `/redémarrer`): confirm with Enter or cancel with Esc. Relaunch the
+  client in this terminal on the current session ID, or return to the opening screen when
+  no session has started. Leave other clients and the shared daemon running. A pending turn,
+  update or unsent draft gets an explanation in the dialog. A successful restart skips the
+  exit summary and never submits a message.
+- **Resume** (`orcli resume`): a screen of its own at startup. `/resume` opens the same controls
+  in a modal over the current session, including while loading. Title, the filters (this folder
   or all, by last message or by creation), the search line, the sessions, a separator, the keys as hint
   bars (`Enter:resume  │  Ctrl+e:preview  │  …`, then the archive keys on a second row) and `n / N`. Each session is one row as Grok's: `❯ title  ·  how long ago` (the marker on the
   selected one, the title `TEXT`, the time `HINT`), its folder at the right edge when all are
@@ -288,16 +321,20 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   latest exchanges below its row. Enter always resumes the selected session. On a harness with
   session metadata, `ctrl+t` switches between active and archived sessions. `ctrl+a` archives the
   selected active session or restores the selected archived session. Its conversation stays stored.
+  `Ctrl+f` toggles the fork tree. A fork appears indented below its source with its starting
+  turn when known. A fork whose source is outside the visible sessions appears on its own.
   `ctrl+x` (the key that stops a sub-agent in `/agents`, after a confirmation too) deletes the
   selected session, on the archive keys' row (`Ctrl+x:delete`, `Ctrl+x:supprimer`): a confirmation
   first, `Delete this session?` naming it and saying that its conversation, its worktree and its
   uncommitted changes are deleted for good (`Supprimer cette session ?`). Enter calls
   `harness_delete` and the list loses the row at once, so it can be neither resumed nor deleted
-  again meanwhile; it comes back if the harness refuses. Esc keeps it. The open session is not deleted
-  from there: the footer says to leave it first.
+  again meanwhile; it comes back if the harness refuses. Esc keeps it. Use `/delete` (`/supprimer`)
+  to delete the open session. It asks for the same confirmation, refuses while a turn is running,
+  and returns to a new session when the harness confirms deletion. For a session in the project
+  folder, the confirmation says that its conversation will be deleted and the folder remains.
 - **Session title** (`ctrl+r` in the resume picker, or `/rename <title>`, `/renommer <titre>`):
   a nonempty title replaces the first prompt line in the picker, sidebar and exit summary.
-  The rename box starts with the existing title, Enter saves and Esc cancels. The harness
+  The rename box starts with the supplied title or the existing title. Enter saves and Esc cancels. The harness
   stores titles and sends updates to the picker and session. With an older harness, orcli
   stores titles by task id in its own folder.
 - **Fork** (`/fork`, `/bifurquer`): a list with `Latest checkpoint` first and earlier turn
@@ -313,18 +350,18 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   Redo restores the conversation and files and clears an untouched restored prompt.
   The harness gives the reason if a turn is running or a new message has consumed redo.
   An older harness reports that it cannot edit turns.
-- **Dialogs**, as Grok's. Two kinds, replacing the box in the input's place of before:
-  - *Quick lists* (engine, effort, speed, mode, language, theme, tool density), opened by their
-    command or a click on its label on the composer's border: drawn as the menus of the message are (see *Menus of the
-    message*), above the composer, which stays in view. Their first rule names the list in bold
-    `STRONG` and what is typed to filter it (`› type to filter` in `FAINT` until then), the cursor
-    after it; their last rule is a plain rule, their keys the footer's. A screen low above the
-    composer shows fewer of their rows, the selected one in view; one without even a row for them
-    (a few rows high), or without a composer (the list of sessions), opens them as modals.
-  - *Modals*: every other box (the palette, the lists it opens that are not quick lists, help,
+- **Dialogs**. Completions stay against the composer while typing. The permission mode
+  control on the toolbar keeps its quick list above the input. Enter on a slash
+  command opens its modal. An engine already chosen inline or specified by name skips
+  the engine list. A picker, report or existing confirmation opens directly.
+  Commands taking text open an editable field with any arguments already typed. An action
+  such as `/new`, `/plan` or `/quit` waits for confirmation. An unavailable command explains
+  why in a dismissible dialog. Esc cancels without running the action. Keyboard shortcuts
+  outside a slash command keep their direct actions.
+  - *Modals*: the palette, the lists it opens, settings, help,
     `/status`, diagnosis, the MCP servers, the reports of `/ps` `/rules`, the task changes, sign-in, a
     sub-agent, confirmations, rename, a denial note, full details, the reader, which says its keys
-    in the footer and has a frame of its own as Grok's does: see *Reader*). A square frame centred on the
+    in the footer and has a frame of its own as Grok's does (see *Reader*). A square frame centred on the
     screen, up to its own width (84 columns for a list, 100 for a report, 140 for the task
     changes), on the canvas: `┌─ Title ─────── [✗] ─┐`, the title bold `STRONG`, the frame and `[✗]`
     in `FAINT` as Grok's (measured `#585858`). A click on `[✗]` closes it as its cancel key does
@@ -335,16 +372,30 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     `Session ─────` header in bold `HINT` after a blank row: Session, Model & mode, Skills &
     agents, Tools, then Custom commands. Its keys are centred on its last row. A list shows as
     many rows as the screen leaves (at most 22) and scrolls to keep the selected one in view,
-    with its section's header when there is room.
+    with its section's header when there is room. Short windows spare the blank rows around
+    search. A long filter shows its end and the cursor. In narrow settings dialogs the
+    current value takes priority over the description of what selecting it does.
   A list opened from the palette says `esc back`: `esc`, `←`
   or Backspace on an empty filter return to the palette, on the row it was opened from, and a
   model's effort list returns there too. Opened by its own command or a click, a list closes.
+  A left click outside a menu or modal invokes the same cancel action as Esc, including for
+  sign-in. The full-screen resume list has no outside area.
   The engine list holds every engine the harness announces, its hint the provider then its state
   (`signed in`, `not signed in`, `off`): an engine that is off stays listed but is not chosen, and
   the footer says why. `/model` opens a searchable modal for every engine. The model modal shows
   loading and harness errors inside the frame, and its bottom row shows the favorite shortcut.
   Its reset choice is a single `Default (Opus 5.5)` row with the catalog's default model name
   when known, or `Default` when the catalog does not name it.
+  Choosing a model, including with `/model <id>`, opens its settings in the same modal
+  when the catalog offers choices. Show the model name, available reasoning effort,
+  context window and automatic compaction, then `Remember settings` and `Apply`.
+  Enter opens a value list or toggles a switch. Esc in a list returns to the draft.
+  Esc in the draft cancels the entire change. Only Apply changes the next message.
+  `/effort`, `/context` (`/contexte`) and `/autocompact` (`/compactage`) open the
+  corresponding control directly. Report unsupported settings inside the modal.
+  Window sizes come from the selected model. Automatic compaction offers only
+  the engine's supported defaults, thresholds and off switch. A Codex window or
+  native threshold change on an open thread warns that the next message uses a recap.
   Another engine may be chosen between turns. On daemons advertising `engineSwitchProtocol`, the
   next message names the target engine and its own instance in `harness_send` while the task stays
   open. The daemon prepares the context and reports `task.engine_changed`. A refusal returns the
@@ -367,19 +418,47 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the search, Backspace on an empty one ends it, esc clears it, and esc again closes the help.
   It scrolls to keep the selected row in view. It no longer closes on any key: its keys row
   says `↑/↓ nav  |  e/Space/→ expand  |  ← collapse  |  / search  |  Esc close`.
-- **Sign-in** (`/login`, `/connexion`): the engine list again, titled for signing in, then a box
+- **Sign-in** (`/connect`, also `/login`, `/connexion` and `/signin`): choose an engine to
+  connect or reconnect. Incoming results update both lists in place, keeping the search
+  and selection. `/connect grok` goes straight to Grok. Connecting another account
+  does not switch the conversation to that engine. Escape cancels the account check.
+  With Kernel, `/engine grok` selects a connected engine or opens its sign-in if needed,
+  even when the selected engine is already Grok. Keep the previous engine until sign-in
+  succeeds. A cancelled or failed sign-in cannot switch engines.
+  If the current task used a CLI account confirmed signed out, a successful sign-in on
+  that engine targets its managed account on the next message. Keep the task, model and
+  effort. Never replace a working CLI login or a named account this way.
+  The provider opens a box
   `Sign in to <engine>` as wide as 70 columns. Claude and ChatGPT: one `TEXT` line saying a page opens
   in the browser, then its link in `LINK`, cut at the width of the box: one link over every row it
   takes, underlined whole under the mouse, opened whole by `ctrl+click` and copied whole by `ctrl+y`;
   `waiting for its link…` in `FAINT` until the harness has it; Claude adds a `› ` field (`TEXT`)
-  for the code its page may give. A ChatGPT sign-in by device code (Linux) shows instead one `TEXT`
-  sentence `Ouvre <page> et saisis le code <code>`, the code alone on its row in bold `STRONG`, and
+  for the code its page may give. A device sign-in for ChatGPT or Grok shows the page and
+  instructions in `TEXT`. The code appears exactly once, on its own row in bold `STRONG`, and
   `ctrl+y` copies the code; no browser opens. Until the code comes, `en attente du code de
   connexion…` in `FAINT`, and no page to click. Once ChatGPT accepts it the code goes and the box
   says `Code accepté : connexion en cours…`, unless the sign-in failed: its error then. An engine billed to the API (OpenRouter): its key in the same
   field, shown as `•` only. What the harness refused stays in the box in `RED`; the key help in
   `FAINT` closes it. Engines that sign in through their own terminal (OpenCode) open nothing here:
   the footer says where to go.
+  Once an attempt ends, its code and link are unavailable to every shortcut. In a small
+  terminal the retry hint takes precedence over the full text of the failure. A late
+  acknowledgement of a pasted Claude code confirms delivery in the footer only.
+  Saving another API key selects its exact instance for new sessions while it is ready.
+  A disappearing CLI instance loses its cached check. Enter retries a failed initial
+  engine lookup once, keeping the draft until a destination is known.
+  When Codex advertises sign-in methods, show its supported choices before starting OAuth.
+  Use the browser on this computer or a code on another device. If a CLI session is
+  already available, keep it as the first choice. Neither flow signs out the CLI.
+  When Grok advertises device sign-in, show its link and one-time code in the same box.
+  With a borrowed Grok CLI login, the picker offers that login and a separate managed account.
+  Open Grok's link yourself on any device. Sign-out targets the selected managed account.
+  Older daemons select their platform default for Codex. An authorization link or code never enters
+  the debug log. Only the matching attempt can complete a pending dialog.
+- **Sign out** (`/logout`, `/deconnexion`). While idle, list managed subscriptions,
+  individual saved keys and agent connections. Show the selected target again before
+  confirming with Enter. Escape leaves it untouched. Explain borrowed CLI logins without
+  offering to delete them. Refresh account checks after sign-out, including on failure.
   In the Bash harness the same picker marks a missing CLI. Selecting a provider gives its CLI the
   current terminal for OAuth, then restores orcli and refreshes the account without changing engines.
 - **Connect an OpenAI-compatible endpoint**. The kernel flag `providers.declarative` exposes
@@ -441,9 +520,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     own folder, and its placement says `no project, a folder of its own`, `sans projet, un dossier
     à part`, then `Why` (`Pourquoi`) gives the harness's refusal of the folder in `MUTED`, wrapped
     under itself in its column when the box is too narrow); then the engine, the model with its
-    effort and speed, the model that answered the last turn as the engine reported it (`Last
-    turn`, in `YELLOW` when it is not the family named above: Claude Code's `default` may run
-    Sonnet while its list describes Opus), the mode with what it asks for, and the context as a gauge of twenty cells
+    effort and speed, the model reported for the running Claude turn (`Running model`,
+    `Modèle en cours`), and the last confirmed response model (`Last response`,
+    `Dernière réponse`), if reported. The response is in `YELLOW` when the harness proves a
+    difference from its advertised model. The mode says what it asks for, and the context is a gauge of twenty cells
     with the share used and the tokens over the capacity; then the account with its plan, the
     organization and the latest rate-limit notice in words in `YELLOW`. Then, under `What fills the
     context`, the engine's own breakdown of its context when its journal has one
@@ -451,13 +531,14 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
     names: `◆ Messages  1.3k tokens  (0.5%)`, the share of the window it reported. An engine that
     reports a total only (Codex, ACP agents) has no such rows: nothing is split or estimated here.
   - *Config*: the settings in effect (language, theme, alerts, terminal title, reduced motion,
-    mouse, queuing during a turn, message times, tool density, prompt to the top on send,
+    mouse, queuing during a turn, composer context, message times, tool density, prompt to the top on send,
     remapped keys), `(default)` in `FAINT` after one the file does not set, then the path of
-    `config.json`. Read only: the file is edited by hand, but for the density `/density` writes.
+    `config.json`. This tab is read-only. Use `/config` to change the composer context setting.
   - *Usage*: the engine in use and nothing else, so that a quota and what was used against it
     read together. Its first row names the engine in bold `STRONG`, then its account and plan
     in `MUTED`; its last row says in `FAINT` that Stats counts every engine. Between them:
-    the session (estimated cost, context, tool calls); each quota window of the account
+    the session (estimated cost, context, tool calls and latest measured drop in prompt cache
+    reuse for this engine, when known), each quota window of the account
     by its name in words (`5-hour limit`, `Weekly limit`, the provider's own name when orcli
     does not know it), a gauge up to fifty cells as Grok's (`██████████░░░░░░░░░░`, filled in
     `MUTED`, `YELLOW` from 70% and `RED` from 90%, the rest `░` in `FAINT`), the share used, and the time until its reset in `MUTED` (a past reset has no gauge); then
@@ -498,6 +579,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `key what | key what`, wrapped: `/ search | f filter | r refresh | a add | i auth | Space
   enable/disable | x remove | Esc close`. What a key cannot do on the selected row is said in
   the footer.
+  The panel sends a server's management ID when the harness supplies it and uses it to
+  match settings, statuses and journaled tools. It displays the server's label throughout.
   The statuses are read again each second while it is open: `harness_mcp_statuses` in a
   session (each opening also reads the listing once for the rows' origins), else the listing
   (`harness_mcp_servers`) with the folder's project declarations, Not trusted until the user
@@ -516,7 +599,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   project's), which the harness does not edit, remembers the choice for this run of orcli
   and this folder (another folder neither shows nor sends it):
   the row says `[disabled for this session]`, and each start that creates a task names those
-  of its engine and folder in `mcpDisabled` (resolved by name and source as it is sent, never
+  of its engine and folder in `mcpDisabled` (resolved by reference and source, never
   another engine's declaration of the same name): the harness leaves them off from its first
   turn, the message going at once. A start in a folder of its own is the same session starting
   elsewhere: it sends the choices made for the session's folder, and the harness ignores a name
@@ -536,6 +619,11 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 
 ## Command line
 
+- **MCP** (`orcli mcp list [--json]`): lists declarations and their state without
+  exposing header or environment values. `mcp add <name> -- <command> [args]` or
+  `mcp add <name> --url <url>` adds a server. `mcp remove <name>`, `mcp enable <name>`
+  and `mcp disable <name>` change the harness's file. `mcp test <name>` probes the
+  configured server and lists its tools. Failed mutations and probes exit with an error.
 - **Session list** (`orcli sessions list [--all] [--json]`): lists the sessions of the current
   folder, or every folder under the selected data directory with `--all`. JSON is an array
   of objects with `id`, `folder`, `status` and `title`. Unavailable folders and titles are
@@ -634,8 +722,16 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   placeholder `Ask anything…` in `FAINT`. What the next turn runs with is on the bottom border at
   the right: `─ GPT-6.2-Sol (high, Fast) · plan ─╯`, the
   model, effort and speed in `MUTED` (with no model chosen, the engine's default by its own name,
-  `Opus 5.5`, never "default model"; `…` while the list is read), `·` in `FAINT`, then the mode's
-  word in its colour (*Colours*): `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`;
+  `Opus 5.5`, never "default model"; `…` while the list is read). For Claude's default choice,
+  an init model for the running turn (for example
+  `Sonnet 5.5`) updates the composer, sidebar and configurable model status segment. The
+  confirmed response model supersedes it for the same turn. An explicit next choice still
+  appears in the composer, and catalog effort, speed and quota stay sourced independently.
+  The effort picker, composer and sidebar use the harness catalog's `defaultEffort`
+  when the user has left the choice to the model. An absent value stays unknown, even
+  for a familiar model name. An explicit effort always wins.
+  After `·` in `FAINT`, the mode is drawn in its colour (*Colours*):
+  `plan`, `auto`, or `⏵⏵ bypass permissions on` bold `RED`.
   Plan and yolo tint the whole border (`PLAN_BORDER`,
   `BYPASS_BORDER`); auto keeps `BORDER`, as Grok's auto-review. A border too short gives up the
   speed, then the effort, then cuts the model; the mode's word stays. A click on
@@ -723,8 +819,14 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `build · auto`, `build · yolo` and `keep planning`, the
   last build mode selected. A build row switches to that mode and sends `Carry out the plan.` as
   the next turn. `keep planning`, `esc`, or any text typed or pasted (it goes to the composer)
-  stay in plan mode: the next message refines the plan and its turn asks again. Other keys keep
+  stay in plan mode: the next message refines the plan and its turn asks again. Shift+Tab selects
+  the previous row without changing mode or sending a turn. Other keys keep
   the list and do their own work (scrolling the conversation). Its keys are the footer's.
+  When the host advertises identified plan decisions, the card opens at idle for `plan.proposed`.
+  It offers `run the plan in auto mode` and `keep planning` in the same chrome. The second row
+  opens a short optional note with Enter to send and Esc to return to the choices. Esc on the
+  choices dismisses the card. Only Enter sends a decision for the proposal's identifier. The
+  footer and sidebar switch to Auto after the daemon accepts approval.
   It grows with the text up to 8 rows. Enter while a turn runs, or while it is still stopping,
   queues the message instead of refusing it: the queue is sent one message per turn as each ends.
   `ctrl+enter` stops the turn and sends the message (or, the input empty, the first queued one)
@@ -757,6 +859,26 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `<engine> is waiting for the model`. Before these words, a bar of those three steps, four cells
   each: `━` `TEXT` for the steps done, a light (bold `STRONG`) running along the current one, `─`
   `FAINT` for the steps to come. How to interrupt is in the footer.
+- **Composer context**. The left end of the bottom border shows
+  `Context 13k / 258k · 95% left` (French `Contexte 13 k / 258 k · 95 % restants`).
+  Use the sidebar's remaining percentage and colours. Keep Shell or Vim first and
+  preserve the model controls on the right. Shorten to `Context 95% left`, then
+  `Ctx 95% left` when needed. Omit the whole label if it still does not fit.
+  While waiting after a change, show the selected window if known, without a gauge
+  or a percentage from the previous model. Leave the border clear if it does not fit.
+- **Settings**. `/config` (`/réglages`) opens a modal. Select `Composer context`
+  (`Contexte dans la saisie`) to toggle the label and save `composer_context` in the
+  user settings. It starts enabled and is independent of the sidebar. The modal also
+  sets the default window, auto-compaction and whether choices are remembered.
+  Remembering starts on. Keep choices by engine and model in `last.json`. With
+  remembering off, changing the model or its settings only affects this session.
+  Personal provider configuration files are never edited.
+- **Configurable status line**. A nonempty `status_line` adds items in display order.
+  `engine`, `model`, `effort`, `mode`, `context`, `cost`, `branch`, `folder`,
+  `quota` and `clock`. They follow the current turn state and notices, and use
+  the remaining space before the controls. Unknown values are left out. An empty
+  list keeps the default display. Only an explicit `context` adds a copy on this line.
+  The clock uses local time.
 - **Queued messages**: above the status line, up to three, each one line `  › text` in `MUTED`
   (`… n more` after them), then their keys as a hint bar (`Ctrl+Enter:interrupt and send now  │
   ↑:edit`). The status line of a
@@ -791,19 +913,41 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   `esc` closes and leaves the text, a space ends the name and closes, Backspace over the character
   closes. `/` opens the commands at the start of an empty message, each by its slash name in the
   language of the interface (a command the palette shows with its key by its id: `/plan`): `tab`
-  completes `/name `, `enter` runs the command selected and takes its text out of the composer;
-  with no command of that name, `enter` sends the line as a message. The engine command opens a quick
-  list in the same place. The model command opens a modal (see *Dialogs*). A value after `/model`, `/effort`,
-  `/engine` or `/lang` applies that choice directly. A space after one of these names
-  opens its values in the same menu, filtered as the value is typed. Tab completes the
-  highlighted value and Enter applies it. An unknown value leaves the draft and names
-  the valid values in the footer.
+  completes `/name `, `enter` opens the selected command's modal. With no command of that
+  name, `enter` sends the line as a message. `/clear`, `/exit`, `/sessions` and `/models` are aliases.
+  A space after `/model`, `/effort`, `/engine`, `/connect` or `/lang` opens value completions,
+  filtered as the value is typed. Tab completes the highlighted value. Enter accepts an
+  engine choice once. Without an engine, show the picker. Unmatched text stays editable
+  in the picker. For other values Enter preselects the value and the next Enter applies it.
+- **Vim composer**: off by default. `/vim` toggles it, or set `"vim": true` in
+  the configuration. The composer labels Insert and Normal. Esc from Insert changes
+  mode without stopping a turn, and Esc from Normal keeps the existing stop binding.
+  Normal mode supports `h j k l`, `w b e`, `0 $`, `i a o`, `x`, `dd dw cw` and `u`.
+- **Side questions**: `/btw <question>` asks about the current session while a turn is
+  running or idle. A scrollable dialog shows the answer. Closing it leaves the turn
+  and draft alone. The question and answer stay out of the conversation, its history
+  and the debug trace. The command needs `sideQuestionProtocol` from the daemon.
+- **Goal**: `/goal <objective>` (`/objectif`) sets an objective the daemon continues across
+  turns. `/goal` reads the current objective and its state. `/goal pause`, `/goal resume`
+  and `/goal clear` control it. The sidebar shows the current objective and state.
+  The footer explains when the daemon lacks `goalProtocol` or `runtime.goal` is disabled.
+  The conversation keeps the goal notices as the daemon sends them.
+- **Session placement**: before the first turn, `/place` (`/lieu`) reads the Kernel's options
+  for the current folder. A Git project offers its own folder and a detached worktree.
+  Choosing the project folder requires confirmation because edits go directly there.
+  Worktree changes stay in that directory until `/apply`. Its Git metadata is read-only
+  to the isolated kernel, including when it tries to commit.
+- **Extra directories**: before a new local Kernel session's first message, use
+  `/add-dir <folder>` (`/ajouter-dossier`) to add a directory to that session. Quote
+  a folder with spaces. The daemon checks the requested paths when the first turn
+  starts. The sidebar and `/status` show the directories, using the daemon's recorded
+  paths after start and on resume. An active session's directory permissions stay fixed.
 - **Custom commands**: `commands/*.md` in the user's `~/.orcli` folder and
   `.orcli/commands/*.md` in the session folder appear after built-in commands.
   The filename names the command. Its hint is the front matter's `description:` or
   the body's first line, with the origin of a project command. The project copy wins
   when both folders define a name. A built-in name, including its aliases, reserves
-  that name and the custom command's row says so. Enter expands the Markdown into
+  that name and the custom command's row says so. Enter in the arguments dialog expands the Markdown into
   a draft. `$ARGUMENTS` keeps the supplied text and `$1`, `$2` and so on take its
   words, with single or double quotes grouping words. Enter again sends the draft.
 - **MCP prompts** (`/server:prompt`, as OpenCode): with a task open, the slash menu lists
@@ -816,12 +960,10 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   or custom command of the same name wins and hides the prompt (a custom one only on
   Linux and macOS: a Windows file name cannot hold the `:` of every prompt command). The words after the
   command go to the prompt's arguments in their declared order, quotes grouping words;
-  an optional one left out is not sent. Enter asks the harness for the text
+  an optional one left out is not sent. Enter in the arguments dialog asks the harness for the text
   (`harness_mcp_prompt`), a long paste folded in the composer counting whole, and sends
-  it as the message, as if typed, unless the draft was edited meanwhile; a usage error or a
-  refusal shows in the footer, the command stays in the composer and nothing is sent.
-  Chosen in the menu, a prompt with a required argument is completed for its words
-  instead. A harness without these methods (before 0.2.28) shows the menu without them.
+  it as the message, as if typed, unless the draft was edited meanwhile. A usage error stays
+  in the dialog for correction. A harness without these methods (before 0.2.28) shows the menu without them.
 - **Project instructions** (`/init`): sends the engine a prompt to inspect the project
   and write or update its `AGENTS.md`, preserving existing guidance. Any draft stays
   in the composer.
@@ -840,7 +982,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
 - **Skills and agents** (`$` at the start of the message or after a space): a menu of the message
   (a dialog when the palette opens it) of the folder's
   skills and declared agents, each named with its kind and description as the hint, filtered by what
-  is typed. Enter or Tab replaces the `$` and what follows it by `$name `; Esc leaves them as text. An empty list says why:
+  is typed. Enter or Tab replaces the `$` and what follows it by `$name `. Esc leaves the
+  text. Typing more in the same word or pressing `Ctrl+Space` at its end reopens the list.
+  An empty list says why:
   none for this folder, still loading, or (an older harness) that it comes with the first message.
 - **Files and folders** (`@` at the start of the message or after a space): a menu of the message, of the session
   folder's files and folders (what git tracks or would track, else a walk that skips hidden folders
@@ -850,13 +994,17 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   letters are highlighted; long paths lose their beginning so the file name stays visible.
   It opens at once, `the list is loading…` until the listing, run off the interface's thread,
   comes back. Tab on a folder completes `@folder/` and keeps the list open inside it.
-  An explicit `@../` or `@../../` lists the immediate entries of that directory. Tab on a
-  folder keeps browsing from that path. Choosing a file there puts a removable file reference
+  An explicit path starting with `../` at any depth, `~/`, or an absolute path lists that
+  directory's immediate entries and matches by prefix, ignoring case. Hidden directories
+  appear only after a dot. Either slash works when typing a path. Enter or Tab on an external
+  folder keeps browsing from that path. An unreadable folder shows an error in the list.
+  Choosing a file there puts a removable file reference
   in the draft and includes a snapshot of its text with the message. The session keeps its
   folder and tool permissions. An external file must be regular UTF-8 text. The message and
   its joined text together fit within the harness's 64 KiB prompt limit.
   Enter or Tab on a file inserts `@path `, as Claude Code and Codex name a file. Enter on a
-  folder inserts its path and a space. Esc leaves what is typed.
+  local folder inserts its path and a space. Esc leaves the text. Typing more in the same
+  word or pressing `Ctrl+Space` at its end reopens the list.
   Typing `#` (the `file_range` shortcut) after choosing a file replaces the inserted space, so `@path#10` names
   one line and `@path#10-20` names an inclusive range. Paths that contain spaces or a
   hash are quoted. On send, the daemon reads the file in the task's folder and the
@@ -868,7 +1016,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   terminal text paste works as before. If no clipboard content can be read, the footer says
   to paste an image path on this machine. A late read is discarded if the draft or cursor moved.
   It is one block: Backspace or Delete removes it whole, the cursor crosses it whole, and the others
-  are numbered again from 1. As in Codex, a left click selects it (drawn reversed: `SURFACE` on
+  are numbered again from 1. Only a placeholder inserted by the editor carries an image.
+  A typed, pasted or recalled placeholder written as text stays ordinary text.
+  As in Codex, a left click selects it (drawn reversed: `SURFACE` on
   `BLUE`), and Backspace, Delete or typed text then replaces it; a click elsewhere in the input puts
   the cursor there. No underline and no link: Windows Terminal underlines every OSC 8 link. Thumbnails
   were tried (Kitty, Sixel) and left out: they did not render reliably in Windows Terminal.
@@ -883,6 +1033,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   removes it, and typing replaces it. The wheel scrolls the conversation three rows a turn; in a
   list, it moves the selection. The terminal's own selection
   stays at hand with shift held. A click without a drag on a block's `[Copy]` button copies it.
+  A click that dismisses a dialog has no effect on a control beneath it.
   Set `"mouse": false` to leave all mouse events to the terminal.
   In tmux with mouse off, orcli also leaves them to the terminal.
 - **Prompt to the top on send**, as Grok's "Snap prompt to top on send": a message sent goes
@@ -907,7 +1058,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   right of it (its last column, the column before the sidebar's edge when it shows) is a gutter in
   `SCROLL` along the conversation's rows, with a thumb in `SCROLL_THUMB` where the view is; it goes
   once the whole conversation fits.
-- **Find in session** (`F3`, `/find`, `/chercher`): replaces the composer with
+- **Find in session**. `/find` and `/chercher` open a search dialog over the composer
+  to keep the highlighted text visible. `F3` replaces the composer with
   `find in session…` (`chercher dans la session…`). As the reader types, it highlights
   case-insensitive matches in prompts and answers, with the current one drawn as the selected row and the
   others on `SELECTION`. The counter says `2 of 7` or `no match` (`2 sur 7`, `aucun résultat`).
@@ -925,7 +1077,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   the block's edge and its rows follow two columns after it, under the same column.
 - **Turn header**: before what the model does first in a turn, `◆ GPT-6.2-Sol · high`: `◆` and the
   model bold in the engine's colour, the effort in `MUTED`. The answer, reasoning and steps
-  follow with no blank row. A turn with an unknown model names the engine (`◆ ChatGPT`).
+  follow with no blank row. A turn with an unknown model names the engine (`◆ ChatGPT`). A
+  Claude init or response report updates the running turn's header, even after its first row
+  was drawn.
 - **Reasoning**, as Grok shows it: while the model reasons, a live block behind a `┃` in `FAINT`:
   the thinking orb then `◆ Thinking… 4s` (`◆` and the seconds `HINT`, the word bold `HINT`), then
   its last three lines in `MUTED`, after a `…` in `HINT` when earlier ones are left out. The orb
@@ -957,14 +1111,23 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   line spins and counts its time. Once done, `◆` is `GREEN` for a command that
   succeeded (Grok's `Ran`), `TEXT` for an edit, `HINT` for any other step, `RED` for one that
   failed. Steps of one row follow each other with no
-  blank row; a step that shows more than its row is parted from its neighbours by one. The tree of
-  guides (`├─ └─ │`) and the icons of the kinds (`⌘ ▤ ✎ ⌕ ◍ ⑂`) were left out: Grok's `◆` says a
-  step, its name says its kind. A Grok web step's name is bold `BLUE`. Code that calls a helper of
+  blank row. A step that shows more than its row is parted from its neighbours by one.
+  A Grok web step's name is bold `BLUE`. Code that calls a helper of
   the harness is a step named for it, with what it acts on: `skill operator-diagrams`, `write_file
-  src/main.rs`, `grep fn main`. Code that searches the web or fetches pages
+  src/main.rs`, `grep fn main`. A titled kernel cell keeps its title above the operations it
+  ran, including web searches and fetches. Untitled code that searches the web or fetches pages
   (`orcharness.web_search("…")`, `.fetch(…)`) is a web step, named `web_search` with what it
   looks for or `fetch` with the hosts of its pages, and says what it brought back before its
   duration: `6 results · 20s`, `2 pages · 2.8s`.
+  - *Tool tree*. The root keeps its name, duration and status. A cell with nested calls shows
+    their count and a disclosure arrow. Child rows start on the root's marker column with
+    `├─` or `└─` in `FAINT`. A violet dot becomes a green check or a red cross on the same row.
+    A fetch shows the host and HTTP status. An HTTP 4xx or 5xx counts as a failed read even if
+    the tool delivered the response. A search shows its result count. No raw arguments,
+    URL paths or result bodies on these rows. Once a cell has more than four calls, keep the
+    three most recent below a count of the earlier ones, including failures. Click the root or
+    that count, or use `ctrl+o` for the whole branch and normal tool details. The branch stays visible in
+    grouped density. No call is inferred from source code or counted twice in the sidebar.
   - *A command* (a shell, a `Bash`, code that runs) opened, or *any step that failed*, stands
     behind a `┃` on all its rows, as Grok's: `RED` once failed, `GREEN` once it succeeded; what it
     runs in `STRONG` there, as Grok's `Ran <title>`. A command that runs is not barred: it keeps
@@ -995,8 +1158,9 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   - Any other step opened shows its input on a labelled code panel (Python for `run_code`,
     highlighted), its output on `PANEL`, its error in `RED`. Opened, a search lists what it found,
     one row each (rank in `FAINT`, title, host in `LINK`). The sub-agents of a `delegate` call are
-    rows under it, two columns in, each with its `◆` and its last step (`◆ Revue finished: …`);
-    opened, every step of each. Sub-agents without a call of the turn gather under a `◆
+    branches under it, each with its `◆` and its last step (`└─ ◆ Revue finished: …`).
+    Opened, each agent shows its steps one level deeper. A `│` connects remaining siblings.
+    Sub-agents without a call of the turn gather under a `◆
     sub-agents` step of their own.
 - **Session sub-agents** (`/agents`): a list of the current session's sub-agents with their
   name, engine, state and last step. Enter opens only that agent's steps and follows new
@@ -1015,7 +1179,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   it or press `ctrl+o` to see the individual steps. A failed step, a web step, a shell the user
   ran, a task list and a delegation stay visible on their own and end the run.
 - **Tool density** (`/density`, `/densité`), as Grok's `/density` in three levels (Grok has
-  five): a quick list `Tool density` (`Densité des outils`), each level with what it shows, the
+  five): a modal `Tool density` (`Densité des outils`), each level with what it shows, the
   one in effect selected.
   - `Detailed` (`Détaillée`): every step on its own row, opened as `ctrl+o` or a click opens it
     (an edit's diff whole, a command's `$ command` and output): no `◈` row.
@@ -1099,7 +1263,7 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   to the clipboard through the same terminal channel as a mouse selection. With fenced code,
   `Copy to clipboard` offers `whole answer` first and then one choice per block, with its language
   and first line. Enter copies the chosen Markdown or bare code, and Esc closes the list.
-  Until an answer has finished, the footer says `no answer to copy` (`aucune réponse à copier`).
+  Until an answer has finished, the dialog says `no answer to copy` (`aucune réponse à copier`).
 - **Export a session** (`/export`, `/exporter`): writes the daemon's transcript as Markdown
   with user messages, answers, plans and one line per step with its title and state.
   `--json` writes the transcript data as JSON. The default name is the session ID with
@@ -1135,6 +1299,8 @@ Set `"timestamps": false` in `config.json` (or a profile) to show none; `/status
   string, or its words joined) highlighted as shell, a cell's code as its language (Python when
   it names none), any other input as JSON in `TEXT`, on `SURFACE`: the first line behind `│`, the
   next ones behind `┆`, and `·` where a line too long for the card goes on (the bars `HINT`).
+  A one-time host command shows its argument list as a shell command with argument boundaries
+  preserved, followed by separate rows for its working directory and reason.
   Then a blank row and the answers the daemon offers, one radio row each,
   numbered from 1 without a gap (Grok skips some numbers; orcli does not): `1 (●) Allow (y)`
   chosen in the selected style to both edges, `2 (○) Whole turn (t)` otherwise (the digit `TEXT`,

@@ -20,6 +20,7 @@ pub enum StatusRead {
     Journal,
     /// The engine's last breakdown of its context (`engine.<id>.context`).
     Context,
+    Cache,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -79,6 +80,7 @@ pub struct StatusReport {
     pub usage: Value,
     pub journal: Value,
     pub context: Value,
+    pub cache_drop: Option<u64>,
     pub tab: Tab,
     pub period: Period,
 }
@@ -151,13 +153,16 @@ fn group(lines: &mut Vec<Line<'static>>, title: Option<&str>, rows: Vec<Line<'st
 
 /// A gauge of `cells` cells, `used` percent of it filled: red from 90, yellow from 70.
 fn bar(used: f64, cells: usize) -> Spans {
-    let used = used.clamp(0.0, 100.0);
-    let filled = ((used / 100.0 * cells as f64).round() as usize).min(cells);
     let color = match used {
         used if used >= 90.0 => RED,
         used if used >= 70.0 => YELLOW,
         _ => MUTED,
     };
+    gauge(used, cells, color)
+}
+
+pub(super) fn gauge(percent: f64, cells: usize, color: Color) -> Spans {
+    let filled = (percent.clamp(0.0, 100.0) / 100.0 * cells as f64).round() as usize;
     vec![
         Span::styled("█".repeat(filled), theme::on_canvas(color)),
         Span::styled("░".repeat(cells - filled), theme::on_canvas(FAINT)),
@@ -289,6 +294,24 @@ pub fn limit_words(raw: &str) -> String {
         _ => return raw.to_owned(),
     };
     format!("{} {state}", limit_name(window))
+}
+
+/// The most-used reported quota window that is still current.
+pub(super) fn status_quota(account: &Value, now: i64) -> Option<String> {
+    let (name, used) = account["windows"]
+        .as_array()?
+        .iter()
+        .filter(|window| window["resetsAtMs"].as_i64().is_none_or(|at| at > now))
+        .filter_map(|window| {
+            let name = text(window, "limit").or_else(|| text(window, "id"))?;
+            Some((name, window["used"].as_f64()?.clamp(0.0, 100.0)))
+        })
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+    let name = limit_name(name);
+    Some(trf!(
+        "{name}: {used:.0}% used",
+        "{name} : {used:.0} % utilisé"
+    ))
 }
 
 /// The sidebar's Quotas group, `room` columns wide: the account's windows as read after the
@@ -595,6 +618,21 @@ impl StatusReport {
                 ),
             ),
         ];
+        for (index, path) in app.extra_directories.iter().enumerate() {
+            session.push((
+                if index == 0 {
+                    tr!("Extra directories", "Dossiers supplémentaires").to_owned()
+                } else {
+                    String::new()
+                },
+                said(
+                    path.chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect::<String>(),
+                    TEXT,
+                ),
+            ));
+        }
         if let Some(placement) = placement {
             session.push((
                 tr!("Placement", "Emplacement").to_owned(),
@@ -622,16 +660,23 @@ impl StatusReport {
                 said(chosen.join(" · "), TEXT),
             ));
         }
-        if let Some(ran) = app.activity.ran.as_deref() {
-            // Said in yellow when the name shown above is not the family that answered
-            // (`Opus 5.5` shown, `claude-sonnet-5-5` ran).
-            let shown = chosen
-                .first()
-                .and_then(|name| name.split_whitespace().next());
-            let same = shown.is_some_and(|family| ran.contains(&family.to_lowercase()));
+        if let Some(model) = app.running_claude_model() {
             engine.push((
-                tr!("Last turn", "Dernier tour").to_owned(),
-                said(ran, if same { TEXT } else { YELLOW }),
+                tr!("Running model", "Modèle en cours").to_owned(),
+                said(super::app::claude_model_name(model), TEXT),
+            ));
+        }
+        if let Some(report) = app.last_claude_response() {
+            engine.push((
+                tr!("Last response", "Dernière réponse").to_owned(),
+                said(
+                    report.model.id.clone(),
+                    if report.differs_from_catalog {
+                        YELLOW
+                    } else {
+                        TEXT
+                    },
+                ),
             ));
         }
         let mode = dialog::modes(app.bash_harness)
@@ -642,6 +687,18 @@ impl StatusReport {
             permissions.extend(said(format!(" · {}", mode.2), MUTED));
         }
         engine.push((tr!("Mode", "Mode").to_owned(), permissions));
+        if app.status["codeModeProtocol"] == 1 || app.settings.code_mode {
+            let state = if app.status["codeModeProtocol"] != 1 {
+                tr!("Unavailable", "Indisponible")
+            } else if !app.code_mode() {
+                tr!("Off", "Désactivé")
+            } else if app.bash_harness {
+                tr!("On · JavaScript", "Activé · JavaScript")
+            } else {
+                tr!("On · Python", "Activé · Python")
+            };
+            engine.push((tr!("Code Mode", "Code Mode").to_owned(), said(state, TEXT)));
+        }
         if let Some(used) = app.activity.percent() {
             let mut context = bar(used as f64, 20);
             let detail = match (app.activity.tokens, app.activity.window) {
@@ -651,8 +708,16 @@ impl StatusReport {
                 }
                 _ => String::new(),
             };
+            let estimate = if app.activity.catalog_window {
+                "≈"
+            } else {
+                ""
+            };
             context.extend(said(
-                trf!("  {used}% used{detail}", "  {used} % utilisé{detail}"),
+                trf!(
+                    "  {estimate}{used}% used{detail}",
+                    "  {estimate}{used} % utilisé{detail}"
+                ),
                 TEXT,
             ));
             engine.push((tr!("Context", "Contexte").to_owned(), context));
@@ -726,7 +791,17 @@ impl StatusReport {
             let tokens = activity::count(tokens);
             let of = app.activity.window.map(activity::count);
             let value = match of {
-                Some(window) => trf!("{tokens} / {window} tokens", "{tokens} / {window} jetons"),
+                Some(window) => {
+                    let estimate = if app.activity.catalog_window {
+                        "≈"
+                    } else {
+                        ""
+                    };
+                    trf!(
+                        "{tokens} / {estimate}{window} tokens",
+                        "{tokens} / {estimate}{window} jetons"
+                    )
+                }
                 None => trf!("{tokens} tokens", "{tokens} jetons"),
             };
             session.push((tr!("Context", "Contexte").to_owned(), said(value, TEXT)));
@@ -735,6 +810,19 @@ impl StatusReport {
             session.push((
                 tr!("Tool calls", "Appels d’outils").to_owned(),
                 said(tools.to_string(), TEXT),
+            ));
+        }
+        if let Some(tokens) = self.cache_drop.filter(|n| *n > 0) {
+            let tokens = activity::count(tokens);
+            session.push((
+                tr!("Prompt cache", "Cache du prompt").to_owned(),
+                said(
+                    trf!(
+                        "Last drop · {tokens} fewer tokens reused",
+                        "Dernière baisse · {tokens} jetons réutilisés en moins"
+                    ),
+                    MUTED,
+                ),
             ));
         }
         group(&mut lines, Some(tr!("Session", "Session")), fields(session));
@@ -1008,6 +1096,23 @@ fn shade(tokens: u64, most: u64) -> &'static str {
     }
 }
 
+fn kernel_state(status: &Value) -> Option<String> {
+    let state = &status["kernelState"];
+    let limit = activity::count(state["limitBytes"].as_u64()?);
+    Some(if let Some(used) = state["usedBytes"].as_u64() {
+        let used = activity::count(used);
+        trf!(
+            "{used} / {limit} bytes used",
+            "{used} / {limit} octets utilisés"
+        )
+    } else {
+        trf!(
+            "Usage unavailable · limit {limit} bytes",
+            "Occupation indisponible · limite de {limit} octets"
+        )
+    })
+}
+
 /// The settings in effect, as `config.json` and its profile gave them.
 fn config_tab(app: &App) -> Vec<Line<'static>> {
     let chrome = &app.settings.chrome;
@@ -1029,7 +1134,7 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
         spans[0].style = theme::on_canvas(if on { GREEN } else { MUTED });
         spans
     };
-    let rows = vec![
+    let mut rows = vec![
         (
             tr!("Language", "Langue").to_owned(),
             said(tr!("English", "Français"), TEXT),
@@ -1037,10 +1142,11 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
         (
             tr!("Theme", "Thème").to_owned(),
             value(
-                chrome.theme.map(|theme| match theme {
+                chrome.theme.as_ref().map(|theme| match theme {
                     theme::Preference::Auto => "auto",
                     theme::Preference::Dark => tr!("dark", "sombre"),
                     theme::Preference::Light => tr!("light", "clair"),
+                    theme::Preference::Custom(theme) => theme.name.as_str(),
                 }),
                 "auto",
             ),
@@ -1077,6 +1183,22 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
             switch(chrome.queue_during_turn, false),
         ),
         (
+            tr!("Composer context", "Contexte dans la saisie").to_owned(),
+            switch(chrome.composer_context, true),
+        ),
+        (
+            tr!("Remember per model", "Mémoriser par modèle").to_owned(),
+            switch(chrome.remember_model_settings, true),
+        ),
+        (
+            tr!("Prefer largest context", "Préférer la fenêtre maximale").to_owned(),
+            switch(chrome.prefer_largest_context, false),
+        ),
+        (
+            tr!("Default auto-compact", "Compactage par défaut").to_owned(),
+            said(chrome.auto_compact.unwrap_or_default().id(), TEXT),
+        ),
+        (
             tr!("Message times", "Heure des messages").to_owned(),
             switch(chrome.timestamps, true),
         ),
@@ -1096,6 +1218,12 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
             said(chrome.keys.len().to_string(), TEXT),
         ),
     ];
+    if let Some(state) = kernel_state(&app.status) {
+        rows.push((
+            tr!("Kernel state", "État du noyau").to_owned(),
+            said(state, TEXT),
+        ));
+    }
     let mut lines = fields(rows);
     let path = crate::config::path().map_or_else(
         |_| "~/.orcli/config.json".to_owned(),
@@ -1114,6 +1242,38 @@ fn config_tab(app: &App) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kernel_state_distinguishes_unreported_usage_and_an_absent_capability() {
+        use crate::i18n::{with, Lang};
+        use serde_json::json;
+        for (language, known, unknown) in [
+            (
+                Lang::En,
+                "1,024 / 4,096 bytes used",
+                "Usage unavailable · limit 4,096 bytes",
+            ),
+            (
+                Lang::Fr,
+                "1 024 / 4 096 octets utilisés",
+                "Occupation indisponible · limite de 4 096 octets",
+            ),
+        ] {
+            with(language, || {
+                assert_eq!(
+                    kernel_state(&json!({"kernelState":{"usedBytes":1024,"limitBytes":4096}}))
+                        .as_deref(),
+                    Some(known)
+                );
+                assert_eq!(
+                    kernel_state(&json!({"kernelState":{"usedBytes":null,"limitBytes":4096}}))
+                        .as_deref(),
+                    Some(unknown)
+                );
+                assert_eq!(kernel_state(&json!({})), None);
+            });
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1211,4 +1371,85 @@ mod tests {
             assert_eq!(text, "◆ Messages  2k tokens  (1.0%)");
         });
     }
+}
+#[test]
+fn calendar_days_cover_leap_day_and_the_turn_of_the_year() {
+    for (unix_days, expected) in [
+        (19_781, (2024, 2, 28)),
+        (19_782, (2024, 2, 29)),
+        (19_783, (2024, 3, 1)),
+        (20_088, (2024, 12, 31)),
+        (20_089, (2025, 1, 1)),
+    ] {
+        assert_eq!(civil(unix_days), expected);
+    }
+}
+
+#[test]
+fn usage_includes_the_start_of_the_period_and_excludes_its_end() {
+    let until = 20_089 * DAY_MS;
+    let bucket = |slot, input| {
+        serde_json::json!({
+            "slotStartMs": slot, "provider": "fixture", "input": input, "output": 1,
+            "cacheRead": 2, "cacheWrite": 1, "cacheWriteLong": 0
+        })
+    };
+    let usage = serde_json::json!({"untilMs": until, "buckets": [
+        bucket(until - DAY_MS - 1, 100),
+        bucket(until - DAY_MS, 10),
+        bucket(until - 1, 20),
+        bucket(until, 100)
+    ]});
+    let rows = used(&usage, 1, None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].input, rows[0].output, rows[0].usd), (36, 2, None));
+}
+
+#[test]
+fn a_gap_breaks_the_longest_and_current_streaks_at_the_right_day() {
+    let until = 20_089 * DAY_MS;
+    let buckets = [7, 6, 5, 3, 2].map(|days| {
+        serde_json::json!({
+            "slotStartMs": until - days * DAY_MS, "input": 1
+        })
+    });
+    let usage = serde_json::json!({"untilMs": until, "buckets": buckets});
+    let report = StatusReport {
+        usage,
+        ..StatusReport::default()
+    };
+    for (lang, longest, current, three, two) in [
+        (
+            crate::i18n::Lang::En,
+            "Longest streak",
+            "Current streak",
+            "3 days",
+            "2 days",
+        ),
+        (
+            crate::i18n::Lang::Fr,
+            "Plus longue série",
+            "Série en cours",
+            "3 jours",
+            "2 jours",
+        ),
+    ] {
+        crate::i18n::with(lang, || {
+            let lines: Vec<String> = report
+                .stats_tab()
+                .iter()
+                .map(|line| line.to_string())
+                .collect();
+            assert!(lines
+                .iter()
+                .any(|line| line.starts_with(longest) && line.ends_with(three)));
+            assert!(lines
+                .iter()
+                .any(|line| line.starts_with(current) && line.ends_with(two)));
+        });
+    }
+    assert_eq!(
+        [0, 3, 6, 9, 12].map(|tokens| shade(tokens, 12)),
+        ["░░", "░░", "▒▒", "▓▓", "██"]
+    );
 }

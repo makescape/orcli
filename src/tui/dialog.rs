@@ -11,10 +11,15 @@ pub enum PickerKind {
     Command,
     Engine,
     Model,
+    ModelSettings,
+    Context,
+    AutoCompact,
+    DefaultCompact,
     /// The reasoning effort of the model, after it or with `/effort`.
     Effort,
     Speed,
     Mode,
+    Place,
     /// A past session to resume (`orcli resume`).
     Session,
     Fork,
@@ -23,6 +28,7 @@ pub enum PickerKind {
     Rules,
     /// The language of the interface.
     Lang,
+    Config,
     Theme,
     /// How many of a turn's steps the conversation shows (`/density`).
     Density,
@@ -32,8 +38,13 @@ pub enum PickerKind {
     File,
     /// What to copy from the last answer (`/copy`).
     Copy,
-    /// The provider to sign in to (`/login`).
+    /// The provider to sign in to (`/connect`).
     Login,
+    CodexLogin {
+        select_engine: bool,
+    },
+    GrokLogin,
+    Logout,
     OpenRouterModels,
     Endpoints,
     EndpointModels,
@@ -110,6 +121,7 @@ pub struct Choice {
     pub label: String,
     pub hint: String,
     pub favorite: bool,
+    pub tree_depth: usize,
 }
 
 impl Choice {
@@ -119,6 +131,7 @@ impl Choice {
             label: label.to_owned(),
             hint: hint.to_owned(),
             favorite: false,
+            tree_depth: 0,
         }
     }
 }
@@ -136,6 +149,7 @@ pub struct Picker {
     pub openrouter: Option<OpenRouterConnect>,
     /// A catalog read for one custom endpoint before changing the current destination.
     pub endpoint_models: Option<EndpointModels>,
+    pub logout: super::logout::Accounts,
     /// OpenRouter engine model IDs in the provider's ranking order.
     pub frontier: Vec<String>,
     /// Command to return to when this picker was opened from the palette.
@@ -143,6 +157,11 @@ pub struct Picker {
     /// Opened by a character typed in the message (`/`, `$`, `@`): a menu above the input,
     /// where that character and what follows it stay as they filter the list.
     pub inline: bool,
+    /// An explicit model value filters the catalog without the reset row.
+    pub model_argument: bool,
+    /// Carried only while editing an uncommitted model selection.
+    pub model_draft: Option<Box<super::app::preferences::Draft>>,
+    pub session_tree: bool,
 }
 
 impl Picker {
@@ -157,9 +176,13 @@ impl Picker {
             empty: None,
             openrouter: None,
             endpoint_models: None,
+            logout: Default::default(),
             frontier: Vec::new(),
             back: None,
             inline: false,
+            model_argument: false,
+            model_draft: None,
+            session_tree: false,
         }
     }
 
@@ -173,7 +196,7 @@ impl Picker {
                 .choices
                 .iter()
                 .filter_map(|choice| {
-                    let matched = files::fuzzy(&choice.id, &self.filter, &self.file_folder)?;
+                    let matched = files::matches_path(&choice.id, &self.filter, &self.file_folder)?;
                     Some((choice, matched.rank))
                 })
                 .collect::<Vec<_>>();
@@ -197,7 +220,7 @@ impl Picker {
                         .any(|text| text.to_lowercase().contains(&wanted))
             })
             .collect();
-        if !wanted.is_empty() {
+        if !wanted.is_empty() && !self.session_tree {
             // A name typed whole first, then the names that start with what is typed, then
             // the rest (a word of a description).
             let name = |text: &str| text.trim_start_matches('/').to_lowercase();
@@ -289,8 +312,37 @@ pub struct EndpointModels {
     pub models: Vec<Value>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum ArgumentRequest {
+    Prompt(u32),
+    Export(u32),
+    Goal,
+}
+
+/// Arguments are edited here, independently of the conversation draft.
+pub struct Arguments {
+    pub command: String,
+    pub input: super::editor::Editor,
+    pub hint: String,
+    pub error: Option<String>,
+    pub waiting: Option<ArgumentRequest>,
+}
+
 pub enum Dialog {
     Picker(Picker),
+    Arguments(Arguments),
+    Notice {
+        title: &'static str,
+        message: String,
+    },
+    Find,
+    LoadingSessions,
+    /// Only this open dialog may continue an account check into a sign-in.
+    CheckingLogin {
+        engine: String,
+        name: String,
+        select_engine: bool,
+    },
     /// The MCP servers panel (`/mcp`, `/mcps`): its state is `App::mcps`.
     Mcp,
     SignIn(SignIn),
@@ -314,10 +366,14 @@ pub enum Dialog {
         input: super::editor::Editor,
         error: Option<String>,
     },
+    PlanNote {
+        input: super::editor::Editor,
+        error: Option<String>,
+    },
     Confirm {
         title: &'static str,
         message: String,
-        picker: Picker,
+        picker: Option<Picker>,
         action: Confirmation,
     },
     Help(super::help::Help),
@@ -326,6 +382,9 @@ pub enum Dialog {
 }
 
 pub enum Confirmation {
+    Command(&'static str),
+    Restart,
+    Logout(super::logout::Target),
     RevokeRule {
         project: String,
         rule: String,
@@ -339,6 +398,7 @@ pub enum Confirmation {
     DeleteSession {
         task: String,
     },
+    UseProjectFolder(std::path::PathBuf),
 }
 
 /// A report opened by `/doctor` or `/status`, with its current scroll position.
@@ -349,14 +409,24 @@ pub struct Report {
     pub status: Option<StatusReport>,
     pub command: Option<CommandReport>,
     pub card: Option<String>,
+    pub side_question: Option<SideQuestion>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SideQuestion {
+    pub id: u64,
+    pub answer: Option<Result<String, &'static str>>,
 }
 
 impl Report {
     /// The report is /status itself, not a command's answer nor a card's details.
     pub fn shows_status(&self) -> bool {
-        self.status.is_some() && self.command.is_none() && self.card.is_none()
+        self.status.is_some()
+            && self.command.is_none()
+            && self.card.is_none()
+            && self.side_question.is_none()
     }
 }
 
@@ -402,6 +472,8 @@ pub struct EndpointForm {
 pub struct SignIn {
     pub engine: String,
     pub name: String,
+    /// A sign-in requested by an engine change must succeed before the switch.
+    pub select_engine: bool,
     pub kind: SignInKind,
     /// The page of the sign-in, once the harness has it: to open by hand when no
     /// browser opened.
@@ -412,17 +484,17 @@ pub struct SignIn {
     pub error: Option<String>,
     /// A key is being saved: Enter waits for the answer.
     pub saving: bool,
-    /// A sign-in by device code (ChatGPT on Linux): the page to open on any device and
+    /// A sign-in by device code: the page to open on any device and
     /// the code to type there, while the harness gives them (`harness_login_device_code`).
     pub device: Option<DeviceCode>,
-    /// A device code was shown, then went: ChatGPT accepted it, the sign-in ends.
+    /// The provider has accepted the device code and is finishing sign-in.
     pub device_done: bool,
     /// Which sign-in this box is (`App::sign_ins`): a device code asked for another one
     /// is not this one's.
     pub attempt: u32,
     /// The sign-in ended (`harness_login` answered): nothing more is asked for it.
     pub ended: bool,
-    /// ChatGPT signs in by device code here (Linux) as far as is known: until its code
+    /// ChatGPT signs in by device code here as far as is known: until its code
     /// comes, the box says it waits, not that a page opens in the browser.
     pub device_expected: bool,
 }
@@ -439,6 +511,7 @@ impl SignIn {
         Self {
             engine: engine.to_owned(),
             name: name.to_owned(),
+            select_engine: false,
             kind,
             url: None,
             input: String::new(),
@@ -463,6 +536,7 @@ impl SignIn {
     pub fn accepts_input(&self) -> bool {
         !self.saving
             && !self.ended
+            && self.provider().is_none_or(|provider| provider == "claude")
             && !matches!(
                 &self.kind,
                 SignInKind::Endpoint(EndpointForm {
@@ -507,6 +581,21 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             "/rename",
         ),
         (
+            "goal",
+            tr!("Session goal", "Objectif de la session"),
+            "/goal",
+        ),
+        (
+            "btw",
+            tr!("Ask a side question", "Poser une question à part"),
+            "/btw",
+        ),
+        (
+            "delete",
+            tr!("Delete session", "Supprimer la session"),
+            "/delete",
+        ),
+        (
             "diff",
             tr!("Show task changes", "Voir les changements de la tâche"),
             "/diff",
@@ -518,12 +607,40 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("model", tr!("Change model", "Changer de modèle"), "/model"),
         (
+            "context",
+            tr!("Context window", "Fenêtre de contexte"),
+            "/context",
+        ),
+        (
+            "autocompact",
+            tr!("Auto-compact", "Compactage automatique"),
+            "/autocompact",
+        ),
+        (
             "effort",
             tr!("Reasoning effort", "Effort de raisonnement"),
             "/effort",
         ),
         ("speed", tr!("Speed", "Vitesse"), "/speed"),
         ("plan", tr!("Plan / build", "Plan / construction"), "/plan"),
+        (
+            "codemode",
+            tr!("Code Mode (experimental)", "Code Mode (expérimental)"),
+            "/codemode",
+        ),
+        (
+            "place",
+            tr!(
+                "Choose where the session works",
+                "Choisir où travaille la session"
+            ),
+            "/place",
+        ),
+        (
+            "add-dir",
+            tr!("Add a session directory", "Ajouter un dossier à la session"),
+            "/add-dir",
+        ),
         (
             "skills",
             tr!("Skills & agents", "Compétences et agents"),
@@ -587,11 +704,29 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "login",
-            tr!("Sign in to a provider", "Se connecter à un fournisseur"),
-            "/login",
+            tr!(
+                "Connect or reconnect an engine",
+                "Connecter ou reconnecter un moteur"
+            ),
+            "/connect",
+        ),
+        (
+            "logout",
+            tr!("Sign out of a provider", "Se déconnecter d’un fournisseur"),
+            "/logout",
         ),
         ("lang", "Language / Langue", "/lang"),
+        (
+            "config",
+            tr!("Display settings", "Réglages d’affichage"),
+            "/config",
+        ),
         ("theme", tr!("Colour theme", "Thème de couleurs"), "/theme"),
+        (
+            "vim",
+            tr!("Toggle Vim composer", "Basculer la saisie Vim"),
+            "/vim",
+        ),
         (
             "density",
             tr!("Tool density", "Densité des outils"),
@@ -644,6 +779,11 @@ pub fn commands() -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Help and shortcuts", "Aide et raccourcis"),
             "/help",
         ),
+        (
+            "restart",
+            tr!("Restart orcli", "Redémarrer orcli"),
+            "/restart",
+        ),
         ("quit", tr!("Quit", "Quitter"), "/quit"),
     ]
 }
@@ -660,24 +800,44 @@ pub fn slash_commands() -> Vec<(&'static str, String, &'static str)> {
         .collect()
 }
 
+pub fn command_title(id: &str) -> &'static str {
+    commands()
+        .into_iter()
+        .find(|(command, _, _)| *command == id)
+        .map_or(tr!("Command", "Commande"), |(_, title, _)| title)
+}
+
 /// Every name a slash line may give a command, whatever the language of the interface:
 /// its id (the English name) and its French name.
 const SLASH_NAMES: &[(&str, &[&str])] = &[
     // `/clear` as Claude Code, Codex and OpenCode name a fresh conversation.
     ("new", &["new", "nouveau", "clear", "effacer"]),
-    ("resume", &["resume", "reprendre"]),
+    ("resume", &["resume", "reprendre", "sessions"]),
     ("fork", &["fork", "bifurquer"]),
     ("undo", &["undo", "annuler"]),
     ("redo", &["redo", "retablir", "rétablir"]),
     ("compact", &["compact", "compacter"]),
     ("rename", &["rename", "renommer"]),
+    ("goal", &["goal", "objectif"]),
+    ("btw", &["btw"]),
+    ("vim", &["vim"]),
+    ("delete", &["delete", "supprimer"]),
+    ("place", &["place", "lieu"]),
+    ("add-dir", &["add-dir", "ajouter-dossier"]),
     ("diff", &["diff"]),
     ("engine", &["engine", "moteur"]),
-    ("login", &["login", "connexion", "signin"]),
-    ("model", &["model", "modele", "modèle"]),
+    ("login", &["connect", "login", "connexion", "signin"]),
+    (
+        "logout",
+        &["logout", "deconnexion", "déconnexion", "signout"],
+    ),
+    ("model", &["model", "modele", "modèle", "models"]),
+    ("context", &["context", "contexte"]),
+    ("autocompact", &["autocompact", "compactage"]),
     ("effort", &["effort"]),
     ("speed", &["speed", "vitesse"]),
     ("plan", &["plan", "build", "construction"]),
+    ("codemode", &["codemode", "modecode", "code-mode"]),
     ("skills", &["skills", "competences", "compétences"]),
     ("agents", &["agents"]),
     ("workers", &["workers", "travailleurs"]),
@@ -690,6 +850,7 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("copy", &["copy", "copier"]),
     ("export", &["export", "exporter"]),
     ("lang", &["lang", "langue", "language"]),
+    ("config", &["config", "réglages", "reglages"]),
     ("theme", &["theme", "thème"]),
     ("density", &["density", "densite", "densité"]),
     ("doctor", &["doctor", "diagnostic", "debug"]),
@@ -702,7 +863,8 @@ const SLASH_NAMES: &[(&str, &[&str])] = &[
     ("ps", &["ps", "taches", "tâches"]),
     ("editor", &["editor", "editeur", "éditeur"]),
     ("help", &["help", "aide"]),
-    ("quit", &["quit", "quitter"]),
+    ("restart", &["restart", "redémarrer", "redemarrer"]),
+    ("quit", &["quit", "quitter", "exit"]),
 ];
 
 /// The permission modes, as `(id, name shown, what it does)`. The daemon's `full` is
@@ -742,7 +904,30 @@ pub fn modes(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
 
 /// What follows a plan, as `(id, label, hint)`: the mode that builds it, or `plan` to keep
 /// planning.
-pub fn plan_choices(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+pub fn plan_choices(
+    bash: bool,
+    identified: bool,
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    if identified {
+        return vec![
+            (
+                "auto",
+                tr!("run the plan in auto mode", "exécuter le plan en mode auto"),
+                tr!(
+                    "Sandboxed · asks for sensitive calls",
+                    "En sandbox · demande pour les appels sensibles"
+                ),
+            ),
+            (
+                "plan",
+                tr!("keep planning", "continuer à planifier"),
+                tr!(
+                    "Continue in Plan with an optional note",
+                    "Continue en mode plan avec une remarque facultative"
+                ),
+            ),
+        ];
+    }
     let mut choices: Vec<_> = modes(bash)
         .into_iter()
         .filter_map(|(id, _, hint)| {
@@ -785,12 +970,24 @@ pub fn slash_parts(line: &str) -> (&str, Option<&str>) {
 /// What a slash command takes after its name, as the menu of `/` hints it.
 pub fn slash_argument(id: &str) -> Option<&'static str> {
     Some(match id {
-        "engine" => tr!("[engine]", "[moteur]"),
+        "engine" | "login" => tr!("[engine]", "[moteur]"),
         "model" => tr!("[model]", "[modèle]"),
         "effort" => tr!("[effort]", "[effort]"),
+        "context" => tr!("[window]", "[fenêtre]"),
+        "codemode" => tr!("[on|off]", "[on|off]"),
+        "autocompact" => tr!("[auto|off|percent|tokens]", "[auto|off|pourcentage|jetons]"),
         "lang" => tr!("[language]", "[langue]"),
         "rename" => tr!("[title]", "[titre]"),
-        "export" => tr!("[path] [--json] [--force]", "[chemin] [--json] [--force]"),
+        "btw" => tr!("<question>", "<question>"),
+        "add-dir" => tr!("<folder>", "<dossier>"),
+        "goal" => tr!(
+            "[objective|pause|resume|clear]",
+            "[objectif|pause|reprendre|effacer]"
+        ),
+        "export" => tr!(
+            "[path] [--json|--html] [--force]",
+            "[chemin] [--json|--html] [--force]"
+        ),
         _ => return None,
     })
 }
@@ -800,10 +997,12 @@ pub fn slash_argument(id: &str) -> Option<&'static str> {
 /// may name, the rest, then the custom commands.
 pub fn palette_section(id: &str) -> &'static str {
     match id {
-        "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "diff" => {
+        "new" | "resume" | "fork" | "undo" | "redo" | "compact" | "rename" | "goal" | "delete"
+        | "diff" | "btw" => {
             tr!("Session", "Session")
         }
-        "engine" | "model" | "effort" | "speed" | "plan" => {
+        "engine" | "model" | "effort" | "context" | "autocompact" | "speed" | "plan" | "place"
+        | "add-dir" | "codemode" => {
             tr!("Model & mode", "Modèle et mode")
         }
         "skills" | "agents" | "workers" | "init" | "review" => {
@@ -817,7 +1016,10 @@ pub fn palette_section(id: &str) -> &'static str {
 pub fn value_kind(id: &str) -> Option<PickerKind> {
     Some(match id {
         "engine" => PickerKind::Engine,
+        "login" => PickerKind::Login,
         "model" => PickerKind::Model,
+        "context" => PickerKind::Context,
+        "autocompact" => PickerKind::AutoCompact,
         "effort" => PickerKind::Effort,
         "lang" => PickerKind::Lang,
         _ => return None,
@@ -885,12 +1087,17 @@ mod tests {
     #[test]
     fn a_slash_line_names_its_command() {
         assert_eq!(command_of("/appliquer"), Some("apply"));
+        assert_eq!(command_of("/modecode"), Some("codemode"));
+        assert_eq!(command_of("/codemode"), Some("codemode"));
         assert_eq!(command_of("/new"), Some("new"));
         assert_eq!(command_of("/details"), Some("details"));
         assert_eq!(command_of("/tmp/fichier"), None);
         assert_eq!(command_of("/langue"), Some("lang"));
         assert_eq!(command_of("/connexion"), Some("login"));
         assert_eq!(command_of("/login"), Some("login"));
+        assert_eq!(command_of("/logout"), Some("logout"));
+        assert_eq!(command_of("/deconnexion"), Some("logout"));
+        assert_eq!(command_of("/déconnexion"), Some("logout"));
     }
 
     #[test]
@@ -911,6 +1118,7 @@ mod tests {
                     ("/effacer", "new"),
                     ("/resume", "resume"),
                     ("/reprendre", "resume"),
+                    ("/sessions", "resume"),
                     ("/fork", "fork"),
                     ("/bifurquer", "fork"),
                     ("/rename", "rename"),
@@ -920,12 +1128,19 @@ mod tests {
                     ("/appliquer", "apply"),
                     ("/model", "model"),
                     ("/modele", "model"),
+                    ("/models", "model"),
                     ("/engine", "engine"),
                     ("/moteur", "engine"),
+                    ("/connect", "login"),
+                    ("/signin", "login"),
                     ("/help", "help"),
                     ("/aide", "help"),
+                    ("/restart", "restart"),
+                    ("/redémarrer", "restart"),
+                    ("/redemarrer", "restart"),
                     ("/quit", "quit"),
                     ("/quitter", "quit"),
+                    ("/exit", "quit"),
                     ("/speed", "speed"),
                     ("/vitesse", "speed"),
                     ("/details", "details"),
@@ -957,6 +1172,9 @@ mod tests {
                     ("/sidebar", "sidebar"),
                     ("/panneau", "sidebar"),
                     ("/theme", "theme"),
+                    ("/config", "config"),
+                    ("/réglages", "config"),
+                    ("/reglages", "config"),
                     ("/thème", "theme"),
                     ("/density", "density"),
                     ("/densité", "density"),
@@ -986,11 +1204,56 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "new", "resume", "fork", "undo", "redo", "compact", "rename", "diff", "engine",
-                "model", "effort", "speed", "plan", "skills", "agents", "workers", "init",
-                "review", "apply", "details", "sidebar", "find", "copy", "export", "login", "lang",
-                "theme", "density", "doctor", "status", "update", "mcp", "mcps", "rules", "ps",
-                "editor", "help", "quit"
+                "new",
+                "resume",
+                "fork",
+                "undo",
+                "redo",
+                "compact",
+                "rename",
+                "goal",
+                "btw",
+                "delete",
+                "diff",
+                "engine",
+                "model",
+                "context",
+                "autocompact",
+                "effort",
+                "speed",
+                "plan",
+                "codemode",
+                "place",
+                "add-dir",
+                "skills",
+                "agents",
+                "workers",
+                "init",
+                "review",
+                "apply",
+                "details",
+                "sidebar",
+                "find",
+                "copy",
+                "export",
+                "login",
+                "logout",
+                "lang",
+                "config",
+                "theme",
+                "vim",
+                "density",
+                "doctor",
+                "status",
+                "update",
+                "mcp",
+                "mcps",
+                "rules",
+                "ps",
+                "editor",
+                "help",
+                "restart",
+                "quit"
             ]
         );
         let hint = |lang, id| {

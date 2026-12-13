@@ -1,6 +1,6 @@
 //! The text being typed: a buffer of several lines and its cursor. An `[Image #N]` is one
 //! block: one key deletes it, the cursor crosses it whole and never stops inside.
-use super::paste::placeholders;
+use super::paste::{Image, JoinedImage};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ pub struct Editor {
 enum Collapsed {
     Paste(Arc<str>),
     File(Arc<str>),
+    Image(Image),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,26 +120,43 @@ impl Editor {
 
     /// Rewrites ordinary text without touching collapsed pastes or moving the cursor
     /// relative to the text on either side of it.
-    pub fn rewrite(&mut self, mut rewrite: impl FnMut(&str) -> String) {
+    pub(super) fn resolve_images(
+        &mut self,
+        mut resolve: impl FnMut(&str) -> (String, Vec<JoinedImage>),
+    ) {
         let mut text = String::new();
+        let mut blocks = Vec::new();
         let mut at = 0;
         let mut cursor = None;
-        for range in self
+        let mut append = |text: &mut String, blocks: &mut Vec<_>, slice: &str| {
+            let (resolved, images) = resolve(slice);
+            let start = text.len();
+            text.push_str(&resolved);
+            blocks.extend(images.into_iter().map(|JoinedImage { range, image }| {
+                (
+                    range.start + start..range.end + start,
+                    Collapsed::Image(image),
+                )
+            }));
+        };
+        for (range, block) in self
             .pastes
-            .iter_mut()
-            .map(|(range, _)| range)
-            .chain(std::iter::once(&mut (self.text.len()..self.text.len())))
+            .drain(..)
+            .map(|(range, block)| (range, Some(block)))
+            .chain(std::iter::once((self.text.len()..self.text.len(), None)))
         {
             if cursor.is_none() && self.cursor <= range.start {
-                text.push_str(&rewrite(&self.text[at..self.cursor]));
+                append(&mut text, &mut blocks, &self.text[at..self.cursor]);
                 cursor = Some(text.len());
                 at = self.cursor;
             }
-            text.push_str(&rewrite(&self.text[at..range.start]));
-            let start = text.len();
-            text.push_str(&self.text[range.clone()]);
+            append(&mut text, &mut blocks, &self.text[at..range.start]);
             at = range.end;
-            *range = start..text.len();
+            if let Some(block) = block {
+                let start = text.len();
+                text.push_str(&self.text[range]);
+                blocks.push((start..text.len(), block));
+            }
         }
         if text != self.text {
             self.selection = None;
@@ -146,13 +164,70 @@ impl Editor {
         }
         self.cursor = cursor.unwrap_or(text.len());
         self.text = text;
+        self.pastes = blocks;
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = Range<usize>> + '_ {
-        placeholders(&self.text)
-            .into_iter()
-            .map(|(range, _)| range)
-            .chain(self.pastes.iter().map(|(range, _)| range.clone()))
+        self.pastes.iter().map(|(range, _)| range.clone())
+    }
+
+    pub(super) fn image_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.pastes
+            .iter()
+            .filter(|(_, block)| matches!(block, Collapsed::Image(_)))
+            .map(|(range, _)| range.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn images(&self) -> Vec<Image> {
+        self.pastes
+            .iter()
+            .filter_map(|(_, block)| match block {
+                Collapsed::Image(image) => Some(image.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn insert_image(&mut self, image: Image) {
+        let number = self.image_ranges().count() + 1;
+        self.insert_collapsed(&format!("[Image #{number}]"), Collapsed::Image(image));
+    }
+
+    pub(super) fn number_images(&mut self) {
+        let changes: Vec<_> = self
+            .image_ranges()
+            .enumerate()
+            .filter_map(|(at, range)| {
+                let label = format!("[Image #{}]", at + 1);
+                (self.text[range.clone()] != label).then_some((range, label))
+            })
+            .collect();
+        for (range, label) in changes.into_iter().rev() {
+            let at = self
+                .pastes
+                .iter()
+                .position(|(block, _)| *block == range)
+                .expect("an image range belongs to its block");
+            let (_, image) = self.pastes.remove(at);
+            let end = range.start + label.len();
+            if self.cursor >= range.end {
+                self.cursor = self.cursor - range.len() + label.len();
+            }
+            self.edit(range.clone(), &label);
+            self.pastes.insert(at, (range.start..end, image));
+            self.selection = None;
+        }
+    }
+
+    pub(super) fn insert_resolved(&mut self, text: &str, images: Vec<JoinedImage>) {
+        let mut start = 0;
+        for JoinedImage { range, image } in images {
+            self.insert_verbatim(&text[start..range.start]);
+            start = range.end;
+            self.insert_collapsed(&text[range], Collapsed::Image(image));
+        }
+        self.insert_verbatim(&text[start..]);
     }
 
     pub fn collapse_paste(&mut self, text: &str) {
@@ -195,7 +270,7 @@ impl Editor {
     }
 
     pub fn expanded(&self) -> String {
-        self.expanded_with_files().0
+        self.expanded_with_attachments().0
     }
 
     pub(super) fn has_files(&self) -> bool {
@@ -206,9 +281,10 @@ impl Editor {
 
     /// Draft text expands ordinary pastes. Joined files stay out of the text scanned for
     /// composer syntax, with their labels bound to the exact occurrence in the message.
-    pub(super) fn expanded_with_files(&self) -> (String, Vec<JoinedFile>) {
+    pub(super) fn expanded_with_attachments(&self) -> (String, Vec<JoinedFile>, Vec<JoinedImage>) {
         let mut text = String::new();
         let mut files = Vec::new();
+        let mut images = Vec::new();
         let mut start = 0;
         for (range, content) in &self.pastes {
             text.push_str(&self.text[start..range.start]);
@@ -222,11 +298,19 @@ impl Editor {
                         block: block.clone(),
                     });
                 }
+                Collapsed::Image(image) => {
+                    let at = text.len();
+                    text.push_str(&self.text[range.clone()]);
+                    images.push(JoinedImage {
+                        range: at..text.len(),
+                        image: image.clone(),
+                    });
+                }
             }
             start = range.end;
         }
         text.push_str(&self.text[start..]);
-        (text, files)
+        (text, files, images)
     }
 
     fn edit(&mut self, range: Range<usize>, text: &str) {
@@ -366,6 +450,110 @@ impl Editor {
 
     pub fn end(&mut self) {
         self.cursor = self.line_end();
+    }
+
+    /// Normal mode rests on a character, or at the start of an empty line.
+    pub fn vim_normal_cursor(&mut self) {
+        if self.cursor == self.line_end() && self.cursor != self.line_start() {
+            self.left();
+        }
+    }
+
+    pub fn vim_horizontal(&mut self, right: bool) {
+        if right && self.cursor < self.line_end() {
+            self.right();
+            self.vim_normal_cursor();
+        } else if !right && self.cursor > self.line_start() {
+            self.left();
+        }
+    }
+
+    fn vim_class(ch: char) -> u8 {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub fn vim_next_word(&mut self) {
+        let class = self.after().map(Self::vim_class);
+        while self
+            .after()
+            .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+        {
+            self.right();
+        }
+        while self.after().is_some_and(char::is_whitespace) {
+            self.right();
+        }
+    }
+
+    pub fn vim_previous_word(&mut self) {
+        while self.before().is_some_and(char::is_whitespace) {
+            self.left();
+        }
+        let class = self.before().map(Self::vim_class);
+        while self
+            .before()
+            .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+        {
+            self.left();
+        }
+    }
+
+    pub fn vim_word_end(&mut self) {
+        self.right();
+        while self.after().is_some_and(char::is_whitespace) {
+            self.right();
+        }
+        let mut last = self.cursor;
+        let class = self.after().map(Self::vim_class);
+        while self
+            .after()
+            .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+        {
+            last = self.cursor;
+            self.right();
+        }
+        self.cursor = last;
+    }
+
+    pub fn vim_delete_word(&mut self, change: bool) {
+        let start = self.cursor;
+        let line = self.line_end();
+        if change && self.after().is_some_and(|ch| !ch.is_whitespace()) {
+            let class = self.after().map(Self::vim_class);
+            while self
+                .after()
+                .is_some_and(|ch| Some(Self::vim_class(ch)) == class)
+            {
+                self.right();
+            }
+        } else {
+            self.vim_next_word();
+        }
+        let end = self.cursor.min(line);
+        self.cursor = start;
+        self.edit(start..end, "");
+        if !change {
+            self.vim_normal_cursor();
+        }
+    }
+
+    pub fn vim_delete_line(&mut self) {
+        let start = self.line_start();
+        let end = self.line_end();
+        let range = if end < self.text.len() {
+            start..end + 1
+        } else {
+            start.saturating_sub(1)..end
+        };
+        self.cursor = range.start;
+        self.edit(range, "");
+        self.home();
     }
 
     pub fn kill_to_end(&mut self) -> Option<Self> {
@@ -599,10 +787,15 @@ fn editor_command(editor: &OsStr, path: &Path) -> Command {
         let mut command = Command::new("cmd.exe");
         command
             .args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{editor} \"%ORCLI_EDITOR_FILE%\"\""))
+            .raw_arg(windows_editor_line(&editor))
             .env("ORCLI_EDITOR_FILE", path);
         command
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_editor_line(editor: &str) -> String {
+    format!("\"{editor} \"%ORCLI_EDITOR_FILE%\"\"")
 }
 
 #[cfg(test)]
@@ -632,13 +825,16 @@ mod tests {
     #[test]
     fn a_selection_is_replaced_by_what_comes_next() {
         let mut editor = Editor::default();
-        editor.set("a [Image #1] b".into());
+        editor.set("a ".into());
+        editor.insert_image(Image::Png([1].into()));
+        editor.insert_str(" b");
         editor.select(2..12);
         assert!(editor.delete_selection());
         assert_eq!((editor.text(), editor.split().0), ("a  b", "a "));
         assert!(!editor.delete_selection());
         // A click inside a placeholder never leaves the cursor in it.
-        editor.set("[Image #1]".into());
+        editor.take();
+        editor.insert_image(Image::Png([1].into()));
         editor.place(3);
         assert_eq!(editor.split().0, "[Image #1]");
     }
@@ -646,14 +842,18 @@ mod tests {
     #[test]
     fn a_placeholder_is_one_block_for_keys() {
         let mut editor = Editor::default();
-        editor.set("a [Image #1] b".into());
+        editor.set("a ".into());
+        editor.insert_image(Image::Png([1].into()));
+        editor.insert_str(" b");
         // From the end: ` b` one by one, then the whole placeholder.
         editor.backspace();
         editor.backspace();
         assert_eq!(editor.text(), "a [Image #1]");
         editor.backspace();
         assert_eq!(editor.text(), "a ");
-        editor.set("[Image #1][Image #2]".into());
+        editor.take();
+        editor.insert_image(Image::Png([1].into()));
+        editor.insert_image(Image::Png([2].into()));
         editor.home();
         editor.right();
         assert_eq!(editor.split().0, "[Image #1]");
@@ -662,7 +862,9 @@ mod tests {
         editor.left();
         assert_eq!(editor.split(), ("", "[Image #1]"));
         // A word move never stops inside.
-        editor.set("x [Image #1] y".into());
+        editor.set("x ".into());
+        editor.insert_image(Image::Png([1].into()));
+        editor.insert_str(" y");
         editor.end();
         editor.word_left();
         editor.word_left();
@@ -745,6 +947,27 @@ mod tests {
         assert!(!editor.vertical(4, false));
         assert!(editor.vertical(4, true));
         assert_eq!(editor.layout(4).1, (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_editor_receives_a_draft_path_with_spaces_and_quotes_as_one_argument() {
+        let draft = Path::new("/fixture/work space/it's a draft.txt");
+        let editor = OsStr::new("sh -c 'printf %s \"$1\"' sh");
+        let output = editor_command(editor, draft).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            draft.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_windows_editor_uses_a_quoted_environment_argument() {
+        assert_eq!(
+            windows_editor_line(r#""C:\Editor Program\editor.exe" --wait"#),
+            r#"""C:\Editor Program\editor.exe" --wait "%ORCLI_EDITOR_FILE%"""#
+        );
     }
 
     #[cfg(unix)]

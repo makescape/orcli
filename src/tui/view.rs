@@ -108,12 +108,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.sidebar_overlay = false;
     }
     let palette = app.palette();
-    theme::with(palette, || {
+    theme::with_custom(palette, app.custom_theme(), || {
         // The canvas is painted in both palettes, as Grok paints its own: every widget sits
         // on it, and no cell keeps the terminal's background.
         frame.render_widget(Block::new().style(theme::on_canvas(TEXT)), area);
         modal::take_close();
+        modal::take_bounds();
         draw_screen(frame, app, area);
+        app.drawn.borrow_mut().dialog = modal::take_bounds().map(|rect| Area {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        });
         app.drawn.borrow_mut().close = modal::take_close().map(|close| Area {
             x: close.x,
             y: close.y,
@@ -127,33 +134,36 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     INPUT_SLOT.set(None);
     ASKED_HINTS.take();
+    let custom_theme = app.custom_theme();
     if let Some(Dialog::Diff(viewer)) = &mut app.dialog {
-        viewer.set_palette(theme::current());
+        viewer.set_palette(theme::current(), custom_theme);
     }
-    // Resuming is a screen of its own, as in Codex: nothing of a session behind it.
-    if let Some(Dialog::Picker(picker)) = &app.dialog {
-        if picker.kind == PickerKind::Session {
-            return sessions_screen(frame, area, app, picker);
+    // Only the CLI's startup picker replaces the whole screen.
+    if !app.sessions_modal {
+        match &app.dialog {
+            Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
+                return sessions_screen(frame, area, app, picker);
+            }
+            Some(Dialog::Rename {
+                picker: Some(picker),
+                input,
+                error,
+                ..
+            }) => {
+                sessions_screen(frame, area, app, picker);
+                line_input_box(
+                    frame,
+                    area,
+                    input,
+                    error.as_deref(),
+                    &app.keys,
+                    tr!("Rename session", "Renommer la session"),
+                    tr!("save", "enregistrer"),
+                );
+                return;
+            }
+            _ => {}
         }
-    }
-    if let Some(Dialog::Rename {
-        picker: Some(picker),
-        input,
-        error,
-        ..
-    }) = &app.dialog
-    {
-        sessions_screen(frame, area, app, picker);
-        line_input_box(
-            frame,
-            area,
-            input,
-            error.as_deref(),
-            &app.keys,
-            tr!("Rename session", "Renommer la session"),
-            tr!("save", "enregistrer"),
-        );
-        return;
     }
     let home_screen = app.home() && !app.finding();
     // The docked sidebar takes the whole height at the right; the rest is Grok's column,
@@ -200,7 +210,36 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.dialog {
         // A menu the message opened is drawn with the input, above it.
         Some(Dialog::Picker(picker)) if picker.inline => {}
-        // A quick list against the composer; a modal where the screen leaves it no room.
+        Some(Dialog::Picker(picker)) if picker.kind == PickerKind::Session => {
+            sessions_modal(frame, area, app, picker);
+        }
+        Some(Dialog::LoadingSessions) => notice_box(
+            frame,
+            area,
+            dialog::command_title("resume"),
+            tr!("Loading sessions…", "Chargement des sessions…"),
+            &app.keys,
+        ),
+        Some(Dialog::CheckingLogin { name, .. }) => notice_box(
+            frame,
+            area,
+            dialog::command_title("login"),
+            &trf!(
+                "Checking {name} sign-in…",
+                "Vérification de la connexion à {name}…"
+            ),
+            &app.keys,
+        ),
+        Some(Dialog::Arguments(form)) => arguments_box(frame, area, form, &app.keys),
+        Some(Dialog::Notice { title, message }) => {
+            notice_box(frame, area, title, message, &app.keys)
+        }
+        Some(Dialog::Find) => {
+            if let Some(find) = &app.find {
+                find_modal(frame, area, find, &app.keys);
+            }
+        }
+        // Only the permission control on the composer's border has a quick list.
         Some(Dialog::Picker(picker)) => match INPUT_SLOT.get().filter(|_| against_composer(picker))
         {
             Some(slot) => {
@@ -228,15 +267,25 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
         Some(Dialog::Diff(viewer)) => diff_box(frame, area, viewer, &app.keys),
         Some(Dialog::ConfirmUndo) => confirm_undo_box(frame, area, &app.keys),
         Some(Dialog::Agent { id, offset, .. }) => agent_box(frame, area, app, id, *offset),
-        Some(Dialog::Rename { input, error, .. }) => line_input_box(
-            frame,
-            area,
+        Some(Dialog::Rename {
+            picker,
             input,
-            error.as_deref(),
-            &app.keys,
-            tr!("Rename session", "Renommer la session"),
-            tr!("save", "enregistrer"),
-        ),
+            error,
+            ..
+        }) => {
+            if let Some(picker) = picker {
+                sessions_modal(frame, area, app, picker);
+            }
+            line_input_box(
+                frame,
+                area,
+                input,
+                error.as_deref(),
+                &app.keys,
+                tr!("Rename session", "Renommer la session"),
+                tr!("save", "enregistrer"),
+            );
+        }
         Some(Dialog::DenialNote { input, error, .. }) => line_input_box(
             frame,
             area,
@@ -245,6 +294,18 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
             &app.keys,
             tr!("Tell the model why", "Dis au modèle pourquoi"),
             tr!("send", "envoyer"),
+        ),
+        Some(Dialog::PlanNote { input, error }) => line_input_box(
+            frame,
+            area,
+            input,
+            error.as_deref(),
+            &app.keys,
+            tr!(
+                "Plan feedback (optional)",
+                "Remarque sur le plan (facultative)"
+            ),
+            tr!("keep planning", "continuer à planifier"),
         ),
         Some(Dialog::Confirm { title, message, .. }) => {
             confirm_box(frame, area, title, message, &app.keys);
@@ -279,7 +340,7 @@ fn draw_screen(frame: &mut Frame, app: &mut App, area: Rect) {
                     tr!("Add an MCP server", "Ajouter un serveur MCP"),
                     tr!("add", "ajouter"),
                 );
-            } else if let Some(name) = &panel.removing {
+            } else if let Some((_, name)) = &panel.removing {
                 let message = trf!(
                     "Remove {name} from the harness's own file?",
                     "Retirer {name} du fichier propre au harness ?"
@@ -506,7 +567,7 @@ fn mode_look(mode: &str, bash: bool) -> (Option<(String, Style)>, Color) {
     }
 }
 
-/// The composer's bottom border: `! Shell` on its left in shell mode; on its right
+/// The composer's bottom border: context after any Shell or Vim label on the left, and
 /// `─ GPT-6.2-Sol (high, Fast) · plan ─╯`, each part a click away from its list.
 /// When the border is too short, the speed goes first, then the effort, then the model
 /// is cut; the mode's word stays.
@@ -523,11 +584,22 @@ fn border_labels(
     let y = area.bottom() - 1;
     let dim = |style: Style| if idle { theme::fg(FAINT) } else { style };
     let mut left = 0;
-    if app.shell_mode {
-        let label = format!(" {} ", tr!("! Shell", "! Shell"));
+    let label = if app.shell_mode {
+        Some((tr!("! Shell", "! Shell"), YELLOW))
+    } else if app.settings.chrome.vim == Some(true) {
+        Some(if app.vim_normal {
+            (tr!("Normal", "Normal"), BLUE)
+        } else {
+            (tr!("Insert", "Insertion"), BLUE)
+        })
+    } else {
+        None
+    };
+    if let Some((name, color)) = label {
+        let label = format!(" {name} ");
         left = width(&label) + 1;
         frame.render_widget(
-            Paragraph::new(Span::styled(label, theme::bold(YELLOW))),
+            Paragraph::new(Span::styled(label, theme::bold(color))),
             Rect::new(area.x + 2, y, area.width - 4, 1),
         );
     }
@@ -578,6 +650,19 @@ fn border_labels(
         return;
     };
     let label: usize = wide(&parts);
+    if app.settings.chrome.show_composer_context() {
+        // Keep a trailing space and one cell of the border before the model.
+        let available = room.saturating_sub(label + 2);
+        if let Some([mut prefix, mut remaining]) =
+            context_label(&app.activity, " ", available).or_else(|| pending_window(app, available))
+        {
+            prefix.style = dim(prefix.style);
+            remaining.style = dim(remaining.style);
+            let line = Line::from(vec![prefix, remaining, Span::raw(" ")]);
+            let rect = Rect::new(area.x + 2 + left as u16, y, line.width() as u16, 1);
+            frame.render_widget(Paragraph::new(line), rect);
+        }
+    }
     let mut x = area.right() - 3 - label as u16;
     let mut spans = vec![Span::styled(" ", theme::fg(FAINT))];
     for (span, command) in parts {
@@ -608,19 +693,9 @@ const MENU_ROWS: usize = 8;
 /// Rows a description of a menu wraps to at most, the last one ending with `…`.
 const MENU_HINT_ROWS: usize = 3;
 
-/// The lists that choose what the next turn runs with, opened by a command or a click on
-/// the toolbar: drawn as the menus of the message are, above the composer.
+/// Permission mode is a toolbar control. Every slash command opens a modal.
 fn quick(kind: PickerKind) -> bool {
-    matches!(
-        kind,
-        PickerKind::Engine
-            | PickerKind::Effort
-            | PickerKind::Speed
-            | PickerKind::Mode
-            | PickerKind::Lang
-            | PickerKind::Theme
-            | PickerKind::Density
-    )
+    kind == PickerKind::Mode
 }
 
 /// A row of a menu as wide as `room`, on `style`'s background to its end.
@@ -654,8 +729,8 @@ fn menu_rule(left: Vec<Span<'static>>, right: Vec<Span<'static>>, room: usize) -
 }
 
 /// A menu against the input, as Grok shows its own: the menus a character typed in the
-/// message opens (`/`, `$`, `@`) and the quick lists (engine, effort, speed, mode,
-/// language, theme). Above the input, as wide as it, between two rules, the number of
+/// message opens (`/`, `$`, `@`) and the permission toolbar. Above the input, as wide
+/// as it, between two rules, the number of
 /// matches at the right end of the first (`i/N` for files). Each entry is `  name   what it
 /// is` on the surface, the selected one `❯ name` in the selected style from its marker on;
 /// a long description wraps to three rows, then `…`. A list longer than its rows has a
@@ -774,6 +849,7 @@ fn menu(frame: &mut Frame, input: Rect, picker: &Picker, keys: &Keys, quick: boo
         height,
         ..input
     };
+    modal::remember_bounds(area);
     frame.render_widget(Clear, area);
     let mut all = vec![top];
     all.extend(lines);
@@ -908,7 +984,7 @@ fn file_row(
     } else {
         theme::on_surface(STRONG)
     };
-    let letters = files::fuzzy(path, &picker.filter, &picker.file_folder)
+    let letters = files::matches_path(path, &picker.filter, &picker.file_folder)
         .map_or_else(Vec::new, |matched| matched.letters);
     let mut spans = Vec::new();
     let mut start = 0;
@@ -1085,6 +1161,28 @@ pub(super) fn card_input(input: &Value) -> (String, &str) {
         }
         _ => {}
     }
+    if let Some(words) = input["argv"]
+        .as_array()
+        .filter(|words| !words.is_empty() && words.iter().all(Value::is_string))
+    {
+        let command = words
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|word| {
+                if !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-:=+,@%".contains(&byte))
+                {
+                    word.to_owned()
+                } else {
+                    format!("'{}'", word.replace('\'', "'\\''"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return (command, "sh");
+    }
     match input.is_null() {
         true => (String::new(), ""),
         false => (input.to_string(), ""),
@@ -1146,6 +1244,20 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
             trf!("┆ … {left} more line(s)", "┆ … {left} ligne(s) de plus"),
             theme::on_surface(FAINT),
         ));
+    }
+    if card["input"]["argv"].is_array() {
+        for (field, label) in [
+            ("cwd", tr!("Directory", "Dossier")),
+            ("reason", tr!("Reason", "Motif")),
+        ] {
+            if let Some(value) = card["input"][field]
+                .as_str()
+                .filter(|value| !value.is_empty())
+            {
+                let detail = trf!("{label}: {value}", "{label} : {value}");
+                lines.extend(card_code(&detail, "", room));
+            }
+        }
     }
     if let Some(taint) = card["taint"].as_str() {
         lines.push(Line::styled(taint.to_owned(), theme::on_surface(RED)));
@@ -1420,7 +1532,7 @@ fn question_lines(
 }
 
 /// What to do with the plan a turn just ended on.
-fn plan_lines(selected: usize, room: usize, keys: &Keys, bash: bool) -> Vec<Line<'static>> {
+fn plan_lines(selected: usize, room: usize, app: &App) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(vec![
             Span::styled("›  ", theme::on_surface(HINT)),
@@ -1433,7 +1545,7 @@ fn plan_lines(selected: usize, room: usize, keys: &Keys, bash: bool) -> Vec<Line
         ]),
         Line::default(),
     ];
-    let choices = dialog::plan_choices(bash);
+    let choices = app.plan_choices();
     // The hints start on one column.
     let widest = choices.iter().map(|(_, label, _)| width(label)).max();
     for (at, (_, label, hint)) in choices.into_iter().enumerate() {
@@ -1443,13 +1555,20 @@ fn plan_lines(selected: usize, room: usize, keys: &Keys, bash: bool) -> Vec<Line
     }
     lines.push(Line::default());
     let hints = modal::with_nav(
-        keys,
+        &app.keys,
         tr!("choose", "choisir"),
         modal::bound(
-            keys,
+            &app.keys,
             &[
                 (KeyAction::Submit, tr!("confirm", "valider")),
-                (KeyAction::Cancel, tr!("keep planning", "garder le plan")),
+                (
+                    KeyAction::Cancel,
+                    if app.identified_plan() {
+                        tr!("dismiss", "fermer")
+                    } else {
+                        tr!("keep planning", "garder le plan")
+                    },
+                ),
             ],
         ),
     );
@@ -1975,11 +2094,133 @@ fn stop_label() -> &'static str {
     tr!("[stop]", "[arrêt]")
 }
 
+fn remaining_context(used: u64, catalog_window: bool) -> (u64, Color, String) {
+    let color = match used {
+        90.. => RED,
+        70.. => YELLOW,
+        _ => GREEN,
+    };
+    let left = 100_u64.saturating_sub(used);
+    let mut label = match left {
+        1 => tr!("1% left", "1 % restant").to_owned(),
+        _ => trf!("{left}% left", "{left} % restants"),
+    };
+    if catalog_window {
+        label.insert(0, '≈');
+    }
+    (left, color, label)
+}
+
+/// The composer and the optional status item shorten or disappear as a unit.
+fn pending_window(app: &App, room: usize) -> Option<[Span<'static>; 2]> {
+    if app.activity.tokens.is_some() {
+        return None;
+    }
+    let size = short_count(app.selected_window()?);
+    let prefix = format!(" {} ", tr!("Context", "Contexte"));
+    let maximum = trf!("{size} max", "{size} max.");
+    (width(&prefix) + width(&maximum) <= room).then(|| {
+        [
+            Span::styled(prefix, theme::fg(TEXT)),
+            Span::styled(maximum, theme::fg(HINT)),
+        ]
+    })
+}
+
+fn context_label(
+    activity: &activity::Activity,
+    separator: &str,
+    room: usize,
+) -> Option<[Span<'static>; 2]> {
+    let (_, color, remaining) = remaining_context(activity.percent()?, activity.catalog_window);
+    let available = room.checked_sub(width(separator) + 1 + width(&remaining))?;
+    let label = [tr!("Context", "Contexte"), "Ctx"]
+        .into_iter()
+        .find(|label| width(label) <= available)?;
+    let mut prefix = format!("{separator}{label} ");
+    let available = available - width(label);
+    let counts = format!(
+        "{} / {} · ",
+        short_count(activity.tokens?),
+        short_count(activity.window?)
+    );
+    if width(&counts) <= available {
+        prefix.push_str(&counts);
+    }
+    Some([
+        Span::styled(prefix, theme::fg(TEXT)),
+        Span::styled(remaining, theme::bold(color)),
+    ])
+}
+
 /// The status line's left side within `room` columns, its spinner a column in, as Grok's.
 /// `sidebar`: the side panel is shown,
 /// and says the engine's rate limit; without it, the status line says it while nothing
 /// else is said there.
 fn status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
+    use super::chrome::StatusItem::*;
+    let mut line = turn_status_line(app, sidebar, room);
+    let Some(items) = &app.settings.chrome.status_line else {
+        return line;
+    };
+    let folder = app
+        .worktree
+        .as_ref()
+        .map_or_else(|| app.settings.folder.as_path(), |tree| tree.path.as_path());
+    let now = sessions::now_ms();
+    let mut used = line.width();
+    for item in items {
+        if used + 2 >= room {
+            break;
+        }
+        let separator = if used == 0 { " " } else { " · " };
+        let value = match item {
+            Engine => Some(app.engine_name()),
+            Model => Some(session_model_name(app)),
+            Effort => app.effort_name(),
+            Mode => Some(app.settings.mode.clone()),
+            Context => {
+                if let Some(spans) = context_label(&app.activity, separator, room - used) {
+                    used += spans.iter().map(Span::width).sum::<usize>();
+                    line.spans.extend(spans);
+                }
+                continue;
+            }
+            Cost => app.activity.usd.map(activity::dollars),
+            Branch => {
+                if app.ssh_host().is_none() {
+                    branch(folder)
+                } else {
+                    app.worktree.as_ref().and_then(|tree| tree.branch.clone())
+                }
+            }
+            Folder => Some(folder.display().to_string()),
+            Quota => super::status::status_quota(&app.quotas, now).or_else(|| {
+                app.transcript
+                    .limit
+                    .as_deref()
+                    .map(super::status::limit_words)
+            }),
+            Clock => transcript::clock(now),
+        };
+        let Some(value) = value.filter(|value| !value.is_empty() && value != "…") else {
+            continue;
+        };
+        let value = super::chrome::safe_text(&value);
+        let text = truncate(&format!("{separator}{value}"), room - used);
+        used += width(&text);
+        line.spans.push(Span::styled(text, theme::fg(TEXT)));
+    }
+    line
+}
+
+fn session_model_name(app: &App) -> String {
+    app.running_claude_model()
+        .map(super::app::claude_model_name)
+        .unwrap_or_else(|| app.model_name())
+}
+
+fn turn_status_line(app: &App, sidebar: bool, room: usize) -> Line<'static> {
     if !app.cards.is_empty() || !app.questions.is_empty() {
         return Line::styled(
             tr!(" waiting for your answer", " en attente de ta réponse"),
@@ -2077,10 +2318,7 @@ fn update_notice(app: &App) -> Option<(String, Color)> {
             CYAN,
         ),
         UpdateNotice::Installed(what) => (
-            trf!(
-                "{what} installed · restart orcli to use it",
-                "{what} installé · relance orcli pour l’utiliser"
-            ),
+            trf!("{what} installed · /restart", "{what} installé · /restart"),
             GREEN,
         ),
     })
@@ -2232,8 +2470,7 @@ fn read_branch(folder: &std::path::Path) -> Option<String> {
 }
 
 /// The first row, as Grok's: the Git branch in `FAINT`, the folder shortened in `TEXT`
-/// and `extra` after it; on the right, the context `29k / 256k` in `STRONG` once known
-/// (`YELLOW` from 70 %, `RED` from 90 %), then `│` and `[Sidebar]`, a click away, when
+/// and `extra` after it. On the right sits the clickable `[Sidebar]` label when
 /// `toggle`. The right side goes first when the row is short, then the left is cut.
 fn top_row(
     frame: &mut Frame,
@@ -2246,26 +2483,7 @@ fn top_row(
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let mut right: Vec<Span> = Vec::new();
-    if let Some(tokens) = app.activity.tokens {
-        let color = match app.activity.percent() {
-            Some(90..) => RED,
-            Some(70..) => YELLOW,
-            _ => STRONG,
-        };
-        let context = match app.activity.window {
-            Some(window) => format!("{} / {}", short_count(tokens), short_count(window)),
-            None => short_count(tokens),
-        };
-        right.push(Span::styled(context, theme::fg(color)));
-    }
     let label = tr!("[Sidebar]", "[Panneau]");
-    if toggle {
-        if !right.is_empty() {
-            right.push(Span::styled(" │ ", theme::fg(FAINT)));
-        }
-        right.push(Span::styled(label, theme::fg(HINT)));
-    }
     // On the opening screen, as Grok's: the branch `STRONG` dimmed and the folder `FAINT`;
     // in a session the branch `FAINT` and the folder `TEXT`.
     let (branch_style, folder_style) = match home {
@@ -2287,14 +2505,15 @@ fn top_row(
     ));
     left.extend(extra);
     let left_width: usize = left.iter().map(Span::width).sum();
-    let mut right_width: usize = right.iter().map(Span::width).sum();
     let columns = usize::from(area.width);
     // The right side keeps its place while the folder keeps 24 columns.
-    if right_width > 0 && right_width + 2 + left_width.min(24) > columns {
-        right.clear();
-        right_width = 0;
-    }
-    let room = columns.saturating_sub(if right_width > 0 { right_width + 2 } else { 0 });
+    let right_width = width(label);
+    let show_toggle = toggle && right_width + 2 + left_width.min(24) <= columns;
+    let room = if show_toggle {
+        columns - right_width - 2
+    } else {
+        columns
+    };
     let text: String = left.iter().map(|span| span.content.as_ref()).collect();
     let line = match left_width > room {
         // Too long: one span, cut, in the folder's colour.
@@ -2302,12 +2521,15 @@ fn top_row(
         false => Line::from(left),
     };
     frame.render_widget(Paragraph::new(line), area);
-    if right_width == 0 {
+    if !show_toggle {
         return;
     }
-    frame.render_widget(Paragraph::new(Line::from(right)).right_aligned(), area);
-    if toggle && app.dialog.is_none() {
-        let wide = width(label) as u16;
+    frame.render_widget(
+        Paragraph::new(Span::styled(label, theme::fg(HINT))).right_aligned(),
+        area,
+    );
+    if app.dialog.is_none() {
+        let wide = right_width as u16;
         app.drawn.borrow_mut().toolbar.push((
             Area {
                 x: area.right() - wide,
@@ -2370,14 +2592,12 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
                 .max(1),
             &app.keys,
         )),
-        (None, None, Some(selected)) => {
-            Some(plan_lines(selected, room, &app.keys, app.bash_harness))
-        }
+        (None, None, Some(selected)) => Some(plan_lines(selected, room, app)),
         (None, None, None) => None,
     };
     let low = match &card {
         Some(lines) => lines.len() as u16 + 2,
-        None if finding => 3,
+        None if finding && !matches!(app.dialog, Some(Dialog::Find)) => 3,
         None => input_height(app, area.width),
     };
     // A blank row between the status line and the composer, so that neither touches.
@@ -2416,8 +2636,10 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
             frame.render_widget(Paragraph::new(lines), inner);
         }
         None => match &app.find {
-            Some(find) => find_box(frame, bottom, find),
-            None => input(frame, bottom, app),
+            Some(find) if !matches!(app.dialog, Some(Dialog::Find)) => {
+                find_box(frame, bottom, find)
+            }
+            _ => input(frame, bottom, app),
         },
     }
 }
@@ -2442,6 +2664,36 @@ fn find_box(frame: &mut Frame, area: Rect, find: &Find) {
         .style(theme::on_canvas(TEXT));
     let inside = border.inner(area);
     frame.render_widget(border, area);
+    find_field(frame, inside, find);
+}
+
+fn find_modal(frame: &mut Frame, area: Rect, find: &Find, keys: &Keys) {
+    // Stay over the composer so the highlighted match remains visible.
+    let width = area.width.saturating_sub(4).min(84).max(area.width.min(12));
+    let height = area.height.min(5);
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.bottom() - height,
+        width,
+        height,
+    );
+    let body = modal::open_over(frame, rect, dialog::command_title("find")).body;
+    let [field, hints] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
+    find_field(frame, field, find);
+    let actions = modal::bound(
+        keys,
+        &[
+            (KeyAction::Submit, tr!("next match", "résultat suivant")),
+            (KeyAction::Cancel, tr!("close", "fermer")),
+        ],
+    );
+    frame.render_widget(
+        Paragraph::new(modal::keys_row(&actions, usize::from(hints.width))),
+        hints,
+    );
+}
+
+fn find_field(frame: &mut Frame, inside: Rect, find: &Find) {
     if inside.height == 0 || inside.width < 5 {
         return;
     }
@@ -2646,10 +2898,8 @@ fn pair(label: &str, value: &str, room: usize, color: Color) -> Line<'static> {
     ])
 }
 
-/// The sidebar's Context section, as OpenCode shows it: the tokens of the context, the
-/// share of the model's window they fill, what the task cost, then the tool calls it made.
-/// A value not known yet is 0, until the harness says more (live, as the turn goes).
-fn context_lines(app: &App) -> Vec<Line<'static>> {
+/// The sidebar gauge shows space left. The count below it is what the request used.
+fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
     let known = &app.activity;
     let value = |text: String, unit: String| {
         Line::from(vec![
@@ -2657,27 +2907,70 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
             Span::styled(unit, theme::fg(HINT)),
         ])
     };
-    let percent = known.percent().unwrap_or(0);
-    // A window filling up: yellow from 70 %, red from 90 %.
-    let percent_color = match percent {
-        90.. => RED,
-        70.. => YELLOW,
-        _ => STRONG,
-    };
-    let percent = match i18n::lang() {
-        i18n::Lang::En => format!("{percent}%"),
-        i18n::Lang::Fr => format!("{percent} %"),
-    };
-    vec![
-        Line::styled(tr!("Context", "Contexte").to_owned(), theme::bold(TEXT)),
-        value(
-            activity::count(known.tokens.unwrap_or(0)),
-            tr!(" tokens", " jetons").to_owned(),
-        ),
-        Line::from(vec![
-            Span::styled(percent, theme::fg(percent_color)),
-            Span::styled(tr!(" used", " utilisés").to_owned(), theme::fg(HINT)),
-        ]),
+    let title = tr!("Context", "Contexte");
+    let mut lines = vec![Line::styled(title, theme::bold(TEXT))];
+    if let (Some(tokens), Some(window), Some(used)) = (known.tokens, known.window, known.percent())
+    {
+        let (left, color, remaining) = remaining_context(used, known.catalog_window);
+        let title_room = room.saturating_sub(width(&remaining));
+        if title_room > width(title) {
+            lines[0] = Line::from(vec![
+                Span::styled(pad(title, title_room), theme::bold(TEXT)),
+                Span::styled(remaining, theme::bold(color)),
+            ]);
+        } else {
+            lines.push(Line::styled(remaining, theme::bold(color)));
+        }
+        lines.push(Line::from(super::status::gauge(left as f64, room, color)));
+        let counts = format!("{} / {}", activity::count(tokens), short_count(window));
+        let unit = tr!(" tokens used", " jetons utilisés");
+        lines.push(if width(&counts) + width(unit) <= room {
+            value(counts, unit.to_owned())
+        } else {
+            Line::styled(counts, theme::fg(STRONG))
+        });
+    } else {
+        let detail = match known.tokens {
+            Some(tokens) => {
+                let count = activity::count(tokens);
+                let unit = tr!(" tokens · limit unknown", " jetons · limite inconnue");
+                let unit = truncate(unit, room.saturating_sub(width(&count)));
+                value(count, unit)
+            }
+            None => {
+                if let Some(window) = app.selected_window() {
+                    let size = short_count(window);
+                    let limit = trf!("{size} max", "{size} max.");
+                    lines[0] = Line::from(vec![
+                        Span::styled(
+                            pad(title, room.saturating_sub(width(&limit))),
+                            theme::bold(TEXT),
+                        ),
+                        Span::styled(limit, theme::fg(BLUE)),
+                    ]);
+                }
+                Line::styled(
+                    tr!("Awaiting next message", "En attente du prochain message"),
+                    theme::fg(HINT),
+                )
+            }
+        };
+        lines.push(detail);
+        if known.tokens.is_none() {
+            if let Some((model, tokens, window)) = &app.previous_context {
+                let previous = trf!("Previous · {model}", "Précédent · {model}");
+                lines.push(Line::styled(truncate(&previous, room), theme::fg(MUTED)));
+                let count = activity::count(*tokens);
+                let counts =
+                    window.map_or(count.clone(), |w| format!("{count} / {}", short_count(w)));
+                lines.push(Line::styled(
+                    truncate(&trf!("{counts} tokens", "{counts} jetons"), room),
+                    theme::fg(MUTED),
+                ));
+            }
+        }
+    }
+    lines.extend([
         value(
             activity::dollars(known.usd.unwrap_or(0.0)),
             tr!(" spent", " dépensés").to_owned(),
@@ -2690,7 +2983,8 @@ fn context_lines(app: &App) -> Vec<Line<'static>> {
             ),
             Span::styled(known.tools.unwrap_or(0).to_string(), theme::fg(STRONG)),
         ]),
-    ]
+    ]);
+    lines
 }
 
 /// Rows of the side panel for why the sandbox confines partially.
@@ -2735,6 +3029,10 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     };
     let (place, place_color) = match app.settings.placement.as_deref() {
         _ if app.own_folder.is_some() => (tr!("no project", "sans projet"), STRONG),
+        Some("worktree") if app.worktree.is_some() => (
+            tr!("isolated worktree, detached", "worktree isolé, détaché"),
+            GREEN,
+        ),
         Some("worktree") => (tr!("isolated worktree", "worktree isolé"), GREEN),
         Some(_) => (tr!("folder", "dossier"), STRONG),
         None => ("…", STRONG),
@@ -2749,13 +3047,14 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             room,
             app.family().color(),
         ),
-        pair(tr!("Model", "Modèle"), &app.model_name(), room, BLUE),
-        pair(
-            "Effort",
-            &app.effort_name().unwrap_or_else(|| "…".to_owned()),
-            room,
-            BLUE,
-        ),
+        pair(tr!("Model", "Modèle"), &session_model_name(app), room, BLUE),
+    ]);
+    if let Some(effort) = app.effort_name().or_else(|| {
+        (!app.efforts().is_empty()).then(|| tr!("Model default", "Défaut du modèle").to_owned())
+    }) {
+        lines.push(pair("Effort", &effort, room, BLUE));
+    }
+    lines.extend([
         match app.settings.mode.as_str() {
             mode if app.bash_harness => {
                 let label = if mode == BYPASS { "yolo" } else { mode };
@@ -2789,8 +3088,58 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
         pair(tr!("Place", "Lieu"), place, room, place_color),
         pair(tr!("State", "État"), state, room, state_color),
     ]);
+    if let Some(tree) = &app.worktree {
+        let base: String = tree.base.chars().take(7).collect();
+        let base = match tree.branch.as_deref() {
+            Some(branch) => {
+                let branch = truncate(branch, room.saturating_sub(12 + width(&base)));
+                format!("{branch} @ {base}")
+            }
+            None => base,
+        };
+        lines.push(pair("Base", &base, room, STRONG));
+        if lines.len() + 2 < usize::from(inner.height) {
+            let path = truncate(&short_folder(&tree.path), room);
+            app.drawn.borrow_mut().worktree_path = Some((
+                Area {
+                    x: inner.x,
+                    y: inner.y + lines.len() as u16,
+                    width: width(&path) as u16,
+                    height: 1,
+                },
+                tree.path.to_string_lossy().into_owned(),
+            ));
+            lines.push(Line::styled(
+                path,
+                theme::fg(TEXT).add_modifier(Modifier::UNDERLINED),
+            ));
+        }
+    }
+    if !app.extra_directories.is_empty() {
+        lines.push(heading(tr!(
+            "Extra directories",
+            "Dossiers supplémentaires"
+        )));
+        for path in &app.extra_directories {
+            let path = super::chrome::safe_text(path);
+            lines.extend(
+                wrap(&path, room)
+                    .into_iter()
+                    .map(|line| Line::styled(line, theme::fg(TEXT))),
+            );
+        }
+    }
+    if let Some((objective, state)) = app.goal_summary() {
+        lines.push(pair(tr!("Goal", "Objectif"), state, room, BLUE));
+        lines.extend(
+            wrap(objective, room)
+                .into_iter()
+                .take(3)
+                .map(|line| Line::styled(line, theme::fg(TEXT))),
+        );
+    }
     lines.push(Line::default());
-    lines.extend(context_lines(app));
+    lines.extend(context_lines(app, room));
     // The engine's last rate limit, under the context: the account's quota windows, the one
     // it named yellow on a warning, red once refused.
     if let Some(limit) = &app.transcript.limit {
@@ -2888,7 +3237,8 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let apply = !app.changes.is_empty()
         && app.settings.placement.as_deref() == Some("worktree")
         && free > 1;
-    let rows = free - usize::from(apply);
+    let git_note = apply && free > 3 && app.settings.mode != BYPASS && !app.bash_harness;
+    let rows = free - usize::from(apply) - usize::from(git_note);
     let shown = match app.changes.len() <= rows {
         true => app.changes.len(),
         false => rows.saturating_sub(1),
@@ -2930,6 +3280,15 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
     if apply {
         lines.push(Line::styled(
             tr!("/apply to bring them over", "/appliquer pour les reporter"),
+            theme::fg(FAINT),
+        ));
+    }
+    if git_note {
+        lines.push(Line::styled(
+            tr!(
+                "Isolated kernel cannot commit",
+                "Le noyau isolé ne peut pas committer"
+            ),
             theme::fg(FAINT),
         ));
     }
@@ -3032,12 +3391,17 @@ fn state_hints(app: &App) -> Vec<Hint> {
     let close = tr!("close", "fermer");
     let choose = tr!("choose", "choisir");
     match &app.dialog {
-        Some(Dialog::Picker(picker)) if picker.inline => hints.extend([
-            nav(tr!("move", "déplacer")),
-            key(KeyAction::Complete, tr!("complete", "compléter")),
-            key(KeyAction::Submit, choose),
-            key(KeyAction::Cancel, close),
-        ]),
+        Some(Dialog::Picker(picker)) if picker.inline => {
+            hints.extend([
+                nav(tr!("move", "déplacer")),
+                key(KeyAction::Complete, tr!("complete", "compléter")),
+                key(KeyAction::Submit, choose),
+                key(KeyAction::Cancel, close),
+            ]);
+            if matches!(picker.kind, PickerKind::File | PickerKind::Skill) {
+                hints.push(key(KeyAction::ReopenMention, tr!("reopen", "rouvrir")));
+            }
+        }
         // A quick list says its keys here only, as Grok's (none on its rules).
         Some(Dialog::Picker(picker)) => {
             hints.extend([nav(tr!("move", "déplacer")), key(KeyAction::Submit, choose)]);
@@ -3169,8 +3533,21 @@ fn confirm_undo_box(frame: &mut Frame, area: Rect, keys: &Keys) {
     );
 }
 
-/// A list in a modal (the palette, and the lists it or a command opens that are not quick
-/// lists): `search:` and what is typed, a rule, then `◆ label        hint` rows, in
+/// Keep the cursor and the last characters visible as the filter grows.
+fn filter_tail(text: &str, room: usize) -> &str {
+    let mut start = text.len();
+    let mut left = room;
+    for (at, ch) in text.char_indices().rev() {
+        let Some(rest) = left.checked_sub(ch.width().unwrap_or(0)) else {
+            break;
+        };
+        left = rest;
+        start = at;
+    }
+    &text[start..]
+}
+
+/// A list in a modal: `search:` and what is typed, a rule, then `◆ label        hint` rows, in
 /// sections for the palette when nothing is typed, and the keys at the bottom.
 fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     let keys = &app.keys;
@@ -3203,8 +3580,6 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         }
         rows.push(Ok(at));
     }
-    let most = usize::from(area.height.saturating_sub(area.height / 5 + 7)).clamp(3, 22);
-    let shown = rows.len().clamp(1, most);
     let reason = match &picker.openrouter {
         Some(OpenRouterConnect::Retry { reason, .. }) => Some(reason.as_str()),
         _ if picker.kind == PickerKind::Model => app.models_error.as_deref(),
@@ -3219,31 +3594,41 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         .take(2)
         .map(|line| Line::styled(format!("  {line}"), theme::on_canvas(RED)))
         .collect();
+    let compact = area.height < 11;
+    let chrome = if compact { 4 } else { 7 };
+    let margin = if compact { 1 } else { area.height / 5 };
+    let most = area
+        .height
+        .saturating_sub(chrome + margin + message.len() as u16)
+        .clamp(1, 22);
+    let shown = rows.len().clamp(1, usize::from(most));
     let modal = modal::open(
         frame,
         area,
         84,
-        shown as u16 + 7 + message.len() as u16,
+        shown as u16 + chrome + message.len() as u16,
         picker.title,
     );
     let inner = modal.body;
     let room = usize::from(inner.width);
+    let search = tr!("search: ", "chercher : ");
+    let typed = filter_tail(&picker.filter, room.saturating_sub(width(search) + 3));
     let filter = match picker.filter.is_empty() {
         true if picker.kind == PickerKind::ReviewCustom => {
             Span::styled(tr!("instructions…", "consignes…"), theme::on_canvas(FAINT))
         }
         true => Span::styled("", theme::on_canvas(FAINT)),
-        false => Span::styled(picker.filter.clone(), theme::on_canvas(TEXT)),
+        false => Span::styled(typed, theme::on_canvas(TEXT)),
     };
-    let search = tr!("search: ", "chercher : ");
-    let mut lines = vec![
-        Line::default(),
-        Line::from(vec![
-            Span::styled(format!("  {search}"), theme::on_canvas(HINT)),
-            filter,
-        ]),
-        Line::default(),
-    ];
+    let search_line = Line::from(vec![
+        Span::styled(format!("  {search}"), theme::on_canvas(HINT)),
+        filter,
+    ]);
+    let mut lines = if compact {
+        vec![search_line]
+    } else {
+        vec![Line::default(), search_line, Line::default()]
+    };
     lines.extend(message);
     if visible.is_empty() && reason.is_none() {
         let empty = match (picker.choices.is_empty(), picker.empty) {
@@ -3282,12 +3667,22 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
             Ok(at) => (*at, visible[*at]),
         };
         let (at, choice) = choice;
-        let hint_room = if picker.kind == PickerKind::Mode {
+        let hint_room = if matches!(
+            picker.kind,
+            PickerKind::Mode | PickerKind::Config | PickerKind::ModelSettings
+        ) {
             room.saturating_sub(width(&choice.label) + 7)
         } else {
             room / 2
         };
-        let hint = truncate(&choice.hint, hint_room);
+        let hint = if matches!(picker.kind, PickerKind::Config | PickerKind::ModelSettings)
+            && width(&choice.hint) > hint_room
+        {
+            let state = choice.hint.split(" · ").next().unwrap_or_default();
+            truncate(state, room / 2)
+        } else {
+            truncate(&choice.hint, hint_room)
+        };
         let label = truncate(&choice.label, room.saturating_sub(width(&hint) + 7));
         // Four columns between the hint and the frame, as Grok's.
         let gap = room.saturating_sub(width(&label) + width(&hint) + 6);
@@ -3353,6 +3748,7 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
     let hints = modal::bound(keys, &hints);
     let hints = match picker.kind {
         PickerKind::ReviewCustom => hints,
+        _ if room < 50 => hints,
         _ => modal::with_nav(keys, tr!("nav", "naviguer"), hints),
     };
     let body = Rect {
@@ -3360,7 +3756,9 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
         ..inner
     };
     frame.render_widget(Paragraph::new(lines), body);
-    modal::rule(frame, &modal, inner.y + 2);
+    if !compact {
+        modal::rule(frame, &modal, inner.y + 2);
+    }
     frame.render_widget(
         Paragraph::new(modal::keys_row(&hints, room)),
         Rect {
@@ -3369,10 +3767,12 @@ fn picker_box(frame: &mut Frame, area: Rect, picker: &Picker, app: &App) {
             ..inner
         },
     );
-    frame.set_cursor_position(Position::new(
-        inner.x + 2 + (width(search) + width(&picker.filter)) as u16,
-        inner.y + 1,
-    ));
+    if room > width(search) + 2 && inner.height > 0 {
+        frame.set_cursor_position(Position::new(
+            inner.x + 2 + (width(search) + width(typed)) as u16,
+            inner.y + u16::from(!compact),
+        ));
+    }
 }
 
 /// `label` among `options`, the chosen one marked.
@@ -3390,10 +3790,29 @@ fn options(label: &str, choices: &[&str], chosen: usize) -> Vec<Span<'static>> {
 
 /// The whole terminal for `orcli resume`: the filters, what is typed, the sessions with
 /// how long ago they ran, and the keys.
+fn sessions_modal(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
+    let title = if picker.session_tree {
+        tr!(
+            "Resume a session · Fork tree",
+            "Reprendre une session · Arbre des bifurcations"
+        )
+    } else {
+        picker.title
+    };
+    let body = overlay(
+        frame,
+        area,
+        120,
+        area.height.saturating_sub(area.height / 6),
+        title,
+    );
+    sessions_screen(frame, body, app, picker);
+}
+
 fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     let can_archive = app.daemon_session_metadata();
     let [head, list, foot] = Layout::vertical([
-        Constraint::Length(5),
+        Constraint::Length(if app.sessions_modal { 3 } else { 5 }),
         Constraint::Min(1),
         Constraint::Length(3),
     ])
@@ -3433,12 +3852,21 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
                     tr!("Resume a session", "Reprendre une session"),
                     theme::bold(TEXT),
                 ),
+                Span::styled(
+                    if picker.session_tree {
+                        tr!(" · Fork tree", " · Arbre des bifurcations")
+                    } else {
+                        ""
+                    },
+                    theme::fg(HINT),
+                ),
             ]),
             Line::default(),
             Line::from(filters),
             Line::default(),
             Line::from(vec![Span::styled("› ", theme::fg(TEXT)), typed]),
-        ]),
+        ])
+        .scroll((if app.sessions_modal { 2 } else { 0 }, 0)),
         Rect {
             x: head.x + 1,
             width: head.width.saturating_sub(2),
@@ -3446,8 +3874,10 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         },
     );
     frame.set_cursor_position(Position::new(
-        head.x + 3 + width(&picker.filter) as u16,
-        head.y + 4,
+        (head.x + 3)
+            .saturating_add(width(&picker.filter) as u16)
+            .min(head.right().saturating_sub(1)),
+        head.bottom().saturating_sub(1),
     ));
 
     let visible = picker.visible();
@@ -3519,7 +3949,13 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
                 true => past.created_ms,
                 false => past.at_ms,
             });
-            let when = sessions::ago(at_ms, now);
+            let mut when = sessions::ago(at_ms, now);
+            if picker.session_tree {
+                if let Some(turn) = past.and_then(|past| past.origin.as_ref()?.turn) {
+                    let origin = trf!("turn {turn}", "tour {turn}");
+                    when = format!("{origin} · {when}");
+                }
+            }
             let folder = match app.sessions_all {
                 true => choice.hint.clone(),
                 false => String::new(),
@@ -3535,11 +3971,19 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
             };
             let folder_room = width(&folder).min(room / 3);
             let folder = truncate(&folder, folder_room);
-            let title_room = room.saturating_sub(width(&when) + folder_room + 11);
+            let prefix = match choice.tree_depth {
+                0 => String::new(),
+                depth => format!(
+                    "{}└ ",
+                    "  ".repeat(depth.saturating_sub(1).min(room / 8).min(5))
+                ),
+            };
+            let title_room = room.saturating_sub(width(&when) + folder_room + 11 + width(&prefix));
             let title = truncate(&choice.label, title_room);
-            let used = 3 + width(&title) + 5 + width(&when) + width(&folder) + 1;
+            let used = 3 + width(&prefix) + width(&title) + 5 + width(&when) + width(&folder) + 1;
             let mut row = vec![
                 Span::styled(if selected { " ❯ " } else { "   " }, main),
+                Span::styled(prefix, aside),
                 Span::styled(title, main),
                 Span::styled("  ·  ", theme::fg(FAINT).bg(bg)),
                 Span::styled(when, aside),
@@ -3631,6 +4075,7 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
         bar(&keys, keys_room),
     ];
     let mut kept = Vec::new();
+    kept.push((KeyAction::SessionTree, tr!("fork tree", "bifurcations")));
     if can_archive {
         kept.extend([
             (
@@ -3667,8 +4112,101 @@ fn sessions_screen(frame: &mut Frame, area: Rect, app: &App, picker: &Picker) {
     );
 }
 
-/// A sign-in to a provider: its page in the browser and the code it may give, or the
-/// API key to paste, never shown.
+fn notice_box(frame: &mut Frame, area: Rect, title: &str, message: &str, keys: &Keys) {
+    let room = usize::from(area.width.saturating_sub(8).clamp(1, 62));
+    let lines: Vec<_> = wrap(message, room)
+        .into_iter()
+        .map(|line| Line::styled(line, theme::on_canvas(TEXT)))
+        .collect();
+    let body = overlay(
+        frame,
+        area,
+        66,
+        (lines.len() + 4).min(usize::from(area.height)) as u16,
+        title,
+    );
+    let [message, hints] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
+    frame.render_widget(Paragraph::new(lines), message);
+    let actions = modal::bound(keys, &[(KeyAction::Cancel, tr!("close", "fermer"))]);
+    frame.render_widget(
+        Paragraph::new(modal::keys_row(&actions, usize::from(body.width))),
+        hints,
+    );
+}
+
+fn arguments_box(frame: &mut Frame, area: Rect, form: &dialog::Arguments, keys: &Keys) {
+    let command = form.command.as_str();
+    let input = &form.input;
+    let hint = if form.waiting.is_some() {
+        tr!("Waiting for the harness…", "En attente du harness…")
+    } else {
+        form.error.as_deref().unwrap_or(&form.hint)
+    };
+    let error = form.error.is_some();
+    let name = command
+        .strip_prefix("custom:")
+        .or_else(|| command.strip_prefix("mcp:"))
+        .unwrap_or(command);
+    let title = format!("/{name}");
+    let room = usize::from(area.width.saturating_sub(8).clamp(1, 76));
+    let help: Vec<_> = wrap(hint, room)
+        .into_iter()
+        .take(3)
+        .map(|line| Line::styled(line, theme::on_canvas(if error { RED } else { HINT })))
+        .collect();
+    let (rows, (row, column)) = input.layout(room.saturating_sub(2).max(1));
+    let height = rows.len().clamp(1, 4) + help.len() + 5;
+    let body = overlay(frame, area, 80, height as u16, &title);
+    let [text, help_area, hints] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(help.len() as u16 + 1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    let first = (row + 1).saturating_sub(usize::from(text.height));
+    let lines: Vec<_> = rows
+        .into_iter()
+        .enumerate()
+        .skip(first)
+        .map(|(index, line)| {
+            let marker = if index == 0 { "› " } else { "  " };
+            Line::styled(format!("{marker}{line}"), theme::on_canvas(TEXT))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), text);
+    frame.render_widget(Paragraph::new(help), help_area);
+    let submit = match command {
+        "btw" => tr!("ask", "demander"),
+        "add-dir" => tr!("add", "ajouter"),
+        "export" => tr!("export", "exporter"),
+        _ if command.starts_with("custom:") => tr!("insert draft", "insérer le brouillon"),
+        _ if command.starts_with("mcp:") => tr!("send", "envoyer"),
+        _ => tr!("confirm", "confirmer"),
+    };
+    let actions = if form.waiting.is_some() {
+        modal::bound(keys, &[(KeyAction::Cancel, tr!("close", "fermer"))])
+    } else {
+        modal::bound(
+            keys,
+            &[
+                (KeyAction::Submit, submit),
+                (KeyAction::Cancel, tr!("cancel", "annuler")),
+            ],
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(modal::keys_row(&actions, usize::from(body.width))),
+        hints,
+    );
+    if form.waiting.is_none() && text.height > 0 && text.width > 2 {
+        frame.set_cursor_position(Position::new(
+            (text.x + 2 + column as u16).min(text.right() - 1),
+            text.y + (row - first) as u16,
+        ));
+    }
+}
+
 fn confirm_box(frame: &mut Frame, area: Rect, title: &str, message: &str, keys: &Keys) {
     let room = usize::from(area.width.saturating_sub(4).min(66).saturating_sub(4));
     let mut lines: Vec<_> = wrap(message, room)
@@ -3771,15 +4309,15 @@ fn sign_in_box(
         // A sign-in that ended: nothing to wait for, open or type any more; its error and
         // how to leave or try again.
         SignInKind::Browser { .. } | SignInKind::Mcp if sign_in.ended => None,
-        // A sign-in by device code (ChatGPT on Linux): no browser opens, the page is opened
+        // A sign-in by device code: no browser opens, the page is opened
         // by hand on any device and the code typed there, the code alone on its row.
         SignInKind::Browser { .. } if sign_in.device.is_some() => {
             if let Some(device) = &sign_in.device {
                 let (url, code) = (&device.url, &device.code);
                 lines.extend(say(
                     &trf!(
-                        "Open {url} and type the code {code}",
-                        "Ouvre {url} et saisis le code {code}"
+                        "Open {url} and enter the code below.",
+                        "Ouvre {url} et saisis le code ci-dessous."
                     ),
                     TEXT,
                 ));
@@ -3817,7 +4355,7 @@ fn sign_in_box(
             ));
             None
         }
-        // A device code is expected (Linux) and not there yet: no browser to speak of, and
+        // A device code is expected and not there yet: no browser to speak of, and
         // no page offered to click.
         SignInKind::Browser { .. } if sign_in.device_expected || sign_in.device_done => {
             if sign_in.error.is_none() {
@@ -3981,7 +4519,7 @@ fn sign_in_box(
         lines.extend(say(error, RED));
     }
     lines.push(Line::default());
-    // Wrapped at its spaces: `/login` is never cut on a narrow terminal.
+    // Wrapped at its spaces so `/connect` stays whole on a narrow terminal.
     let mut hints = Vec::new();
     if endpoint_catalog && !sign_in.saving {
         hints.push((KeyAction::Submit, tr!("retry", "réessayer")));
@@ -4000,7 +4538,7 @@ fn sign_in_box(
             .kind
         {
             SignInKind::Mcp => tr!("/mcps to try again", "/mcps pour réessayer").to_owned(),
-            _ => tr!("/login to try again", "/login pour réessayer").to_owned(),
+            _ => tr!("/connect to try again", "/connect pour réessayer").to_owned(),
         });
     let hint = (!keys.is_empty())
         .then_some(keys)
@@ -4008,13 +4546,22 @@ fn sign_in_box(
         .chain(retry)
         .collect::<Vec<_>>()
         .join(" · ");
-    lines.extend(say(&hint, FAINT));
+    let hints = say(&hint, FAINT);
     let title = if matches!(sign_in.kind, SignInKind::Endpoint(_)) {
         tr!("OpenAI-compatible endpoint", "Endpoint compatible OpenAI").to_owned()
     } else {
         trf!("Sign in to {}", "Connexion à {}", sign_in.name)
     };
-    let inner = overlay(frame, area, 70, lines.len() as u16 + 2, &title);
+    let height = (lines.len() + hints.len() + 2).min(u16::MAX as usize) as u16;
+    let inner = overlay(frame, area, 70, height, &title);
+    if sign_in.ended && lines.len() + hints.len() > usize::from(inner.height) {
+        let available = usize::from(inner.height).saturating_sub(hints.len());
+        lines.truncate(available);
+        if let Some(last) = lines.last_mut() {
+            *last = Line::styled("…", theme::on_canvas(RED));
+        }
+    }
+    lines.extend(hints);
     frame.render_widget(Paragraph::new(lines), inner);
     // The link is one link over every row it takes: the terminal, which sees rows, would
     // open only the piece under the mouse. Nothing behind the box is a link meanwhile.
@@ -4288,6 +4835,36 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             area,
             tr!("Full details", "Détails complets"),
             card_payload_lines(app, room),
+            report.scroll,
+            &app.keys,
+        );
+    }
+    if let Some(side) = &report.side_question {
+        let (text, color) = match &side.answer {
+            Some(Ok(answer)) => (answer.as_str(), TEXT),
+            Some(Err(error)) => (*error, RED),
+            None => (
+                tr!(
+                    "Waiting for the side answer…",
+                    "En attente de la réponse à part…"
+                ),
+                MUTED,
+            ),
+        };
+        let text: String = text
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            .collect();
+        let rows = text
+            .lines()
+            .flat_map(|line| wrap(line, room.max(1)))
+            .map(|line| Line::styled(line, theme::on_canvas(color)))
+            .collect();
+        return scrollable_report(
+            frame,
+            area,
+            tr!("Side question", "Question à part"),
+            rows,
             report.scroll,
             &app.keys,
         );

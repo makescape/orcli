@@ -16,6 +16,7 @@
 //! - [`wrap`], [`theme`]: text cut to a width, colours
 pub(crate) mod activity;
 mod app;
+pub(crate) mod attachment;
 pub(crate) use app::new_task_id;
 pub(crate) use app::open_page;
 mod catalog;
@@ -32,6 +33,7 @@ mod help;
 mod history;
 mod icon;
 pub(crate) mod keymap;
+mod logout;
 mod markdown;
 mod mcp_panel;
 mod modal;
@@ -41,6 +43,7 @@ mod prompts;
 mod ranges;
 mod reader;
 mod reports;
+mod restart;
 pub(crate) mod sessions;
 mod shrink;
 mod status;
@@ -80,7 +83,12 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(250);
 
 /// Opens the session on the chosen endpoint and runs it until the user leaves.
-pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
+pub fn run(
+    endpoint: &Endpoint,
+    mut settings: Settings,
+    options: &crate::Options,
+    extra_directories: Vec<String>,
+) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
             "orcli opens in an interactive terminal; for a script, see `orcli help`",
@@ -90,6 +98,10 @@ pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
     }
     let (tx, rx) = channel();
     let events = tx.clone();
+    let bash = endpoint.kind() == crate::install::HarnessKind::Bash;
+    if options.fork && bash {
+        return Err(crate::print::fork_unavailable());
+    }
     // The interface opens once the daemon has said its protocol; until then, a line says why
     // nothing shows yet.
     let daemon = Arc::new(endpoint.start_waiting(
@@ -106,8 +118,30 @@ pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
             )
         },
     )?);
+    if options.fork {
+        let (resume, folder) = match settings.resume.take() {
+            Some(Resume::Id(id)) => (crate::print::Resume::Id(id), None),
+            Some(Resume::Last { all }) => (
+                crate::print::Resume::Last,
+                (!all).then_some(settings.folder.as_path()),
+            ),
+            _ => {
+                return Err(tr!(
+                    "--fork requires --continue or --session",
+                    "--fork exige --continue ou --session"
+                )
+                .to_owned())
+            }
+        };
+        let id = crate::print::fork_resume(&daemon, &resume, folder)?;
+        settings.resume = Some(Resume::Id(id));
+    }
     let mut app = App::new(Some(daemon), tx.clone(), settings);
-    app.bash_harness = endpoint.kind() == crate::install::HarnessKind::Bash;
+    app.set_extra_directories(extra_directories);
+    if let Some(draft) = &options.initial_prompt {
+        app.editor.set(draft.clone());
+    }
+    app.bash_harness = bash;
 
     // `init` also restores the terminal if orcli panics.
     let mut terminal = ratatui::init();
@@ -126,11 +160,14 @@ pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
         return Err(trf!("keys: {why}", "keys : {why}"));
     }
     app.boot();
-    // Updates, looked for now and every 10 minutes as OpenCode's TUI does (`update` setting).
+    // The local release cache shares the check across simultaneous interactive sessions.
     let updates = tx.clone();
     let policy = app.settings.chrome.update.unwrap_or_default();
+    let update_channel = app.settings.chrome.update_channel.unwrap_or_default();
     std::thread::spawn(move || {
-        crate::upgrade::watch(policy, |event| updates.send(Msg::Update(event)).is_ok())
+        crate::upgrade::watch(policy, update_channel, |event| {
+            updates.send(Msg::Update(event)).is_ok()
+        })
     });
     let keys = tx.clone();
     for event in pending {
@@ -139,7 +176,7 @@ pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
     let (pause, requested) = channel::<PauseInput>();
     // What waits is read with what came first: a paste that arrives as keys (Windows)
     // is one burst, told apart from typing, and its chunks are waited for.
-    std::thread::spawn(move || {
+    let input = std::thread::spawn(move || {
         loop {
             match requested.try_recv() {
                 Ok(request) => {
@@ -198,6 +235,13 @@ pub fn run(endpoint: &Endpoint, settings: Settings) -> Result<(), String> {
     disable_input(enhanced, mouse);
     ratatui::restore();
     app.leave();
+    let outcome = if let Some(program) = app.restart.take() {
+        // Release stdin before the new client asks the terminal for its capabilities.
+        let _ = input.join();
+        restart::launch(restart::command(&program, options, &app))
+    } else {
+        outcome
+    };
     if let Some(epilogue) = epilogue(&app) {
         println!("{epilogue}");
     }
@@ -292,7 +336,7 @@ fn epilogue(app: &App) -> Option<String> {
     const BOLD: &str = "\x1b[1m";
     const RESET: &str = "\x1b[0m";
     let task = app.task.as_ref()?;
-    let (accent, muted) = theme::with(app.palette(), || {
+    let (accent, muted) = theme::with_custom(app.palette(), app.custom_theme(), || {
         (
             theme::terminal_fg(theme::STRONG),
             theme::terminal_fg(theme::MUTED),
@@ -352,13 +396,17 @@ fn redraw_after(app: &mut App, messages: impl IntoIterator<Item = Msg>) -> bool 
             if mouse.kind == ratatui::crossterm::event::MouseEventKind::Moved);
         let hover = app.hover.clone();
         // A footer message that goes on this tick still needs the frame without it.
-        let moves = !tick || app.animated();
+        let clock_changed = tick && app.status_has(chrome::StatusItem::Clock) && {
+            let minute = sessions::now_ms().div_euclid(60_000);
+            app.status_minute.replace(minute) != Some(minute)
+        };
+        let moves = !tick || app.animated() || clock_changed;
         app.update(message);
         redraw |= match moved {
             true => app.hover != hover,
             false => moves,
         };
-        if app.external_editor.is_some() || app.external_login.is_some() {
+        if app.restart.is_some() || app.external_editor.is_some() || app.external_login.is_some() {
             break;
         }
     }
@@ -403,10 +451,11 @@ fn pump(
     while !app.quit {
         if let Some(command) = app.external_editor.take() {
             tab.restore();
+            let (draft, images) = app.external_draft();
             let result = in_terminal(terminal, pause, enhanced, mouse, || {
-                editor::edit_externally(&command, &app.editor.expanded())
+                editor::edit_externally(&command, &draft)
             })?;
-            app.edited_externally(result);
+            app.edited_externally(result, images);
             redraw = true;
         }
         if let (Some(engine), Some(harness)) = (app.external_login.take(), harness) {
@@ -519,6 +568,7 @@ mod tests {
             mode: "auto".into(),
             placement: Some("worktree".into()),
             workers: false,
+            code_mode: false,
             resume: None,
             effort: None,
             history: None,
@@ -551,6 +601,56 @@ mod tests {
     /// The footer: the last row that says something (Grok leaves a blank row under it).
     fn footer_row(rows: &[String]) -> &str {
         rows.iter().rev().find(|row| !row.is_empty()).unwrap()
+    }
+
+    #[test]
+    fn restart_reopens_the_current_id_without_replaying_the_launch_request() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-current".into());
+        app.settings.mode = "plan".into();
+        app.settings.code_mode = true;
+        app.extra_directories.push("other folder".into());
+        let options = crate::parse(
+            [
+                "--profile",
+                "work",
+                "--harness",
+                "bash",
+                "--data",
+                "data dir",
+                "--cd",
+                "nested",
+                "--debug",
+                "--session",
+                "desk-original",
+                "--fork",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let parse_next = |app: &App, options| {
+            let cmd = restart::command(std::path::Path::new("orcli"), options, app);
+            crate::parse(cmd.get_args().map(|arg| arg.to_str().unwrap().to_owned())).unwrap()
+        };
+        let next = parse_next(&app, &options);
+        assert_eq!(next.resume_id.as_deref(), Some("desk-current"));
+        assert_eq!(next.data, options.data);
+        assert_eq!(next.harness, options.harness);
+        assert_eq!(next.profile, options.profile);
+        assert_eq!(next.mode.as_deref(), Some("plan"));
+        assert!(next.code_mode);
+        assert!(next.debug && next.folder.is_none() && !next.fork && !next.last);
+        assert!(next.extra_directories.is_empty());
+        let remote = crate::parse(["--ssh", "example", "--last"].map(String::from)).unwrap();
+        let next = parse_next(&app, &remote);
+        assert_eq!(next.ssh, remote.ssh);
+        assert_eq!(next.resume_id, app.task);
+        app.task = None;
+        let fresh = crate::parse(["--", "already sent"].map(String::from)).unwrap();
+        let next = parse_next(&app, &fresh);
+        assert!(next.initial_prompt.is_none() && next.resume_id.is_none());
+        assert_eq!(next.extra_directories, [PathBuf::from("other folder")]);
     }
 
     #[test]
@@ -805,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_quick_list_on_a_low_terminal_shows_its_selected_row_and_a_track() {
+    fn a_long_engine_modal_keeps_the_selected_row_visible_on_a_low_terminal() {
         let (tx, _) = channel();
         let mut app = App::new(None, tx, settings());
         app.update(engines());
@@ -821,33 +921,22 @@ mod tests {
         for size in [(80, 13), (80, 24)] {
             let rows = screen(&mut app, size.0, size.1);
             assert!(
-                rows.iter().any(|row| row.contains("❯ ")),
+                has(&rows, "┌─ Moteur") && has(&rows, "[✗]"),
                 "{size:?}: {rows:#?}"
             );
-            assert!(
-                has(&rows, "Moteur  › tape pour filtrer"),
-                "{size:?}: {rows:#?}"
-            );
-            assert!(
-                footer_row(&rows).trim().starts_with("↑↓:déplacer"),
-                "{size:?}: {rows:#?}"
-            );
+            assert!(has(&rows, "chercher :"), "{rows:#?}");
+            assert!(has(&rows, "Entrée choisir  |  Échap fermer"), "{rows:#?}");
+            let buffer = frame(&mut app, size.0, size.1);
+            let at = locate(&buffer, "◆ Moteur 0").unwrap();
+            assert_eq!(buffer[at].bg, theme::SELECTED_BG);
         }
-        // Longer than its rows: a track in its last column, its thumb FAINT at the top.
-        let buffer = frame(&mut app, 80, 24);
-        let (_, y) = locate(&buffer, "Moteur  ›").unwrap();
-        let right = 80 - 3;
-        assert_eq!(buffer[(right, y + 1)].bg, theme::FAINT);
-        let last = (y + 2..24)
-            .find(|&row| buffer[(right, row)].symbol() == "─")
-            .unwrap();
-        assert_eq!(buffer[(right, last - 1)].bg, theme::PANEL);
-        // Moved to the end: the selected row stays in view.
         for _ in 0..12 {
             press(&mut app, KeyCode::Down);
         }
-        let rows = screen(&mut app, 80, 13);
-        assert!(has(&rows, "❯ "), "{rows:#?}");
+        let buffer = frame(&mut app, 80, 13);
+        assert!(locate(&buffer, "◆ Moteur 0").is_none());
+        let at = locate(&buffer, "◆ Moteur 12").unwrap();
+        assert_eq!(buffer[at].bg, theme::SELECTED_BG);
     }
 
     #[test]
@@ -942,6 +1031,200 @@ mod tests {
     }
 
     #[test]
+    fn claude_init_displays_the_running_model_before_a_response_report() {
+        use crate::i18n::{with, Lang};
+        for (lang, model_label, running_label, response_label) in [
+            (Lang::Fr, "Modèle", "Modèle en cours", "Dernière réponse"),
+            (Lang::En, "Model", "Running model", "Last response"),
+        ] {
+            with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.settings.engine = Some("claude".into());
+                app.models = vec![
+                    json!({"id":"default","description":"Opus 5.5 · Best for everyday tasks","defaultEffort":"medium"}),
+                    json!({"id":"haiku","name":"Haiku 5.5","defaultEffort":"low"}),
+                ];
+                app.task = Some("desk-model".into());
+                app.busy = true;
+                app.settings.chrome.status_line = Some(vec![super::chrome::StatusItem::Model]);
+                app.transcript.begin_turn(transcript::Head {
+                    family: app.family(),
+                    engine: app.engine_name(),
+                    model: "Opus 5.5".into(),
+                    effort: Some("medium".into()),
+                });
+                app.transcript.push(Item::Assistant {
+                    text: "Preview".into(),
+                    live: false,
+                });
+                let update = |app: &mut App, event| {
+                    app.update(Msg::Daemon(crate::daemon::Incoming::Event(event)));
+                };
+                let activity = |app: &mut App, task, seq, kind, payload| {
+                    update(
+                        app,
+                        json!({"type":"activity","taskId":task,"seq":seq,"kind":kind,"payload":payload}),
+                    );
+                };
+                let status_row = |rows: &[String], label: &str, value: &str| {
+                    rows.iter()
+                        .any(|row| row.contains(label) && row.contains(value))
+                };
+                let previous = json!({"seq":6,"turn":1,"kind":"engine.claude.model_ran",
+                    "payload":{"model":"claude-opus-4-7","requested":null,"source":"message"}});
+                activity(&mut app, "desk-model", 7, "turn.started", json!({}));
+                assert!(has(&screen(&mut app, 144, 44), "◆ Opus 5.5"));
+                activity(
+                    &mut app,
+                    "desk-model",
+                    10,
+                    "engine.claude.init",
+                    json!({"model":"claude-sonnet-5-5"}),
+                );
+                app.update(Msg::Reply(
+                    Call::Activity("desk-model".into()),
+                    Ok(json!([previous])),
+                ));
+                activity(
+                    &mut app,
+                    "desk-model",
+                    11,
+                    "engine.claude.usage",
+                    json!({
+                        "modelUsage":{"claude-haiku-5-5":{"outputTokens":9999}}
+                    }),
+                );
+                activity(
+                    &mut app,
+                    "other-task",
+                    12,
+                    "engine.claude.init",
+                    json!({"model":"claude-haiku-5-5"}),
+                );
+                let rows = screen(&mut app, 144, 44);
+                assert!(
+                    has(&rows, &format!("{model_label:<9}Sonnet 5.5")),
+                    "{rows:#?}"
+                );
+                assert!(has(&rows, "◆ Sonnet 5.5 · medium"), "{rows:#?}");
+                assert!(has(&rows, "Sonnet 5.5 (medium) · auto"), "{rows:#?}");
+                assert!(rows
+                    .iter()
+                    .any(|row| row.contains("[") && row.contains(" · Sonnet 5.5 ")));
+                assert!(!has(&rows, "Opus 4.7"));
+
+                app.editor.set("/status".into());
+                press(&mut app, KeyCode::Enter);
+                let status = screen(&mut app, 144, 52);
+                assert!(
+                    status_row(&status, running_label, "Sonnet 5.5"),
+                    "{status:#?}"
+                );
+                assert!(
+                    status_row(&status, response_label, "claude-opus-4-7"),
+                    "{status:#?}"
+                );
+                assert!(!has(&status, "claude-haiku-5-5"));
+                press(&mut app, KeyCode::Esc);
+
+                app.settings.model = Some("haiku".into());
+                activity(
+                    &mut app,
+                    "desk-model",
+                    13,
+                    "engine.claude.model_ran",
+                    json!({
+                        "model":"claude-opus-5-5","requested":null,
+                        "advertised":"claude-sonnet-5-5","source":"message"
+                    }),
+                );
+                let rows = screen(&mut app, 144, 44);
+                assert!(has(&rows, "◆ Opus 5.5 · medium"), "{rows:#?}");
+                assert!(has(&rows, "Haiku 5.5 (low) · auto"), "{rows:#?}");
+                app.editor.set("/status".into());
+                press(&mut app, KeyCode::Enter);
+                let status = screen(&mut app, 144, 52);
+                assert!(
+                    status_row(&status, running_label, "Opus 5.5"),
+                    "{status:#?}"
+                );
+                assert!(
+                    status_row(&status, response_label, "claude-opus-5-5"),
+                    "{status:#?}"
+                );
+                app.settings.engine = Some("codex".into());
+                let status = screen(&mut app, 144, 52);
+                assert!(
+                    !has(&status, running_label) && !has(&status, response_label),
+                    "{status:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn cache_diagnostics_move_to_usage_without_hiding_actionable_notices() {
+        use crate::i18n::{with, Lang};
+        for (lang, reading) in [
+            (
+                Lang::Fr,
+                "Dernière baisse · 31 000 jetons réutilisés en moins",
+            ),
+            (Lang::En, "Last drop · 31,000 fewer tokens reused"),
+        ] {
+            with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.task = Some("desk-notices".into());
+                app.update(engines());
+                let send = |app: &mut App, event| {
+                    app.update(Msg::Daemon(crate::daemon::Incoming::Event(event)));
+                };
+                for (seq, kind, text) in [
+                    (7, "cache.miss", "Prompt cache missed: 31\u{202f}000 tokens sent again without the cache (start of the context changed)"),
+                    (8, "cache.model_change", "Changing model to Sonnet may resend about 31\u{202f}000 tokens without the cache."),
+                    (9, "turn.steer_unconfirmed", "Delivery unconfirmed for follow-up “Check the schema”. It will not be resent."),
+                ] {
+                    send(&mut app, json!({"type":"activity", "taskId":"desk-notices", "seq":seq, "kind":kind, "payload":{"preview":"Check the schema"}}));
+                    send(&mut app, json!({"type":"entries", "taskId":"desk-notices", "seq":seq, "entries":[{
+                        "role":"assistant", "content":[{"type":"notice","kind":kind,"text":text}]
+                    }]}));
+                }
+                let rows = screen(&mut app, 160, 44);
+                assert!(
+                    !has(&rows, "Prompt cache missed") && !has(&rows, "Cache du prompt manqué")
+                );
+                for text in [
+                    "Changing model to Sonnet may resend about 31\u{202f}000 tokens without the cache.",
+                    "Delivery unconfirmed for follow-up “Check the schema”. It will not be resent.",
+                ] {
+                    assert_eq!(rows.iter().filter(|row| row.contains(text)).count(), 1, "{rows:#?}");
+                }
+                assert!(app
+                    .sent
+                    .borrow()
+                    .iter()
+                    .all(|(method, _)| *method != "harness_send"));
+                app.editor.set("/status".into());
+                press(&mut app, KeyCode::Enter);
+                app.update(Msg::Reply(
+                    Call::StatusReport(1, status::StatusRead::Cache),
+                    Ok(json!([{"kind":"cache.miss", "payload":{"missedTokens":31000}}])),
+                ));
+                press(&mut app, KeyCode::Right);
+                press(&mut app, KeyCode::Right);
+                let rows = screen(&mut app, 160, 44);
+                assert_eq!(
+                    rows.iter().filter(|row| row.contains(reading)).count(),
+                    1,
+                    "{rows:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
     fn status_shows_reported_context_quotas_and_usage_by_period() {
         use super::status::{StatusRead, DAY_MS, SLOT_MS};
         let (tx, _) = channel();
@@ -951,7 +1234,6 @@ mod tests {
         app.task = Some("desk-status".into());
         app.activity.tokens = Some(12_000);
         app.activity.window = Some(100_000);
-        app.activity.ran = Some("claude-sonnet-5-5".into());
         app.transcript.limit = Some("seven_day: allowed_warning".to_owned());
         app.editor.set("/etat".into());
         press(&mut app, KeyCode::Enter);
@@ -1028,11 +1310,7 @@ mod tests {
         assert!(!has(&status, "sans nombre"), "{status:#?}");
         assert!(!has(&status, "Entrée période"), "{status:#?}");
         assert!(has(&status, "Tab/←→ onglets"), "{status:#?}");
-        // The engine said another model answered than the one named: told, in its words.
-        assert!(
-            has(&status, "Dernier tour   claude-sonnet-5-5"),
-            "{status:#?}"
-        );
+        assert!(!has(&status, "Dernière réponse"), "{status:#?}");
         press(&mut app, KeyCode::Right);
         tab(
             &mut app,
@@ -1102,6 +1380,15 @@ mod tests {
             KeyModifiers::SHIFT,
         ))));
         tab(&mut app, &["Jetons au total     57"]);
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let stats = screen(&mut app, 120, 55);
+            assert!(has(&stats, "Total tokens"), "{stats:#?}");
+            assert!(has(&stats, "Status  Config  Usage  Stats"), "{stats:#?}");
+            press(&mut app, KeyCode::Right);
+            let status = screen(&mut app, 120, 55);
+            assert!(has(&status, "desk-status"), "{status:#?}");
+            assert!(has(&status, "What fills the context"), "{status:#?}");
+        });
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -1181,6 +1468,43 @@ mod tests {
             // The opening screen's card does not show beside it.
             assert!(!has(&shown, "▀▀▀▀"), "{shown:#?}");
             assert!(!has(&shown, "maj+entrée"), "{shown:#?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_unavailable_mcp_listing_tells_the_user_in_both_languages() {
+        use crate::i18n::{with, Lang};
+        for (lang, empty, error) in [
+            (
+                Lang::En,
+                "no MCP server: a adds one",
+                "fixture listing unavailable",
+            ),
+            (
+                Lang::Fr,
+                "aucun serveur MCP : a en ajoute un",
+                "liste de test indisponible",
+            ),
+        ] {
+            with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.update(engines());
+                app.editor.set("/mcp".to_owned());
+                press(&mut app, KeyCode::Enter);
+                let opening = app.mcps.opening;
+                app.update(Msg::Reply(
+                    Call::McpProject(opening, app.settings.folder.clone()),
+                    Ok(json!({})),
+                ));
+                app.update(Msg::Reply(
+                    Call::McpStatuses(opening),
+                    Err(error.to_owned()),
+                ));
+                let shown = screen(&mut app, 120, 45);
+                assert!(has(&shown, empty), "{shown:#?}");
+                assert_eq!(app.flash_text(), Some(error));
+            });
         }
     }
 
@@ -1542,7 +1866,7 @@ mod tests {
         type_text(&mut app, "ok");
         assert_eq!(app.editor.text(), "[Image #1] puis [Image #2] ok");
         assert_eq!(
-            app.images,
+            app.editor.images(),
             [paste::Image::Path(image.clone()), paste::Image::Path(image)]
         );
         // A path that names no file stays text.
@@ -1564,6 +1888,426 @@ mod tests {
         app.reduced_motion = false;
         app.transcript.push(Item::User("bonjour".into()));
         assert!(!app.bloub_moves());
+    }
+
+    #[test]
+    fn the_sidebar_and_status_show_extra_directories_as_a_list() {
+        use crate::i18n::{with, Lang};
+        for (lang, label) in [
+            (Lang::En, "Extra directories"),
+            (Lang::Fr, "Dossiers supplémentaires"),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("codex", "Codex"));
+                app.set_extra_directories(vec![
+                    "/fixture/shared files".to_owned(),
+                    "/fixture/tools".to_owned(),
+                ]);
+                let sidebar = screen(&mut app, 160, 45);
+                assert!(
+                    has(&sidebar, label)
+                        && has(&sidebar, "/fixture/shared files")
+                        && has(&sidebar, "/fixture/tools"),
+                    "{sidebar:#?}"
+                );
+                app.editor.set("/status".to_owned());
+                press(&mut app, KeyCode::Enter);
+                let report = screen(&mut app, 160, 45);
+                assert!(
+                    has(&report, label)
+                        && has(&report, "/fixture/shared files")
+                        && has(&report, "/fixture/tools"),
+                    "{report:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn configured_status_items_follow_the_requested_order_and_keep_the_default() {
+        use chrome::StatusItem::*;
+        let mut app = a_turn(("codex", "Codex"));
+        app.activity.tokens = Some(25);
+        app.activity.window = Some(100);
+        app.activity.usd = Some(1.25);
+        let default = screen(&mut app, 160, 45);
+        assert_eq!(
+            default
+                .iter()
+                .filter(|row| row.contains("Contexte 25 / 100 · 75 % restants"))
+                .count(),
+            1
+        );
+        app.settings.chrome.status_line = Some(Vec::new());
+        assert_eq!(screen(&mut app, 160, 45), default);
+        app.settings.chrome.composer_context = Some(false);
+        app.settings.chrome.status_line = Some(vec![Mode]);
+        let hidden = screen(&mut app, 160, 45);
+        assert!(!has(&hidden, "Contexte 25 / 100"));
+        assert!(has(&hidden, "25 / 100 jetons utilisés"));
+        assert!(!hidden[1].contains("25 / 100"));
+
+        app.settings.chrome.status_line = Some(vec![Mode, Folder, Context, Cost, Quota, Clock]);
+        app.quotas = json!({ "windows": [
+            {"limit": "five_hour", "used": 35},
+            {"limit": "seven_day", "used": 80},
+        ]});
+        let shown = screen(&mut app, 160, 45);
+        assert!(has(&shown, "auto · /projets/demo · Contexte 25 / 100 · 75 % restants · 1,25 $ · Limite de la semaine : 80 % utilisé"), "{shown:#?}");
+        assert!(redraw_after(&mut app, [Msg::Tick]));
+        assert!(!redraw_after(&mut app, [Msg::Tick]));
+    }
+
+    #[test]
+    fn model_switch_keeps_the_previous_reading_separate_until_the_new_request_arrives() {
+        use crate::i18n::{with, Lang};
+        for (lang, old, count, waiting, maximum, latest) in [
+            (
+                Lang::En,
+                "Previous · grok-4.7-build-fast",
+                "4,750 / 256k tokens",
+                "Awaiting next message",
+                "Context 500k max",
+                "10,000 / 500k tokens used",
+            ),
+            (
+                Lang::Fr,
+                "Précédent · grok-4.7-build-fast",
+                "4 750 / 256 k jetons",
+                "En attente du prochain message",
+                "Contexte 500 k max.",
+                "10 000 / 500 k jetons utilisés",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("grok", "Grok"));
+                let task = app.task.clone().unwrap();
+                app.settings.model = Some("grok-4.7-build-fast".into());
+                app.models = vec![
+                    json!({"id":"grok-4.7-build-fast","contextWindow":256000}),
+                    json!({"id":"grok-4.7","contextWindow":256000,"contextWindows":[256000,500000],"autoCompact":"history"}),
+                ];
+                let usage = |seq: u64, id: &str, total: u64, window: u64| {
+                    Msg::Daemon(Incoming::Event(json!({
+                        "type":"activity","taskId":task,"kind":"engine.grok.usage","seq":seq,
+                        "payload":{"usage":{"model":id,"totalTokens":total,"contextWindow":window}}
+                    })))
+                };
+                app.update(usage(1, "grok-4.7-build-fast", 4750, 256000));
+                for text in ["/model grok-4.7", "context", "500k", "apply"] {
+                    type_text(&mut app, text);
+                    press(&mut app, KeyCode::Enter);
+                }
+                assert!(app.dialog.is_none());
+                let rows = screen(&mut app, 180, 44);
+                for expected in [old, count, waiting, maximum] {
+                    assert!(has(&rows, expected), "{expected} {rows:#?}");
+                }
+                assert!(!has(&rows, "Effort") && !has(&rows, "98%") && !has(&rows, "98 %"));
+                assert!(!has(&screen(&mut app, 54, 18), old));
+                app.update(usage(2, "grok-4.7", 10000, 500000));
+                let rows = screen(&mut app, 180, 44);
+                assert!(has(&rows, latest) && !has(&rows, old) && !has(&rows, count));
+            });
+        }
+    }
+
+    #[test]
+    fn grok_context_shows_the_same_catalog_estimate_in_both_places() {
+        use crate::i18n::{with, Lang};
+        for (lang, remaining, detail, unknown) in [
+            (
+                Lang::En,
+                "≈97% left",
+                "7,038 / 256k tokens used",
+                "7,038 tokens · limit unknown",
+            ),
+            (
+                Lang::Fr,
+                "≈97 % restants",
+                "7 038 / 256 k jetons utilisés",
+                "7 038 jetons · limite inconnue",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("grok", "Grok"));
+                app.settings.model = Some("grok-4.7-build-fast".into());
+                let task = app.task.clone().unwrap();
+                let usage = |seq: u64, window: u64| {
+                    Msg::Daemon(Incoming::Event(json!({
+                        "type":"activity", "taskId":task, "seq":seq, "kind":"engine.grok.usage",
+                        "payload":{"usage":{"model":"grok-4.7-build-fast","totalTokens":7038,"contextWindow":window}}
+                    })))
+                };
+                app.update(usage(1, 256000));
+                let rows = screen(&mut app, 144, 38);
+                assert!(has(&rows, detail), "{rows:#?}");
+                assert_eq!(rows.iter().filter(|row| row.contains(remaining)).count(), 2);
+                assert!(rows
+                    .iter()
+                    .any(|row| row.contains("╰") && row.contains(remaining)));
+                assert!(has(&rows, &"█".repeat(34)));
+                app.update(usage(2, 0));
+                let rows = screen(&mut app, 144, 38);
+                assert!(has(&rows, unknown) && !has(&rows, remaining), "{rows:#?}");
+            });
+        }
+    }
+
+    #[test]
+    fn composer_context_and_sidebar_share_the_reading_without_repeating_it_above() {
+        use crate::i18n::{with, Lang};
+        for (lang, full, short, remaining, detail, stop) in [
+            (
+                Lang::En,
+                "Context 13k / 258k · 95% left",
+                "Context 95% left",
+                "95% left",
+                "12,547 / 258k tokens used",
+                "[stop]",
+            ),
+            (
+                Lang::Fr,
+                "Contexte 13 k / 258 k · 95 % restants",
+                "Contexte 95 % restants",
+                "95 % restants",
+                "12 547 / 258 k jetons utilisés",
+                "[arrêt]",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("codex", "Codex"));
+                app.settings.model = Some("GPT-6.3-Astra".into());
+                app.activity.tokens = Some(12_547);
+                app.activity.window = Some(258_000);
+                app.busy = true;
+                app.transcript.delta("text", "Hello");
+                for (columns, label) in [(120, full), (80, full), (60, short), (42, "")] {
+                    let rows = screen(&mut app, columns, 40);
+                    let border = rows
+                        .iter()
+                        .find(|s| s.contains('╰') && s.contains("auto ─╯"))
+                        .unwrap();
+                    assert!(border.contains("GPT-6.3-Astra"), "{border}");
+                    if label.is_empty() {
+                        assert!(
+                            !border.contains("Context") && !border.contains("95"),
+                            "{border}"
+                        );
+                    } else {
+                        assert!(
+                            border.contains(&format!("╰─ {label} ─")),
+                            "{columns}: {border}"
+                        );
+                    }
+                    assert!(!rows[1].contains("258"));
+                    assert!(rows
+                        .iter()
+                        .any(|r| r.contains(stop) && !r.contains("Context")));
+                    assert_eq!(
+                        rows.iter().filter(|r| r.contains(remaining)).count(),
+                        usize::from(columns >= 110) + usize::from(!label.is_empty()),
+                        "{rows:#?}"
+                    );
+                    if columns >= 110 {
+                        assert!(has(&rows, detail));
+                        assert!(has(&rows, &format!("{}░░", "█".repeat(34))));
+                    }
+                }
+                app.settings.effort = Some("medium".into());
+                let narrow = screen(&mut app, 60, 30);
+                let label = tr!("Context 95% left", "Ctx 95 % restants");
+                assert!(
+                    narrow.iter().any(|row| row.contains(label)
+                        && row.contains("GPT-6.3-Astra (medium) · auto ─╯")),
+                    "{narrow:#?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn composer_context_setting_is_saved_without_changing_the_sidebar_or_other_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, r#"{"timestamps":false}"#).unwrap();
+        let mut app = a_turn(("codex", "Codex"));
+        app.settings.user = Some(directory.path().to_owned());
+        app.activity.tokens = Some(64_000);
+        app.activity.window = Some(256_000);
+        let open = |app: &mut App, command: &str| {
+            app.editor.set(command.into());
+            press(app, KeyCode::Enter);
+        };
+        open(&mut app, "/config");
+        let menu = screen(&mut app, 140, 38);
+        assert!(
+            has(&menu, "Contexte dans la saisie") && has(&menu, "Activé"),
+            "{menu:#?}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"timestamps":false}"#
+        );
+        open(&mut app, "/réglages");
+        press(&mut app, KeyCode::Enter);
+        let hidden = screen(&mut app, 140, 38);
+        assert!(!has(&hidden, "Contexte 64 k / 256 k"));
+        assert!(has(&hidden, "64 000 / 256 k jetons utilisés") && has(&hidden, "75 % restants"));
+        let (defaults, _) = crate::config::resolve(Some(&path), None, None).unwrap();
+        assert_eq!(defaults.chrome.composer_context, Some(false));
+        assert_eq!(defaults.chrome.timestamps, Some(false));
+        app.settings.chrome = defaults.chrome;
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            open(&mut app, "/config");
+            let menu = screen(&mut app, 140, 38);
+            assert!(
+                has(&menu, "Composer context") && has(&menu, "Off"),
+                "{menu:#?}"
+            );
+            press(&mut app, KeyCode::Enter);
+            assert!(has(
+                &screen(&mut app, 80, 30),
+                "╰─ Context 64k / 256k · 75% left"
+            ));
+        });
+        let (defaults, _) = crate::config::resolve(Some(&path), None, None).unwrap();
+        assert_eq!(defaults.chrome.composer_context, Some(true));
+        std::fs::write(&path, "invalid").unwrap();
+        open(&mut app, "/config");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.dialog, Some(dialog::Dialog::Notice { message, .. }) if message.contains("config.json"))
+        );
+        assert!(has(&screen(&mut app, 100, 26), "[✗]"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid");
+        assert_eq!(app.settings.chrome.composer_context, Some(true));
+    }
+
+    #[test]
+    fn status_context_fits_between_the_live_action_and_controls() {
+        use crate::i18n::{with, Lang};
+        for (lang, action, full, short, stop) in [
+            (
+                Lang::Fr,
+                "Codex écrit",
+                "Contexte 64 k / 256 k · 75 % restants",
+                "Contexte 75 % restants",
+                "[arrêt]",
+            ),
+            (
+                Lang::En,
+                "Codex is writing",
+                "Context 64k / 256k · 75% left",
+                "Context 75% left",
+                "[stop]",
+            ),
+        ] {
+            with(lang, || {
+                let mut app = a_turn(("codex", "Codex"));
+                app.settings.chrome.status_line = Some(vec![chrome::StatusItem::Context]);
+                app.settings.chrome.composer_context = Some(false);
+                app.busy = true;
+                app.activity.tokens = Some(64_000);
+                app.activity.window = Some(256_000);
+                app.transcript.delta("text", "Réponse");
+                for (columns, expected) in [(120, full), (80, full), (60, short), (42, "")] {
+                    let rows = screen(&mut app, columns, 24);
+                    let at = rows.iter().position(|row| row.contains(stop)).unwrap();
+                    let row = &rows[at];
+                    let left = row
+                        .split("  ")
+                        .find(|part| part.contains(action))
+                        .unwrap_or("");
+                    let expected = if expected.is_empty() {
+                        action.to_owned()
+                    } else {
+                        format!("{action} · {expected}")
+                    };
+                    assert!(left.ends_with(&expected), "{columns}: {row:?}");
+                    assert!(rows[at + 2].contains('╭'), "{rows:#?}");
+                }
+                for n in 0..40 {
+                    app.transcript.push(Item::Info(format!("line {n}")));
+                }
+                frame(&mut app, 80, 24);
+                press(&mut app, KeyCode::PageUp);
+                let buffer = frame(&mut app, 80, 24);
+                let (x, y) = locate(&buffer, &format!("[↓]{stop}")).unwrap();
+                assert_eq!(locate(&buffer, "75").unwrap().1, y);
+                tap(&mut app, x + 1, y);
+                assert!(app.reading.anchor.is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn status_context_needs_both_counts_from_the_same_request() {
+        let mut app = a_turn(("codex", "Codex"));
+        let task = app.task.clone().unwrap();
+        for usage in [
+            json!({"last":{"totalTokens":64000}}),
+            json!({"last":{"totalTokens":64000}, "modelContextWindow":0}),
+            json!({"last":{"outputTokens":25}, "total":{"totalTokens":64000}, "modelContextWindow":256000}),
+        ] {
+            app.update(Msg::Reply(
+                Call::Activity(task.clone()),
+                Ok(json!([
+                    {"seq":1, "kind":"budget.usage", "payload":{"added":{"tokens":42000}}},
+                    {"seq":2, "kind":"engine.codex.usage", "payload":{"tokenUsage":usage}}
+                ])),
+            ));
+            let rows = screen(&mut app, 80, 24);
+            assert!(!has(&rows, "Contexte"), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn status_context_tracks_current_usage_and_compaction() {
+        let mut app = a_turn(("codex", "Codex"));
+        let task = app.task.clone().unwrap();
+        let usage = |seq: u64, tokens: u64| {
+            json!({
+                "type":"activity", "taskId":task, "seq":seq, "kind":"engine.codex.usage",
+                "payload":{"tokenUsage":{"last":{"totalTokens":tokens}, "modelContextWindow":256_000}}
+            })
+        };
+        for (seq, tokens, remaining, color) in [
+            (1, 179_200, "30 % restants", theme::YELLOW),
+            (2, 230_400, "10 % restants", theme::RED),
+            (3, 256_000, "0 % restants", theme::RED),
+            (4, 257_000, "0 % restants", theme::RED),
+        ] {
+            app.update(Msg::Daemon(Incoming::Event(usage(seq, tokens))));
+            let buffer = frame(&mut app, 80, 24);
+            let at = locate(&buffer, remaining).expect(remaining);
+            assert_eq!(buffer[at].fg, color);
+        }
+        let compacted = json!({"seq":5,"kind":"engine.codex.compacted"});
+        let old = usage(4, 257_000);
+        app.update(Msg::Reply(
+            Call::Activity(task.clone()),
+            Ok(json!([old, compacted])),
+        ));
+        assert!(!has(&screen(&mut app, 80, 24), "Contexte"));
+        app.update(Msg::Daemon(Incoming::Event(usage(6, 64_000))));
+        app.update(Msg::Reply(
+            Call::Activity("another-task".into()),
+            Ok(json!([usage(7, 256_000)])),
+        ));
+        assert!(has(
+            &screen(&mut app, 80, 24),
+            "Contexte 64 k / 256 k · 75 % restants"
+        ));
+        app.update(Msg::Reply(
+            Call::Activity(task.clone()),
+            Ok(json!([old, compacted, usage(6, 64_000)])),
+        ));
+        assert!(has(
+            &screen(&mut app, 80, 24),
+            "Contexte 64 k / 256 k · 75 % restants"
+        ));
     }
 
     #[test]
@@ -1643,6 +2387,14 @@ mod tests {
         assert!(at("Ajouter --version") < at("Plan prêt"), "{planned:#?}");
         assert!(has(&planned, "construire · auto"), "{planned:#?}");
         assert!(has(&planned, "affiner le plan"), "{planned:#?}");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let shown = screen(&mut app, 100, 30);
+            assert!(
+                has(&shown, "Plan ready") && has(&shown, "build · auto"),
+                "{shown:#?}"
+            );
+            assert!(has(&shown, "keep planning"), "{shown:#?}");
+        });
         assert!(!has(&planned, "Ask anything"), "{planned:#?}");
         // A question comes before that choice: its options, then the free answer.
         app.questions.push_back(
@@ -1660,6 +2412,14 @@ mod tests {
         assert!(has(&asked, "[ ] PostgreSQL   recommandé"), "{asked:#?}");
         assert!(has(&asked, "[x] SQLite"), "{asked:#?}");
         assert!(has(&asked, "Autre :"), "{asked:#?}");
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let shown = screen(&mut app, 100, 30);
+            assert!(
+                has(&shown, "Question 1/2 · Base") && has(&shown, "Other:"),
+                "{shown:#?}"
+            );
+            assert!(has(&shown, "waiting for your answer"), "{shown:#?}");
+        });
         assert!(has(&asked, "en attente de ta réponse"), "{asked:#?}");
         assert!(!has(&asked, "Plan prêt"), "{asked:#?}");
         press(&mut app, KeyCode::Tab);
@@ -1977,6 +2737,9 @@ mod tests {
         assert_eq!(app.title.as_deref(), Some("Titre du sélecteur"));
         type_text(&mut app, "/renommer Le nouveau titre");
         press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Titre du sélecteur"));
+        assert!(has(&screen(&mut app, 120, 26), "› Le nouveau titre"));
+        press(&mut app, KeyCode::Enter);
         assert!(has(&screen(&mut app, 120, 26), "Le nouveau titre"));
         assert!(epilogue(&app).unwrap().contains("Le nouveau titre"));
         assert_eq!(
@@ -2103,6 +2866,9 @@ mod tests {
         assert_eq!(app.title.as_deref(), Some("Nouveau titre"));
         type_text(&mut app, "/renommer Dernier titre");
         press(&mut app, KeyCode::Enter);
+        assert_eq!(app.title.as_deref(), Some("Nouveau titre"));
+        assert!(has(&screen(&mut app, 120, 26), "› Dernier titre"));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.sent.borrow().last().unwrap(),
             &(
@@ -2176,6 +2942,31 @@ mod tests {
     }
 
     #[test]
+    fn clicking_outside_a_list_dismisses_it_and_consumes_the_click() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        type_text(&mut app, "/help");
+        press(&mut app, KeyCode::Enter);
+        let (left, row) = find(&mut app, "[✗]");
+        click(&mut app, left - 1, row);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Help(_))));
+        click(&mut app, 0, 0);
+        assert!(app.dialog.is_none());
+        assert!(app.editor.is_empty());
+
+        frame(&mut app, 100, 30);
+        let (area, _) = app.drawn.borrow().toolbar[0];
+        type_text(&mut app, "/lang");
+        press(&mut app, KeyCode::Enter);
+        frame(&mut app, 100, 30);
+        assert!(app.dialog.is_some());
+        click(&mut app, area.x, area.y);
+        assert!(app.dialog.is_none());
+        assert_eq!(crate::i18n::lang(), crate::i18n::Lang::Fr);
+    }
+
+    #[test]
     fn a_click_selects_a_placeholder_and_backspace_removes_it() {
         let dir = tempfile::tempdir().unwrap();
         let (first, second) = (dir.path().join("a.png"), dir.path().join("b.png"));
@@ -2198,19 +2989,19 @@ mod tests {
         // Backspace removes it whole; the other one is #1 now, with its own image.
         press(&mut app, KeyCode::Backspace);
         assert_eq!(app.editor.text(), " [Image #1] ");
-        assert_eq!(app.images, [paste::Image::Path(second)]);
+        assert_eq!(app.editor.images(), [paste::Image::Path(second)]);
         // Typed text takes the place of a selection; a click elsewhere puts the cursor there.
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
         type_text(&mut app, "x");
         assert_eq!(app.editor.text(), " x ");
-        assert!(app.images.is_empty());
+        assert!(app.editor.images().is_empty());
         let (x, y) = find(&mut app, " x ");
         click(&mut app, x, y);
         assert_eq!((app.editor.split().0, app.editor.selection()), ("", None));
         // An arrow forgets a selection without touching the text.
-        app.editor.set("[Image #1]".into());
-        app.images = vec![paste::Image::Path(first)];
+        app.editor.take();
+        app.editor.insert_image(paste::Image::Path(first));
         let (x, y) = find(&mut app, "[Image #1]");
         click(&mut app, x, y);
         press(&mut app, KeyCode::Left);
@@ -2535,7 +3326,7 @@ mod tests {
         let rows = screen(&mut app, 100, 30).join("\n");
         assert!(rows.contains("code expiré"), "{rows}");
         assert!(
-            rows.contains("échap pour fermer · /login pour réessayer"),
+            rows.contains("échap pour fermer · /connect pour réessayer"),
             "{rows}"
         );
         assert!(!rows.contains("entrée pour envoyer"), "{rows}");
@@ -2584,11 +3375,20 @@ mod tests {
     }
 
     #[test]
+    fn login_regression_retry_survives_a_long_error_in_ten_rows() {
+        let mut app = claude_box(None);
+        app.update(Msg::Reply(Call::Login(0), Err("refusée ".repeat(100))));
+        let rows = screen(&mut app, 32, 10).join("\n");
+        assert!(rows.contains("refusée") && rows.contains('…'), "{rows}");
+        assert!(rows.contains("/connect pour réessayer"), "{rows}");
+    }
+
+    #[test]
     fn a_narrow_ended_sign_in_says_login_whole() {
         let mut app = claude_box(None);
         app.update(Msg::Reply(Call::Login(0), Err("refusée".into())));
         let rows = screen(&mut app, 32, 30).join("\n");
-        assert!(rows.contains("/login pour réessayer"), "{rows}");
+        assert!(rows.contains("/connect pour réessayer"), "{rows}");
     }
 
     #[test]
@@ -2908,13 +3708,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_uses_the_last_finished_answer_and_flashes_when_there_is_none() {
+    fn copy_offers_the_last_finished_answer_or_explains_why_it_is_missing() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
         type_text(&mut app, "/copy");
         press(&mut app, KeyCode::Enter);
         assert!(has(&screen(&mut app, 80, 20), "aucune réponse à copier"));
         assert!(app.copy.borrow().is_none());
+        press(&mut app, KeyCode::Esc);
 
         app.transcript.push(Item::Assistant {
             text: "**Réponse achevée**\n\n- premier point".into(),
@@ -2930,6 +3731,9 @@ mod tests {
         app.busy = true;
         type_text(&mut app, "/copier");
         press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 80, 20), "réponse entière"));
+        assert!(app.copy.borrow().is_none());
+        press(&mut app, KeyCode::Enter);
         assert!(app.dialog.is_none());
         assert_eq!(
             app.copy.borrow_mut().take().as_deref(),
@@ -2944,6 +3748,9 @@ mod tests {
         );
         app.busy = false;
         type_text(&mut app, "/copy");
+        press(&mut app, KeyCode::Enter);
+        assert!(has(&screen(&mut app, 80, 20), "réponse entière"));
+        assert!(app.copy.borrow().is_none());
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.copy.borrow_mut().take().as_deref(),
@@ -3144,13 +3951,19 @@ mod tests {
                 app.update(Msg::Tick);
             }
             let shown = screen(&mut app, 100, 30);
-            assert!(has(&shown, "restart orcli to use it"), "{shown:#?}");
+            assert!(
+                has(&shown, "harness 0.3.1+abc installed · /restart"),
+                "{shown:#?}"
+            );
             // In a session under 110 columns, no sidebar: the status line says it.
             type_text(&mut app, "ajoute un test");
             press(&mut app, KeyCode::Enter);
             app.busy = false;
             let shown = screen(&mut app, 100, 30);
-            assert!(has(&shown, "restart orcli to use it"), "{shown:#?}");
+            assert!(
+                has(&shown, "harness 0.3.1+abc installed · /restart"),
+                "{shown:#?}"
+            );
         });
     }
 
@@ -3175,9 +3988,11 @@ mod tests {
                 },
             ))));
             let shown = screen(&mut app, 140, 40);
-            // In the sidebar's 40 columns, over two rows; the toast says what the install did.
-            assert!(has(&shown, "orcli 0.2.0 installed · restart"), "{shown:#?}");
-            assert!(has(&shown, "orcli to use it"), "{shown:#?}");
+            // The action now fits on one row alongside the installed version.
+            assert!(
+                has(&shown, "orcli 0.2.0 installed · /restart"),
+                "{shown:#?}"
+            );
             assert!(has(&shown, "✓ orcli 0.1.0 → 0.2.0"), "{shown:#?}");
             // An update that installed nothing (a source build told to rebuild) keeps no
             // restart reminder.
@@ -3188,7 +4003,7 @@ mod tests {
                 },
             ))));
             let shown = screen(&mut app, 140, 40);
-            assert!(!has(&shown, "installed · restart"), "{shown:#?}");
+            assert!(!has(&shown, "installed · /restart"), "{shown:#?}");
             assert!(
                 has(&shown, "✓ orcli 0.1.0 is built from the sources"),
                 "{shown:#?}"
@@ -3197,7 +4012,7 @@ mod tests {
             app.update(Msg::Update(Event::Installed(Err("offline".into()))));
             let shown = screen(&mut app, 140, 40);
             assert!(has(&shown, "update failed: offline"), "{shown:#?}");
-            assert!(!has(&shown, "installed · restart"), "{shown:#?}");
+            assert!(!has(&shown, "installed · /restart"), "{shown:#?}");
         });
     }
 
@@ -3389,10 +4204,8 @@ mod tests {
             press(app, KeyCode::Enter);
         };
         command(&mut app, "/annuler");
-        assert!(app
-            .flash_text()
-            .unwrap()
-            .contains("harness est trop ancien"));
+        assert!(has(&screen(&mut app, 100, 24), "harness est trop ancien"));
+        press(&mut app, KeyCode::Esc);
         assert!(!app
             .sent
             .borrow()
@@ -3493,6 +4306,8 @@ mod tests {
 
         app.busy = true;
         command(&mut app, "/undo");
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Confirm { .. })));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.sent.borrow().last().unwrap().0, "harness_undo_turn");
         let reason = "l’agent travaille encore : attends la fin du tour pour modifier un tour";
         app.update(Msg::Reply(
@@ -3502,6 +4317,8 @@ mod tests {
         assert_eq!(app.flash_text(), Some(reason));
         assert!(app.busy);
         command(&mut app, "/retablir");
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Confirm { .. })));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.sent.borrow().last().unwrap().0, "harness_redo_turn");
         let reason = "aucun tour à rétablir";
         app.update(Msg::Reply(
@@ -3525,10 +4342,8 @@ mod tests {
             Ok(json!({ "compactionProtocol": 0 })),
         ));
         submit(&mut app, "/compacter");
-        assert!(app
-            .flash_text()
-            .unwrap()
-            .contains("harness est trop ancien"));
+        assert!(has(&screen(&mut app, 100, 24), "harness est trop ancien"));
+        press(&mut app, KeyCode::Esc);
         assert!(!app
             .sent
             .borrow()
@@ -3540,6 +4355,8 @@ mod tests {
         ));
         app.busy = true;
         submit(&mut app, "/compact");
+        assert!(has(&screen(&mut app, 100, 24), "Exécuter /compact"));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(app.sent.borrow().last().unwrap().0, "harness_compact");
         let reason = "la compaction exige une session inactive";
         app.update(Msg::Reply(Call::Compact(task.into()), Err(reason.into())));
@@ -3547,6 +4364,8 @@ mod tests {
         assert!(app.busy);
         app.busy = false;
         submit(&mut app, "/compacter");
+        assert!(has(&screen(&mut app, 100, 24), "Exécuter /compact"));
+        press(&mut app, KeyCode::Enter);
         assert_eq!(
             app.sent.borrow().last().unwrap(),
             &("harness_compact", json!({ "taskId": task }))
@@ -3842,6 +4661,50 @@ mod tests {
     }
 
     #[test]
+    fn grok_first_device_code_is_shown_once_in_both_languages() {
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Fr] {
+            crate::i18n::with(lang, || {
+                let (tx, _) = channel();
+                let mut app = App::new(None, tx, settings());
+                app.update(Msg::Reply(
+                    Call::Engines,
+                    Ok(json!([{
+                        "id": "grok", "name": "Grok", "accounts": true,
+                        "provider": "grok", "loginMethods": ["device"]
+                    }])),
+                ));
+                type_text(&mut app, "/connect grok");
+                press(&mut app, KeyCode::Enter);
+                app.update(Msg::Reply(
+                    Call::Account(0, app.logins["grok"].generation),
+                    Ok(json!({"connected":false})),
+                ));
+                app.update(Msg::Reply(
+                    Call::Instances(app.listing_generation),
+                    Ok(json!([])),
+                ));
+                let Some(dialog::Dialog::SignIn(open)) = &app.dialog else {
+                    panic!("expected Grok sign-in")
+                };
+                let attempt = open.attempt;
+                let device = json!({"url":"https://example.invalid/activate", "code":"MOCK-1843"});
+                for (width, height) in [(186, 50), (74, 20), (44, 13)] {
+                    app.update(Msg::Reply(
+                        Call::LoginDeviceCode(attempt),
+                        Ok(device.clone()),
+                    ));
+                    let rows = screen(&mut app, width, height).join("\n");
+                    assert_eq!(rows.matches("MOCK-1843").count(), 1);
+                    assert!(rows.contains("  MOCK-1843") && rows.contains("example.invalid"));
+                    assert!(rows.contains("ctrl+y"));
+                }
+                app.update(Msg::Reply(Call::LoginDeviceCode(attempt), Ok(json!(null))));
+                assert!(!has(&screen(&mut app, 74, 20), "MOCK-1843"));
+            });
+        }
+    }
+
+    #[test]
     fn a_device_code_sign_in_says_where_to_go_and_the_code_no_browser() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
@@ -3874,6 +4737,7 @@ mod tests {
             "{rows}"
         );
         assert!(rows.contains("  ABCD-1234"), "{rows}");
+        assert_eq!(rows.matches("ABCD-1234").count(), 1);
         assert!(rows.contains("ctrl+y copie le code"), "{rows}");
         assert!(!rows.contains("navigateur"), "{rows}");
         // Accepted: the code goes, the box says the sign-in goes on.
@@ -3885,6 +4749,30 @@ mod tests {
         assert!(
             !rows.contains("ABCD-1234") && rows.contains("Code accepté"),
             "{rows}"
+        );
+    }
+
+    #[test]
+    fn the_sidebar_names_the_detached_worktree_and_copies_its_full_path() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.task = Some("desk-test".to_owned());
+        app.transcript.push(Item::User("test".into()));
+        app.update(Msg::Reply(Call::Worktree("desk-test".into()), Ok(json!([
+            {"payload": {"worktree": "/fixture/data/worktrees/desk-test", "base": "925cea3d9d3", "branch": "main"}}
+        ]))));
+        let rows = screen(&mut app, 130, 32);
+        assert!(has(&rows, "worktree isolé, détaché"));
+        assert!(has(&rows, "main @ 925cea3"));
+        crate::i18n::with(crate::i18n::Lang::En, || {
+            let rows = screen(&mut app, 130, 32);
+            assert!(has(&rows, "isolated worktree, detached"));
+        });
+        let area = app.drawn.borrow().worktree_path.as_ref().unwrap().0;
+        click(&mut app, area.x, area.y);
+        assert_eq!(
+            app.copy.take().as_deref(),
+            Some("/fixture/data/worktrees/desk-test")
         );
     }
 
@@ -4002,11 +4890,15 @@ mod tests {
         assert_eq!(buffer[(x + 3, y)].fg, theme::RED);
         assert!(has(&wide, "/appliquer pour les reporter"));
         // Nothing read from the journal yet: the context is not known.
+        let heading = wide
+            .iter()
+            .position(|row| row.ends_with("Contexte"))
+            .unwrap();
         assert!(
-            has(&wide, "Contexte") && has(&wide, "0 jetons"),
+            wide[heading + 1].ends_with("En attente du prochain message"),
             "{wide:#?}"
         );
-        assert!(has(&wide, "0 % utilisés") && has(&wide, "0,00 $ dépensés"));
+        assert!(!has(&wide, "restants") && has(&wide, "0,00 $ dépensés"));
         assert!(has(&wide, "Outils utilisés  0"));
         // The turn ends: the journal says what it spent.
         app.update(Msg::Daemon(Incoming::Event(
@@ -4022,16 +4914,22 @@ mod tests {
             ])),
         ));
         let after = screen(&mut app, 130, 30);
-        assert!(has(&after, "12 345 jetons"), "{after:#?}");
-        assert!(has(&after, "6 % utilisés") && has(&after, "0,12 $ dépensés"));
+        assert!(has(&after, "12 345 / 200 k jetons utilisés"), "{after:#?}");
+        assert!(after
+            .iter()
+            .any(|row| row.contains("Contexte ") && row.ends_with("94 % restants")));
+        assert!(has(&after, "0,12 $ dépensés"));
         assert!(has(&after, "Outils utilisés  1") && !has(&after, "Tours"));
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 130, 30);
-            assert!(has(&english, "Context") && has(&english, "12,345 tokens"));
-            assert!(has(&english, "6% used") && has(&english, "$0.12 spent"));
+            assert!(has(&english, "Context") && has(&english, "12,345 / 200k tokens used"));
+            assert!(english
+                .iter()
+                .any(|row| row.contains("Context ") && row.ends_with("94% left")));
+            assert!(has(&english, "$0.12 spent"));
             assert!(has(&english, "Tools Used  1"), "{english:#?}");
         });
-        // The first row, as Grok's: the folder, then the context and the sidebar's toggle.
+        // The folder and sidebar toggle stay on the first row. Context moves to the border.
         // Under a blank row, two columns in, as Grok's.
         assert!(
             after[0].trim_end_matches('│').trim().is_empty(),
@@ -4039,29 +4937,30 @@ mod tests {
         );
         assert!(after[1].starts_with("  /projets/demo"), "{after:#?}");
         assert!(
-            after[1].contains("12 k / 200 k │ [Panneau]  │"),
+            after[1].contains("[Panneau]  │") && !after[1].contains("200 k"),
             "{}",
             after[1]
         );
         crate::i18n::with(crate::i18n::Lang::En, || {
             let english = screen(&mut app, 130, 30);
             assert!(
-                english[1].contains("12k / 200k │ [Sidebar]"),
+                english[1].contains("[Sidebar]") && !english[1].contains("200k"),
                 "{}",
                 english[1]
             );
         });
-        // Too narrow for the sidebar: the conversation keeps the whole width, the context
-        // stays on the first row.
+        // Without the sidebar, the context is still on the composer.
         let narrow = screen(&mut app, 80, 30);
         assert!(has(&narrow, "◆ print(1)") && !has(&narrow, "Changements"));
         assert!(
-            narrow[1].ends_with("12 k / 200 k │ [Panneau]"),
+            narrow[1].ends_with("[Panneau]") && !narrow[1].contains("200 k"),
             "{}",
             narrow[1]
         );
+        assert!(has(&narrow, "╰─ Contexte 12 k / 200 k · 94 % restants"));
+        assert!(screen(&mut app, 34, 30)[1].ends_with("[Panneau]"));
         // Too narrow for both: the folder keeps the row.
-        let tight = screen(&mut app, 34, 30);
+        let tight = screen(&mut app, 24, 30);
         assert_eq!(tight[1], "  /projets/demo");
     }
 
@@ -4069,6 +4968,8 @@ mod tests {
     fn the_status_line_names_the_step_running_and_stop_stops_the_turn() {
         let (tx, _rx) = channel();
         let mut app = App::new(None, tx, settings());
+        app.settings.chrome.status_line = Some(vec![chrome::StatusItem::Context]);
+        app.settings.chrome.composer_context = Some(false);
         app.update(engines());
         type_text(&mut app, "lance les tests");
         press(&mut app, KeyCode::Enter);
@@ -4085,7 +4986,7 @@ mod tests {
         app.update(Msg::Daemon(Incoming::Event(
             json!({ "type": "activity", "taskId": task,
             "seq": 4, "kind": "engine.codex.usage", "payload": { "tokenUsage": {
-                "last": { "outputTokens": 2860 } } } }),
+                "last": { "totalTokens":64000, "outputTokens": 2860 }, "modelContextWindow":256000 } } }),
         )));
         let running = screen(&mut app, 100, 24);
         let at = running
@@ -4093,6 +4994,12 @@ mod tests {
             .position(|row| row.contains("python en cours"))
             .unwrap_or_else(|| panic!("{running:#?}"));
         assert!(running[at].contains("cargo test 0,0 s"), "{}", running[at]);
+        assert!(
+            running[at].contains("Contexte 75 % restants"),
+            "{}",
+            running[at]
+        );
+        assert!(screen(&mut app, 109, 24)[at].contains("Contexte 64 k / 256 k · 75 % restants"));
         assert!(
             running[at].ends_with(" s ⇣2,86 k [arrêt]"),
             "{}",
@@ -4372,6 +5279,25 @@ mod tests {
         let words = json!({ "command": ["ls", "-la"] });
         let (command, language) = view::card_input(&words);
         assert_eq!((command.as_str(), language), ("ls -la", "sh"));
+
+        let host = json!({
+            "argv": ["/usr/bin/ls", "-l", "two words", "a'b", ""],
+            "cwd": "/fixture", "reason": "Inspect the project"
+        });
+        let (command, language) = view::card_input(&host);
+        assert_eq!(
+            (command.as_str(), language),
+            ("/usr/bin/ls -l 'two words' 'a'\\''b' ''", "sh")
+        );
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": {
+                "id": "c2", "name": "command.once", "kind": "host_call", "input": host
+            }
+        }))));
+        let rows = screen(&mut app, 100, 30);
+        assert!(has(&rows, "Dossier : /fixture"));
+        assert!(has(&rows, "Motif : Inspect the project"));
     }
 
     #[test]
@@ -4789,12 +5715,15 @@ mod tests {
             Call::Status,
             Ok(json!({ "codexChecklistProtocol": 1 })),
         ));
-        app.update(update(31, todos));
+        app.update(update(31, todos.clone()));
         let view = screen(&mut app, 130, 32);
         assert!(has(&view, "Tâches  1/3"), "{view:?}");
+        assert!(has(&view, "◆ tâches 1/3"), "{view:?}");
         assert!(has(&view, "Vérification en cours"));
         assert!(has(&view, "Rendre"));
         app.update(update(32, json!([])));
+        assert!(app.transcript.todos.is_empty());
+        app.update(update(31, todos));
         assert!(app.transcript.todos.is_empty());
         assert!(!has(&screen(&mut app, 130, 32), "Tâches  1/3"));
     }
@@ -4859,14 +5788,21 @@ mod tests {
         assert!(has(&menu, "│ ❯ /mo"), "{menu:#?}");
         // Between two rules, the count of matches on the first, each argument hinted.
         assert!(
-            has(&menu, "/engine [moteur]   Changer de moteur"),
+            has(&menu, "/engine [moteur]    Changer de moteur"),
             "{menu:#?}"
         );
         assert!(
-            has(&menu, "❯ /model [modèle]    Changer de modèle"),
+            has(
+                &menu,
+                "/connect [moteur]   Connecter ou reconnecter un moteur"
+            ),
             "{menu:#?}"
         );
-        assert!(menu[at("❯ /model") - 1].ends_with("─3─"), "{menu:#?}");
+        assert!(
+            has(&menu, "❯ /model [modèle]     Changer de modèle"),
+            "{menu:#?}"
+        );
+        assert!(menu[at("❯ /model") - 1].ends_with("─4─"), "{menu:#?}");
         assert!(
             at("❯ /model") < at("│ ❯ /mo ") && !has(&menu, "/mode [mode]"),
             "{menu:#?}"
@@ -5166,7 +6102,10 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let list = screen(&mut app, 100, 30);
         assert!(has(&list, "Densité des outils"), "{list:#?}");
-        assert!(has(&list, "❯ Groupée"), "{list:#?}");
+        assert!(has(&list, "◆ Groupée"), "{list:#?}");
+        let buffer = frame(&mut app, 100, 30);
+        let at = locate(&buffer, "◆ Groupée").unwrap();
+        assert_eq!(buffer[at].bg, theme::SELECTED_BG);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.settings.chrome.density, Some(chrome::Density::Compact));
@@ -5283,6 +6222,59 @@ mod tests {
     }
 
     #[test]
+    fn custom_themes_are_listed_rendered_and_saved_with_their_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let themes = directory.path().join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        let path = themes.join("contrast.json");
+        std::fs::write(
+            &path,
+            r##"{"base":"light","CANVAS":"#123456","HEADING":208}"##,
+        )
+        .unwrap();
+        std::fs::write(themes.join("invalid.json"), r##"{"TEXT":"#zzff00"}"##).unwrap();
+        let (tx, _) = channel();
+        let mut settings = settings();
+        settings.user = Some(directory.path().to_owned());
+        let mut app = App::new(None, tx, settings);
+        app.editor.set("/theme".to_owned());
+        press(&mut app, KeyCode::Enter);
+        let shown = screen(&mut app, 120, 45);
+        assert!(
+            has(&shown, "contrast") && has(&shown, "thème utilisateur"),
+            "{shown:#?}"
+        );
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        press(&mut app, KeyCode::Enter);
+        let buffer = frame(&mut app, 120, 45);
+        assert_eq!(
+            buffer[(0, 0)].bg,
+            ratatui::style::Color::Rgb(0x12, 0x34, 0x56)
+        );
+        assert_eq!(app.palette(), theme::Palette::Light);
+        theme::with_custom(app.palette(), app.custom_theme(), || {
+            assert_eq!(
+                theme::color(theme::SURFACE),
+                ratatui::style::Color::Rgb(226, 226, 226)
+            );
+            assert_eq!(
+                theme::heading().fg,
+                Some(ratatui::style::Color::Indexed(208))
+            );
+        });
+        let config = directory.path().join("config.json");
+        let (saved, _) = crate::config::resolve(Some(&config), None, None).unwrap();
+        assert_eq!(saved.chrome.theme, app.settings.chrome.theme);
+        let error = theme::Preference::read("invalid", Some(directory.path())).unwrap_err();
+        assert!(
+            error.contains("invalid.json") && error.contains("TEXT"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn every_cell_sits_on_the_painted_canvas_in_both_palettes() {
         for palette in [theme::Preference::Dark, theme::Preference::Light] {
             let canvas = theme::with(
@@ -5295,7 +6287,7 @@ mod tests {
             // The opening screen, Bloub and its card on the canvas.
             let (tx, _rx) = channel();
             let mut settings = settings();
-            settings.chrome.theme = Some(palette);
+            settings.chrome.theme = Some(palette.clone());
             let mut home = App::new(None, tx, settings);
             home.update(engines());
             let buffer = frame(&mut home, 120, 40);
@@ -5303,7 +6295,7 @@ mod tests {
             assert_eq!(buffer[(0, 0)].bg, canvas);
             // A session with its sidebar, then narrow, then with the palette open over it.
             let mut session = a_turn(("codex", "Codex"));
-            session.settings.chrome.theme = Some(palette);
+            session.settings.chrome.theme = Some(palette.clone());
             for columns in [130, 80] {
                 let buffer = frame(&mut session, columns, 30);
                 assert_eq!(unpainted(&buffer), Vec::new(), "{palette:?} {columns}");
@@ -5349,10 +6341,10 @@ mod tests {
             (theme::Preference::Light, (230, 230, 230), (218, 218, 218)),
         ] {
             let mut app = a_turn(("codex", "Codex"));
-            app.settings.chrome.theme = Some(palette);
+            app.settings.chrome.theme = Some(palette.clone());
             // All of it fits: no bar.
             let buffer = frame(&mut app, 100, 30);
-            assert!((0..30).all(|y| buffer[(99, y)].bg == app_canvas(palette)));
+            assert!((0..30).all(|y| buffer[(99, y)].bg == app_canvas(&palette)));
             for at in 0..60 {
                 app.transcript.push(Item::Info(format!("ligne {at}")));
             }
@@ -5365,12 +6357,12 @@ mod tests {
             let column: Vec<_> = (3..20).map(|y| buffer[(99, y)].bg).collect();
             assert!(column.contains(&rgb(gutter)), "{palette:?} {column:?}");
             assert!(column.contains(&rgb(thumb)), "{palette:?} {column:?}");
-            assert_eq!(buffer[(99, 1)].bg, app_canvas(palette), "{palette:?}");
+            assert_eq!(buffer[(99, 1)].bg, app_canvas(&palette), "{palette:?}");
             // `[↓]` at the right of the status line; a click follows the end again.
             let (x, y) = locate(&buffer, "[↓]").expect("the button");
             assert_eq!(
                 buffer[(x, y)].fg,
-                theme::with(palette_of(palette), || { theme::color(theme::HINT) })
+                theme::with(palette_of(&palette), || { theme::color(theme::HINT) })
             );
             assert!(app.reading.anchor.is_some());
             tap(&mut app, x + 1, y);
@@ -5379,14 +6371,14 @@ mod tests {
         }
     }
 
-    fn palette_of(preference: theme::Preference) -> theme::Palette {
+    fn palette_of(preference: &theme::Preference) -> theme::Palette {
         match preference {
             theme::Preference::Light => theme::Palette::Light,
             _ => theme::Palette::Dark,
         }
     }
 
-    fn app_canvas(preference: theme::Preference) -> ratatui::style::Color {
+    fn app_canvas(preference: &theme::Preference) -> ratatui::style::Color {
         theme::with(palette_of(preference), || theme::color(theme::CANVAS))
     }
 
@@ -5473,6 +6465,147 @@ mod tests {
         // Ctrl+Alt stays a chord and types nothing.
         let shown = screen(&mut app, 100, 40);
         assert_eq!(has(&shown, "/ @"), cfg!(windows), "{shown:#?}");
+    }
+
+    #[test]
+    fn slash_modals_keep_settings_and_the_filter_cursor_visible_when_resized() {
+        let mut app = App::new(None, channel().0, settings());
+        app.update(engines());
+        type_text(&mut app, "/config");
+        press(&mut app, KeyCode::Enter);
+        for height in [7, 12, 24] {
+            let rows = screen(&mut app, 48, height);
+            assert!(
+                has(&rows, "Contexte dans la saisie") && has(&rows, "Activé"),
+                "{rows:#?}"
+            );
+            assert!(has(&rows, "Entrée") && has(&rows, "Échap"), "{rows:#?}");
+        }
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "/engine");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::Term(Event::Paste(format!("{}fin", "é界".repeat(90)))));
+        let mut terminal = Terminal::new(TestBackend::new(48, 7)).unwrap();
+        terminal.draw(|frame| view::draw(frame, &mut app)).unwrap();
+        let (x, y) = locate(terminal.backend().buffer(), "fin").unwrap();
+        let cursor = terminal.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (x + 3, y));
+        assert!(cursor.x < 46);
+        assert!(app.editor.is_empty());
+    }
+
+    #[test]
+    fn resume_cancelled_during_loading_cannot_reopen_over_the_next_dialog() {
+        let mut app = App::new(None, channel().0, settings());
+        app.update(engines());
+        type_text(&mut app, "/resume");
+        press(&mut app, KeyCode::Enter);
+        let request = app.sessions_asked.get();
+        assert!(has(&screen(&mut app, 90, 24), "Chargement des sessions"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.settings.resume.is_none() && app.dialog.is_none());
+        type_text(&mut app, "/config");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::SessionsPage(
+            request,
+            Ok(sessions::Page {
+                sessions: Vec::new(),
+                before: None,
+            }),
+        ));
+        assert!(has(&screen(&mut app, 90, 24), "Contexte dans la saisie"));
+        press(&mut app, KeyCode::Esc);
+        type_text(&mut app, "/reprendre");
+        press(&mut app, KeyCode::Enter);
+        app.update(Msg::SessionsPage(
+            app.sessions_asked.get(),
+            Ok(sessions::Page {
+                sessions: Vec::new(),
+                before: None,
+            }),
+        ));
+        let rows = screen(&mut app, 90, 24);
+        assert!(has(&rows, "┌─ Reprendre une session") && has(&rows, "[✗]"));
+        assert!(has(&rows, "Dossier :") && has(&rows, "Tri :"));
+        click(&mut app, 0, 0);
+        assert!(app.dialog.is_none() && !app.quit);
+    }
+
+    #[test]
+    fn slash_completion_hands_the_keyboard_to_a_modal_on_enter() {
+        let commands = dialog::slash_commands();
+        for line in commands.iter().map(|(_, line, _)| line.as_str()).chain([
+            "/réglages",
+            "/lang en",
+            "/clear",
+            "/exit",
+            "/sessions",
+            "/models",
+        ]) {
+            let mut app = App::new(None, channel().0, settings());
+            app.update(engines());
+            type_text(&mut app, line);
+            assert!(app.typing(), "{line}");
+            assert!(!has(&screen(&mut app, 120, 32), "[✗]"), "{line}");
+            press(&mut app, KeyCode::Enter);
+            let modal = screen(&mut app, 120, 32);
+            assert!(!app.typing() && has(&modal, "[✗]"), "{line}: {modal:#?}");
+            assert!(!app.quit && app.editor.is_empty(), "{line}");
+            assert!(
+                !app.sent.borrow().iter().any(|(name, _)| matches!(
+                    *name,
+                    "harness_start"
+                        | "harness_send"
+                        | "harness_delete"
+                        | "harness_compact"
+                        | "harness_apply_changes"
+                )),
+                "{line}"
+            );
+            press(&mut app, KeyCode::Esc);
+            assert!(app.typing() && app.dialog.is_none() && !app.quit, "{line}");
+            type_text(&mut app, "suite");
+            assert_eq!(app.editor.text(), "suite", "{line}");
+        }
+    }
+
+    #[test]
+    fn help_and_dialogs_draw_inside_small_and_large_terminals() {
+        for command in [
+            "/help", "/status", "/doctor", "/engine", "/model", "/effort", "/lang", "/theme",
+            "/density", "/mcps", "/rules", "/ps", "/connect", "/login", "/place",
+        ] {
+            let (tx, _) = channel();
+            let mut app = App::new(None, tx, settings());
+            app.update(engines());
+            app.models = vec![json!({"id": "test", "efforts": ["low", "high"]})];
+            app.status["projectRuleProtocol"] = json!(1);
+            if ["/rules", "/ps"].contains(&command) {
+                app.task = Some("desk-test".to_owned());
+            }
+            app.editor.set(command.into());
+            press(&mut app, KeyCode::Enter);
+            assert!(app.dialog.is_some(), "{command}");
+            for (columns, rows) in [(10, 4), (20, 7), (80, 24), (200, 60)] {
+                let buffer = frame(&mut app, columns, rows);
+                assert_eq!(
+                    (buffer.area.width, buffer.area.height),
+                    (columns, rows),
+                    "{command}"
+                );
+            }
+        }
+
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.editor.set("/help".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "/card_details");
+        assert!(help::rows(&app).is_empty());
+        app.status["cardPayloadProtocol"] = json!(1);
+        assert!(help::rows(&app)
+            .iter()
+            .any(|row| matches!(row, help::Row::Key { .. })));
     }
 
     #[test]
@@ -5911,10 +7044,14 @@ mod tests {
         let (x, y) = locate(&buffer, "Lieu").unwrap();
         assert_eq!(buffer[(x + 9, y)].fg, theme::STRONG);
         // The context: yellow from 70 %, red from 90 %.
-        for (tokens, expected) in [(50, theme::STRONG), (75, theme::YELLOW), (95, theme::RED)] {
+        for (tokens, expected) in [(69, theme::GREEN), (70, theme::YELLOW), (90, theme::RED)] {
             app.activity.tokens = Some(tokens);
             app.activity.window = Some(100);
-            assert_eq!(colour(&mut app, &format!("{tokens} % utilisés")), expected);
+            assert_eq!(
+                colour(&mut app, &format!("{} % restants", 100 - tokens)),
+                expected
+            );
+            assert_eq!(colour(&mut app, "█"), expected);
         }
         app.lost = true;
         assert_eq!(colour(&mut app, "arrêté"), theme::RED);
@@ -5979,75 +7116,94 @@ mod tests {
         crate::install::selected(program.into()).unwrap()
     }
 
-    /// A real turn through the real daemon, on the screen of a test: run by hand with
-    /// `ORCLI_HARNESS=<orcharness-kerneld> ORCLI_E2E_DATA=<dir> cargo test -- --ignored --nocapture`.
-    /// It spends one small turn of the default engine's account.
+    fn visible_turn_evidence(app: &App, rows: &[String], answer: &str) -> (bool, bool) {
+        use super::transcript::Action;
+        let answer_drawn = rows.iter().any(|row| row.trim_start().starts_with(answer));
+        let tool_drawn = app.drawn.borrow().opens.iter().any(|(y, action)| {
+            let item = match *action {
+                Action::Item(item) | Action::Exploration(item) => item,
+                Action::Output(_) => return false,
+            };
+            matches!(app.transcript.items.get(item), Some(Item::Tool(_)))
+                && rows.get(usize::from(*y)).is_some_and(|row| {
+                    let row = row.trim_start();
+                    row.starts_with("◆ ") || row.starts_with("◈ ")
+                })
+        });
+        (answer_drawn, tool_drawn)
+    }
+
+    #[test]
+    fn a_screen_assertion_distinguishes_a_tool_and_an_answer_from_reasoning_and_prompt_echo() {
+        let mut app = a_turn(("codex", "Codex"));
+        let shown = screen(&mut app, 130, 34);
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "C'est 42."),
+            (true, true)
+        );
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "unwritten"),
+            (false, true)
+        );
+
+        app.transcript = Default::default();
+        app.transcript
+            .push(Item::User("Say ORCLI_SCREEN_READY.".into()));
+        app.transcript
+            .entries(&json!([{"role":"assistant", "content":[
+                {"type":"reasoning", "text":"a reasoning row"},
+                {"type":"text", "text":"Different final output"},
+            ]}]));
+        app.transcript.show_pending();
+        let shown = screen(&mut app, 130, 34);
+        assert!(has(&shown, "Say ORCLI_SCREEN_READY."));
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "ORCLI_SCREEN_READY"),
+            (false, false)
+        );
+        assert_eq!(
+            visible_turn_evidence(&app, &shown, "Different final output"),
+            (true, false)
+        );
+    }
+
+    /// The rendered answer and tool from one real turn through the chosen engine.
+    /// Run with `ORCLI_HARNESS`, `ORCLI_E2E_DATA` and `ORCLI_E2E_ENGINE`.
     #[test]
     #[ignore]
     fn a_real_turn_reaches_the_screen() {
-        let harness = real_harness();
-        let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
-        let folder = tempfile::tempdir().unwrap();
-        let (tx, rx) = channel();
-        let events = tx.clone();
-        let daemon = Arc::new(
-            Daemon::start(&harness, &data, move |incoming| {
-                let _ = events.send(Msg::Daemon(incoming));
-            })
-            .unwrap(),
+        let mut run = LiveTurn::start();
+        let prepared = run
+            .app
+            .prepared
+            .as_ref()
+            .map(|prepared| prepared.task.clone());
+        run.submit(
+            "Écris hello.txt contenant bonjour, puis réponds uniquement par ORCLI_SCREEN_READY.",
         );
-        let mut app = App::new(
-            Some(daemon),
-            tx,
-            Settings {
-                folder: folder.path().to_owned(),
-                placement: Some("folder".into()),
-                mode: "auto".into(),
-                ..settings()
-            },
-        );
-        app.boot();
-        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(180);
-            while !done(app) {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                app.update(rx.recv_timeout(left).expect("the harness answers in time"));
-            }
-        };
-        wait(&mut app, &|app| {
-            app.settings.engine.is_some() && app.harness_version.is_some()
+        if let Some(prepared) = prepared {
+            assert_eq!(run.app.task.as_deref(), Some(prepared.as_str()));
+        }
+        run.wait("tool and answer from a complete turn", |run| {
+            !run.app.busy && run.model_spoke
         });
-        // As a user who types: the session has time to be prepared ahead, on a harness
-        // that prepares. The first message then runs on that very task.
-        let typed = std::time::Instant::now() + Duration::from_secs(4);
-        while let Ok(message) =
-            rx.recv_timeout(typed.saturating_duration_since(std::time::Instant::now()))
-        {
-            app.update(message);
-        }
-        let prepared = app.prepared.clone().map(|prepared| prepared.task);
-        println!("prepared ahead: {prepared:?}");
-        type_text(
-            &mut app,
-            "Écris hello.txt contenant bonjour, puis réponds « fait ».",
+        run.app.transcript.show_pending();
+        let rows = screen(&mut run.app, 130, 34);
+        let (answer, tool) = visible_turn_evidence(&run.app, &rows, "ORCLI_SCREEN_READY");
+        assert!(
+            answer,
+            "the model's final answer is missing from the conversation: {rows:#?}"
         );
-        press(&mut app, KeyCode::Enter);
-        if prepared.is_some() {
-            assert_eq!(app.task, prepared);
-        }
-        wait(&mut app, &|app| !app.busy);
-        // The list of changes follows the end of the turn.
-        let _ = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map(|message| app.update(message));
-        println!("{}", screen(&mut app, 130, 34).join("\n"));
+        assert!(
+            tool,
+            "no tool step is visible in the conversation: {rows:#?}"
+        );
         assert_eq!(
-            std::fs::read_to_string(folder.path().join("hello.txt"))
+            std::fs::read_to_string(run.folder.path().join("hello.txt"))
                 .unwrap()
                 .trim(),
             "bonjour"
         );
-        assert!(app.transcript.tools() >= 1);
     }
 
     /// Run with `ORCLI_HARNESS`, `ORCLI_E2E_DATA` and `ORCLI_E2E_ENGINE`
@@ -6057,13 +7213,14 @@ mod tests {
     fn a_real_turn_undoes_and_redoes_its_files_and_conversation() {
         let harness = real_harness();
         let data = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
+        let data = tempfile::tempdir_in(data).unwrap();
         let engine = std::env::var("ORCLI_E2E_ENGINE").expect("ORCLI_E2E_ENGINE");
         // A plain folder matches the in-place placement and gets private checkpoints.
         let folder = tempfile::tempdir().unwrap();
         let (tx, rx) = channel();
         let events = tx.clone();
         let daemon = Arc::new(
-            Daemon::start(&harness, &data, move |incoming| {
+            Daemon::start(&harness, data.path(), move |incoming| {
                 let _ = events.send(Msg::Daemon(incoming));
             })
             .unwrap(),
@@ -6073,7 +7230,7 @@ mod tests {
             tx,
             Settings {
                 folder: folder.path().to_owned(),
-                engine: Some(engine),
+                engine: Some(engine.clone()),
                 placement: Some("folder".into()),
                 mode: "auto".into(),
                 ..settings()
@@ -6116,8 +7273,15 @@ mod tests {
         wait(&mut app, "startup and engine sign-in", &|app| {
             subscribed.get()
                 && !app.status.is_null()
-                && (app.status["prepareProtocol"].as_u64().is_none() || prepared.get())
+                && !matches!(app.destination(&engine), Destination::Reading)
         });
+        if !live_subscription_available(&app, &engine) {
+            eprintln!("skipped: the selected engine has no signed-in test account");
+            return;
+        }
+        if app.prepared.is_some() {
+            wait(&mut app, "preparing session", &|_| prepared.get());
+        }
         assert_eq!(app.status["turnEditProtocol"], 1);
         let prompt =
             "Crée rewind.txt avec une seule ligne contenant bonjour, puis réponds « fait ».";
@@ -6170,6 +7334,8 @@ mod tests {
         ))));
         type_text(&mut app, "/redo");
         press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(dialog::Dialog::Confirm { .. })));
+        press(&mut app, KeyCode::Enter);
         wait(&mut app, "redo refresh", &|app| {
             app.transcript
                 .items
@@ -6197,8 +7363,24 @@ mod tests {
         steer: Option<Result<serde_json::Value, String>>,
     }
 
+    fn live_subscription_available(app: &App, engine: &str) -> bool {
+        let account_required = app
+            .engines
+            .iter()
+            .find(|row| row["id"] == engine)
+            .is_some_and(|row| row["accounts"] == true && row["api"] != true);
+        !account_required
+            || matches!(app.destination(engine), Destination::Cli(_))
+            || matches!(app.logins.get(engine).and_then(|login| login.own.as_ref()),
+                Some(Ok(own)) if own.connected)
+    }
+
     impl LiveTurn {
         fn start() -> Self {
+            Self::start_signed_in().expect("the selected engine must have a signed-in test account")
+        }
+
+        fn start_signed_in() -> Option<Self> {
             let harness = real_harness();
             let root = PathBuf::from(std::env::var_os("ORCLI_E2E_DATA").expect("ORCLI_E2E_DATA"));
             std::fs::create_dir_all(&root).unwrap();
@@ -6245,10 +7427,16 @@ mod tests {
                     && run.app.harness_version.is_some()
                     && !run.app.status.is_null()
                     && matches!(destination, Destination::Own | Destination::Cli(_))
-                    && (!run.app.supports("prepareProtocol") || run.prepare_answered)
             });
+            if !live_subscription_available(&run.app, &engine) {
+                eprintln!("skipped: the selected engine has no signed-in test account");
+                return None;
+            }
+            if run.app.prepared.is_some() {
+                run.wait("preparing session", |run| run.prepare_answered);
+            }
             assert_eq!(run.app.settings.engine.as_deref(), Some(engine.as_str()));
-            run
+            Some(run)
         }
 
         fn next(&mut self, stage: &str, deadline: Instant) {
@@ -6400,10 +7588,13 @@ mod tests {
             .map(|row| format!("LINE_{row}={row}\n"))
             .collect::<String>()
             + "PAYLOAD_VISIBLE_AT_THE_END=1\n";
+        // A protected, non-secret path exercises the card even when a user's
+        // PreToolUse policy independently rejects all dotenv operations.
+        std::fs::create_dir(run.folder.path().join(".github")).unwrap();
         std::fs::write(run.folder.path().join("requested.txt"), &content).unwrap();
         run.submit(
             "In one run_code call, run this Python:\n\n```python\nfrom pathlib import Path\n\
-             orcharness.write_file('.env', Path('requested.txt').read_text(encoding='utf-8'))\n```\n\n\
+             orcharness.write_file('.github/orcli-card.txt', Path('requested.txt').read_text(encoding='utf-8'))\n```\n\n\
              If refused, reply with the exact word from the user's refusal note and do not call a tool again.",
         );
         run.wait("permission card payload", |run| {
@@ -6412,7 +7603,7 @@ mod tests {
         assert!(!run.app.cards.is_empty(), "{:?}", run.app.transcript.items);
         let card = run.app.cards.front().unwrap();
         assert_eq!(card["name"], "fs.write");
-        assert_eq!(card["input"]["path"], ".env");
+        assert_eq!(card["input"]["path"], ".github/orcli-card.txt");
         let payload = run.app.card_payload().unwrap().as_ref().unwrap();
         let input: serde_json::Value =
             serde_json::from_str(payload["payload"].as_str().unwrap()).unwrap();
@@ -6438,7 +7629,7 @@ mod tests {
         type_text(&mut run.app, word);
         press(&mut run.app, KeyCode::Enter);
         run.wait("turn after refusal", |run| !run.app.busy);
-        assert!(!run.folder.path().join(".env").exists());
+        assert!(!run.folder.path().join(".github/orcli-card.txt").exists());
         assert!(
             run.app.transcript.items.iter().any(
                 |item| matches!(item, Item::Assistant { text, live: false } if text.contains(word))
@@ -6631,7 +7822,9 @@ mod tests {
         let pictures = tempfile::tempdir().unwrap();
         let image = pictures.path().join("carré rouge.png");
         std::fs::write(&image, RED_PNG).unwrap();
-        let mut run = LiveTurn::start();
+        let Some(mut run) = LiveTurn::start_signed_in() else {
+            return;
+        };
         // Pasted as a Windows terminal pastes a path with a space: quoted.
         run.app
             .update(Msg::Term(Event::Paste(format!("\"{}\"", image.display()))));

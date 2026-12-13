@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 # The wire contract only (serde and serde_json): the harness itself is never linked in, it is
 # the installed package this program starts. Pinned to an immutable revision of orcharness.
-orcharness-rpc = { git = "https://github.com/makescape/orcharness.git", rev = "5a10b51714f25e3b15cfa9577c3a692b0bb69233" }
+orcharness-rpc = { git = "https://github.com/makescape/orcharness.git", rev = "2a38e0a100848c5c4c1805b260116a05c86ece28" }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,5 +23,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `harness update` checks a downloaded package against its SHA256SUMS (owner decision of 10/12/2026).
 sha2 = "0.11"
 
-[dev-dependencies]
+# Update checks stage downloaded metadata outside the installation.
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+# Observe the protocol probe's exit without releasing the process group ID.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Keep the stdio daemon and its engines in orcli's job object.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[[test]]
+name = "install_windows"
+harness = false

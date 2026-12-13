@@ -158,7 +158,7 @@ fn executable_bash(program: PathBuf, option: &str) -> Result<PathBuf, String> {
     ))
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -218,6 +218,7 @@ pub fn home() -> Result<PathBuf, String> {
     } else {
         var("XDG_DATA_HOME")
             .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
             .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".local/share")))
     };
     base.map(|base| base.join("orcli")).ok_or_else(|| {
@@ -303,6 +304,23 @@ pub fn installed(home: &Path) -> Result<Harness, String> {
         ));
     }
     package(&root.join(name))
+}
+
+/// Installs the stable compatible package on the first command that starts a local daemon.
+pub fn ensure_installed(home: &Path) -> Result<Harness, String> {
+    let pointer = home.join("harness/current");
+    if std::fs::symlink_metadata(&pointer).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!(
+            "{}",
+            tr!(
+                "Installing the compatible stable harness package…",
+                "Installation du paquet harness stable compatible…"
+            )
+        );
+        eprintln!("{}", crate::update::update(home)?);
+    }
+    installed(home)
 }
 
 /// The package in `package`, read from its manifest; refused when it speaks another RPC
@@ -514,11 +532,19 @@ mod tests {
     fn a_package_of_a_newer_protocol_asks_to_update_orcli() {
         let home = tempfile::tempdir().unwrap();
         package(home.path(), 5, "bin/orcharness-kerneld");
-        let error = i18n::with(Lang::En, || installed(home.path())).unwrap_err();
-        assert!(
-            error.ends_with("speaks 4: update orcli to a version of protocol 5"),
-            "{error}"
-        );
+        for (language, expected) in [
+            (
+                Lang::En,
+                "speaks 4: update orcli to a version of protocol 5",
+            ),
+            (
+                Lang::Fr,
+                "le 4 : mets orcli à jour vers une version du protocole 5",
+            ),
+        ] {
+            let error = i18n::with(language, || installed(home.path())).unwrap_err();
+            assert!(error.ends_with(expected), "{error}");
+        }
     }
 
     #[test]

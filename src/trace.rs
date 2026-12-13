@@ -18,7 +18,8 @@ const MASKED: &str = "***";
 /// every text of theirs is masked, the names below aside. An MCP server added holds its
 /// headers, environment and command arguments, any of which may be a key; a return address
 /// pasted after an OAuth sign-in holds its `code` and `state`.
-const SECRET_METHODS: [&str; 5] = [
+const SECRET_METHODS: [&str; 6] = [
+    "harness_side_question",
     "harness_provider_instance_add",
     "harness_provider_endpoint_add",
     "harness_login_code",
@@ -133,6 +134,22 @@ pub fn mask(line: &mut Value) {
             && result["content"].is_string()
     }) {
         result["content"] = json!(MASKED);
+    }
+    // Login replies carry no method, including a late reply after the caller timed out.
+    // The browser URL may be wrapped in an OSC 8 link. The device URL and code travel together.
+    if let Some(result) = line.get_mut("result") {
+        // A side answer can arrive after its caller timed out and forgot the id.
+        if result["answer"].is_string() {
+            result["answer"] = json!(MASKED);
+        }
+        if result
+            .as_str()
+            .is_some_and(|text| text.contains("https://"))
+        {
+            *result = json!(MASKED);
+        } else if result["url"].is_string() && result["code"].is_string() {
+            result["url"] = json!(MASKED);
+        }
     }
     // An MCP OAuth sign-in (`harness_mcp_login` and the calls that follow it), told by its
     // shape since an answer does not name its call: its authorization address carries the
@@ -303,6 +320,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_private_side_question_and_even_a_late_answer_stay_out_of_the_trace() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("trace");
+        let trace = Trace::open(&path, json!({})).unwrap();
+        let query =
+            json!({"method":"harness_side_question","params":{"question":"private-ask"},"id":1});
+        trace.line("out", &query.to_string(), None);
+        for took in [Some(Duration::from_millis(18)), None] {
+            trace.line(
+                "in",
+                r#"{"id":1,"result":{"answer":"private-reply"}}"#,
+                took,
+            );
+        }
+        let output = std::fs::read_to_string(path).unwrap();
+        assert!(output.contains("harness_side_question"));
+        assert!(!output.contains("private-"));
+    }
+
     /// A secret is masked wherever it sits under its name, in a list or in an object; a
     /// number stays, and so does a text under a name that is no secret.
     #[test]
@@ -367,6 +404,18 @@ mod tests {
             instance["result"],
             json!({ "id": "fixture", "baseUrl": "***" })
         );
+    }
+
+    #[test]
+    fn browser_and_device_authorization_links_never_reach_the_trace() {
+        for mut answer in [
+            json!({"id":7,"result":"https://auth.openai.com/oauth/authorize?state=synthetic-state"}),
+            json!({"id":8,"result":"\u{1b}]8;;https://claude.ai/oauth/authorize?code=synthetic-code\u{7}link"}),
+            json!({"id":9,"result":{"url":"https://example.test/device?prompt=synthetic-state","code":"synthetic-code"}}),
+        ] {
+            mask(&mut answer);
+            assert!(!answer.to_string().contains("synthetic-"));
+        }
     }
 
     #[test]

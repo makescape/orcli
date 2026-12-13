@@ -3,8 +3,8 @@
 [![Release](https://img.shields.io/github/v/release/makescape/orcli?label=release)](https://github.com/makescape/orcli/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2021-orange)
-![Platforms](https://img.shields.io/badge/builds-Linux%20x86__64-lightgrey)
-![CI: none](https://img.shields.io/badge/CI-none%20(local%20checks)-inactive)
+[![Platforms](https://img.shields.io/badge/v0.2.0-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](https://github.com/makescape/orcli/releases/tag/v0.2.0)
+![Validation: local](https://img.shields.io/badge/validation-local-inactive)
 
 A coding agent in your terminal. orcli drives Claude Code, Codex and other engines through
 [Orcharness](https://github.com/makescape/orcharness). Kernel runs the model's code in a sandboxed
@@ -12,9 +12,9 @@ Python kernel. Bash runs one shell tool in Bubblewrap on Linux. Both support per
 changing engines within the same task.
 
 > [!NOTE]
-> Published builds cover **Linux x86_64**. macOS and Windows install from the sources
-> ([Install from local checkouts](#install-from-local-checkouts)). Feedback is welcome in the
-> [issues](https://github.com/makescape/orcli/issues).
+> [orcli v0.2.0](https://github.com/makescape/orcli/releases/tag/v0.2.0) includes **Linux x86_64**,
+> **macOS on Apple Silicon** and **Windows x64** packages. The Bash harness is Linux only.
+> This README describes the current source tree. See [Install](#install) for the published packages.
 
 ## Contents
 
@@ -34,12 +34,21 @@ changing engines within the same task.
 - **Permission cards** before a command or a write: allow once, for the turn, or deny with a note.
 - **Modes**: `plan`, `auto` (default), and `full` (`--yolo`, outside the sandbox, at your own risk).
 - **One-shot mode** for scripts: `orcli -p "<prompt>"`, with `--json` or `--json-stream` output.
+- **Experimental Code Mode** filters command output in persistent Python on Kernel or
+  QuickJS on Bash. Use `orcli --code-mode` or `orcli --harness bash --code-mode`.
+  The flag also works with `-p`. Before the first message, `/codemode on` and
+  `/codemode off` change the selection. Check `/status` for the current choice.
+  An open session keeps its tools. Select the option again when reopening a closed
+  session. The default is off. A compatible harness must advertise `codeModeProtocol: 1`.
 - **Sessions** to resume, in this folder (`-c`) or any (`resume --all`).
 - **Engine handoff** with `/engine`, keeping the conversation and working directory within the same task.
 - **MCP servers** from your own configuration (`orcli mcp list`, `mcp add`, `mcp auth`).
 - English or French interface (`--lang fr`).
 
 ## Quick start
+
+On Linux or macOS, run the installer below. On Windows, use the [Windows installer](#install)
+and start with `cd your-project` in the same example.
 
 ```sh
 curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
@@ -84,7 +93,7 @@ that project. Re-register shell completions with `orcli completions <shell>`.
 ```
 
 `<home>` is `%LOCALAPPDATA%\orcli` on Windows, `~/Library/Application Support/orcli` on macOS,
-`$XDG_DATA_HOME/orcli` or `~/.local/share/orcli` on Linux.
+`$XDG_DATA_HOME/orcli` for an absolute XDG path or `~/.local/share/orcli` otherwise on Linux.
 
 What you edit by hand lives apart, in `~/.orcli` on every system (`%USERPROFILE%\.orcli` on
 Windows), as Claude Code has `~/.claude`:
@@ -109,9 +118,15 @@ orcli -s <id> -p <prompt>   Continues a specific session for one turn
 orcli review --base main --json
 orcli review --commit <ref>
 orcli review --uncommitted
+orcli review "inspect the CLI argument handling"
 orcli status [--json]      Starts the harness and prints its version, sandbox and RPC protocol
 orcli doctor [--json]      What the harness says of itself and of each engine, and why one cannot run
 orcli call <method> [JSON] One raw RPC call, its answer on stdout
+orcli sessions list [--all] [--archived] [--json]
+orcli sessions export <id> [--json] [-o <file>]
+orcli sessions archive <id>
+orcli sessions unarchive <id>
+orcli sessions delete <id> [--yes]
 orcli mcp list [--json]    The MCP servers of your file and of this folder, with their status and source
 orcli mcp add <name> --url <url> [--header name=value]...
 orcli mcp add <name> [--env name=value]... -- <command>...
@@ -124,23 +139,65 @@ orcli mcp logout <name>    Removes the OAuth credentials of an MCP server
 orcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
 orcli check-package <dir>  Whether this orcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol
-orcli harness update       Installs the newest harness published on the releases of makescape/orcharness
-                               that speaks this orcli's RPC protocol, checked against its SHA256SUMS
-                               and harness.json; the previous package stays in harness/
-orcli upgrade [<version>]  Updates orcli from its releases, then its harness, as `opencode upgrade`
-                               (alias: update). An orcli build from the sources only updates its harness
+orcli upgrade harness [--channel stable|latest]
+                           Updates the harness for this orcli's RPC protocol (alias: harness update)
+orcli upgrade [<version>]  Updates orcli and its harness (alias: update). An orcli build from the
+                               sources only updates its harness
+orcli update --check       Checks release metadata online without modifying the installation
 ```
+
+Pass a prompt without `-p` to open the interactive composer with an editable draft, for example
+`orcli "summarize the changes"`. The same works with `-c` or `-s <id>`. Press Enter to send it.
+Use `--` before a draft that starts with a command name, as in `orcli -- status of the tests`.
+
+Use `orcli --cd ../project` to work from another folder. In print mode and when resuming the
+latest session with `-c`, that folder plays the same role as the current working directory.
+
+The first local command that needs a daemon installs a compatible stable harness package
+when none is installed. It shows progress on standard error. An update leaves active
+daemon turns running. The CLI asks a daemon using the previous build to stop only when
+opening another connection. If the new harness fails to start and the last working package
+speaks the same RPC protocol, the CLI restores that package. An explicit `orcli upgrade <version>` can
+return an installer-managed CLI to an earlier published version and its compatible harness.
+
+Use `orcli sessions list --json` for session IDs, folders, titles, status, archive flags, and
+`updatedAtMs` (Unix milliseconds when available). Add `--all` for every folder and
+`--archived` to include archived sessions. `sessions export` uses the same transcript as
+`/export`. Kernel session deletion removes its transcript, its worktree and uncommitted changes
+after confirmation. Pass `--yes` for a script that has already confirmed deletion.
 
 Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
 session reports an error on stderr and exits nonzero. A `-p` run closes its session once the turn
 ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
 the turn, and the commands it runs, before orcli exits with code 130.
 
+On Kernel, use `orcli -s <id> --fork` or `orcli -c --fork -p "try a continuation"` to continue
+from a copy of the session's latest checkpoint. The original does not receive a new turn.
+Print mode reports the copy's ID in the text summary and in JSON's `taskId`.
+
 Use `orcli -p --ephemeral "summarize the changes"` for a fresh one-shot run on a local Kernel
 harness that advertises `ephemeralSessionProtocol: 1`. The prompt and transcript stay in the
 daemon's memory. The session is absent from session lists and cannot be resumed, including after
 failure or cancellation. `--continue`, `--session`, and `--workers` are incompatible with this
 option. Standard output, `--output`, and workspace writes follow their usual behavior.
+
+Use `orcli -p --archived "summarize the changes"` on Kernel to retain the session in the
+archives, even if the turn fails. It remains available by ID with `-s`. Use `--timeout <seconds>`
+to change the turn's time limit from its default of 3600 seconds.
+
+With a Kernel supporting turn limits, `--max-cost <dollars>` and `--max-steps <count>`
+pass limits to the daemon on new or resumed print turns. Steps count tool calls.
+The cost limit applies as usage arrives, so the last request may take the total over it.
+Missing or unpriced usage ends the capped turn with an error.
+
+On a new local Kernel session, repeat `--add-dir <folder>` or use `/add-dir <folder>`
+before the first message. The daemon validates the requested folders. The sidebar and
+`/status` show them. Writes to extra folders are direct and outside the task's checkpoints.
+Older daemons report an error if they cannot apply the option.
+
+Attach images to a Kernel print turn with `orcli -p "describe these images" -i one.png -i two.jpg`.
+PNG, JPEG, GIF, and WebP files use the same limits as the interactive composer, up to 10 images
+and 3.75 MB per image after scaling, with a longest side of 3000 pixels.
 
 Engine and provider retention is separate from the Orcharness session store. Engine history,
 provider logs, daemon diagnostics, and orcli RPC debug logs follow their own settings.
@@ -177,6 +234,7 @@ Run `orcli review` from inside a Git worktree with one of these scopes.
   against its first parent.
 - `--uncommitted` reviews staged, unstaged and untracked changes. The turn reads the live
   worktree and index, so keep both stable while it runs. A clean worktree needs no model turn.
+- A quoted instruction sets a custom review scope, such as a directory or behavior to inspect.
 
 A review starts a new read-only Plan session at the root of the current worktree. The
 model's findings are text on stdout, or in the `result` field with `--json`. Use the exit
@@ -217,9 +275,42 @@ calls are a timeline of steps, one row each with their state, kind, target and d
 under their delegation. A click on a reasoning or a step opens it, `ctrl+o` opens them all. The
 model's text is revealed smoothly as it comes, and a permission card takes the place of the composer
 until it is answered. The composer shows the message's images and `$names` as chips, and a toolbar
-whose model, effort, speed and mode each open their list on a click. `ctrl+p` or `/` opens the
-commands (new session, resume, engine, model, effort, plan / build, skills and
-agents, apply changes, language), `esc` stops the running turn.
+whose model, effort, speed and mode each open their list on a click.
+
+Press `ctrl+p` to open the command palette or type `/` in an empty composer to see suggestions.
+Tab completes a name or value. Enter opens the selected command in a dialog. For example,
+`/config` opens settings, `/effort high` highlights `high` and `/rename First draft`
+lets you edit the title. Press Enter in the dialog to apply the choice. Actions such as
+`/new` and `/quit` wait for confirmation. Esc, the close button and a click outside dismiss
+the dialog or go back one level. With the composer active, Esc stops the running turn.
+
+Use `/restart` (also `/redémarrer`) after an update to relaunch the client in the
+same terminal. Enter confirms and Esc cancels. The client reopens the current
+conversation by ID or returns to the home screen if you have not sent a message.
+It leaves the shared daemon and other windows running. Finish any pending turn
+or update and send or clear your draft first.
+
+The thread shows the operations inside a Python cell as a tree. Click the
+parent or the earlier call count, or use `ctrl+o` to see details. A web fetch shows the
+host and HTTP status when available. Open `/status` and switch to **Usage**
+for the latest drop in prompt cache reuse. It does not indicate a full context.
+
+Use `/model` to choose a model, or enter its ID directly with `/model grok-4.7`.
+When the catalog offers controls, the dialog shows the available reasoning efforts,
+context windows and auto-compaction choices for that model. Select **Apply** to use
+the draft on the next message. Esc in a list returns to the draft. Esc in the draft
+leaves the active model unchanged. Use `/effort`, `/context` or `/autocompact` to
+change one setting directly. Each opens a dialog, including with a value such as
+`/context 500k`, `/autocompact 80%` or `/autocompact 150k`.
+
+Grok can offer 256k and 500k as local history budgets. At 70% by default, the
+next turn keeps excerpts of recent messages and drops completed tool exchanges.
+Codex uses the account catalog. Changing its thread limits starts a new thread
+with a recap in the same task. The Claude Code SDK accepts a compaction window
+from 100k to 1M tokens without changing model capacity. `/autocompact auto`
+restores the engine default. `off` is available for Grok and the Claude SDK.
+Use `/compact` for a manual request on a supported idle session.
+
 `shift+tab` cycles through Plan, Auto and YOLO. `/plan` switches between Plan and the last build
 mode. `$` at the start of a word lists the skills and agents of the folder (`harness_catalog`, or the task's journal on an older
 harness) and inserts the one chosen as `$name`; `@` lists its files and folders and inserts
@@ -262,11 +353,25 @@ in the composer. The new engine starts its own provider conversation for that sa
 The interface speaks English by default; `--lang fr` (or `ORCLI_LANG=fr`) switches it to French, and
 `/lang` opens a choice of the two at runtime. Menus name slash commands the same in both languages (`/new`, `/status`); only their
 descriptions are translated, and a French name typed whole (`/nouveau`, `/reprendre`…) still runs its command. What the harness says is shown as it wrote it.
-`/login` (`/connexion`) signs an engine in: in the browser for an account, with a key for an API
-provider, and in a terminal the harness opens for an agent that signs in there (OpenCode). On
-Linux, ChatGPT signs in by device code: the box shows the page to open on any device and the code
-to type there (`ctrl+y` copies it); a harness without `harness_login_device_code` keeps the browser
-sign-in.
+`/connect` lists engines and their sign-in state. Choose one to connect or reconnect,
+or use `/connect grok` to go straight to Grok. `/login`, `/connexion` and `/signin` also work.
+This checks existing logins first and keeps your current engine. With Kernel,
+`/engine grok` selects Grok directly and opens its sign-in if needed. Cancel with Esc
+to keep the previous engine. If the current conversation's CLI login has expired,
+signing in to the same engine lets you continue on its managed account.
+For Codex, choose **This computer**
+to open a local browser or **Another device** to display a link and a one-time code
+(`ctrl+y` copies the code). The daemon advertises the available choices. Older daemons
+use their platform default. Claude Code opens its own sign-in page and accepts a pasted
+code. Kernel can use an existing Grok CLI subscription with `orcli --engine grok`.
+Choose **Another device** to connect a separate Grok account with a one-time
+code. A failed renewal asks you to sign in again. API providers use a masked
+key field. OpenCode opens a terminal.
+
+`/logout` (`/deconnexion`) lists managed connections while the session is idle.
+Check the selected account or key and press Enter to confirm, or Esc to cancel.
+Sign out of a borrowed CLI account in the original CLI. Use `/doctor` to check which
+login a new session will use.
 `/mcp` and `/mcps` open one MCP servers panel, as Grok Build's: the servers the session's engine
 gets (Claude's own file for Claude, Codex's for Codex, OpenCode's, the user's and the project's for
 every engine), grouped by origin with their counts, each with its status in brackets and its source.
@@ -286,6 +391,10 @@ Use Auto for day-to-day work. A session works in the folder it opens on; on Linu
 specific SSH command when the harness shows its card. Use `orcli --placement worktree` for
 changes that should live in an isolated Git worktree. Continue with `orcli -c`. If more than one session matches the project, pick it with
 `/resume` in the terminal. Use `--yolo` in a disposable container or VM without host credentials.
+The aliases `/clear`, `/exit`, `/sessions` and `/models` run `/new`, `/quit`, `/resume` and `/model`,
+respectively.
+Use `/delete` to remove the open session, or Ctrl+X on a past session in `/resume`. Both ask for
+confirmation before removing the conversation and its isolated worktree.
 
 ### Pin a project's orchestration package
 
@@ -316,6 +425,13 @@ To select another revision, update the digest and open a fresh session (in the
 terminal, use `/new`). Resuming a saved session uses the revision in its journal.
 If the file is absent, session creation uses the regular harness defaults.
 
+### Export a session to HTML
+
+`/export --html [path]` writes a standalone HTML file you can open in a browser. The
+default filename is the session ID followed by `.html`. Pass `--force` to replace an
+existing file. The export includes the conversation and tool titles, which can contain
+private text or paths. The file stays local and orcli provides no hosted sharing.
+
 ### Defaults and profiles
 
 The optional `config.json` lives in [`~/.orcli`](#layout-on-a-machine). Without it, a session
@@ -333,26 +449,142 @@ opens in mode `auto`. Help and
 ```
 
 The file and each profile can set `engine`, `model`, `effort`, `mode` and `lang`.
-Select a profile with `--profile <name>` or `ORCLI_PROFILE`. For each setting, an
-explicit option takes precedence, followed by the chosen profile, the file defaults,
-the saved engine, model or effort, and the built-in default. `ORCLI_LANG` sets the
-fallback language when neither the options nor the file supply one. A resumed session
-keeps its engine and account. Invalid settings and unknown profiles report the file and key.
+Select a profile with `--profile <name>` or `ORCLI_PROFILE`. A project can set its
+defaults in `.orcli/config.json` at the Git worktree root, or in the current folder
+outside Git. Settings follow this priority, from highest to lowest.
+
+1. An explicit command-line option.
+2. The selected profile in the user file.
+3. The local project file.
+4. The user file defaults.
+5. The saved engine, model or effort.
+6. The built-in default.
+
+Use `orcli doctor` (or `orcli doctor --json`) to see the file that supplied each
+effective setting. Invalid settings and unknown profiles report the file and key.
+A project can restrict its mode to `plan`. Choosing broader access requires a
+user setting or an explicit command-line option. Profiles and automatic updates
+are configured by the user. Local project defaults apply to local sessions.
+`ORCLI_LANG` sets the fallback language when the options and files supply none.
+A resumed session keeps its engine and account.
+
+The sidebar gauge and the bottom edge of the prompt show the remaining model
+context. For example, `Context 64k / 256k · 75% left` means the last request used
+64,000 tokens of a 256,000-token window. The gauge shrinks as the window fills.
+Account limits are separate. On a narrow terminal the prompt label shortens
+to `Context 75% left`, then `Ctx 75% left`, and disappears if there is no room.
+
+Open `/config` and press Enter on **Composer context** to hide or show the label.
+This saves `"composer_context": false` or `true` (the default) in your user
+`config.json`. The sidebar gauge stays visible when the sidebar is open.
+Changing models leaves the previous token count under its original model.
+The new model gets a percentage after its first measurement.
+
+The other `/config` choices set defaults for the interactive client.
+`"remember_model_settings": true` stores choices by engine and model in
+`last.json`. Turn it off to make changes only for the current session.
+`"prefer_largest_context": true` selects the largest listed window when available
+instead of the usual model default. `"auto_compact": "auto"` also accepts
+`"off"`, a percentage such as `"80%"` or a token count such as `"150k"`.
+Only supported defaults apply. Saved model choices take priority over these
+defaults. Provider configuration files are never edited.
+
+Omit `status_line` or set it to `[]` for the default display. A nonempty array
+selects the items and their order. For example, `"status_line": ["branch", "context", "clock"]`
+adds a separate copy of the context reading above the prompt, between the branch and clock.
+Available items are `engine`, `model`, `effort`, `mode`, `context`, `cost`,
+`branch`, `folder`, `quota` and `clock`.
+
+### Local plugins
+
+Run `orcli plugin add <directory>` with a local directory or checked-out Git repository.
+At its root, place `plugin.json` with a `name` field, for example
+`{"name":"team"}`. Add prompt commands as `commands/<name>.md` and skills as
+`skills/<name>/SKILL.md`. Names use lowercase ASCII letters, digits, hyphens or
+underscores. The plugin register lives inside the orcli user directory.
+
+Installed commands appear in `/` as `/team:command` and expand into a draft. Skills
+appear in `$` as `team:skill`. Selecting a skill attaches its Markdown to the draft
+for you to send. Packaging, installation and updates run no plugin content.
+
+`orcli plugin list` shows installed names. `orcli plugin update <name>` refreshes the
+stored copy from the original directory. `orcli plugin remove <name>` removes the
+stored copy. Open a new orcli session to pick up registry changes.
+
+A manifest may include an `mcp` map. A declaration is either
+`{"type":"local","command":["program","argument"]}` or
+`{"type":"remote","url":"https://example.test/mcp"}`. Inspect the specific declaration
+with `orcli plugin mcp <plugin> <server>`. To register that server with the local
+harness under `<plugin>-<server>`, run
+`orcli plugin enable-mcp <plugin> <server> --confirm`. Plugin installation, updates
+and removal leave the harness's MCP registry alone.
+
+### Notification commands and session hooks
+
+In the user configuration, `"notify": ["/path/to/notify-json", "--quiet"]` names
+a program and optional arguments. orcli starts it directly and writes one JSON
+record on standard input. The record carries
+`event`, `session`, `folder`, `title` and `message`. Notification events are
+`turn_finished`, `turn_failed`, `permission_waiting`, `question_waiting` and
+`plan_waiting`. The external command is independent of terminal bells and focus.
+The title can include the first line of the prompt.
+
+The user file can also set `"hooks": {"session_start": ["/path/to/program"], "turn_end":
+["/path/to/program"]}`. `session_start` observes an opened session. `turn_end`
+observes completion, failure or interruption. Hooks receive the same JSON fields
+with their own event names. They have no power over turns or permissions. Commands
+run from the user configuration directory, with a ten-second limit. orcli discards
+their output and reports the first failure for each command in the session.
+Project configuration cannot supply executable commands. Tool hooks are managed
+by the harness when available.
 
 ### Updates
 
-As OpenCode, an open session looks for updates when it starts and every 10 minutes: a newer orcli
-release and a newer harness of its RPC protocol. A build from the sources is never replaced: it hears of a
-newer release only (`orcli 0.1.0 (scripts/install.sh)`), to rebuild it. `update` in `config.json` (or a profile) says what it does then:
+An open session checks orcli and compatible harness releases in the background. Sessions
+sharing an installation make at most one automatic check per hour for the same channel,
+target and release sources. `status` and `doctor` show the selected channel and the installed
+and available versions for the local installation. Available versions come from the local
+cache and may be unknown until a check succeeds. Their JSON output includes an `updates`
+object. Run `orcli update --check` to check the release metadata immediately without writing
+to the installation.
+
+| Command | English | Français |
+| --- | --- | --- |
+| `orcli update --check` | Check for updates without installing them. | Vérifie les mises à jour sans les installer. |
+| `orcli update` | Update a release installation of orcli and its harness. | Met à jour la version publiée d’orcli et son harness. |
+| `orcli harness update` | Update only the harness. | Met à jour uniquement le harness. |
+
+Use `orcli --lang fr update --check` for the report in French.
+
+Set the release channel and update policy in your user `config.json` or in a user profile.
+
+```json
+{
+  "update": "notify",
+  "updates": { "channel": "stable" }
+}
+```
+
+| Channel | Eligible releases |
+| --- | --- |
+| `stable` (default) | Published releases without a prerelease tag |
+| `latest` | Published releases including prereleases |
+
+Choose a channel for a single command with `orcli upgrade harness --channel latest` or
+`orcli upgrade --channel latest`. Switching back to `stable` keeps a newer installed
+version. To select a specific CLI release, run `orcli upgrade <version>`. This uses a
+stable harness by default so that older CLIs can perform their update.
 
 | `update` | What happens |
 | --- | --- |
-| `notify` (default) | the footer says it once, the sidebar keeps it; `/update` (`/upgrade`, `/maj`) installs it |
-| `auto` | it is installed in the background; the sidebar says to restart orcli to use it |
-| `disable` | nothing is looked for |
+| `notify` (default) | The footer and sidebar announce the update. `/update` (`/upgrade`, `/maj`) installs it. |
+| `auto` | The update is installed in the background. Restart orcli to use it. |
+| `disable` | Background checks are disabled. |
 
-`ORCLI_DISABLE_AUTOUPDATE=1` turns the check off, as `OPENCODE_DISABLE_AUTOUPDATE`. Outside a
-session, `orcli upgrade` does the same install (see Commands).
+`ORCLI_DISABLE_AUTOUPDATE=1` also disables background checks. A build from source shows
+the available orcli release and the command to rebuild. Run `orcli upgrade` to update its
+harness. Release metadata and integrity checks are described in [Preparing the orcli
+release packages](docs/release-packages.md).
 
 ### When an engine cannot be used
 
@@ -382,31 +614,38 @@ The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([j
 
 ## Install
 
-Linux x86_64, without Rust or the sources:
+Linux x86_64 and Apple Silicon macOS use the same installer. It downloads prebuilt binaries.
 
 ```sh
 curl -fsSL https://github.com/makescape/orcli/releases/latest/download/install.sh | bash
 ```
 
-`install.sh` (`scripts/install-release.sh`) downloads `orcli-<target>.tar.gz` and `SHA256SUMS` from the
-orcli release and checks the archive, then has the new orcli install its harness (`orcli harness
-update`: the newest `orcharness-kernel-<target>.tar.gz` of its RPC protocol on the releases of `makescape/orcharness`,
-checked against that release's `SHA256SUMS` and every file against its `harness.json`) before orcli itself
-is put in place, and links `~/.local/bin/orcli`. Any refusal keeps the previous installation. Run the same
-command again, or `orcli upgrade`, to update both; `orcli harness update` alone updates the harness. `--version <tag>` installs a
-given orcli release, `--home <dir>` another folder. You need Claude Code or Codex signed in (or an API key) for
-an engine to answer: `orcli doctor` says what is missing.
+The [Unix installer](scripts/install-release.sh) links `~/.local/bin/orcli`. To select a version or
+installation folder, download `install.sh` and run `bash install.sh --version <tag> --home <dir>`.
 
-macOS and Windows have no published build yet: install from the sources below. A release is built by
-`scripts/package-release.sh` on each system it covers.
+On Windows x64, download `install.cmd` and `install.ps1` from the **same**
+[orcli release](https://github.com/makescape/orcli/releases/latest) into one folder.
+Open PowerShell in that folder and run the launcher.
+
+```powershell
+.\install.cmd
+```
+
+The [Windows installer](scripts/install-release.ps1) adds the installation's `bin` folder
+to your user PATH. Use `-NoPath` to keep PATH unchanged, `-Version <tag>` to select an orcli
+release or `-OrcliHome <folder>` to change the destination.
+
+Both installers check the orcli archive against `SHA256SUMS`. The new CLI selects the newest
+compatible [Orcharness release](https://github.com/makescape/orcharness/releases) that includes
+your platform and RPC protocol. It checks the archive and each file in `harness.json` before
+switching the installed pair. Versions can differ across platforms. Run `orcli --version`
+and `orcli status` to check the pair, then `orcli doctor` to check engine access.
 
 ## Current limits
 
 - Packages are checked with SHA-256. A retained harness package can be selected manually in `harness/current`.
-- Published builds for macOS and Windows.
-- Attachments other than pasted images.
+- Direct file attachments are limited to images. Use `-i` in print mode or paste an image in a session.
 - A data compatibility floor that refuses a harness older than the data.
-- On Windows, a job object that ends the daemon when orcli is killed.
 
 ## Install from local checkouts
 
@@ -448,8 +687,8 @@ scripts/uninstall.sh [--home <dir>] [--purge]
 Removes the app, the harness packages and the `~/.local/bin/orcli` link (only when it still points at this
 installation). The data (`data/`, `history.jsonl`, `last.json`) stays for a later install; `--purge` deletes the
 whole `<home>`. Linux and macOS only: on Windows, delete `%LOCALAPPDATA%\orcli` and its `bin\` from the
-user's PATH by hand. Both scripts speak
-English, and French with `ORCLI_LANG=fr`; `install.ps1` still speaks French only.
+user's PATH by hand. The local installation scripts and the Unix uninstaller use English
+by default. Set `ORCLI_LANG=fr` to read their messages and help in French.
 
 Pasting into the input: a path or `file://` URL of an image (png, jpg, gif, webp) becomes
 `[Image #N]` and the image is sent with the message, in its `images` (at most 10, 3.75 MB each; the harness
@@ -470,8 +709,11 @@ cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
 ```
 
-The last two check the code of the other systems from this one. No CI runs these commands: run them
-before a merge.
+Run these checks locally before merging. The last two check Linux and Apple Silicon targets
+without running their binaries. The project keeps this validation local by decision of
+2026-12-11. The separate [native packaging workflow](.github/workflows/native-release.yml)
+covers selected draft pull requests and manual release checks. It does not run this suite
+on every pull request. See [native release checks](docs/native-release-ci.md).
 
 `src/tui` holds the interface: `app` (state and what changes it), `view` (the screen), `transcript`,
 `editor`, `dialog`. The screen is tested on ratatui's `TestBackend`; nine ignored tests go through a real
