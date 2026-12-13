@@ -8127,6 +8127,17 @@ mod tests {
         // `/nouveau` closes the task, as leaving orcli does; resumed once it is closed.
         type_text(&mut first, "/nouveau");
         press(&mut first, KeyCode::Enter);
+        assert!(
+            matches!(
+                &first.dialog,
+                Some(dialog::Dialog::Confirm {
+                    action: dialog::Confirmation::Command("new"),
+                    ..
+                })
+            ),
+            "expected confirmation for /nouveau"
+        );
+        press(&mut first, KeyCode::Enter);
         drop(first);
         let closed = |message: &Msg| {
             matches!(message, Msg::Daemon(Incoming::Event(event))
