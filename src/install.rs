@@ -29,9 +29,9 @@ impl Harness {
         if device {
             login.arg("device");
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let status = crate::interrupt::with_foreground_child(|| login.status());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let status = login.status();
         let status = status.map_err(|error| {
             trf!(
@@ -59,6 +59,20 @@ pub enum HarnessKind {
 
 pub(crate) const BASH_PROGRAM: &str = "orcharness-bash";
 
+/// The refusal of the Bash harness on a system its daemon does not run on: it serves a
+/// Unix socket and confines each command in Bubblewrap on Linux or Seatbelt on macOS.
+/// Windows packages ship the Kernel only. `windows` is the system asked about.
+pub(crate) fn bash_platform(windows: bool) -> Result<(), String> {
+    if windows {
+        return Err(tr!(
+            "the Bash harness is available on Linux and macOS, not on Windows: use the Kernel harness",
+            "le harness Bash est disponible sous Linux et macOS, pas sous Windows : utilise le harness Kernel"
+        )
+        .to_owned());
+    }
+    Ok(())
+}
+
 impl HarnessKind {
     pub fn data_folder(self) -> &'static str {
         match self {
@@ -76,7 +90,7 @@ pub fn selected(program: PathBuf) -> Result<Harness, String> {
         alias || named_bash(&program) || program.canonicalize().is_ok_and(|path| named_bash(&path));
     // An explicit binary can be copied under another name. Probe it without
     // a usable data directory before picking that directory for the session.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let has_bash_name = has_bash_name
         || crate::daemon::check_bash_program(&program, crate::daemon::PROTOCOL_WAIT).is_ok();
     let kind = if has_bash_name {
@@ -84,25 +98,15 @@ pub fn selected(program: PathBuf) -> Result<Harness, String> {
     } else {
         HarnessKind::Kernel
     };
+    if kind == HarnessKind::Bash {
+        bash_platform(cfg!(windows))?;
+    }
     let program = match (kind, alias) {
-        (HarnessKind::Bash, _) if !cfg!(target_os = "linux") => {
-            return Err(tr!(
-                "the Bash harness requires Linux and Bubblewrap",
-                "le harness Bash nécessite Linux et Bubblewrap"
-            )
-            .to_owned());
-        }
-        (HarnessKind::Bash, true) => {
-            let explicit = std::env::var_os("ORCLI_BASH_HARNESS").filter(|path| !path.is_empty());
-            let installed = explicit
-                .is_none()
-                .then(|| home().ok().and_then(|home| installed_bash(&home)))
-                .flatten();
-            installed.map_or_else(
-                || bash_program(explicit.as_deref(), std::env::var_os("PATH").as_deref()),
-                Ok,
-            )?
-        }
+        (HarnessKind::Bash, true) => aliased_bash(
+            std::env::var_os("ORCLI_BASH_HARNESS").as_deref(),
+            home().ok().as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        )?,
         (HarnessKind::Bash, false) => {
             let absolute = std::path::absolute(&program).map_err(|error| {
                 trf!(
@@ -119,6 +123,21 @@ pub fn selected(program: PathBuf) -> Result<Harness, String> {
         version: None,
         kind,
     })
+}
+
+/// The program of `--harness bash`: `ORCLI_BASH_HARNESS` when set, else the active
+/// package's `bin/orcharness-bash` (or a standalone `<home>/bin/orcharness-bash`), else
+/// the first one on `PATH`.
+fn aliased_bash(
+    explicit: Option<&OsStr>,
+    home: Option<&Path>,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let explicit = explicit.filter(|path| !path.is_empty());
+    let installed = explicit.is_none().then(|| home.and_then(installed_bash));
+    installed
+        .flatten()
+        .map_or_else(|| bash_program(explicit, path), Ok)
 }
 
 fn installed_bash(home: &Path) -> Option<PathBuf> {
@@ -373,7 +392,7 @@ mod tests {
     use super::*;
     use crate::i18n::{self, Lang};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn bash_uses_an_absolute_executable_and_a_separate_data_folder() {
         use std::os::unix::fs::PermissionsExt;
@@ -434,9 +453,9 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn bash_prefers_the_active_linux_package_to_a_standalone_binary() {
+    fn bash_prefers_the_active_package_to_a_standalone_binary() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let kernel = "bin/orcharness-kerneld";
@@ -458,6 +477,94 @@ mod tests {
         assert_eq!(installed_bash(home.path()), Some(standalone));
         package(home.path(), orcharness_rpc::PROTOCOL_VERSION, kernel);
         assert_eq!(installed_bash(home.path()), Some(bash));
+    }
+
+    /// `--harness bash` on Linux and macOS alike: `ORCLI_BASH_HARNESS` first, then the
+    /// active package's `bin/orcharness-bash` (macOS packages ship it too), then `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn bash_is_selected_from_the_variable_then_the_package_then_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let runnable = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let home = tempfile::tempdir().unwrap();
+        package(
+            home.path(),
+            orcharness_rpc::PROTOCOL_VERSION,
+            "bin/orcharness-kerneld",
+        );
+        let packaged = home
+            .path()
+            .join("harness/0.2.3+abc1234-test/bin/orcharness-bash");
+        runnable(&packaged);
+        let chosen = home.path().join("elsewhere/orcharness-bash-dev");
+        runnable(&chosen);
+        let on_path = home.path().join("path");
+        runnable(&on_path.join(BASH_PROGRAM));
+        let path = on_path.as_os_str();
+
+        let explicit = Some(chosen.as_os_str());
+        assert_eq!(
+            aliased_bash(explicit, Some(home.path()), Some(path)),
+            Ok(chosen.clone())
+        );
+        assert_eq!(
+            aliased_bash(None, Some(home.path()), Some(path)),
+            Ok(packaged.clone())
+        );
+        assert_eq!(
+            aliased_bash(Some(OsStr::new("")), Some(home.path()), Some(path)),
+            Ok(packaged)
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            aliased_bash(None, Some(empty.path()), Some(path)),
+            Ok(on_path.join(BASH_PROGRAM))
+        );
+        // A variable that names no executable is refused, not replaced by the package.
+        let missing = home.path().join("missing/orcharness-bash");
+        let refused = aliased_bash(Some(missing.as_os_str()), Some(home.path()), Some(path));
+        assert!(refused.unwrap_err().contains("ORCLI_BASH_HARNESS"));
+        let english = i18n::with(Lang::En, || aliased_bash(None, Some(empty.path()), None));
+        assert_eq!(
+            english,
+            Err(
+                "orcharness-bash is missing from PATH. Set ORCLI_BASH_HARNESS to its absolute path"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn bash_is_refused_on_windows_only_saying_where_it_runs() {
+        assert_eq!(bash_platform(false), Ok(()));
+        assert_eq!(
+            i18n::with(Lang::En, || bash_platform(true)),
+            Err("the Bash harness is available on Linux and macOS, not on Windows: use the Kernel harness".into())
+        );
+        assert_eq!(
+            bash_platform(true),
+            Err("le harness Bash est disponible sous Linux et macOS, pas sous Windows : utilise le harness Kernel".into())
+        );
+        // This build's own answer: Bash is selected on Linux and macOS.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join(BASH_PROGRAM);
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        match selected(program) {
+            Ok(harness) => assert!(cfg!(unix) && harness.kind == HarnessKind::Bash),
+            Err(error) => assert!(
+                cfg!(windows) && error.contains("Linux") && error.contains("macOS"),
+                "{error}"
+            ),
+        }
     }
 
     /// The shared daemon is compared with the package of the program orcli would start.

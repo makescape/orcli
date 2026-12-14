@@ -21,7 +21,7 @@ bash scripts/package-release.sh --assemble dist/matrix --out dist/release
 
 The assembled `SHA256SUMS` lists all three archives. Each archive must contain the version and target named by the checkout and the platform's executable. Use the installer supplied with the selected release when testing an older release.
 
-Prepare the harness separately using the native package builders and release dry run in [Orcharness's release guide](https://github.com/makescape/orcharness/blob/425146590a1c6ebd940094f4b9183502e3cc4192/docs/agents/release.md). Each target needs its `orcharness-kernel-<target>.tar.gz`, `orcharness-kernel-<target>.json` and both entries in the harness release's `SHA256SUMS`. The manifest must match the target and the RPC protocol of the candidate orcli. Only the Linux package includes the Bash harness.
+Prepare the harness separately using the native package builders and release dry run in [Orcharness's release guide](https://github.com/makescape/orcharness/blob/425146590a1c6ebd940094f4b9183502e3cc4192/docs/agents/release.md). Each target needs its `orcharness-kernel-<target>.tar.gz`, `orcharness-kernel-<target>.json` and both entries in the harness release's `SHA256SUMS`. The manifest must match the target and the RPC protocol of the candidate orcli. The Linux and macOS packages include the Bash harness (`bin/orcharness-bash`, pinned in the manifest's `files`); the Windows package ships the Kernel only.
 
 ## Release channels and integrity
 

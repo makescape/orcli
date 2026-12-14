@@ -303,7 +303,9 @@ fn turn(
             "--output-schema exige Codex (moteur sélectionné : {engine}). Utilise --engine codex ou reprends une session Codex."
         ));
     }
-    if bash {
+    // OpenCode runs its free `opencode/*` models signed out; the daemon says when a
+    // model needs a sign-in, as received.
+    if bash && !crate::doctor::bash_engine_runs_signed_out(&engine) {
         let account = call("harness_account", json!({"provider": engine}))?;
         if account["connected"] != true {
             if let Some(error) = account["error"].as_str() {
@@ -1361,6 +1363,95 @@ done
         std::fs::write(journal, failed.to_string()).unwrap();
         assert_eq!(turn(&daemon, &rx, request(), false, || false), Ok(1));
         assert_eq!(std::fs::read_to_string(answer).unwrap(), text);
+    }
+
+    /// Bash runs OpenCode's free `opencode/*` models signed out: `-p` lets the turn start
+    /// and shows the daemon's refusal as received. Another signed-out Bash engine is
+    /// refused before the turn, with the sign-in to run.
+    #[cfg(unix)]
+    #[test]
+    fn a_bash_opencode_turn_starts_signed_out_and_other_engines_ask_to_sign_in() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("harness");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$3/calls.jsonl"
+    id=${line#*'"id":'}
+    id=${id%%,*}
+    case "$line" in
+        *'"method":"subscribe"'*|*'"method":"harness_status"'*) reply='"result":{}' ;;
+        *'"method":"harness_account"'*) reply='"result":{"connected":false,"provider":"x"}' ;;
+        *'"method":"harness_start"'*) reply='"error":"OpenCode provider.no-route: Model unavailable: a/b"' ;;
+        *) reply='"result":[]' ;;
+    esac
+    printf '{"id":%s,%s}\n' "$id" "$reply"
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = Daemon::spawn(&program, dir.path(), |_| {}).unwrap();
+        let (_tx, rx) = channel();
+        let calls = dir.path().join("calls.jsonl");
+        let run = |engine: &str| {
+            fs::write(&calls, "").unwrap();
+            let request = Request {
+                prompt: "hello".into(),
+                folder: dir.path().to_owned(),
+                engine: Some(engine.into()),
+                model: Some("a/b".into()),
+                effort: None,
+                mode: "auto".into(),
+                placement: None,
+                workers: false,
+                code_mode: false,
+                ephemeral: false,
+                archived: false,
+                fork: false,
+                images: Vec::new(),
+                timeout: None,
+                limits: Limits::default(),
+                extra_directories: Vec::new(),
+                format: Format::Text,
+                resume: None,
+                output: None,
+                output_schema: None,
+                review_scope: None,
+            };
+            let result = with(Lang::En, || turn(&daemon, &rx, request, true, || false));
+            let methods = fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter_map(|call| call["method"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            (result, methods)
+        };
+        let (opencode, methods) = run("opencode");
+        assert!(
+            methods.iter().any(|method| method == "harness_start"),
+            "{methods:?}"
+        );
+        assert!(
+            !methods.iter().any(|method| method == "harness_account"),
+            "{methods:?}"
+        );
+        assert_eq!(
+            opencode,
+            Err("OpenCode provider.no-route: Model unavailable: a/b".into())
+        );
+        let (grok, methods) = run("grok");
+        assert!(
+            !methods.iter().any(|method| method == "harness_start"),
+            "{methods:?}"
+        );
+        assert!(grok
+            .unwrap_err()
+            .contains("orcli --harness bash login grok"));
     }
 
     #[cfg(unix)]

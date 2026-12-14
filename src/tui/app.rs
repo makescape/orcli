@@ -2838,6 +2838,12 @@ impl App {
             None => return Destination::Reading,
             Some(Err(error)) => return Destination::Failed(error.clone()),
             Some(Ok(own)) if own.connected => return Destination::Own,
+            // Bash runs OpenCode's free `opencode/*` models signed out.
+            Some(Ok(_))
+                if self.bash_harness && crate::doctor::bash_engine_runs_signed_out(engine) =>
+            {
+                return Destination::Own
+            }
             Some(Ok(_)) => {}
         }
         if self.bash_harness {
@@ -24105,6 +24111,35 @@ mod tests {
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         account(&mut app, 1, Ok(json!({"connected":true})));
         assert_eq!(app.settings.model.as_deref(), Some("current-model"));
+    }
+
+    /// Bash's OpenCode runs its free `opencode/*` models signed out: a message goes to it,
+    /// where another signed-out Bash engine still asks for a sign-in.
+    #[test]
+    fn bash_opencode_takes_a_message_signed_out() {
+        let mut app = app();
+        app.bash_harness = true;
+        for (at, provider) in [(0, "opencode"), (1, "chatgpt")] {
+            app.engines[at]["enabled"] = json!(true);
+            app.engines[at]["accounts"] = json!(true);
+            app.engines[at]["provider"] = json!(provider);
+        }
+        app.load_accounts();
+        account(
+            &mut app,
+            0,
+            Ok(json!({"connected": false, "borrowed": false})),
+        );
+        account(
+            &mut app,
+            1,
+            Ok(json!({"connected": false, "borrowed": false})),
+        );
+        assert_eq!(app.read_destination("opencode"), Destination::Own);
+        assert!(matches!(
+            app.read_destination("codex"),
+            Destination::Failed(_)
+        ));
     }
 
     #[test]

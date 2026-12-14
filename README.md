@@ -8,12 +8,13 @@
 
 A coding agent in your terminal. orcli drives Claude Code, Codex and other engines through
 [Orcharness](https://github.com/makescape/orcharness). Kernel runs the model's code in a sandboxed
-Python kernel. Bash runs one shell tool in Bubblewrap on Linux. Both support permission cards and
-changing engines within the same task.
+Python kernel. Bash runs one shell tool, sandboxed by Bubblewrap on Linux and Seatbelt on macOS.
+Both support permission cards and changing engines within the same task.
 
 > [!NOTE]
 > [orcli v0.2.0](https://github.com/makescape/orcli/releases/tag/v0.2.0) includes **Linux x86_64**,
-> **macOS on Apple Silicon** and **Windows x64** packages. The Bash harness is Linux only.
+> **macOS on Apple Silicon** and **Windows x64** packages. Its Bash harness ships in the Linux package
+> only; this tree also runs Bash on macOS from a harness package that ships `bin/orcharness-bash`.
 > This README describes the current source tree. See [Install](#install) for the published packages.
 
 ## Contents
@@ -58,9 +59,10 @@ orcli                   # open an interactive session in this folder
 orcli -p "Explain this repository in five lines"
 ```
 
-The Linux package installs both harnesses. Use `orcli --harness bash doctor` to check Bash and its
-available engines. With Grok signed in, `orcli --harness bash --engine grok` opens a Bash session.
-Kernel and Bash store their sessions in separate data folders.
+The Linux and macOS packages install both harnesses; Windows has the Kernel only. Use
+`orcli --harness bash doctor` to check Bash, its sandbox and its available engines. With Grok signed
+in, `orcli --harness bash --engine grok` opens a Bash session. Kernel and Bash store their sessions in
+separate data folders. `ORCLI_BASH_HARNESS` names another `orcharness-bash` to run.
 
 orcli is a client of the orcharness-kernel daemon: it installs an orcharness-kernel package, starts its
 `orcharness-kerneld` and drives it over the JSON-lines RPC. The CLI and the harness are updated separately as
@@ -700,7 +702,7 @@ the refusal of `--skip-harness` across a protocol change included. The Claude
 engine's bridge (`kernel/claude-sdk/dist` of orcharness, built with Bun) is installed when it was built
 for this system.
 
-On Linux, `scripts/install.sh --bash` also builds a standalone Bash binary. Use the explicit path
+On Linux and macOS, `scripts/install.sh --bash` also builds a standalone Bash binary. Use the explicit path
 printed by the installer to run that build when an official package is installed alongside it.
 
 ```

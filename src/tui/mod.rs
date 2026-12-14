@@ -3994,6 +3994,34 @@ mod tests {
         assert_ne!(buffer[(x, y)].fg, theme::BLUE);
     }
 
+    /// The composer and the sidebar name the sandbox the Bash daemon reports: Seatbelt on
+    /// macOS, Bubblewrap on Linux.
+    #[test]
+    fn a_bash_session_names_its_sandbox_from_the_status() {
+        for (sandbox, name) in [("seatbelt", "Seatbelt"), ("bwrap", "Bubblewrap")] {
+            let (tx, _rx) = channel();
+            let mut app = App::new(None, tx, settings());
+            app.bash_harness = true;
+            app.update(engines());
+            app.update(Msg::Reply(
+                app::Call::Status,
+                Ok(json!({ "sandbox": sandbox, "available": true })),
+            ));
+            let idle = screen(&mut app, 140, 40);
+            assert!(has(&idle, &format!("auto · {name}")), "{idle:#?}");
+            type_text(&mut app, "ajoute un test");
+            press(&mut app, KeyCode::Enter);
+            let rows = screen(&mut app, 140, 40);
+            assert!(has(&rows, &format!("auto · {name}")), "{rows:#?}");
+            let other = if name == "Seatbelt" {
+                "Bubblewrap"
+            } else {
+                "Seatbelt"
+            };
+            assert!(!has(&rows, other), "{rows:#?}");
+        }
+    }
+
     #[test]
     fn the_sidebar_says_a_partial_sandbox_and_its_reason_in_the_language_of_the_moment() {
         let (tx, _rx) = channel();

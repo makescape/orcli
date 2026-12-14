@@ -256,7 +256,6 @@ esac
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn the_bash_option_installs_both_binaries_in_a_clean_home() {
     let dir = tempfile::tempdir().unwrap();
     let (root, home, checkout) = fixture(dir.path());

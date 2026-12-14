@@ -15,7 +15,7 @@
 #   --home <dir>      the orcli folder (default: see above)
 #   --debug           build both in the dev profile: faster to compile, slower to run
 #   --skip-harness    only rebuild and install orcli; keep the installed harness (refused if its RPC protocol differs)
-#   --bash            install orcli and the Bash harness for Linux
+#   --bash            install orcli and the Bash harness (Linux or macOS)
 #   --no-link         do not link ~/.local/bin/orcli
 set -euo pipefail
 
@@ -46,7 +46,7 @@ et lie ~/.local/bin/orcli à l'application. Relance-le après un changement pour
   --home <dossier>      le dossier de orcli (défaut : voir plus haut)
   --debug               compile les deux en profil dev : plus rapide à compiler, plus lent à l'usage
   --skip-harness        recompile et installe orcli seul ; garde le harness installé (refusé si son protocole RPC diffère)
-  --bash                installe orcli et le harness Bash pour Linux
+  --bash                installe orcli et le harness Bash (Linux ou macOS)
   --no-link             ne lie pas ~/.local/bin/orcli
 EOF
 }
@@ -73,7 +73,6 @@ case "$system" in
     *) fail "$(t "unsupported system: $system (Linux or macOS)" "système non pris en charge : $system (Linux ou macOS)")" ;;
 esac
 if [ "$bash_harness" = 1 ]; then
-    [ "$system" = Linux ] || fail "$(t 'The Bash harness requires Linux' 'Le harness Bash nécessite Linux')"
     [ "$skip_harness" = 0 ] || fail "$(t 'Choose --bash or --skip-harness' 'Choisis --bash ou --skip-harness')"
 fi
 # The folder orcli itself looks for (src/install.rs): both must agree.

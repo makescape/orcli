@@ -878,8 +878,8 @@ pub fn modes(bash: bool) -> Vec<(&'static str, &'static str, &'static str)> {
             tr!("Project read-only", "Projet en lecture seule"),
             tr!("Asks before HTTPS access", "Demande avant un accès HTTPS"),
             tr!(
-                "Bubblewrap · no approval cards",
-                "Bubblewrap · sans carte d’autorisation"
+                "Sandboxed · no approval cards",
+                "En sandbox · sans carte d’autorisation"
             ),
         )
     } else {

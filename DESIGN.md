@@ -19,8 +19,8 @@ its own icon, its sidebar and its two languages. This file is the reference for 
   `/status` is only bold, as Grok's: see *Session status*.)
 - **Red means risk or failure, nothing else.** An error, a refused folder, a failed tool, and the
   `⏵⏵ bypass permissions on` line of `--yolo`.
-- **Bash sessions identify Bubblewrap.** The composer and sidebar show the current mode with the
-  sandbox. The picker offers Plan, Auto and YOLO. Plan reads the project, Auto can ask to open an
+- **Bash sessions identify their sandbox.** The composer and sidebar show the current mode with the
+  sandbox `harness_status` names: Bubblewrap on Linux, Seatbelt on macOS. The picker offers Plan, Auto and YOLO. Plan reads the project, Auto can ask to open an
   HTTPS connection, and YOLO runs with the default sandbox limits and no cards.
 - **Code Mode** is experimental and off by default. Use `--code-mode` in the terminal or with
   `-p`. Before the first message of a new or closed session, `/codemode` (`/modecode`) asks

@@ -53,7 +53,8 @@ pub fn caught() -> bool {
 
 /// A foreground CLI receives Ctrl+C in the terminal's process group. Keep orcli alive
 /// until it can restore its screen. The caught handler is reset when the child execs.
-#[cfg(target_os = "linux")]
+/// Linux and macOS alike: `orcharness-bash login` runs in the foreground on both.
+#[cfg(unix)]
 pub fn with_foreground_child<T>(run: impl FnOnce() -> T) -> T {
     extern "C" fn handle_child_interrupt(_: i32) {}
     struct Restore(usize);

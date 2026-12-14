@@ -75,17 +75,34 @@ pub fn via_cli(engine: &str) -> &'static str {
 
 /// The sandbox in one line: its name, said partial when the harness gives a reason under
 /// Landlock (no user namespaces: Landlock and seccomp alone).
+/// A harness that says its sandbox cannot run (`available: false`, as Bash does when
+/// Bubblewrap or Seatbelt fails its probe) is said unavailable; its reason follows.
 pub fn sandbox_line(status: &Value) -> String {
     let name = text(&status["sandbox"]);
     match (
         status["sandbox"].as_str(),
         status["sandboxReason"].is_string(),
     ) {
+        _ if status["available"] == false => {
+            trf!("{name} (unavailable)", "{name} (indisponible)")
+        }
         (Some("landlock"), true) => trf!(
             "{name} (partial confinement)",
             "{name} (confinement partiel)"
         ),
         _ => name,
+    }
+}
+
+/// The sandbox a Bash session runs its commands in, by name: what `harness_status` says
+/// (`bwrap` on Linux, `seatbelt` on macOS), else this system's own until it answered.
+pub fn bash_sandbox(status: &Value) -> String {
+    match status["sandbox"].as_str() {
+        Some("bwrap") => "Bubblewrap".to_owned(),
+        Some("seatbelt") => "Seatbelt".to_owned(),
+        Some(other) if !other.is_empty() => other.to_owned(),
+        _ if cfg!(target_os = "macos") => "Seatbelt".to_owned(),
+        _ => "Bubblewrap".to_owned(),
     }
 }
 
@@ -177,12 +194,33 @@ pub enum Verdict {
     NoKey,
     /// Neither its account nor a login of its CLI the harness can run is signed in.
     SignedOut,
+    /// Signed out, and usable all the same on the models Bash lists without a sign-in:
+    /// OpenCode Zen's free `opencode/*` models.
+    FreeModels,
     /// The harness could not say whether its account is signed in.
     AccountUnknown(String),
     /// The engine's own program is not ready, in the harness's word for its state.
     Runtime(String),
     /// Its models were refused, as the harness said it.
     Models(String),
+}
+
+/// Whether the Bash harness runs `engine` signed out. OpenCode under Bash lists OpenCode
+/// Zen's free `opencode/*` models without a connection and runs them (its account stays
+/// `connected: false`, truthfully); every other Bash engine needs its sign-in.
+pub fn bash_engine_runs_signed_out(engine: &str) -> bool {
+    engine == "opencode"
+}
+
+/// The report is Bash's (`server_version`), and it listed models for `engine` signed out.
+fn bash_runs_signed_out(report: &Value, engine: &str) -> bool {
+    let bash = report["version"]["ok"]
+        .as_str()
+        .is_some_and(|version| version.starts_with("orcharness-bash "));
+    let listed = report["models"][engine]["ok"]
+        .as_array()
+        .is_some_and(|models| !models.is_empty());
+    bash && listed && bash_engine_runs_signed_out(engine)
 }
 
 /// The verdict on `engine` (one of `report["engines"]`), from the answers of `report`.
@@ -196,6 +234,7 @@ pub fn verdict(engine: &Value, report: &Value) -> Verdict {
     }
     let account = &report["accounts"][id];
     let mut via_cli = false;
+    let mut free = false;
     if engine["api"] != true && account.is_object() {
         if let Some(error) = account["own"]["error"].as_str() {
             return Verdict::AccountUnknown(error.to_owned());
@@ -217,6 +256,10 @@ pub fn verdict(engine: &Value, report: &Value) -> Verdict {
                 });
                 match picked {
                     Some(instance) => &account["cli"][instance]["ok"],
+                    None if bash_runs_signed_out(report, id) => {
+                        free = true;
+                        own
+                    }
                     None => return Verdict::SignedOut,
                 }
             }
@@ -231,6 +274,7 @@ pub fn verdict(engine: &Value, report: &Value) -> Verdict {
     }
     match report["models"][id]["error"].as_str() {
         Some(error) => Verdict::Models(error.to_owned()),
+        None if free => Verdict::FreeModels,
         None if via_cli => Verdict::UsableViaCli(id.to_owned()),
         None => Verdict::Usable,
     }
@@ -258,6 +302,11 @@ impl Verdict {
             Self::SignedOut => tr!(
                 "not usable: not signed in: /login",
                 "inutilisable : non connecté : /connexion"
+            )
+            .to_owned(),
+            Self::FreeModels => tr!(
+                "usable without sign-in on its free opencode/* models; /login for the others",
+                "utilisable sans connexion sur ses modèles gratuits opencode/* ; /connexion pour les autres"
             )
             .to_owned(),
             Self::AccountUnknown(error) => trf!(
@@ -313,13 +362,22 @@ fn account_line(engine: &str, account: &Value) -> String {
     parts.join(" · ")
 }
 
+/// Its state, then the versions the harness gave: Bash checks none but OpenCode's and
+/// sends an empty `expected` and no `found`, which say nothing.
 fn runtime_line(runtime: &Value) -> String {
     let state = text(&runtime["state"]);
-    let (expected, found) = (text(&runtime["expected"]), text(&runtime["found"]));
-    let mut line = trf!(
-        "{state} (expected {expected}, found {found})",
-        "{state} (attendu {expected}, trouvé {found})"
-    );
+    let given = |key: &str| runtime[key].as_str().filter(|value| !value.is_empty());
+    let mut line = match (given("expected"), given("found")) {
+        (None, None) => state,
+        (expected, found) => {
+            let unknown = tr!("unknown", "inconnu");
+            let (expected, found) = (expected.unwrap_or(unknown), found.unwrap_or(unknown));
+            trf!(
+                "{state} (expected {expected}, found {found})",
+                "{state} (attendu {expected}, trouvé {found})"
+            )
+        }
+    };
     if let Some(install) = runtime["installCommand"].as_str() {
         line.push_str(&format!(" · {install}"));
     }
@@ -876,6 +934,86 @@ mod tests {
         assert_eq!(lines[3], "               a b  [31mc");
         // With namespaces, no reason: Landlock alone in its name.
         assert_eq!(sandbox_line(&json!({ "sandbox": "landlock" })), "landlock");
+    }
+
+    /// Bash says whether its sandbox runs (`available`) and why not (`sandboxReason`):
+    /// Seatbelt on macOS, Bubblewrap on Linux.
+    #[test]
+    fn an_unavailable_bash_sandbox_is_said_with_the_daemon_s_reason() {
+        let reason = "sandbox-exec refused the probe profile: Operation not permitted";
+        let status = json!({ "sandbox": "seatbelt", "available": false,
+            "sandboxReason": reason, "rpcProtocol": 4 });
+        let report = json!({ "status": { "ok": status } });
+        let french = render(&report, &[]);
+        assert_eq!(french[2], "sandbox        seatbelt (indisponible)");
+        assert_eq!(french[3], format!("               {reason}"));
+        let english = with(Lang::En, || render(&report, &[]));
+        assert_eq!(english[2], "sandbox        seatbelt (unavailable)");
+        assert_eq!(english[3], format!("               {reason}"));
+        let bwrap = json!({ "sandbox": "bwrap", "available": false,
+            "sandboxReason": "Bubblewrap or user namespaces unavailable" });
+        assert_eq!(
+            with(Lang::En, || sandbox_line(&bwrap)),
+            "bwrap (unavailable)"
+        );
+        // Ready: its name alone, as the Kernel's.
+        let ready = json!({ "sandbox": "seatbelt", "available": true, "sandboxReason": null });
+        assert_eq!(sandbox_line(&ready), "seatbelt");
+        assert_eq!(sandbox_reason(&ready), None);
+    }
+
+    /// Bash's OpenCode lists Zen's free models signed out and runs them; signed out
+    /// with no model listed it is not usable, and the Kernel's OpenCode is unchanged.
+    #[test]
+    fn bash_opencode_signed_out_is_usable_on_its_free_models() {
+        let engine = json!({ "id": "opencode", "name": "OpenCode (Bash)", "accounts": true,
+            "provider": "opencode", "isolation": "native" });
+        let own = json!({ "ok": { "connected": false, "borrowed": false,
+            "runtime": { "state": "ready", "expected": "" } } });
+        let mut report = json!({
+            "version": { "ok": "orcharness-bash 0.1.6" },
+            "status": { "ok": { "sandbox": "seatbelt", "available": true } },
+            "engines": { "ok": [engine.clone()] },
+            "instances": { "ok": [] },
+            "accounts": { "opencode": { "own": own, "cli": {} } },
+            "models": { "opencode": { "ok": [{ "id": "opencode/big-pickle" }] } },
+        });
+        assert_eq!(verdict(&engine, &report), Verdict::FreeModels);
+        let lines = with(Lang::En, || render(&report, &[]));
+        assert!(
+            lines.contains(&"  program        ready".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.ends_with(
+                "usable without sign-in on its free opencode/* models; /login for the others"
+            )),
+            "{lines:#?}"
+        );
+        report["models"]["opencode"] = json!({ "error": "OpenCode has no signed-in provider" });
+        assert_eq!(verdict(&engine, &report), Verdict::SignedOut);
+        report["models"]["opencode"] = json!({ "ok": [{ "id": "opencode/big-pickle" }] });
+        report["version"]["ok"] = json!("0.5.5+kernel");
+        assert_eq!(verdict(&engine, &report), Verdict::SignedOut);
+        // A runtime that gives its versions keeps them.
+        let runtime = json!({ "state": "outdated", "expected": "2.4.5", "found": "2.3.0" });
+        assert_eq!(
+            with(Lang::En, || runtime_line(&runtime)),
+            "outdated (expected 2.4.5, found 2.3.0)"
+        );
+    }
+
+    #[test]
+    fn a_bash_session_names_the_sandbox_the_daemon_reports() {
+        assert_eq!(bash_sandbox(&json!({ "sandbox": "bwrap" })), "Bubblewrap");
+        assert_eq!(bash_sandbox(&json!({ "sandbox": "seatbelt" })), "Seatbelt");
+        assert_eq!(bash_sandbox(&json!({ "sandbox": "docker" })), "docker");
+        let native = if cfg!(target_os = "macos") {
+            "Seatbelt"
+        } else {
+            "Bubblewrap"
+        };
+        assert_eq!(bash_sandbox(&Value::Null), native);
     }
 
     #[test]

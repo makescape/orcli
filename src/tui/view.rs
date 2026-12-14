@@ -447,7 +447,10 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
     }
     // Idle while the focus is on the conversation or the reader is open over it.
     let idle = app.composer_idle || matches!(app.dialog, Some(Dialog::Reader(_)));
-    let (word, tint) = mode_look(&app.settings.mode, app.bash_harness);
+    let sandbox = app
+        .bash_harness
+        .then(|| crate::doctor::bash_sandbox(&app.status));
+    let (word, tint) = mode_look(&app.settings.mode, sandbox.as_deref());
     let border = if idle { theme::BORDER_IDLE } else { tint };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -538,15 +541,16 @@ fn input(frame: &mut Frame, mut area: Rect, app: &App) {
 }
 
 /// The mode's word on the composer's border, in its colour, and the border's tint, as
-/// Auto keeps the plain `BORDER` and shows its colored label.
-fn mode_look(mode: &str, bash: bool) -> (Option<(String, Style)>, Color) {
-    if bash {
+/// Auto keeps the plain `BORDER` and shows its colored label. A Bash session (`bash`: the
+/// name of its sandbox) says the sandbox beside the mode.
+fn mode_look(mode: &str, bash: Option<&str>) -> (Option<(String, Style)>, Color) {
+    if let Some(sandbox) = bash {
         let (mode, style, border) = match mode {
             PLAN => ("plan", theme::fg(theme::PLAN), theme::PLAN_BORDER),
             BYPASS => ("yolo", theme::fg(MUTED), BORDER),
             _ => ("auto", theme::fg(theme::AUTO_REVIEW), BORDER),
         };
-        return (Some((format!("{mode} · Bubblewrap"), style)), border);
+        return (Some((format!("{mode} · {sandbox}"), style)), border);
     }
     match mode {
         // No card and no sandbox: said where the eye goes before each message.
@@ -3075,7 +3079,7 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
             let label = if mode == BYPASS { "yolo" } else { mode };
             pair(
                 "Mode",
-                &format!("{label} · Bubblewrap"),
+                &format!("{label} · {}", crate::doctor::bash_sandbox(&app.status)),
                 theme::fg(theme::AUTO_REVIEW),
             )
         }

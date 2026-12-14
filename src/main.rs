@@ -94,8 +94,9 @@ Session
 
 Options
   --harness <bash|path>  Bash or an RPC executable to run instead of the installed package (also ORCLI_HARNESS)
-                         Bash is included in the Linux package and needs Bubblewrap. Override its path
-                         with ORCLI_BASH_HARNESS. Bash supports Plan, Auto and YOLO in Bubblewrap
+                         Bash is included in the Linux and macOS packages. It confines commands in
+                         Bubblewrap on Linux and Seatbelt on macOS, in Plan, Auto and YOLO alike.
+                         Override its path with ORCLI_BASH_HARNESS
   --data <folder>        Data folder (defaults under the orcli folder: data for Kernel, bash-data for Bash)
   --cd <folder>          Run from this working folder
   --ssh <host>           Resume sessions on an OpenSSH host with orcharness-kernel-server on its PATH
@@ -178,8 +179,9 @@ Session
 
 Options
   --harness <bash|prog>  Bash ou un exécutable RPC à lancer au lieu du paquet installé (aussi ORCLI_HARNESS)
-                         Bash est inclus dans le paquet Linux et nécessite Bubblewrap. Change son chemin
-                         avec ORCLI_BASH_HARNESS. Bash propose Plan, Auto et YOLO dans Bubblewrap
+                         Bash est inclus dans les paquets Linux et macOS. Il confine les commandes dans
+                         Bubblewrap sous Linux et Seatbelt sous macOS, en Plan, Auto et YOLO.
+                         Change son chemin avec ORCLI_BASH_HARNESS
   --data <dossier>       Données (par défaut dans le dossier de orcli : data pour Kernel, bash-data pour Bash)
   --cd <dossier>         Lance la commande depuis ce dossier de travail
   --ssh <hôte>           Reprend les sessions sur un hôte OpenSSH avec orcharness-kernel-server dans son PATH
@@ -1118,17 +1120,10 @@ fn open_for_doctor(harness: &install::Harness, data: &Path) -> Result<daemon::Da
 /// written: the daemon opens no data folder for this flag.
 fn check_package(folder: &Path) -> Result<(), String> {
     if folder.is_file() {
-        #[cfg(target_os = "linux")]
-        {
-            daemon::check_bash_program(folder, daemon::PROTOCOL_WAIT)?;
-            return daemon::check_program(folder, daemon::PROTOCOL_WAIT);
-        }
-        #[cfg(not(target_os = "linux"))]
-        return Err(tr!(
-            "the Bash harness requires Linux and Bubblewrap",
-            "le harness Bash nécessite Linux et Bubblewrap"
-        )
-        .to_owned());
+        install::bash_platform(cfg!(windows))?;
+        #[cfg(unix)]
+        daemon::check_bash_program(folder, daemon::PROTOCOL_WAIT)?;
+        return daemon::check_program(folder, daemon::PROTOCOL_WAIT);
     }
     let harness = install::package(folder)?;
     daemon::check_program(&harness.program, daemon::PROTOCOL_WAIT)
@@ -1287,15 +1282,25 @@ fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The id the harness lists for `--engine`: Bash names Claude Code `claude-bash` and Codex
+/// `codex`, so their provider names select them too. Any other id (`grok`, `opencode`, an
+/// engine a newer daemon adds) is passed as given; the daemon refuses one it does not serve.
+fn engine_id(kind: install::HarnessKind, engine: &str) -> String {
+    match (kind, engine) {
+        (install::HarnessKind::Bash, "claude") => "claude-bash".into(),
+        (install::HarnessKind::Bash, "chatgpt") => "codex".into(),
+        _ => engine.to_owned(),
+    }
+}
+
 fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
     let extra_directories = extra_directories(options)?;
     let endpoint = endpoint(options)?;
     let mode = session_mode(options, endpoint.kind())?;
-    let engine = match (endpoint.kind(), options.engine.as_deref()) {
-        (install::HarnessKind::Bash, Some("claude")) => Some("claude-bash".into()),
-        (install::HarnessKind::Bash, Some("chatgpt")) => Some("codex".into()),
-        _ => options.engine.clone(),
-    };
+    let engine = options
+        .engine
+        .as_deref()
+        .map(|engine| engine_id(endpoint.kind(), engine));
     let (folder, resume) = if options.ssh.is_some() {
         let resume = match resume {
             Some(id @ tui::Resume::Id(_)) => id,
@@ -1767,6 +1772,43 @@ mod tests {
             assert!(code_mode_option(&json!({}), opt.code_mode, &mut params).is_err());
             code_mode_option(&json!({"codeModeProtocol":1}), opt.code_mode, &mut params).unwrap();
             assert_eq!(params, json!({"permissionMode":"plan","codeMode":true}));
+        }
+    }
+
+    #[test]
+    fn bash_engine_ids_map_provider_names_and_pass_others_through() {
+        use install::HarnessKind::{Bash, Kernel};
+        assert_eq!(engine_id(Bash, "claude"), "claude-bash");
+        assert_eq!(engine_id(Bash, "chatgpt"), "codex");
+        for id in [
+            "claude-bash",
+            "codex",
+            "grok",
+            "opencode",
+            "openrouter",
+            "later-engine",
+        ] {
+            assert_eq!(engine_id(Bash, id), id);
+        }
+        assert_eq!(engine_id(Kernel, "claude"), "claude");
+        assert_eq!(engine_id(Kernel, "chatgpt"), "chatgpt");
+    }
+
+    #[test]
+    fn the_help_says_where_bash_runs_in_both_languages() {
+        for (language, said) in [
+            (
+                i18n::Lang::En,
+                ["Linux and macOS packages", "Seatbelt on macOS"],
+            ),
+            (
+                i18n::Lang::Fr,
+                ["paquets Linux et macOS", "Seatbelt sous macOS"],
+            ),
+        ] {
+            let help = i18n::with(language, usage);
+            assert!(said.iter().all(|text| help.contains(text)), "{help}");
+            assert!(!help.contains("Linux package"), "{help}");
         }
     }
 
